@@ -10,5 +10,19 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["dynamic"]
+dynamic = ["dep:libloading"]
+lang-rust = ["dep:tree-sitter-rust"]
+lang-toml = ["dep:tree-sitter-toml-ng"]
+lang-json = ["dep:tree-sitter-json"]
+
 [dependencies]
+compact_str = "0.8"
 koda-text = { path = "../koda-text" }
+libloading = { version = "0.9", optional = true }
+tree-sitter = "0.27.2"
+tree-sitter-json = { version = "0.24", optional = true }
+tree-sitter-language = "0.1"
+tree-sitter-rust = { version = "0.24", optional = true }
+tree-sitter-toml-ng = { version = "0.7", optional = true }

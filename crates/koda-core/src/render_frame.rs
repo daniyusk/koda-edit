@@ -418,6 +418,8 @@ pub struct StatusBarFrame {
     pub cursor_count: usize,
     /// Convenção de terminação de linha do documento ativo.
     pub line_ending: LineEnding,
+    /// Rótulo do modo sintático ativo (ex.: `"Rust"`, `"TOML"`, `"JSON"`, `"Plain"`, `"Plain (Large)"`).
+    pub syntax_label: CompactString,
     /// Rótulo do prefixo de chord pendente, quando o `KeyResolver` aguarda continuação.
     pub pending_chord: Option<CompactString>,
     /// Estado atual da indexação incremental Tier 2 do documento ativo.

@@ -11,10 +11,11 @@
 
 mod picker;
 mod search_worker;
+mod syntax_worker;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,14 +23,17 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use koda_core::{
-    ConfigDiagnostic, DocumentId, EditorConfig, PickerItem, PickerKind, parse_editor_config_toml,
+    ConfigDiagnostic, DocumentId, EditorConfig, PickerItem, PickerKind, SyntaxMode,
+    parse_editor_config_toml,
 };
-use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, TextBuffer};
+use koda_syntax::ParsedTree;
+use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, TextBuffer, TextEditEvent};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::dirty::WakeHandle;
 use picker::{PickerJob, run_picker_worker};
 use search_worker::{SearchJob, run_search_worker};
+use syntax_worker::{SyntaxJob, run_syntax_worker};
 
 /// Quantidade de threads dedicadas a I/O de abertura e salvamento.
 const IO_WORKER_COUNT: usize = 2;
@@ -155,6 +159,32 @@ pub enum WorkerJob {
         /// Quantidade máxima de itens com `MatchIndices`.
         max_visible: usize,
     },
+    /// Solicita análise sintática incremental (ou inicial) em `koda-syntax-worker`.
+    UpdateSyntax {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Caminho do arquivo para resolução da gramática.
+        path: PathBuf,
+        /// Revisão monotônica associada a `snapshot`.
+        rev: u64,
+        /// Snapshot imutável `O(1)` (`Arc` CoW).
+        snapshot: BufferSnapshot,
+        /// Eventos incrementais emitidos desde a revisão anterior.
+        edits: Vec<TextEditEvent>,
+        /// Força parse completo sem reaproveitar árvore anterior.
+        full_reparse: bool,
+        /// Limite máximo de bytes da Camada 1.
+        max_bytes: usize,
+        /// Limite máximo da maior linha da Camada 1.
+        max_line_bytes: usize,
+    },
+    /// Fecha o estado sintático de um documento removido no worker.
+    CloseSyntax {
+        /// Documento removido.
+        doc_id: DocumentId,
+    },
+    /// **Camada 6:** envia uma [`ParsedTree`] substituída pela UI para `drop` na thread worker.
+    DropSyntaxTree(ParsedTree),
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -262,6 +292,19 @@ pub enum WorkerEvent {
         /// Diagnósticos com linha/coluna exatas.
         diagnostics: Vec<ConfigDiagnostic>,
     },
+    /// Análise sintática incremental pronta no worker `koda-syntax`.
+    SyntaxReady {
+        /// Documento analisado.
+        doc_id: DocumentId,
+        /// Revisão correspondente à CST produzida.
+        rev: u64,
+        /// Modo sintático resultante (`Active(lang)`, `Plain` ou `PlainLargeFile`).
+        mode: SyntaxMode,
+        /// Árvore analisada pronta para consultas efêmeras no viewport (ou `None` em modo `Plain`).
+        parsed_tree: Option<ParsedTree>,
+        /// Duração do parsing em microssegundos (para métricas locais `--metrics`).
+        parse_us: u64,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -296,13 +339,16 @@ pub struct WorkerPool {
     watch_tx: Option<Sender<WatcherCmd>>,
     search_tx: Option<Sender<SearchJob>>,
     picker_tx: Option<Sender<PickerJob>>,
+    syntax_tx: Option<Sender<SyntaxJob>>,
     active_search_gen: Arc<AtomicU64>,
     active_picker_gen: Arc<AtomicU64>,
+    syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
     event_rx: Receiver<WorkerEvent>,
     io_threads: Vec<JoinHandle<()>>,
     watcher_thread: Option<JoinHandle<()>>,
     search_thread: Option<JoinHandle<()>>,
     picker_thread: Option<JoinHandle<()>>,
+    syntax_thread: Option<JoinHandle<()>>,
     self_saves: SelfSaveMap,
 }
 
@@ -313,6 +359,7 @@ impl WorkerPool {
         let (watch_tx, watch_rx) = unbounded::<WatcherCmd>();
         let (search_tx, search_rx) = unbounded::<SearchJob>();
         let (picker_tx, picker_rx) = unbounded::<PickerJob>();
+        let (syntax_tx, syntax_rx) = unbounded::<SyntaxJob>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
@@ -348,6 +395,13 @@ impl WorkerPool {
             .spawn(move || run_search_worker(search_rx, search_event_tx, search_wake, search_gen_clone))
             .ok();
 
+        let syntax_event_tx = event_tx.clone();
+        let syntax_wake = wake.clone();
+        let syntax_thread = thread::Builder::new()
+            .name("koda-syntax-worker".to_owned())
+            .spawn(move || run_syntax_worker(syntax_rx, syntax_event_tx, syntax_wake))
+            .ok();
+
         let picker_self_tx = picker_tx.clone();
         let picker_event_tx = event_tx;
         let picker_wake = wake;
@@ -370,13 +424,16 @@ impl WorkerPool {
             watch_tx: Some(watch_tx),
             search_tx: Some(search_tx),
             picker_tx: Some(picker_tx),
+            syntax_tx: Some(syntax_tx),
             active_search_gen,
             active_picker_gen,
+            syntax_cancels: Mutex::new(HashMap::new()),
             event_rx,
             io_threads,
             watcher_thread,
             search_thread,
             picker_thread,
+            syntax_thread,
             self_saves,
         }
     }
@@ -480,6 +537,52 @@ impl WorkerPool {
                     });
                 }
             }
+            WorkerJob::UpdateSyntax {
+                doc_id,
+                path,
+                rev,
+                snapshot,
+                edits,
+                full_reparse,
+                max_bytes,
+                max_line_bytes,
+            } => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                if let Ok(mut guard) = self.syntax_cancels.lock()
+                    && let Some(prev) = guard.insert(doc_id, Arc::clone(&cancel))
+                {
+                    // Camada 2: cancela imediatamente o parse obsoleto em andamento.
+                    prev.store(true, Ordering::Relaxed);
+                }
+                if let Some(ref tx) = self.syntax_tx {
+                    let _ = tx.send(SyntaxJob::Parse {
+                        doc_id,
+                        path,
+                        rev,
+                        snapshot,
+                        edits,
+                        full_reparse,
+                        max_bytes,
+                        max_line_bytes,
+                        cancel,
+                    });
+                }
+            }
+            WorkerJob::CloseSyntax { doc_id } => {
+                if let Ok(mut guard) = self.syntax_cancels.lock()
+                    && let Some(prev) = guard.remove(&doc_id)
+                {
+                    prev.store(true, Ordering::Relaxed);
+                }
+                if let Some(ref tx) = self.syntax_tx {
+                    let _ = tx.send(SyntaxJob::CloseDoc { doc_id });
+                }
+            }
+            WorkerJob::DropSyntaxTree(tree) => {
+                if let Some(ref tx) = self.syntax_tx {
+                    let _ = tx.send(SyntaxJob::DropTree(tree));
+                }
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -494,12 +597,21 @@ impl WorkerPool {
         self.event_rx.try_recv().ok()
     }
 
-    /// Encerra canais, cancela buscas/pickers em curso, derruba o watcher `notify` e aguarda threads OS.
+    /// Encerra canais, cancela buscas/pickers/parsers em curso, derruba o watcher `notify` e aguarda threads OS.
     pub fn shutdown(&mut self) {
         self.active_search_gen.fetch_add(1, Ordering::Relaxed);
         self.active_picker_gen.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.syntax_cancels.lock() {
+            for flag in guard.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            guard.clear();
+        }
         self.io_tx.take();
         self.search_tx.take();
+        if let Some(tx) = self.syntax_tx.take() {
+            let _ = tx.send(SyntaxJob::Shutdown);
+        }
         if let Some(tx) = self.picker_tx.take() {
             let _ = tx.send(PickerJob::Shutdown);
         }
@@ -513,6 +625,9 @@ impl WorkerPool {
             let _ = handle.join();
         }
         if let Some(handle) = self.search_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.syntax_thread.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.picker_thread.take() {

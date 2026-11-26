@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use koda_text::BufferSnapshot;
+use koda_text::{BufferSnapshot, TextEditEvent};
 
 use crate::arena::DocumentId;
 use crate::config::EditorConfig;
@@ -127,4 +127,29 @@ pub enum CoreEffect {
     OpenConfigFile,
     /// Notifica o host que uma nova `Arc<EditorConfig>` foi aplicada no núcleo.
     ConfigApplied(Arc<EditorConfig>),
+    /// Solicita ao worker `koda-syntax` atualizar (ou inicializar) a CST incremental
+    /// de `doc_id` para a revisão `rev`, respeitando os limites `max_bytes` / `max_line_bytes`.
+    UpdateSyntax {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Caminho do arquivo para descoberta de gramática.
+        path: PathBuf,
+        /// Revisão monotônica associada a `snapshot`.
+        rev: u64,
+        /// Snapshot imutável `O(1)` (`Arc` CoW).
+        snapshot: BufferSnapshot,
+        /// Eventos incrementais produzidos desde a revisão anterior (`tree.edit`).
+        edits: Vec<TextEditEvent>,
+        /// Quando `true`, descarta qualquer CST anterior e executa parse completo.
+        full_reparse: bool,
+        /// Limite máximo de bytes do documento para admitir Tree-sitter (Camada 1).
+        max_bytes: usize,
+        /// Limite máximo da maior linha lógica para admitir Tree-sitter (Camada 1).
+        max_line_bytes: usize,
+    },
+    /// Notifica o host que `doc_id` foi fechado e sua CST pode ser descartada no worker (**Camada 6**).
+    CloseSyntax {
+        /// Documento removido da sessão.
+        doc_id: DocumentId,
+    },
 }

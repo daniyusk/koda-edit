@@ -14,6 +14,14 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["dogfood-langs"]
+dogfood-langs = [
+    "koda-syntax/lang-rust",
+    "koda-syntax/lang-toml",
+    "koda-syntax/lang-json",
+]
+
 [dependencies]
 bitflags = "2"
 compact_str = "0.8"
@@ -22,6 +30,7 @@ frizbee = { version = "0.13", default-features = false, features = ["std"] }
 ignore = "0.4"
 koda-core = { path = "../koda-core" }
 koda-render = { path = "../koda-render" }
+koda-syntax = { path = "../koda-syntax" }
 koda-text = { path = "../koda-text" }
 notify = "9"
 winit = "0.30.13"

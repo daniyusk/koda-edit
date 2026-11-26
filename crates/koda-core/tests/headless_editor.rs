@@ -22,7 +22,12 @@ fn type_ascii_text(core: &mut EditorCore, text: &str, measurer: &MonospaceMeasur
             },
             measurer,
         );
-        assert!(effects.is_empty());
+        assert!(
+            effects
+                .iter()
+                .all(|e| matches!(e, CoreEffect::UpdateSyntax { .. })),
+            "unexpected effects while typing: {effects:?}"
+        );
     }
 }
 
@@ -269,7 +274,7 @@ fn ime_preedit_commit_and_file_loaded_watch_parent_dir_effects() {
         },
         &measurer,
     );
-    assert_eq!(effects.len(), 1);
+    assert_eq!(effects.len(), 2);
     match &effects[0] {
         CoreEffect::WatchParentDir {
             parent_dir,
@@ -281,6 +286,13 @@ fn ime_preedit_commit_and_file_loaded_watch_parent_dir_effects() {
         }
         other => panic!("esperado WatchParentDir, recebido {other:?}"),
     }
+    assert!(matches!(
+        &effects[1],
+        CoreEffect::UpdateSyntax {
+            full_reparse: true,
+            ..
+        }
+    ));
 
     let doc_id = core.workspace().active_document_id().expect("doc");
     assert_eq!(
@@ -785,5 +797,111 @@ fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
             .and_then(|s| s.config_error.as_deref())
             .is_some_and(|e| e.contains("L2:")),
         "status bar deve exibir linha exata do erro em config.toml"
+    );
+}
+
+
+#[test]
+fn syntax_highlighting_splits_spans_and_shifts_optimistically_on_fast_typing() {
+    use core::ops::Range;
+    use koda_core::{HighlightSpan, SyntaxHighlighter, SyntaxMode, syntax_role};
+    use koda_text::BufferSnapshot;
+
+    struct MockHighlighter {
+        ready_rev: u64,
+        spans: Vec<HighlightSpan>,
+    }
+
+    impl SyntaxHighlighter for MockHighlighter {
+        fn highlight_viewport(
+            &mut self,
+            _doc_id: koda_core::DocumentId,
+            doc_rev: u64,
+            _snapshot: &BufferSnapshot,
+            vp_byte_range: Range<usize>,
+            out: &mut Vec<HighlightSpan>,
+        ) -> bool {
+            if doc_rev != self.ready_rev {
+                return false;
+            }
+            out.clear();
+            for &s in &self.spans {
+                let start = s.start_byte.max(vp_byte_range.start);
+                let end = s.end_byte.min(vp_byte_range.end);
+                if start < end {
+                    out.push(HighlightSpan::new(start, end, s.role_id));
+                }
+            }
+            true
+        }
+    }
+
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+    let effects = core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("src/demo.rs"),
+            buffer: TextBuffer::from_str("fn main() { let s = \"olá\"; }\n"),
+        },
+        &measurer,
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::UpdateSyntax { full_reparse: true, .. })),
+        "FileLoaded must emit CoreEffect::UpdateSyntax"
+    );
+
+    let doc_id = core.workspace().active_document_id().expect("doc");
+    core.dispatch(
+        InputEvent::SyntaxUpdated {
+            doc_id,
+            rev: 0,
+            mode: SyntaxMode::Active(CompactString::const_new("rust")),
+        },
+        &measurer,
+    );
+
+    let mut mock = MockHighlighter {
+        ready_rev: 0,
+        spans: vec![
+            HighlightSpan::new(0, 2, syntax_role::KEYWORD),     // "fn"
+            HighlightSpan::new(3, 7, syntax_role::FUNCTION),    // "main"
+            HighlightSpan::new(12, 15, syntax_role::KEYWORD),   // "let"
+            HighlightSpan::new(20, 26, syntax_role::STRING),    // "\"olá\"" (UTF-8 2-byte 'á')
+        ],
+    };
+
+    let frame0 = core.build_render_frame_with_syntax((800.0, 400.0), &measurer, Some(&mut mock));
+    let status = frame0.status_bar.as_ref().expect("status");
+    assert_eq!(status.syntax_label, "Rust");
+
+    let row0_spans = &frame0.panes[0].rows[0].spans;
+    let kw_fg = core.theme().style(ThemeRole::Syntax(syntax_role::KEYWORD)).fg;
+    let str_fg = core.theme().style(ThemeRole::Syntax(syntax_role::STRING)).fg;
+    assert!(row0_spans.iter().any(|s| s.text == "fn" && s.style.fg == kw_fg));
+    assert!(row0_spans.iter().any(|s| s.text == "\"olá\"" && s.style.fg == str_fg));
+
+    // Digitação rápida: insere "// " no início (rev 1) enquanto worker ainda está em rev 0.
+    // Camada 5 deve deslocar os spans otimisticamente sem perder as cores!
+    let edit_effects = core.dispatch(
+        InputEvent::Action(Action::InsertText(CompactString::const_new("  "))),
+        &measurer,
+    );
+    assert!(
+        edit_effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::UpdateSyntax { full_reparse: false, rev: 1, .. }))
+    );
+
+    let frame1 = core.build_render_frame_with_syntax((800.0, 400.0), &measurer, Some(&mut mock));
+    let row1_spans = &frame1.panes[0].rows[0].spans;
+    assert!(
+        row1_spans.iter().any(|s| s.text == "fn" && s.style.fg == kw_fg),
+        "Layer 5 optimistic shift must preserve keyword color while worker parses: {row1_spans:?}"
+    );
+    assert!(
+        row1_spans.iter().any(|s| s.text == "\"olá\"" && s.style.fg == str_fg),
+        "Layer 5 optimistic shift must preserve UTF-8 string color while worker parses: {row1_spans:?}"
     );
 }

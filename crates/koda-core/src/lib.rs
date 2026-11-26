@@ -25,6 +25,7 @@ pub mod input;
 pub mod keymap;
 pub mod overlay;
 pub mod render_frame;
+pub mod syntax;
 pub mod theme;
 pub mod view;
 pub mod workspace;
@@ -58,6 +59,9 @@ pub use render_frame::{
     RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect, StatusBarFrame,
     TabBarFrame, TabItemVisual,
 };
-pub use theme::{Rgba8, Style, StyleAttrs, Theme, ThemeRole};
+pub use syntax::{
+    HighlightSpan, SyntaxHighlighter, SyntaxMode, ViewportHighlightCache, shift_highlight_spans,
+};
+pub use theme::{Rgba8, Style, StyleAttrs, Theme, ThemeRole, syntax_role};
 pub use view::{ImePreedit, View};
 pub use workspace::{DividerLayout, Pane, PaneLayout, PaneNode, SplitAxis, Workspace};

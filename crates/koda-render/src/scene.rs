@@ -962,6 +962,9 @@ impl SceneBuilder {
             let _ = write!(self.scratch_right, " ({} cursors)", status.cursor_count);
         }
         let _ = write!(self.scratch_right, "  {}", status.line_ending.label());
+        if !status.syntax_label.is_empty() {
+            let _ = write!(self.scratch_right, "  {}", status.syntax_label);
+        }
 
         let right_width = text.shape_into(&self.scratch_right, style_key, &mut self.shaped_scratch);
         let right_x = (status.rect.right() - STATUS_BAR_PADDING_X_PX - right_width)

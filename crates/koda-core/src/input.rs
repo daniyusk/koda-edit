@@ -14,6 +14,7 @@ use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::DocumentId;
 use crate::config::{ConfigDiagnostic, EditorConfig};
 use crate::overlay::{PickerItem, PickerKind};
+use crate::syntax::SyntaxMode;
 
 /// Eventos do ciclo de composição IME do sistema operacional.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +181,15 @@ pub enum InputEvent {
     ConfigError {
         /// Erros coletados pelo parser recuperável `toml-spanner`.
         diagnostics: Vec<ConfigDiagnostic>,
+    },
+    /// Notificação do worker `koda-syntax` com o estado sintático resolvido para `(doc_id, rev)`.
+    SyntaxUpdated {
+        /// Documento atualizado.
+        doc_id: DocumentId,
+        /// Revisão do documento correspondente ao resultado sintático.
+        rev: u64,
+        /// Modo sintático ativo (`Active(lang)`, `Plain` ou `PlainLargeFile`).
+        mode: SyntaxMode,
     },
     /// Redimensionamento do viewport da janela em pixels.
     Resize {

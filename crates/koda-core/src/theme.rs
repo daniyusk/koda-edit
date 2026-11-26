@@ -1,10 +1,70 @@
 //! Sistema de temas semânticos e cores RGBA8 desacoplado de GPU.
 //!
-//! [`Theme`] mapeia cada [`ThemeRole`] para um [`Style`] usando uma tabela de
-//! tamanho fixo `[Style; ThemeRole::COUNT]` (acesso `O(1)` infalível, zero
-//! alocações na heap e pronto para empacotamento em `QuadInstance`/`GlyphInstance`).
+//! [`Theme`] mapeia cada [`ThemeRole`] (tanto papéis de UI quanto
+//! [`ThemeRole::Syntax`]) para um [`Style`] usando tabelas fixas em stack
+//! (`O(1)` infalível, zero alocações na heap e pronto para empacotamento em
+//! `QuadInstance`/`GlyphInstance`).
 
 use bitflags::bitflags;
+
+/// Índices canônicos `u16` para [`ThemeRole::Syntax`], alinhados 1:1 com
+/// `koda_syntax::SyntaxRole` (sem acoplamento de crate).
+pub mod syntax_role {
+    /// Texto sem destaque sintático específico.
+    pub const PLAIN: u16 = 0;
+    /// Comentários comuns (`@comment`).
+    pub const COMMENT: u16 = 1;
+    /// Comentários de documentação (`@comment.documentation`).
+    pub const COMMENT_DOC: u16 = 2;
+    /// Palavras-chave (`@keyword`).
+    pub const KEYWORD: u16 = 3;
+    /// Literais de string/caractere (`@string`).
+    pub const STRING: u16 = 4;
+    /// Sequências de escape (`@escape`).
+    pub const STRING_ESCAPE: u16 = 5;
+    /// Literais numéricos (`@number`).
+    pub const NUMBER: u16 = 6;
+    /// Literais booleanos (`@boolean`).
+    pub const BOOLEAN: u16 = 7;
+    /// Constantes (`@constant`).
+    pub const CONSTANT: u16 = 8;
+    /// Constantes embutidas (`@constant.builtin`).
+    pub const CONSTANT_BUILTIN: u16 = 9;
+    /// Tipos, structs, traits e módulos (`@type`).
+    pub const TYPE: u16 = 10;
+    /// Tipos primitivos (`@type.builtin`).
+    pub const TYPE_BUILTIN: u16 = 11;
+    /// Funções (`@function`).
+    pub const FUNCTION: u16 = 12;
+    /// Métodos (`@function.method`).
+    pub const FUNCTION_METHOD: u16 = 13;
+    /// Macros (`@function.macro`).
+    pub const FUNCTION_MACRO: u16 = 14;
+    /// Variáveis (`@variable`).
+    pub const VARIABLE: u16 = 15;
+    /// Variáveis embutidas (`self`, `@variable.builtin`).
+    pub const VARIABLE_BUILTIN: u16 = 16;
+    /// Parâmetros (`@variable.parameter`).
+    pub const VARIABLE_PARAMETER: u16 = 17;
+    /// Campos e chaves (`@property`, `@string.special.key`).
+    pub const PROPERTY: u16 = 18;
+    /// Construtores de variantes (`@constructor`).
+    pub const CONSTRUCTOR: u16 = 19;
+    /// Operadores (`@operator`).
+    pub const OPERATOR: u16 = 20;
+    /// Parênteses, colchetes e chaves (`@punctuation.bracket`).
+    pub const PUNCTUATION_BRACKET: u16 = 21;
+    /// Separadores `,`, `;`, `:`, `::` (`@punctuation.delimiter`).
+    pub const PUNCTUATION_DELIMITER: u16 = 22;
+    /// Atributos (`#[...]`, `@attribute`).
+    pub const ATTRIBUTE: u16 = 23;
+    /// Rótulos e lifetimes (`'a`, `@label`).
+    pub const LABEL: u16 = 24;
+    /// Tags e literais especiais (`@tag`, `@string.special`).
+    pub const TAG: u16 = 25;
+    /// Quantidade total de papéis sintáticos na tabela fixa do [`super::Theme`].
+    pub const COUNT: usize = 26;
+}
 
 /// Cor sRGBA de 8 bits por canal, compatível com empacotamento compacto em GPU.
 #[repr(C)]
@@ -111,92 +171,132 @@ impl Style {
     }
 }
 
-/// Papéis semânticos da interface do editor resolvidos pelo [`Theme`].
-#[repr(usize)]
+/// Papéis semânticos da interface e do destaque sintático resolvidos pelo [`Theme`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThemeRole {
     /// Fundo principal da área de edição.
-    EditorBg = 0,
+    EditorBg,
     /// Cor padrão do texto do documento.
-    EditorFg = 1,
+    EditorFg,
     /// Cor de fundo das regiões selecionadas.
-    SelectionBg = 2,
+    SelectionBg,
     /// Cor do cursor primário ativo.
-    CursorPrimary = 3,
+    CursorPrimary,
     /// Cor dos cursores secundários em edição multi-cursor.
-    CursorSecondary = 4,
+    CursorSecondary,
     /// Fundo da calha de números de linha (gutter).
-    GutterBg = 5,
+    GutterBg,
     /// Cor padrão dos números de linha no gutter.
-    GutterFg = 6,
+    GutterFg,
     /// Cor destacada do número da linha ativa no gutter.
-    GutterActiveFg = 7,
+    GutterActiveFg,
     /// Fundo suave destacado na linha do cursor primário.
-    ActiveLineBg = 8,
+    ActiveLineBg,
     /// Cor dos divisores entre painéis BSP.
-    PaneDivider = 9,
+    PaneDivider,
     /// Fundo da barra de status inferior.
-    StatusBarBg = 10,
+    StatusBarBg,
     /// Texto da barra de status inferior.
-    StatusBarFg = 11,
+    StatusBarFg,
     /// Fundo da região de composição IME (preedit).
-    PreeditBg = 12,
+    PreeditBg,
     /// Texto da composição IME (preedit).
-    PreeditFg = 13,
+    PreeditFg,
     /// Cor da linha de sublinhado da composição IME (preedit).
-    PreeditUnderline = 14,
+    PreeditUnderline,
     /// Cor sutil para indicadores visuais de tabulação.
-    TabIndicatorFg = 15,
+    TabIndicatorFg,
     /// Fundo da barra de abas por painel BSP.
-    TabBarBg = 16,
+    TabBarBg,
     /// Fundo da aba ativa.
-    TabActiveBg = 17,
+    TabActiveBg,
     /// Texto da aba ativa.
-    TabActiveFg = 18,
+    TabActiveFg,
     /// Texto de abas inativas.
-    TabInactiveFg = 19,
+    TabInactiveFg,
     /// Filete de destaque superior da aba ativa.
-    TabAccent = 20,
+    TabAccent,
     /// Fundo da trilha da scrollbar.
-    ScrollbarTrack = 21,
+    ScrollbarTrack,
     /// Cor padrão do indicador (thumb) da scrollbar.
-    ScrollbarThumb = 22,
+    ScrollbarThumb,
     /// Cor do indicador (thumb) da scrollbar durante arraste.
-    ScrollbarThumbActive = 23,
+    ScrollbarThumbActive,
     /// Fundo de destaque de ocorrências de busca no viewport.
-    SearchMatchBg = 24,
+    SearchMatchBg,
     /// Fundo de destaque da ocorrência de busca atualmente selecionada.
-    SearchCurrentMatchBg = 25,
+    SearchCurrentMatchBg,
     /// Borda de destaque da ocorrência de busca atual.
-    SearchCurrentMatchBorder = 26,
+    SearchCurrentMatchBorder,
     /// Fundo principal de painéis overlay (Find/Replace, Palette, Quick Open).
-    OverlayBg = 27,
+    OverlayBg,
     /// Borda dos painéis overlay.
-    OverlayBorder = 28,
+    OverlayBorder,
     /// Fundo de caixas de texto `MiniInput` dentro de overlays.
-    OverlayInputBg = 29,
+    OverlayInputBg,
     /// Fundo do item selecionado na lista de um Picker.
-    OverlayItemSelectedBg = 30,
+    OverlayItemSelectedBg,
     /// Cor de destaque dos caracteres casados (*fuzzy match indices*) no Picker.
-    OverlayMatchFg = 31,
+    OverlayMatchFg,
     /// Cor semântica de erro (regex inválido, erro no `config.toml`).
-    ErrorFg = 32,
+    ErrorFg,
+    /// Papel de destaque sintático indexado por `u16` (alinhado a [`syntax_role`]).
+    Syntax(u16),
 }
 
 impl ThemeRole {
-    /// Quantidade total de papéis semânticos suportados pelo [`Theme`].
-    pub const COUNT: usize = 33;
+    /// Quantidade de papéis fixos de interface.
+    pub const UI_COUNT: usize = 33;
+
+    /// Quantidade total de papéis (UI + sintaxe) suportados pelo [`Theme`].
+    pub const COUNT: usize = Self::UI_COUNT + syntax_role::COUNT;
 
     #[inline]
-    const fn index(self) -> usize {
-        self as usize
+    const fn ui_index(self) -> Option<usize> {
+        Some(match self {
+            Self::EditorBg => 0,
+            Self::EditorFg => 1,
+            Self::SelectionBg => 2,
+            Self::CursorPrimary => 3,
+            Self::CursorSecondary => 4,
+            Self::GutterBg => 5,
+            Self::GutterFg => 6,
+            Self::GutterActiveFg => 7,
+            Self::ActiveLineBg => 8,
+            Self::PaneDivider => 9,
+            Self::StatusBarBg => 10,
+            Self::StatusBarFg => 11,
+            Self::PreeditBg => 12,
+            Self::PreeditFg => 13,
+            Self::PreeditUnderline => 14,
+            Self::TabIndicatorFg => 15,
+            Self::TabBarBg => 16,
+            Self::TabActiveBg => 17,
+            Self::TabActiveFg => 18,
+            Self::TabInactiveFg => 19,
+            Self::TabAccent => 20,
+            Self::ScrollbarTrack => 21,
+            Self::ScrollbarThumb => 22,
+            Self::ScrollbarThumbActive => 23,
+            Self::SearchMatchBg => 24,
+            Self::SearchCurrentMatchBg => 25,
+            Self::SearchCurrentMatchBorder => 26,
+            Self::OverlayBg => 27,
+            Self::OverlayBorder => 28,
+            Self::OverlayInputBg => 29,
+            Self::OverlayItemSelectedBg => 30,
+            Self::OverlayMatchFg => 31,
+            Self::ErrorFg => 32,
+            Self::Syntax(_) => return None,
+        })
     }
 }
 
-/// Tabela completa e zero-alocação de estilos semânticos do editor.
+/// Tabela completa e zero-alocação de estilos semânticos e sintáticos do editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
-    styles: [Style; ThemeRole::COUNT],
+    styles: [Style; ThemeRole::UI_COUNT],
+    syntax_styles: [Style; syntax_role::COUNT],
 }
 
 impl Default for Theme {
@@ -207,7 +307,8 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Tema escuro padrão de alto contraste do `koda-edit`.
+    /// Tema escuro padrão de alto contraste do `koda-edit`, com paleta sintática
+    /// equilibrada para Rust, TOML e JSON.
     pub const fn dark() -> Self {
         let editor_bg = Rgba8::from_hex_rgb(0x16181D);
         let editor_fg = Rgba8::from_hex_rgb(0xE6EAF0);
@@ -243,6 +344,32 @@ impl Theme {
         let overlay_item_sel = Rgba8::from_hex_rgb(0x283347);
         let overlay_match_fg = Rgba8::from_hex_rgb(0x60A5FA);
         let error_fg = Rgba8::from_hex_rgb(0xF87171);
+
+        // Paleta sintática escura (inspirada em One Dark / Tokyo Night, alto contraste em #16181D).
+        let syn_comment = Rgba8::from_hex_rgb(0x6E7B8F);
+        let syn_comment_doc = Rgba8::from_hex_rgb(0x8294AD);
+        let syn_keyword = Rgba8::from_hex_rgb(0xC084FC);
+        let syn_string = Rgba8::from_hex_rgb(0x86EFAC);
+        let syn_escape = Rgba8::from_hex_rgb(0x38BDF8);
+        let syn_number = Rgba8::from_hex_rgb(0xFDBA74);
+        let syn_boolean = Rgba8::from_hex_rgb(0xFB923C);
+        let syn_constant = Rgba8::from_hex_rgb(0xFDBA74);
+        let syn_const_builtin = Rgba8::from_hex_rgb(0xFB923C);
+        let syn_type = Rgba8::from_hex_rgb(0xFCD34D);
+        let syn_type_builtin = Rgba8::from_hex_rgb(0xFBBF24);
+        let syn_function = Rgba8::from_hex_rgb(0x60A5FA);
+        let syn_method = Rgba8::from_hex_rgb(0x7DD3FC);
+        let syn_macro = Rgba8::from_hex_rgb(0x2DD4BF);
+        let syn_var_builtin = Rgba8::from_hex_rgb(0xF472B6);
+        let syn_var_param = Rgba8::from_hex_rgb(0xD8E2F0);
+        let syn_property = Rgba8::from_hex_rgb(0x93C5FD);
+        let syn_constructor = Rgba8::from_hex_rgb(0xFDE047);
+        let syn_operator = Rgba8::from_hex_rgb(0x94A3B8);
+        let syn_bracket = Rgba8::from_hex_rgb(0xA3B1C6);
+        let syn_delimiter = Rgba8::from_hex_rgb(0x7C899E);
+        let syn_attribute = Rgba8::from_hex_rgb(0xE879F9);
+        let syn_label = Rgba8::from_hex_rgb(0xFB7185);
+        let syn_tag = Rgba8::from_hex_rgb(0x5EEAD4);
 
         Self {
             styles: [
@@ -280,10 +407,39 @@ impl Theme {
                 Style::fg(overlay_match_fg).with_attrs(StyleAttrs::BOLD),                 // OverlayMatchFg
                 Style::fg(error_fg),                                                      // ErrorFg
             ],
+            syntax_styles: [
+                Style::fg(editor_fg),                                                     // 0: Plain
+                Style::fg(syn_comment).with_attrs(StyleAttrs::ITALIC),                    // 1: Comment
+                Style::fg(syn_comment_doc).with_attrs(StyleAttrs::ITALIC),                // 2: CommentDoc
+                Style::fg(syn_keyword),                                                   // 3: Keyword
+                Style::fg(syn_string),                                                    // 4: String
+                Style::fg(syn_escape).with_attrs(StyleAttrs::BOLD),                       // 5: StringEscape
+                Style::fg(syn_number),                                                    // 6: Number
+                Style::fg(syn_boolean),                                                   // 7: Boolean
+                Style::fg(syn_constant),                                                  // 8: Constant
+                Style::fg(syn_const_builtin),                                             // 9: ConstantBuiltin
+                Style::fg(syn_type),                                                      // 10: Type
+                Style::fg(syn_type_builtin),                                              // 11: TypeBuiltin
+                Style::fg(syn_function),                                                  // 12: Function
+                Style::fg(syn_method),                                                    // 13: FunctionMethod
+                Style::fg(syn_macro),                                                     // 14: FunctionMacro
+                Style::fg(editor_fg),                                                     // 15: Variable
+                Style::fg(syn_var_builtin).with_attrs(StyleAttrs::ITALIC),                // 16: VariableBuiltin
+                Style::fg(syn_var_param),                                                 // 17: VariableParameter
+                Style::fg(syn_property),                                                  // 18: Property
+                Style::fg(syn_constructor),                                               // 19: Constructor
+                Style::fg(syn_operator),                                                  // 20: Operator
+                Style::fg(syn_bracket),                                                   // 21: PunctuationBracket
+                Style::fg(syn_delimiter),                                                 // 22: PunctuationDelimiter
+                Style::fg(syn_attribute),                                                 // 23: Attribute
+                Style::fg(syn_label).with_attrs(StyleAttrs::ITALIC),                      // 24: Label
+                Style::fg(syn_tag),                                                       // 25: Tag
+            ],
         }
     }
 
-    /// Tema claro de alto contraste do `koda-edit`.
+    /// Tema claro de alto contraste do `koda-edit`, com paleta sintática limpa
+    /// para Rust, TOML e JSON.
     pub const fn light() -> Self {
         let editor_bg = Rgba8::from_hex_rgb(0xFAFBFD);
         let editor_fg = Rgba8::from_hex_rgb(0x1A202C);
@@ -319,6 +475,32 @@ impl Theme {
         let overlay_item_sel = Rgba8::from_hex_rgb(0xDBEAFE);
         let overlay_match_fg = Rgba8::from_hex_rgb(0x1D4ED8);
         let error_fg = Rgba8::from_hex_rgb(0xDC2626);
+
+        // Paleta sintática clara de alto contraste em #FAFBFD.
+        let syn_comment = Rgba8::from_hex_rgb(0x64748B);
+        let syn_comment_doc = Rgba8::from_hex_rgb(0x475569);
+        let syn_keyword = Rgba8::from_hex_rgb(0x7C3AED);
+        let syn_string = Rgba8::from_hex_rgb(0x15803D);
+        let syn_escape = Rgba8::from_hex_rgb(0x0369A1);
+        let syn_number = Rgba8::from_hex_rgb(0xC2410C);
+        let syn_boolean = Rgba8::from_hex_rgb(0xB45309);
+        let syn_constant = Rgba8::from_hex_rgb(0xC2410C);
+        let syn_const_builtin = Rgba8::from_hex_rgb(0xB45309);
+        let syn_type = Rgba8::from_hex_rgb(0x0F766E);
+        let syn_type_builtin = Rgba8::from_hex_rgb(0x115E59);
+        let syn_function = Rgba8::from_hex_rgb(0x1D4ED8);
+        let syn_method = Rgba8::from_hex_rgb(0x0369A1);
+        let syn_macro = Rgba8::from_hex_rgb(0x0D9488);
+        let syn_var_builtin = Rgba8::from_hex_rgb(0xBE185D);
+        let syn_var_param = Rgba8::from_hex_rgb(0x334155);
+        let syn_property = Rgba8::from_hex_rgb(0x1E40AF);
+        let syn_constructor = Rgba8::from_hex_rgb(0x9A3412);
+        let syn_operator = Rgba8::from_hex_rgb(0x475569);
+        let syn_bracket = Rgba8::from_hex_rgb(0x334155);
+        let syn_delimiter = Rgba8::from_hex_rgb(0x64748B);
+        let syn_attribute = Rgba8::from_hex_rgb(0xA21CAF);
+        let syn_label = Rgba8::from_hex_rgb(0xBE123C);
+        let syn_tag = Rgba8::from_hex_rgb(0x0F766E);
 
         Self {
             styles: [
@@ -356,13 +538,49 @@ impl Theme {
                 Style::fg(overlay_match_fg).with_attrs(StyleAttrs::BOLD),
                 Style::fg(error_fg),
             ],
+            syntax_styles: [
+                Style::fg(editor_fg),
+                Style::fg(syn_comment).with_attrs(StyleAttrs::ITALIC),
+                Style::fg(syn_comment_doc).with_attrs(StyleAttrs::ITALIC),
+                Style::fg(syn_keyword),
+                Style::fg(syn_string),
+                Style::fg(syn_escape).with_attrs(StyleAttrs::BOLD),
+                Style::fg(syn_number),
+                Style::fg(syn_boolean),
+                Style::fg(syn_constant),
+                Style::fg(syn_const_builtin),
+                Style::fg(syn_type),
+                Style::fg(syn_type_builtin),
+                Style::fg(syn_function),
+                Style::fg(syn_method),
+                Style::fg(syn_macro),
+                Style::fg(editor_fg),
+                Style::fg(syn_var_builtin).with_attrs(StyleAttrs::ITALIC),
+                Style::fg(syn_var_param),
+                Style::fg(syn_property),
+                Style::fg(syn_constructor),
+                Style::fg(syn_operator),
+                Style::fg(syn_bracket),
+                Style::fg(syn_delimiter),
+                Style::fg(syn_attribute),
+                Style::fg(syn_label).with_attrs(StyleAttrs::ITALIC),
+                Style::fg(syn_tag),
+            ],
         }
     }
 
     /// Retorna o [`Style`] associado a `role` em `O(1)`.
     #[inline]
     pub const fn style(&self, role: ThemeRole) -> Style {
-        self.styles[role.index()]
+        match role.ui_index() {
+            Some(idx) => self.styles[idx],
+            None => match role {
+                ThemeRole::Syntax(id) if (id as usize) < syntax_role::COUNT => {
+                    self.syntax_styles[id as usize]
+                }
+                _ => self.styles[1], // EditorFg fallback
+            },
+        }
     }
 
     /// Retorna a cor de fundo associada a `role` (ou `fg` caso `bg` seja `None`).
@@ -375,10 +593,16 @@ impl Theme {
         }
     }
 
-    /// Sobrescreve o [`Style`] de um papel semântico específico.
+    /// Sobrescreve o [`Style`] de um papel semântico ou sintático específico.
     #[inline]
     pub fn set_style(&mut self, role: ThemeRole, style: Style) {
-        self.styles[role.index()] = style;
+        if let Some(idx) = role.ui_index() {
+            self.styles[idx] = style;
+        } else if let ThemeRole::Syntax(id) = role
+            && (id as usize) < syntax_role::COUNT
+        {
+            self.syntax_styles[id as usize] = style;
+        }
     }
 }
 
@@ -387,14 +611,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_resolves_semantic_roles_and_allows_overrides() {
+    fn theme_resolves_semantic_and_syntax_roles_with_overrides() {
         let mut theme = Theme::dark();
         assert_eq!(theme.bg_or_fg(ThemeRole::EditorBg), Rgba8::from_hex_rgb(0x16181D));
         assert_eq!(theme.style(ThemeRole::PreeditUnderline).fg, Rgba8::from_hex_rgb(0xF59E0B));
+        assert_eq!(
+            theme.style(ThemeRole::Syntax(syntax_role::KEYWORD)).fg,
+            Rgba8::from_hex_rgb(0xC084FC)
+        );
+        assert!(
+            theme
+                .style(ThemeRole::Syntax(syntax_role::COMMENT))
+                .attrs
+                .contains(StyleAttrs::ITALIC)
+        );
+        // Out-of-bounds syntax role cai graciosamente para EditorFg.
+        assert_eq!(
+            theme.style(ThemeRole::Syntax(999)).fg,
+            theme.style(ThemeRole::EditorFg).fg
+        );
 
         let custom = Style::fg(Rgba8::rgb(10, 20, 30)).with_attrs(StyleAttrs::ITALIC);
         theme.set_style(ThemeRole::CursorPrimary, custom);
         assert_eq!(theme.style(ThemeRole::CursorPrimary), custom);
+        theme.set_style(ThemeRole::Syntax(syntax_role::STRING), custom);
+        assert_eq!(theme.style(ThemeRole::Syntax(syntax_role::STRING)), custom);
         assert_eq!(
             Rgba8::rgba(0x11, 0x22, 0x33, 0x44).to_packed_u32(),
             0x4433_2211

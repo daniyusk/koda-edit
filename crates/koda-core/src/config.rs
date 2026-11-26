@@ -125,8 +125,8 @@ impl Default for EditorConfig {
             scrollbar_width_px: 10.0,
             pane_divider_px: 2.0,
             cursor_width_px: 2.0,
-            max_syntax_bytes: 4 * 1024 * 1024,
-            max_syntax_line_bytes: 32 * 1024,
+            max_syntax_bytes: 2 * 1024 * 1024,
+            max_syntax_line_bytes: 20 * 1024,
             max_search_matches: 10_000,
             replace_all_ram_budget_bytes: 32 * 1024 * 1024,
         }
@@ -150,8 +150,8 @@ pub const fn default_config_toml_template() -> &'static str {
         "max_matches = 10000\n",
         "replace_all_ram_budget_mb = 32\n\n",
         "[syntax]\n",
-        "max_bytes = 4194304     # 4 MiB\n",
-        "max_line_bytes = 32768  # 32 KiB\n",
+        "max_bytes = 2097152     # 2 MiB\n",
+        "max_line_bytes = 20480  # 20 KiB\n",
     )
 }
 

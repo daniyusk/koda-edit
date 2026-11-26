@@ -11,6 +11,8 @@
 //! - Realiza hot-reload atômico de `Arc<EditorConfig>` vigiando o diretório pai
 //!   de `config.toml` com debounce de 200 ms.
 
+use core::ops::Range;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,13 +20,16 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use koda_core::{
-    CoreEffect, EditorConfig, EditorCore, InputEvent, Modifiers, Rect, Tier2IndexingState,
+    CoreEffect, DocumentId, EditorConfig, EditorCore, HighlightSpan as CoreHighlightSpan,
+    InputEvent, Modifiers, Rect, SyntaxHighlighter, SyntaxMode, Tier2IndexingState,
     default_config_toml_template,
 };
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, SystemClipboard,
     TextSystem, WgpuBackend,
 };
+use koda_syntax::{ParsedTree, ViewportHighlighter};
+use koda_text::BufferSnapshot;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -81,6 +86,7 @@ struct StartupMetrics {
     file_loaded: bool,
     file_frame_reported: bool,
     indexing_complete_reported: bool,
+    syntax_ready_reported: bool,
 }
 
 impl StartupMetrics {
@@ -93,7 +99,21 @@ impl StartupMetrics {
             file_loaded: false,
             file_frame_reported: false,
             indexing_complete_reported: false,
+            syntax_ready_reported: false,
         }
+    }
+
+    fn on_syntax_ready(&mut self, mode: &SyntaxMode, parse_us: u64) {
+        if !self.enabled || self.syntax_ready_reported {
+            return;
+        }
+        self.syntax_ready_reported = true;
+        let elapsed_ms = self.process_start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "koda_metric syntax_ready_ms={elapsed_ms:.3} parse_us={parse_us} mode={:?}",
+            mode.display_label()
+        );
+        let _ = std::io::stdout().flush();
     }
 
     fn on_frame_presented(&mut self, backend: &WgpuBackend, editor: &EditorCore) {
@@ -149,12 +169,83 @@ impl StartupMetrics {
     }
 }
 
+/// Cache de [`ParsedTree`] na thread de UI com consulta efêmera ao `Viewport2D`
+/// (**Camada 4**). Toda árvore substituída ou removida é retornada ao chamador
+/// para envio ao worker via `WorkerJob::DropSyntaxTree` (**Camada 6**).
+#[derive(Debug, Default)]
+struct SyntaxUiCache {
+    trees: HashMap<DocumentId, ParsedTree>,
+    doc_tags: HashMap<DocumentId, u64>,
+    next_doc_tag: u64,
+    highlighter: ViewportHighlighter,
+    scratch: Vec<koda_syntax::HighlightSpan>,
+}
+
+impl SyntaxUiCache {
+    fn insert(&mut self, doc_id: DocumentId, tree: ParsedTree) -> Option<ParsedTree> {
+        self.doc_tags.entry(doc_id).or_insert_with(|| {
+            let tag = self.next_doc_tag;
+            self.next_doc_tag = self.next_doc_tag.wrapping_add(1);
+            tag
+        });
+        self.trees.insert(doc_id, tree)
+    }
+
+    fn remove(&mut self, doc_id: DocumentId) -> Option<ParsedTree> {
+        self.doc_tags.remove(&doc_id);
+        self.trees.remove(&doc_id)
+    }
+
+    fn drain_all(&mut self) -> Vec<ParsedTree> {
+        self.doc_tags.clear();
+        self.trees.drain().map(|(_, t)| t).collect()
+    }
+}
+
+impl SyntaxHighlighter for SyntaxUiCache {
+    fn highlight_viewport(
+        &mut self,
+        doc_id: DocumentId,
+        doc_rev: u64,
+        snapshot: &BufferSnapshot,
+        vp_byte_range: Range<usize>,
+        out: &mut Vec<CoreHighlightSpan>,
+    ) -> bool {
+        let Some(parsed) = self.trees.get(&doc_id) else {
+            return false;
+        };
+        // Só consulta a CST se a revisão coincide exatamente com `snapshot`;
+        // durante digitação mais rápida que o worker, retorna `false` mantendo
+        // os spans deslocados otimisticamente pela Camada 5 (zero flicker).
+        if parsed.revision() != doc_rev {
+            return false;
+        }
+        let doc_tag = *self.doc_tags.get(&doc_id).unwrap_or(&0);
+        self.highlighter.query_viewport(
+            doc_tag,
+            parsed.tree(),
+            parsed.compiled(),
+            snapshot,
+            vp_byte_range,
+            &mut self.scratch,
+        );
+        out.clear();
+        out.extend(
+            self.scratch
+                .iter()
+                .map(|s| CoreHighlightSpan::new(s.start_byte, s.end_byte, s.role_id)),
+        );
+        true
+    }
+}
+
 /// Aplicação desktop `koda-edit` conectando `winit` ao `koda-core` e `koda-render`.
 pub struct KodaApp {
     editor: EditorCore,
     measurer: FontTextMeasurer,
     text_system: TextSystem,
     scene: SceneBuilder,
+    syntax_ui: SyntaxUiCache,
     window: Option<Arc<Window>>,
     backend: Option<WgpuBackend>,
     clipboard: Option<SystemClipboard>,
@@ -271,6 +362,7 @@ impl KodaApp {
             measurer,
             text_system,
             scene: SceneBuilder::new(),
+            syntax_ui: SyntaxUiCache::default(),
             window: None,
             backend: None,
             clipboard: None,
@@ -476,6 +568,34 @@ impl KodaApp {
                     self.base_config = cfg;
                     self.dirty |= DirtyFlags::all();
                 }
+                CoreEffect::UpdateSyntax {
+                    doc_id,
+                    path,
+                    rev,
+                    snapshot,
+                    edits,
+                    full_reparse,
+                    max_bytes,
+                    max_line_bytes,
+                } => {
+                    self.workers.submit(WorkerJob::UpdateSyntax {
+                        doc_id,
+                        path,
+                        rev,
+                        snapshot,
+                        edits,
+                        full_reparse,
+                        max_bytes,
+                        max_line_bytes,
+                    });
+                }
+                CoreEffect::CloseSyntax { doc_id } => {
+                    if let Some(old_tree) = self.syntax_ui.remove(doc_id) {
+                        // Camada 6: envia árvore descartada para `drop` na thread worker.
+                        self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
+                    }
+                    self.workers.submit(WorkerJob::CloseSyntax { doc_id });
+                }
             }
         }
     }
@@ -680,6 +800,43 @@ impl KodaApp {
                         DirtyFlags::CONTENT,
                     );
                 }
+                WorkerEvent::SyntaxReady {
+                    doc_id,
+                    rev,
+                    mode,
+                    parsed_tree,
+                    parse_us,
+                } => {
+                    self.metrics.on_syntax_ready(&mode, parse_us);
+                    let current_rev = self
+                        .editor
+                        .workspace()
+                        .document(doc_id)
+                        .map(koda_core::Document::revision);
+
+                    match parsed_tree {
+                        Some(pt) if current_rev == Some(rev) => {
+                            if let Some(old_tree) = self.syntax_ui.insert(doc_id, pt) {
+                                // Camada 6: desalocação offload da CST antiga na thread worker.
+                                self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
+                            }
+                        }
+                        Some(stale_tree) => {
+                            // Camada 6: descarta CST obsoleta fora da thread principal.
+                            self.workers.submit(WorkerJob::DropSyntaxTree(stale_tree));
+                        }
+                        None => {
+                            if let Some(old_tree) = self.syntax_ui.remove(doc_id) {
+                                self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
+                            }
+                        }
+                    }
+
+                    self.dispatch_core_event(
+                        InputEvent::SyntaxUpdated { doc_id, rev, mode },
+                        DirtyFlags::CONTENT,
+                    );
+                }
                 WorkerEvent::IoError {
                     operation,
                     path,
@@ -752,9 +909,10 @@ impl KodaApp {
 
         self.dirty = DirtyFlags::empty();
 
-        let frame = self.editor.build_render_frame(
+        let frame = self.editor.build_render_frame_with_syntax(
             (self.viewport_px.0 as f32, self.viewport_px.1 as f32),
             &self.measurer,
+            Some(&mut self.syntax_ui),
         );
         let cursor_vis = !self.base_config.cursor_blink || self.blink.is_visible();
         self.scene.set_cursor_visible(cursor_vis);
@@ -780,6 +938,10 @@ impl KodaApp {
 
     fn cleanup_resources(&mut self) {
         self.clipboard = None;
+        // Camada 6: devolve todas as CSTs ativas para `drop` na thread worker antes do join.
+        for old_tree in self.syntax_ui.drain_all() {
+            self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
+        }
         self.workers.shutdown();
         // Fecha documentos/buffers antes de remover arquivos temporários Tier 2 (Windows lock).
         self.editor = EditorCore::empty();

@@ -15,6 +15,7 @@ use koda_text::{
 };
 
 use crate::arena::DocumentId;
+use crate::syntax::SyntaxMode;
 
 /// Limite rígido em bytes para detecção inicial de terminação de linha,
 /// evitando varrer arquivos gigantes (Invariante 5).
@@ -109,6 +110,7 @@ pub struct Document {
     modified: bool,
     saved_history_rev: Option<RevisionId>,
     indexing_state: Tier2IndexingState,
+    syntax_mode: SyntaxMode,
 }
 
 impl Document {
@@ -136,6 +138,7 @@ impl Document {
             modified: false,
             saved_history_rev: Some(RevisionId::ROOT),
             indexing_state,
+            syntax_mode: SyntaxMode::Plain,
         }
     }
 
@@ -197,6 +200,18 @@ impl Document {
     #[inline]
     pub const fn indexing_state(&self) -> &Tier2IndexingState {
         &self.indexing_state
+    }
+
+    /// Estado atual de destaque sintático deste documento (`Plain`, `PlainLargeFile` ou `Active`).
+    #[inline]
+    pub const fn syntax_mode(&self) -> &SyntaxMode {
+        &self.syntax_mode
+    }
+
+    /// Atualiza o estado de destaque sintático reportado pelo worker `koda-syntax`.
+    #[inline]
+    pub fn set_syntax_mode(&mut self, mode: SyntaxMode) {
+        self.syntax_mode = mode;
     }
 
     /// Captura um [`BufferSnapshot`] imutável em `O(1)` (`Arc` CoW) marcado com

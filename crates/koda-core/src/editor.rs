@@ -14,8 +14,9 @@ use std::sync::Arc;
 use compact_str::CompactString;
 use koda_text::{
     ByteOffset, DisplayPoint, MatchSpan, Point, SelectionRange, SelectionSet, TextBuffer,
-    TextMeasurer, Transaction, VisualRow, VisualSpanKind, WrapMode, try_next_grapheme_boundary,
-    try_next_word_boundary, try_prev_grapheme_boundary, try_prev_word_boundary, try_word_range_at,
+    TextEditEvent, TextMeasurer, Transaction, VisualRow, VisualSpan, VisualSpanKind, WrapMode,
+    try_next_grapheme_boundary, try_next_word_boundary, try_prev_grapheme_boundary,
+    try_prev_word_boundary, try_word_range_at,
 };
 
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
@@ -35,7 +36,8 @@ use crate::render_frame::{
     RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect, StatusBarFrame,
     TabBarFrame, TabItemVisual,
 };
-use crate::theme::{Rgba8, Theme, ThemeRole};
+use crate::syntax::{HighlightSpan, SyntaxHighlighter, SyntaxMode};
+use crate::theme::{Rgba8, Style, Theme, ThemeRole};
 use crate::workspace::{PaneLayout, SplitAxis, Workspace};
 
 /// Limite máximo de bytes copiados por operação de clipboard para evitar OOM
@@ -341,6 +343,7 @@ impl EditorCore {
                 if let Some(effect) = build_watch_parent_effect(doc_id, &path) {
                     effects.push(effect);
                 }
+                self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
                 if self.find_state.open {
                     self.trigger_find_search(&mut effects);
                 }
@@ -355,6 +358,7 @@ impl EditorCore {
                 {
                     doc.reload_from_buffer(buffer);
                     self.workspace.reset_views_for_document(doc_id);
+                    self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
                     if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
                         self.trigger_find_search(&mut effects);
                     }
@@ -420,6 +424,7 @@ impl EditorCore {
                     };
                     if applied {
                         self.workspace.reset_views_for_document(doc_id);
+                        self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
                         self.find_state.all_matches.clear();
                         self.find_state.total_matches = 0;
                         self.find_state.current_match_idx = None;
@@ -446,6 +451,7 @@ impl EditorCore {
                 {
                     doc.replace_buffer_as_modified(buffer);
                     self.workspace.reset_views_for_document(doc_id);
+                    self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
                     self.find_state.all_matches.clear();
                     self.find_state.total_matches = 0;
                     self.find_state.current_match_idx = None;
@@ -470,12 +476,36 @@ impl EditorCore {
                 }
             }
             InputEvent::ConfigReloaded { config } => {
+                let syntax_limits_changed = self.config.max_syntax_bytes != config.max_syntax_bytes
+                    || self.config.max_syntax_line_bytes != config.max_syntax_line_bytes;
                 self.apply_config(Arc::clone(&config));
                 effects.push(CoreEffect::ConfigApplied(config));
+                if syntax_limits_changed {
+                    let doc_ids: Vec<DocumentId> = self
+                        .workspace
+                        .documents()
+                        .iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    for doc_id in doc_ids {
+                        self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                    }
+                }
             }
             InputEvent::ConfigError { diagnostics } => {
                 // Invariante 6 da Fase 3: preserva `self.config` válida anterior intacta.
                 self.config_diagnostics = diagnostics;
+            }
+            InputEvent::SyntaxUpdated { doc_id, rev, mode } => {
+                let clear_cache = !matches!(mode, SyntaxMode::Active(_));
+                if let Some(doc) = self.workspace.document_mut(doc_id)
+                    && (doc.revision() == rev || mode == SyntaxMode::PlainLargeFile)
+                {
+                    doc.set_syntax_mode(mode);
+                    if clear_cache {
+                        self.clear_syntax_caches_for_document(doc_id);
+                    }
+                }
             }
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
@@ -519,6 +549,18 @@ impl EditorCore {
         viewport_px: (f32, f32),
         measurer: &dyn TextMeasurer,
     ) -> RenderFrame {
+        self.build_render_frame_with_syntax(viewport_px, measurer, None)
+    }
+
+    /// Constrói o [`RenderFrame`] completo consultando opcionalmente um
+    /// [`SyntaxHighlighter`] restrito ao `Viewport2D` de cada painel BSP, com
+    /// fallback automático para os spans deslocados otimisticamente (**Camada 5**).
+    pub fn build_render_frame_with_syntax<'s>(
+        &mut self,
+        viewport_px: (f32, f32),
+        measurer: &dyn TextMeasurer,
+        mut syntax: Option<&mut (dyn SyntaxHighlighter + 's)>,
+    ) -> RenderFrame {
         let width = viewport_px.0.max(0.0);
         let height = viewport_px.1.max(0.0);
         self.viewport_px = (width, height);
@@ -550,9 +592,13 @@ impl EditorCore {
                 tab_bars.push(tab_bar);
             }
 
-            if let Some(pane_frame) =
-                self.build_pane_frame(layout, content_rect, is_focused, measurer)
-            {
+            if let Some(pane_frame) = self.build_pane_frame(
+                layout,
+                content_rect,
+                is_focused,
+                measurer,
+                syntax.as_deref_mut(),
+            ) {
                 panes.push(pane_frame);
             }
         }
@@ -699,7 +745,9 @@ impl EditorCore {
             }
             Action::CloseView => {
                 if let Some(pane_id) = self.workspace.active_pane() {
+                    let candidates = self.pane_document_ids(pane_id);
                     let _ = self.workspace.close_pane(pane_id);
+                    self.emit_closed_docs_syntax(&candidates, effects);
                 }
             }
             Action::NewTab => {
@@ -709,7 +757,11 @@ impl EditorCore {
                 }
             }
             Action::CloseTab => {
+                let candidate = self.workspace.active_document_id();
                 let _ = self.workspace.close_active_tab();
+                if let Some(doc_id) = candidate {
+                    self.emit_closed_docs_syntax(&[doc_id], effects);
+                }
                 if self.find_state.open {
                     self.trigger_find_search(effects);
                 }
@@ -1425,7 +1477,15 @@ impl EditorCore {
             }
             HitTarget::TabClose { pane_id, tab_index } => {
                 self.click_tracker.reset();
+                let candidate = self
+                    .workspace
+                    .pane(pane_id)
+                    .and_then(|p| p.tabs.get(tab_index).copied())
+                    .and_then(|vid| self.workspace.view(vid).map(crate::View::doc_id));
                 let _ = self.workspace.close_tab(pane_id, tab_index);
+                if let Some(doc_id) = candidate {
+                    self.emit_closed_docs_syntax(&[doc_id], effects);
+                }
                 if self.find_state.open {
                     self.trigger_find_search(effects);
                 }
@@ -2116,6 +2176,10 @@ impl EditorCore {
             view.ensure_primary_cursor_visible(lh, measurer);
         }
 
+        if !result.events.is_empty() {
+            self.emit_update_syntax(doc_id, result.events, false, effects);
+        }
+
         if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
             self.trigger_find_search(effects);
         }
@@ -2177,6 +2241,10 @@ impl EditorCore {
         let lh = self.config.line_height_px;
         if let Some(view) = self.workspace.view_mut(view_id) {
             view.ensure_primary_cursor_visible(lh, measurer);
+        }
+
+        if !out.events.is_empty() {
+            self.emit_update_syntax(doc_id, out.events, false, effects);
         }
 
         if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
@@ -2507,15 +2575,19 @@ impl EditorCore {
         })
     }
 
-    fn build_pane_frame(
+    fn build_pane_frame<'s>(
         &mut self,
         layout: PaneLayout,
         content_rect: Rect,
         is_focused: bool,
         measurer: &dyn TextMeasurer,
+        syntax: Option<&mut (dyn SyntaxHighlighter + 's)>,
     ) -> Option<PaneRenderFrame> {
         let doc_id = self.workspace.view(layout.view_id)?.doc_id();
-        let total_logical_lines = self.workspace.document(doc_id)?.buffer().line_count();
+        let (doc_rev, total_logical_lines) = {
+            let doc = self.workspace.document(doc_id)?;
+            (doc.revision(), doc.buffer().line_count())
+        };
         let (gutter_rect, text_rect, scrollbar_track) =
             self.pane_sub_rects(content_rect, total_logical_lines, measurer);
         let lh = self.config.line_height_px.max(1.0);
@@ -2559,18 +2631,43 @@ impl EditorCore {
             }
         }
 
-        let snapshot_buf = view.display_map().snapshot().buffer().clone();
-        let (viewport, subpixel_y) = view
-            .project_viewport((text_rect.width, text_rect.height), lh, measurer)
-            .ok()?;
-
-        // Coleta ocorrências de busca restritas estritamente à faixa visível do `Viewport2D`.
-        let vp_byte_range = match (viewport.rows.first(), viewport.rows.last()) {
-            (Some(first), Some(last)) => first.byte_range.start..last.byte_range.end,
-            _ => ByteOffset::ZERO..ByteOffset::ZERO,
+        let snapshot = view.display_map().snapshot().clone();
+        let snapshot_buf = snapshot.buffer().clone();
+        let (vp_byte_range, subpixel_y) = {
+            let (viewport, sub_y) = view
+                .project_viewport((text_rect.width, text_rect.height), lh, measurer)
+                .ok()?;
+            let range = match (viewport.rows.first(), viewport.rows.last()) {
+                (Some(first), Some(last)) => first.byte_range.start..last.byte_range.end,
+                _ => ByteOffset::ZERO..ByteOffset::ZERO,
+            };
+            (range, sub_y)
         };
+
+        // Atualiza cache efêmero de syntax highlighting (~15 KiB) estritamente para o
+        // `Viewport2D`; se o worker ainda estiver analisando `doc_rev`, preserva os spans
+        // deslocados otimisticamente pela Camada 5 (zero flicker na digitação rápida).
+        let vp_usize_range = vp_byte_range.start.0..vp_byte_range.end.0;
+        if let Some(hl) = syntax
+            && !view.syntax_cache().is_fresh(doc_rev, &vp_usize_range)
+            && hl.highlight_viewport(
+                doc_id,
+                doc_rev,
+                &snapshot,
+                vp_usize_range.clone(),
+                view.syntax_cache_mut().spans_mut(),
+            )
+        {
+            view.syntax_cache_mut().mark_fresh(doc_rev, vp_usize_range);
+        }
+
         let (visible_matches, current_match_span) =
             collect_visible_search_matches(&self.find_state, doc_id, &snapshot_buf, vp_byte_range);
+
+        let viewport = view.viewport();
+        let syntax_spans = view.syntax_cache().spans();
+        let theme = &self.theme;
+        let mut hl_cursor = 0usize;
 
         let mut rows = Vec::with_capacity(viewport.rows.len());
         let mut hit_rows = Vec::with_capacity(viewport.rows.len());
@@ -2585,18 +2682,18 @@ impl EditorCore {
             let mut spans = Vec::with_capacity(vrow.spans.len());
             let mut hit_spans = Vec::with_capacity(vrow.spans.len());
             for span in &vrow.spans {
-                let style = match span.kind {
-                    VisualSpanKind::Tab => tab_style,
-                    _ => editor_fg_style,
-                };
-                spans.push(RenderSpan {
-                    kind: span.kind,
-                    byte_range: span.byte_range.clone(),
-                    text: span.text.clone(),
-                    x: text_rect.x + (span.x_start - scroll_x),
-                    width: (span.x_end - span.x_start).max(0.0),
-                    style,
-                });
+                emit_highlighted_render_spans(
+                    span,
+                    syntax_spans,
+                    &mut hl_cursor,
+                    text_rect.x,
+                    scroll_x,
+                    editor_fg_style,
+                    tab_style,
+                    theme,
+                    measurer,
+                    &mut spans,
+                );
                 hit_spans.push(HitSpan {
                     kind: span.kind,
                     byte_range: span.byte_range.clone(),
@@ -3197,6 +3294,7 @@ impl EditorCore {
                 cursor_col: pt.col_byte.saturating_add(1),
                 cursor_count: view.selections.len(),
                 line_ending: doc.line_ending(),
+                syntax_label: doc.syntax_mode().display_label(),
                 pending_chord,
                 indexing_state: doc.indexing_state().clone(),
                 config_error,
@@ -3213,6 +3311,7 @@ impl EditorCore {
             cursor_col: 1,
             cursor_count: 0,
             line_ending: crate::document::LineEnding::Lf,
+            syntax_label: CompactString::const_new("Plain"),
             pending_chord,
             indexing_state: crate::document::Tier2IndexingState::NotApplicable,
             config_error,
@@ -3293,6 +3392,256 @@ impl EditorCore {
             .filter(|(_, v)| v.doc_id() == doc_id)
             .count()
     }
+
+    fn emit_update_syntax(
+        &self,
+        doc_id: DocumentId,
+        edits: Vec<TextEditEvent>,
+        full_reparse: bool,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some(doc) = self.workspace.document(doc_id) else {
+            return;
+        };
+        let Some(path) = doc.path() else {
+            return;
+        };
+        effects.push(CoreEffect::UpdateSyntax {
+            doc_id,
+            path: path.to_path_buf(),
+            rev: doc.revision(),
+            snapshot: doc.snapshot(),
+            edits,
+            full_reparse,
+            max_bytes: self.config.max_syntax_bytes,
+            max_line_bytes: self.config.max_syntax_line_bytes,
+        });
+    }
+
+    fn pane_document_ids(&self, pane_id: PaneId) -> Vec<DocumentId> {
+        let Some(pane) = self.workspace.pane(pane_id) else {
+            return Vec::new();
+        };
+        pane.tabs
+            .iter()
+            .filter_map(|&vid| self.workspace.view(vid).map(crate::View::doc_id))
+            .collect()
+    }
+
+    fn emit_closed_docs_syntax(&self, candidates: &[DocumentId], effects: &mut Vec<CoreEffect>) {
+        let mut emitted: Vec<DocumentId> = Vec::new();
+        for &doc_id in candidates {
+            if self.workspace.document(doc_id).is_none() && !emitted.contains(&doc_id) {
+                emitted.push(doc_id);
+                effects.push(CoreEffect::CloseSyntax { doc_id });
+            }
+        }
+    }
+
+    fn clear_syntax_caches_for_document(&mut self, doc_id: DocumentId) {
+        let view_ids: Vec<ViewId> = self
+            .workspace
+            .views()
+            .iter()
+            .filter_map(|(vid, v)| (v.doc_id() == doc_id).then_some(vid))
+            .collect();
+        for vid in view_ids {
+            if let Some(v) = self.workspace.view_mut(vid) {
+                v.syntax_cache_mut().clear();
+            }
+        }
+    }
+}
+
+/// Divide `span` (`VisualSpan` já recortado ao `Viewport2D`) segundo os
+/// `HighlightSpan`s ordenados e disjuntos que o interceptam, emitindo
+/// [`RenderSpan`]s estilizados via `ThemeRole::Syntax(role_id)` em `O(V + H)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parâmetros diretos de projeção no caminho quente sem alocações extras"
+)]
+fn emit_highlighted_render_spans(
+    span: &VisualSpan,
+    syntax_spans: &[HighlightSpan],
+    hl_cursor: &mut usize,
+    text_rect_x: f32,
+    scroll_x: f32,
+    editor_fg_style: Style,
+    tab_style: Style,
+    theme: &Theme,
+    measurer: &dyn TextMeasurer,
+    out: &mut Vec<RenderSpan>,
+) {
+    if span.kind == VisualSpanKind::Tab || span.text.is_empty() || syntax_spans.is_empty() {
+        let style = if span.kind == VisualSpanKind::Tab {
+            tab_style
+        } else {
+            editor_fg_style
+        };
+        out.push(RenderSpan {
+            kind: span.kind,
+            byte_range: span.byte_range.clone(),
+            text: span.text.clone(),
+            x: text_rect_x + (span.x_start - scroll_x),
+            width: (span.x_end - span.x_start).max(0.0),
+            style,
+        });
+        return;
+    }
+
+    let span_start = span.byte_range.start.0;
+    let span_end = span.byte_range.end.0;
+
+    // Reposiciona cursor caso a linha visual tenha recuado (ex.: sublinhas/tabs) ou avança linearmente.
+    if *hl_cursor > 0 && syntax_spans[*hl_cursor - 1].end_byte > span_start {
+        *hl_cursor = syntax_spans.partition_point(|h| h.end_byte <= span_start);
+    } else {
+        while *hl_cursor < syntax_spans.len() && syntax_spans[*hl_cursor].end_byte <= span_start {
+            *hl_cursor += 1;
+        }
+    }
+
+    if *hl_cursor >= syntax_spans.len() || syntax_spans[*hl_cursor].start_byte >= span_end {
+        out.push(RenderSpan {
+            kind: span.kind,
+            byte_range: span.byte_range.clone(),
+            text: span.text.clone(),
+            x: text_rect_x + (span.x_start - scroll_x),
+            width: (span.x_end - span.x_start).max(0.0),
+            style: editor_fg_style,
+        });
+        return;
+    }
+
+    let mut cur_byte = span_start;
+    let mut cur_doc_x = span.x_start;
+    let mut idx = *hl_cursor;
+
+    while cur_byte < span_end && idx < syntax_spans.len() {
+        let hl = syntax_spans[idx];
+        if hl.start_byte >= span_end {
+            break;
+        }
+        if hl.end_byte <= cur_byte {
+            idx += 1;
+            continue;
+        }
+
+        // Trecho não destacado antes de `hl.start_byte`.
+        if hl.start_byte > cur_byte {
+            let seg_end = hl.start_byte.min(span_end);
+            push_sub_render_span(
+                span,
+                cur_byte,
+                seg_end,
+                &mut cur_doc_x,
+                text_rect_x,
+                scroll_x,
+                editor_fg_style,
+                measurer,
+                out,
+            );
+            cur_byte = seg_end;
+            if cur_byte >= span_end {
+                break;
+            }
+        }
+
+        // Trecho destacado `[cur_byte, hl.end_byte.min(span_end))`.
+        let seg_end = hl.end_byte.min(span_end);
+        let style = theme.style(ThemeRole::Syntax(hl.role_id));
+        push_sub_render_span(
+            span,
+            cur_byte,
+            seg_end,
+            &mut cur_doc_x,
+            text_rect_x,
+            scroll_x,
+            style,
+            measurer,
+            out,
+        );
+        cur_byte = seg_end;
+        if hl.end_byte <= span_end {
+            idx += 1;
+        }
+    }
+
+    // Cauda restante do span sem destaque sintático.
+    if cur_byte < span_end {
+        push_sub_render_span(
+            span,
+            cur_byte,
+            span_end,
+            &mut cur_doc_x,
+            text_rect_x,
+            scroll_x,
+            editor_fg_style,
+            measurer,
+            out,
+        );
+    }
+
+    *hl_cursor = idx;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emissão direta de sub-span recortado com medição incremental"
+)]
+fn push_sub_render_span(
+    span: &VisualSpan,
+    abs_start: usize,
+    abs_end: usize,
+    cur_doc_x: &mut f32,
+    text_rect_x: f32,
+    scroll_x: f32,
+    style: Style,
+    measurer: &dyn TextMeasurer,
+    out: &mut Vec<RenderSpan>,
+) {
+    if abs_start >= abs_end {
+        return;
+    }
+    let rel_start = abs_start.saturating_sub(span.byte_range.start.0).min(span.text.len());
+    let rel_end = abs_end.saturating_sub(span.byte_range.start.0).min(span.text.len());
+    // Defesa contra deslocamento otimista (Camada 5) que possa pousar fora de char boundary.
+    let safe_start = floor_str_boundary(&span.text, rel_start);
+    let safe_end = ceil_str_boundary(&span.text, rel_end);
+    if safe_start >= safe_end {
+        return;
+    }
+    let sub_str = &span.text[safe_start..safe_end];
+    let (_, width) = measurer.fit_prefix(sub_str, *cur_doc_x, f32::INFINITY);
+    let x = text_rect_x + (*cur_doc_x - scroll_x);
+    *cur_doc_x += width;
+    out.push(RenderSpan {
+        kind: span.kind,
+        byte_range: ByteOffset(span.byte_range.start.0 + safe_start)
+            ..ByteOffset(span.byte_range.start.0 + safe_end),
+        text: CompactString::new(sub_str),
+        x,
+        width: width.max(0.0),
+        style,
+    });
+}
+
+#[inline]
+fn floor_str_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+#[inline]
+fn ceil_str_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 #[derive(Debug, Clone, Copy)]

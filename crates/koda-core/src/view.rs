@@ -15,6 +15,7 @@ use koda_text::{
 
 use crate::arena::{DocumentId, ViewId};
 use crate::document::Document;
+use crate::syntax::ViewportHighlightCache;
 
 /// Estado provisório de composição IME: `(texto_preedit, sub_selecao_opcional_em_bytes)`.
 pub type ImePreedit = (CompactString, Option<(usize, usize)>);
@@ -45,6 +46,8 @@ pub struct View {
     pub preferred_x: Option<f32>,
     /// Última dimensão conhecida `(largura, altura)` da área de texto em pixels.
     last_text_area_px: (f32, f32),
+    /// Cache efêmero (~15 KiB) de spans sintáticos recortados ao viewport desta view.
+    syntax_cache: ViewportHighlightCache,
 }
 
 impl View {
@@ -63,6 +66,7 @@ impl View {
             ime_preedit: None,
             preferred_x: None,
             last_text_area_px: (800.0, 600.0),
+            syntax_cache: ViewportHighlightCache::default(),
         }
     }
 
@@ -123,17 +127,32 @@ impl View {
         self.last_text_area_px
     }
 
+    /// Referência ao cache efêmero de spans sintáticos desta view.
+    #[inline]
+    pub const fn syntax_cache(&self) -> &ViewportHighlightCache {
+        &self.syntax_cache
+    }
+
+    /// Referência mutável ao cache efêmero de spans sintáticos desta view.
+    #[inline]
+    pub fn syntax_cache_mut(&mut self) -> &mut ViewportHighlightCache {
+        &mut self.syntax_cache
+    }
+
     /// Sincroniza o [`DisplayMap`] desta view em `O(1)` (`Arc` clone) com
-    /// invalidação incremental do cache de wrap.
+    /// invalidação incremental do cache de wrap e deslocamento otimista dos
+    /// spans sintáticos em cache (**Camada 5**).
     #[inline]
     pub fn sync_snapshot(&mut self, buffer: &TextBuffer, events: &[TextEditEvent]) {
         self.display_map.sync_snapshot(buffer, events);
+        self.syntax_cache.apply_edits_optimistic(events);
     }
 
     /// Reinicia o snapshot do [`DisplayMap`] (ex.: após reload completo do disco).
     #[inline]
     pub fn reset_snapshot(&mut self, buffer: &TextBuffer) {
         self.display_map.reset_snapshot(buffer);
+        self.syntax_cache.clear();
     }
 
     /// Projeta o [`SelectionSet`] desta view através de `changes` quando outra

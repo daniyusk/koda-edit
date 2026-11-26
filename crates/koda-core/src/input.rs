@@ -5,12 +5,15 @@
 //! mantendo o núcleo 100% determinístico e independente de janela.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use compact_str::CompactString;
-use koda_text::TextBuffer;
+use koda_text::{ChangeSet, MatchSpan, TextBuffer};
 
 use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::DocumentId;
+use crate::config::{ConfigDiagnostic, EditorConfig};
+use crate::overlay::{PickerItem, PickerKind};
 
 /// Eventos do ciclo de composição IME do sistema operacional.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +57,8 @@ pub enum InputEvent {
         /// Se `true`, `dx`/`dy` estão em pixels; se `false`, em linhas.
         in_pixels: bool,
     },
-    /// Clique primário em coordenadas de viewport `(x, y)` em pixels.
+    /// Clique primário em coordenadas de viewport `(x, y)` em pixels com timestamp
+    /// monotônico em milissegundos para detecção determinística de duplo/triplo clique.
     PointerDown {
         /// Coordenada horizontal em pixels.
         x: f32,
@@ -62,14 +66,28 @@ pub enum InputEvent {
         y: f32,
         /// Modificadores ativos durante o clique (ex.: `SHIFT` estende seleção, `ALT` adiciona cursor).
         mods: Modifiers,
+        /// Timestamp monotônico em milissegundos (baseado no início do app ou teste determinístico).
+        timestamp_ms: u64,
     },
-    /// Arraste com botão primário pressionado em coordenadas `(x, y)` em pixels,
-    /// estendendo a seleção primária sem quebrar o ponto âncora inicial.
+    /// Arraste com botão primário pressionado em coordenadas `(x, y)` em pixels.
     PointerDrag {
         /// Coordenada horizontal em pixels.
         x: f32,
         /// Coordenada vertical em pixels.
         y: f32,
+    },
+    /// Liberação do botão primário do mouse, encerrando qualquer arraste/auto-scroll ativo.
+    PointerUp {
+        /// Coordenada horizontal em pixels.
+        x: f32,
+        /// Coordenada vertical em pixels.
+        y: f32,
+    },
+    /// Passo periódico disparado pelo host (`ControlFlow::WaitUntil`) enquanto um
+    /// arraste de seleção mantém o ponteiro fora dos limites da viewport.
+    AutoScrollTick {
+        /// Intervalo decorrido em milissegundos.
+        dt_ms: u32,
     },
     /// Texto entregue pelo host em resposta a [`crate::CoreEffect::RequestClipboardPaste`].
     ClipboardPaste(String),
@@ -94,6 +112,74 @@ pub enum InputEvent {
         doc_id: DocumentId,
         /// Novo buffer recarregado via `TextBuffer::open_file`.
         buffer: TextBuffer,
+    },
+    /// Lote progressivo ou final de ocorrências produzido pelo worker de busca streaming.
+    SearchResults {
+        /// Geração da busca para descartar eventos obsoletos.
+        generation: u64,
+        /// Documento pesquisado.
+        doc_id: DocumentId,
+        /// Ocorrências acumuladas/adicionais desta atualização.
+        matches: Vec<MatchSpan>,
+        /// Quando `true`, substitui `all_matches`; quando `false`, anexa o lote incremental.
+        replace_existing: bool,
+        /// Total de ocorrências encontradas até o momento.
+        total_matches: usize,
+        /// Indica se o teto `max_search_matches` foi atingido.
+        truncated: bool,
+        /// Indica se a varredura em background terminou.
+        finished: bool,
+        /// Mensagem de erro (regex inválida ou I/O), se houver.
+        error: Option<CompactString>,
+    },
+    /// Resultado pronto de `Replace All` em caminho rápido atômico (`ChangeSet`).
+    ReplaceAllReady {
+        /// Geração da operação.
+        generation: u64,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada do documento (descarta se editado concorrentemente).
+        doc_rev: u64,
+        /// `ChangeSet` completo em passagem única para `apply_bulk_changeset`.
+        changeset: ChangeSet,
+        /// Quantidade de ocorrências substituídas.
+        replacement_count: usize,
+    },
+    /// Resultado de `Replace All` em fallback streaming para arquivo temporário Tier 2.
+    ReplaceAllStreamed {
+        /// Geração da operação.
+        generation: u64,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada do documento.
+        doc_rev: u64,
+        /// Novo [`TextBuffer`] reaberto em Tier 2 a partir do arquivo temporário.
+        buffer: TextBuffer,
+        /// Quantidade de ocorrências substituídas.
+        replacement_count: usize,
+    },
+    /// Resultados filtrados (estágio 1 + estágio 2 `frizbee`) para Command Palette / Quick Open.
+    PickerResults {
+        /// Geração da consulta do picker.
+        generation: u64,
+        /// Modalidade do picker.
+        kind: PickerKind,
+        /// Itens visíveis ordenados com `match_indices`.
+        items: Vec<PickerItem>,
+        /// Total de candidatos indexados.
+        total_candidates: usize,
+        /// Indica se a varredura `ignore::WalkParallel` ainda está em andamento.
+        indexing: bool,
+    },
+    /// Nova configuração validada pronta para aplicação atômica (`Arc<EditorConfig>`).
+    ConfigReloaded {
+        /// Configuração validada.
+        config: Arc<EditorConfig>,
+    },
+    /// Diagnósticos de erro ao recarregar `config.toml` (mantém a configuração ativa intacta).
+    ConfigError {
+        /// Erros coletados pelo parser recuperável `toml-spanner`.
+        diagnostics: Vec<ConfigDiagnostic>,
     },
     /// Redimensionamento do viewport da janela em pixels.
     Resize {

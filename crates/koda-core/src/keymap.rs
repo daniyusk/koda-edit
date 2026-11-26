@@ -496,7 +496,24 @@ impl KeyResolver {
             KeyStroke::char('\\', ctrl),
             Action::SplitPane(SplitAxis::Horizontal),
         );
-        r.bind(KeyStroke::char('w', ctrl), Action::CloseView);
+        r.bind(KeyStroke::char('t', ctrl), Action::NewTab);
+        r.bind(KeyStroke::char('w', ctrl), Action::CloseTab);
+        r.bind(KeyStroke::named(NamedKey::Tab, ctrl), Action::NextTab);
+        r.bind(KeyStroke::named(NamedKey::Tab, ctrl_shift), Action::PrevTab);
+
+        // Overlays, Busca e Word Wrap (Etapa 3.2)
+        r.bind(KeyStroke::char('f', ctrl), Action::OpenFind);
+        r.bind(KeyStroke::char('h', ctrl), Action::OpenReplace);
+        r.bind(KeyStroke::named(NamedKey::F(3), none), Action::FindNext);
+        r.bind(KeyStroke::named(NamedKey::F(3), shift), Action::FindPrev);
+        r.bind(KeyStroke::char('p', ctrl), Action::OpenQuickOpen);
+        r.bind(KeyStroke::char('p', ctrl_shift), Action::OpenCommandPalette);
+        r.bind(KeyStroke::char('z', Modifiers::ALT), Action::ToggleWordWrap);
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Escape, none),
+            ContextMatcher::always().in_focus(FocusTarget::Overlay),
+            Action::CloseOverlay,
+        );
 
         // Chords de painel sob prefixo Ctrl+K
         r.bind_chord(

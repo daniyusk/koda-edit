@@ -1,0 +1,676 @@
+//! Overlays modais e barra de busca headless: [`MiniInput`], [`FindReplaceState`]
+//! e [`PickerState`] (`Command Palette` e `Quick Open`).
+//!
+//! Todos os matches de busca vivem exclusivamente no `Vec<MatchSpan>` compacto
+//! (16 bytes/item com teto configurável), jamais poluindo a `MarkTree`
+//! (Invariante 1 da Fase 3).
+
+use compact_str::CompactString;
+use koda_text::{ByteOffset, MatchSpan, SearchCancel, SearchOptions, SearchQuery, TextBuffer};
+
+use crate::arena::DocumentId;
+
+/// Máximo de ocorrências coletadas sincronamente no viewport visível para feedback
+/// instantâneo (0 ms) enquanto a varredura completa roda em background.
+pub const MAX_VIEWPORT_SYNC_MATCHES: usize = 2048;
+
+/// Campo de texto monolinha UTF-8 seguro para overlays (`Find`, `Replace`, `Palette`, `Quick Open`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MiniInput {
+    text: String,
+    cursor: usize,
+    anchor: usize,
+    placeholder: CompactString,
+    preedit: Option<CompactString>,
+}
+
+impl MiniInput {
+    /// Cria um [`MiniInput`] vazio com texto de placeholder.
+    #[inline]
+    pub fn new(placeholder: impl Into<CompactString>) -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            anchor: 0,
+            placeholder: placeholder.into(),
+            preedit: None,
+        }
+    }
+
+    /// Texto atual do campo.
+    #[inline]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Texto de placeholder exibido quando vazio.
+    #[inline]
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
+    /// Offset em bytes UTF-8 do cursor dentro de [`Self::text`].
+    #[inline]
+    pub const fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Offset em bytes UTF-8 da âncora de seleção dentro de [`Self::text`].
+    #[inline]
+    pub const fn anchor(&self) -> usize {
+        self.anchor
+    }
+
+    /// Intervalo ordenado `(start, end)` da seleção atual, ou `None` se vazia.
+    #[inline]
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        if self.cursor == self.anchor {
+            None
+        } else {
+            Some((self.cursor.min(self.anchor), self.cursor.max(self.anchor)))
+        }
+    }
+
+    /// Texto provisório IME atualmente em composição no campo.
+    #[inline]
+    pub fn preedit(&self) -> Option<&str> {
+        self.preedit.as_deref()
+    }
+
+    /// Atualiza o preedit IME do campo.
+    #[inline]
+    pub fn set_preedit(&mut self, preedit: Option<CompactString>) {
+        self.preedit = preedit.filter(|p| !p.is_empty());
+    }
+
+    /// Substitui todo o texto do campo e posiciona o cursor no final (ou seleciona tudo).
+    pub fn set_text(&mut self, value: &str, select_all: bool) {
+        self.text.clear();
+        self.text.push_str(value);
+        self.cursor = self.text.len();
+        self.anchor = if select_all { 0 } else { self.cursor };
+        self.preedit = None;
+    }
+
+    /// Limpa o campo.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.anchor = 0;
+        self.preedit = None;
+    }
+
+    /// Retorna o trecho selecionado, se houver.
+    pub fn selected_text(&self) -> Option<&str> {
+        let (a, b) = self.selection_range()?;
+        self.text.get(a..b)
+    }
+
+    /// Insere texto (removendo quebras de linha `\r`/`\n` por ser campo monolinha).
+    /// Retorna `true` se o conteúdo mudou.
+    pub fn insert_str(&mut self, raw: &str) -> bool {
+        let sanitized: String = raw
+            .chars()
+            .filter(|&c| c != '\n' && c != '\r')
+            .collect();
+        if sanitized.is_empty() && self.selection_range().is_none() {
+            return false;
+        }
+        self.delete_selection_inner();
+        self.text.insert_str(self.cursor, &sanitized);
+        self.cursor += sanitized.len();
+        self.anchor = self.cursor;
+        true
+    }
+
+    /// Remove seleção ativa ou o escalar UTF-8 imediatamente anterior.
+    pub fn backspace(&mut self) -> bool {
+        if self.delete_selection_inner() {
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let prev = prev_char_boundary(&self.text, self.cursor);
+        self.text.replace_range(prev..self.cursor, "");
+        self.cursor = prev;
+        self.anchor = prev;
+        true
+    }
+
+    /// Remove seleção ativa ou o escalar UTF-8 imediatamente posterior.
+    pub fn delete(&mut self) -> bool {
+        if self.delete_selection_inner() {
+            return true;
+        }
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        let next = next_char_boundary(&self.text, self.cursor);
+        self.text.replace_range(self.cursor..next, "");
+        self.anchor = self.cursor;
+        true
+    }
+
+    /// Move o cursor para a esquerda.
+    pub fn move_left(&mut self, extend: bool) {
+        if !extend && let Some((a, _)) = self.selection_range() {
+            self.cursor = a;
+            self.anchor = a;
+            return;
+        }
+        self.cursor = prev_char_boundary(&self.text, self.cursor);
+        if !extend {
+            self.anchor = self.cursor;
+        }
+    }
+
+    /// Move o cursor para a direita.
+    pub fn move_right(&mut self, extend: bool) {
+        if !extend && let Some((_, b)) = self.selection_range() {
+            self.cursor = b;
+            self.anchor = b;
+            return;
+        }
+        self.cursor = next_char_boundary(&self.text, self.cursor);
+        if !extend {
+            self.anchor = self.cursor;
+        }
+    }
+
+    /// Move para o início do campo.
+    pub fn move_home(&mut self, extend: bool) {
+        self.cursor = 0;
+        if !extend {
+            self.anchor = 0;
+        }
+    }
+
+    /// Move para o final do campo.
+    pub fn move_end(&mut self, extend: bool) {
+        self.cursor = self.text.len();
+        if !extend {
+            self.anchor = self.cursor;
+        }
+    }
+
+    /// Seleciona todo o texto do campo.
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+    }
+
+    /// Define o cursor em `byte_offset` (alinhado com segurança a fronteira UTF-8).
+    pub fn set_cursor_clamped(&mut self, byte_offset: usize, extend: bool) {
+        let mut pos = byte_offset.min(self.text.len());
+        while pos > 0 && !self.text.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        self.cursor = pos;
+        if !extend {
+            self.anchor = pos;
+        }
+    }
+
+    fn delete_selection_inner(&mut self) -> bool {
+        let Some((a, b)) = self.selection_range() else {
+            return false;
+        };
+        self.text.replace_range(a..b, "");
+        self.cursor = a;
+        self.anchor = a;
+        true
+    }
+}
+
+#[inline]
+fn prev_char_boundary(s: &str, mut pos: usize) -> usize {
+    if pos == 0 {
+        return 0;
+    }
+    pos = pos.min(s.len()).saturating_sub(1);
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+#[inline]
+fn next_char_boundary(s: &str, mut pos: usize) -> usize {
+    if pos >= s.len() {
+        return s.len();
+    }
+    pos += 1;
+    while pos < s.len() && !s.is_char_boundary(pos) {
+        pos += 1;
+    }
+    pos
+}
+
+/// Campo focado dentro da barra de Find/Replace.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FindField {
+    /// Campo de padrão de busca.
+    #[default]
+    Query,
+    /// Campo de texto de substituição.
+    Replace,
+}
+
+/// Estado completo da barra de `Find / Replace` (`Ctrl+F` / `Ctrl+H`).
+#[derive(Debug, Clone)]
+pub struct FindReplaceState {
+    /// Indica se a barra de busca está aberta/visível.
+    pub open: bool,
+    /// Indica se a linha de substituição (`Ctrl+H`) está expandida.
+    pub show_replace: bool,
+    /// Campo atualmente focado (`Query` ou `Replace`).
+    pub focused_field: FindField,
+    /// Campo de entrada do padrão de busca.
+    pub query: MiniInput,
+    /// Campo de entrada da substituição.
+    pub replace: MiniInput,
+    /// Busca sensível a maiúsculas/minúsculas (`Aa`).
+    pub case_sensitive: bool,
+    /// Modo expressão regular (`.*`).
+    pub use_regex: bool,
+    /// Erro de compilação regex exibido inline, se houver.
+    pub regex_error: Option<CompactString>,
+    /// Geração monotônica para descarte imediato de resultados obsoletos do worker.
+    pub generation: u64,
+    /// Documento alvo da busca atual.
+    pub target_doc: Option<DocumentId>,
+    /// Revisão do documento correspondente aos `all_matches` atuais.
+    pub target_doc_rev: u64,
+    /// Ocorrências coletadas em background (compactas, 16 B/item, fora da `MarkTree`).
+    pub all_matches: Vec<MatchSpan>,
+    /// Total de ocorrências encontradas até o momento.
+    pub total_matches: usize,
+    /// Indica se a lista atingiu `max_search_matches`.
+    pub truncated: bool,
+    /// Indica se o worker de streaming ainda está varrendo o documento.
+    pub searching: bool,
+    /// Índice da ocorrência atual em `all_matches`, se houver.
+    pub current_match_idx: Option<usize>,
+    /// Mensagem informativa curta (ex.: `"Replaced 42 occurrences"`).
+    pub status_message: Option<CompactString>,
+}
+
+impl Default for FindReplaceState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FindReplaceState {
+    /// Cria um [`FindReplaceState`] fechado com defaults.
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            show_replace: false,
+            focused_field: FindField::Query,
+            query: MiniInput::new("Find..."),
+            replace: MiniInput::new("Replace..."),
+            case_sensitive: false,
+            use_regex: false,
+            regex_error: None,
+            generation: 0,
+            target_doc: None,
+            target_doc_rev: 0,
+            all_matches: Vec::new(),
+            total_matches: 0,
+            truncated: false,
+            searching: false,
+            current_match_idx: None,
+            status_message: None,
+        }
+    }
+
+    /// Referência mutável ao [`MiniInput`] atualmente focado na barra de busca.
+    #[inline]
+    pub fn active_input_mut(&mut self) -> &mut MiniInput {
+        match self.focused_field {
+            FindField::Query => &mut self.query,
+            FindField::Replace => &mut self.replace,
+        }
+    }
+
+    /// Referência somente-leitura ao [`MiniInput`] atualmente focado na barra de busca.
+    #[inline]
+    pub const fn active_input(&self) -> &MiniInput {
+        match self.focused_field {
+            FindField::Query => &self.query,
+            FindField::Replace => &self.replace,
+        }
+    }
+
+    /// Incrementa a geração e limpa resultados anteriores.
+    pub fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.saturating_add(1);
+        self.all_matches.clear();
+        self.total_matches = 0;
+        self.truncated = false;
+        self.current_match_idx = None;
+        self.status_message = None;
+        self.generation
+    }
+
+    /// Compila a [`SearchQuery`] atual (retornando `Err` em regex inválida).
+    pub fn compile_query(&self) -> Result<SearchQuery, CompactString> {
+        let pattern = self.query.text();
+        if self.use_regex {
+            SearchQuery::regex(pattern, self.case_sensitive)
+                .map_err(|err| CompactString::new(err.to_string()))
+        } else if self.case_sensitive {
+            Ok(SearchQuery::literal(pattern))
+        } else {
+            Ok(SearchQuery::literal_case_insensitive(pattern))
+        }
+    }
+
+    /// Executa busca síncrona imediata estritamente na faixa visível `visible_range`
+    /// do `Viewport2D` (teto [`MAX_VIEWPORT_SYNC_MATCHES`]), garantindo destaque em
+    /// 0 ms mesmo em arquivos de 500+ MiB enquanto o worker varre em background.
+    pub fn search_viewport_sync(
+        &self,
+        buffer: &TextBuffer,
+        visible_range: core::ops::Range<ByteOffset>,
+    ) -> Vec<MatchSpan> {
+        if !self.open || self.query.text().is_empty() || visible_range.start >= visible_range.end {
+            return Vec::new();
+        }
+        let Ok(query) = self.compile_query() else {
+            return Vec::new();
+        };
+        match query.search_range(
+            buffer,
+            visible_range,
+            SearchOptions::with_max_matches(MAX_VIEWPORT_SYNC_MATCHES),
+            SearchCancel::None,
+        ) {
+            Ok(outcome) => outcome.matches,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Retorna o índice da próxima ocorrência a partir de `cursor_byte` (com wrap-around).
+    pub fn next_match_index(&self, cursor_byte: usize) -> Option<usize> {
+        if self.all_matches.is_empty() {
+            return None;
+        }
+        let pos = self
+            .all_matches
+            .partition_point(|m| m.start_byte < cursor_byte);
+        if pos < self.all_matches.len() {
+            Some(pos)
+        } else {
+            Some(0)
+        }
+    }
+
+    /// Retorna o índice da ocorrência imediatamente anterior a `cursor_byte` (com wrap-around).
+    pub fn prev_match_index(&self, cursor_byte: usize) -> Option<usize> {
+        if self.all_matches.is_empty() {
+            return None;
+        }
+        let pos = self
+            .all_matches
+            .partition_point(|m| m.start_byte < cursor_byte);
+        if pos > 0 {
+            Some(pos - 1)
+        } else {
+            Some(self.all_matches.len() - 1)
+        }
+    }
+
+    /// Formata o texto resumido do contador de ocorrências (`"3/42"`, `"No results"`, etc.).
+    pub fn counter_label(&self) -> CompactString {
+        if let Some(ref msg) = self.status_message {
+            return msg.clone();
+        }
+        if self.regex_error.is_some() {
+            return CompactString::const_new("Invalid regex");
+        }
+        if self.query.text().is_empty() {
+            return CompactString::const_new("");
+        }
+        if self.all_matches.is_empty() {
+            if self.searching {
+                return CompactString::const_new("Searching...");
+            }
+            return CompactString::const_new("No results");
+        }
+        let suffix = if self.truncated || self.searching { "+" } else { "" };
+        match self.current_match_idx {
+            Some(idx) => CompactString::new(format!(
+                "{}/{}{suffix}",
+                idx + 1,
+                self.total_matches.max(self.all_matches.len())
+            )),
+            None => CompactString::new(format!(
+                "{}{suffix}",
+                self.total_matches.max(self.all_matches.len())
+            )),
+        }
+    }
+}
+
+/// Tipo de overlay seletor modal ([`PickerState`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PickerKind {
+    /// Paleta de comandos (`Ctrl+Shift+P`).
+    CommandPalette,
+    /// Abertura rápida de arquivos do workspace (`Ctrl+P`).
+    QuickOpen,
+}
+
+/// Item exibível em um [`PickerState`] com índices de destaque *fuzzy*.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerItem {
+    /// Identificador estável (ID de comando ou caminho completo/relativo do arquivo).
+    pub id: CompactString,
+    /// Rótulo principal exibido na linha do picker.
+    pub label: CompactString,
+    /// Detalhe secundário alinhado à direita (atalho de teclado ou subdiretório).
+    pub detail: Option<CompactString>,
+    /// Índices de caractere (0-based em ordem crescente) casados pelo filtro fuzzy.
+    pub match_indices: Vec<u32>,
+}
+
+/// Especificação estática de um comando interno exposto na Command Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// Identificador canônico do comando.
+    pub id: &'static str,
+    /// Rótulo legível na paleta.
+    pub label: &'static str,
+    /// Dica de atalho de teclado.
+    pub shortcut: &'static str,
+}
+
+/// Catálogo embutido de comandos disponíveis na Command Palette (`Ctrl+Shift+P`).
+pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
+    CommandSpec { id: "file.save", label: "File: Save", shortcut: "Ctrl+S" },
+    CommandSpec { id: "file.new_tab", label: "File: New Tab", shortcut: "Ctrl+T" },
+    CommandSpec { id: "file.close_tab", label: "File: Close Tab", shortcut: "Ctrl+W" },
+    CommandSpec { id: "file.quick_open", label: "File: Quick Open", shortcut: "Ctrl+P" },
+    CommandSpec { id: "file.open_config", label: "Preferences: Open Config (config.toml)", shortcut: "" },
+    CommandSpec { id: "edit.find", label: "Edit: Find", shortcut: "Ctrl+F" },
+    CommandSpec { id: "edit.replace", label: "Edit: Find and Replace", shortcut: "Ctrl+H" },
+    CommandSpec { id: "edit.undo", label: "Edit: Undo", shortcut: "Ctrl+Z" },
+    CommandSpec { id: "edit.redo", label: "Edit: Redo", shortcut: "Ctrl+Y" },
+    CommandSpec { id: "edit.select_all", label: "Edit: Select All", shortcut: "Ctrl+A" },
+    CommandSpec { id: "view.split_horizontal", label: "View: Split Horizontal", shortcut: "Ctrl+\\" },
+    CommandSpec { id: "view.split_vertical", label: "View: Split Vertical", shortcut: "Ctrl+K Ctrl+V" },
+    CommandSpec { id: "view.next_tab", label: "View: Next Tab", shortcut: "Ctrl+Tab" },
+    CommandSpec { id: "view.prev_tab", label: "View: Previous Tab", shortcut: "Ctrl+Shift+Tab" },
+    CommandSpec { id: "view.focus_next_pane", label: "View: Focus Next Pane", shortcut: "" },
+    CommandSpec { id: "view.focus_prev_pane", label: "View: Focus Previous Pane", shortcut: "" },
+    CommandSpec { id: "view.toggle_word_wrap", label: "View: Toggle Word Wrap", shortcut: "Alt+Z" },
+    CommandSpec { id: "theme.dark", label: "Theme: Switch to Dark", shortcut: "" },
+    CommandSpec { id: "theme.light", label: "Theme: Switch to Light", shortcut: "" },
+];
+
+/// Estado de um seletor modal (`Command Palette` ou `Quick Open`).
+#[derive(Debug, Clone)]
+pub struct PickerState {
+    /// Modalidade do seletor.
+    pub kind: PickerKind,
+    /// Campo de consulta do usuário.
+    pub input: MiniInput,
+    /// Itens filtrados atualmente disponíveis para exibição.
+    pub items: Vec<PickerItem>,
+    /// Índice selecionado em `items`.
+    pub selected_index: usize,
+    /// Índice do primeiro item visível na janela da lista.
+    pub scroll_offset: usize,
+    /// Total de candidatos conhecidos no workspace/catálogo.
+    pub total_candidates: usize,
+    /// Indica se o indexador do workspace ainda está percorrendo arquivos.
+    pub indexing: bool,
+    /// Geração monotônica de consultas para descartar respostas obsoletas.
+    pub generation: u64,
+}
+
+impl PickerState {
+    /// Quantidade máxima de linhas exibidas simultaneamente no overlay do picker.
+    pub const MAX_VISIBLE_ROWS: usize = 12;
+
+    /// Cria um [`PickerState`] inicializado para `kind`.
+    pub fn new(kind: PickerKind, generation: u64) -> Self {
+        let placeholder = match kind {
+            PickerKind::CommandPalette => "> Type a command...",
+            PickerKind::QuickOpen => "Go to file...",
+        };
+        let items = match kind {
+            PickerKind::CommandPalette => Self::all_builtin_command_items(),
+            PickerKind::QuickOpen => Vec::new(),
+        };
+        let total_candidates = items.len();
+        Self {
+            kind,
+            input: MiniInput::new(placeholder),
+            items,
+            selected_index: 0,
+            scroll_offset: 0,
+            total_candidates,
+            indexing: matches!(kind, PickerKind::QuickOpen),
+            generation,
+        }
+    }
+
+    /// Constrói a lista completa inicial de comandos da Command Palette.
+    pub fn all_builtin_command_items() -> Vec<PickerItem> {
+        BUILTIN_COMMANDS
+            .iter()
+            .map(|c| PickerItem {
+                id: CompactString::const_new(c.id),
+                label: CompactString::const_new(c.label),
+                detail: (!c.shortcut.is_empty()).then(|| CompactString::const_new(c.shortcut)),
+                match_indices: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Move a seleção verticalmente com wrap-around e ajusta `scroll_offset`.
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            self.selected_index = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        let len = self.items.len() as isize;
+        let next = (self.selected_index as isize + delta).rem_euclid(len) as usize;
+        self.selected_index = next;
+        self.ensure_selected_visible();
+    }
+
+    /// Ajusta `scroll_offset` para manter `selected_index` dentro da janela visível.
+    pub fn ensure_selected_visible(&mut self) {
+        if self.selected_index < self.scroll_offset {
+            self.scroll_offset = self.selected_index;
+        } else if self.selected_index >= self.scroll_offset + Self::MAX_VISIBLE_ROWS {
+            self.scroll_offset = self.selected_index + 1 - Self::MAX_VISIBLE_ROWS;
+        }
+    }
+
+    /// Retorna o item atualmente selecionado, se houver.
+    #[inline]
+    pub fn selected_item(&self) -> Option<&PickerItem> {
+        self.items.get(self.selected_index)
+    }
+
+    /// Atualiza os resultados recebidos do worker (ou filtragem local).
+    pub fn apply_results(
+        &mut self,
+        items: Vec<PickerItem>,
+        total_candidates: usize,
+        indexing: bool,
+    ) {
+        self.items = items;
+        self.total_candidates = total_candidates;
+        self.indexing = indexing;
+        if self.items.is_empty() {
+            self.selected_index = 0;
+            self.scroll_offset = 0;
+        } else {
+            self.selected_index = self.selected_index.min(self.items.len() - 1);
+            self.ensure_selected_visible();
+        }
+    }
+}
+
+/// Overlay modal atualmente com foco de teclado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActiveOverlay {
+    /// Barra flutuante de Find / Replace.
+    FindReplace,
+    /// Modal de Command Palette ou Quick Open.
+    Picker,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mini_input_handles_utf8_editing_selection_and_newline_filtering() {
+        let mut input = MiniInput::new("Find...");
+        assert!(input.insert_str("olá\nmundo"));
+        assert_eq!(input.text(), "olámundo");
+        assert_eq!(input.cursor(), "olámundo".len());
+
+        input.move_left(true);
+        input.move_left(true);
+        assert_eq!(input.selected_text(), Some("do"));
+        assert!(input.insert_str("!"));
+        assert_eq!(input.text(), "olámun!");
+
+        input.backspace();
+        assert_eq!(input.text(), "olámun");
+
+        input.select_all();
+        assert_eq!(input.selected_text(), Some("olámun"));
+        assert!(input.delete());
+        assert_eq!(input.text(), "");
+    }
+
+    #[test]
+    fn find_state_viewport_sync_and_match_navigation_work() {
+        let buf = TextBuffer::from_str("foo bar foo baz foo");
+        let mut find = FindReplaceState::new();
+        find.open = true;
+        find.query.set_text("foo", false);
+
+        let vp = find.search_viewport_sync(&buf, ByteOffset(0)..ByteOffset(buf.len()));
+        assert_eq!(vp.len(), 3);
+        find.all_matches = vp;
+        find.total_matches = 3;
+
+        assert_eq!(find.next_match_index(0), Some(0));
+        assert_eq!(find.next_match_index(1), Some(1));
+        assert_eq!(find.next_match_index(17), Some(0)); // wrap-around
+        assert_eq!(find.prev_match_index(1), Some(0));
+        assert_eq!(find.prev_match_index(0), Some(2)); // wrap-around
+    }
+}

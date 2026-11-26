@@ -176,9 +176,9 @@ fn full_headless_editor_workflow_typing_chords_undo_redo_bsp_save_and_render_fra
         &measurer,
     );
 
-    let root = core.workspace().root_pane().expect("root");
+    let root = core.workspace().root_node().expect("root");
     assert!(matches!(
-        core.workspace().pane(root),
+        core.workspace().bsp_node(root),
         Some(PaneNode::Split {
             axis: SplitAxis::Horizontal,
             ..
@@ -514,4 +514,276 @@ fn multi_cursor_add_select_all_drag_collapse_and_external_reload() {
         "external".len()
     );
     assert!(core.active_cursor_ime_rect(&measurer).is_some());
+}
+
+#[test]
+fn mouse_multi_click_giant_line_drag_granularity_and_auto_scroll() {
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+
+    // Linha 0: palavra curta + espaço + palavra gigante (8 KiB); Linha 1: segunda linha.
+    let giant_word = "w".repeat(8192);
+    let content = format!("alpha beta {giant_word}\nsecond line\nthird line");
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("giant.txt"),
+            buffer: TextBuffer::from_str(&content),
+        },
+        &measurer,
+    );
+
+    let frame = core.build_render_frame((800.0, 400.0), &measurer);
+    let pane = &frame.panes[0];
+    let text_x = pane.text_rect.x;
+    let row0_y = pane.rows[0].y + 5.0;
+    let row1_y = pane.rows[1].y + 5.0;
+
+    // 1. Clique simples no meio de "alpha" (x = 26 -> byte 3 por snap de metade do glifo).
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: text_x + 26.0,
+            y: row0_y,
+            mods: Modifiers::empty(),
+            timestamp_ms: 1000,
+        },
+        &measurer,
+    );
+    let view_id = core.workspace().active_view_id().expect("view");
+    assert_eq!(
+        core.workspace().view(view_id).expect("view").selections.primary().head,
+        ByteOffset(3)
+    );
+
+    // 2. Duplo clique (dt <= 400 ms, dist <= 4 px) seleciona a palavra "alpha" (0..5).
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: text_x + 27.0,
+            y: row0_y,
+            mods: Modifiers::empty(),
+            timestamp_ms: 1200,
+        },
+        &measurer,
+    );
+    let sel2 = core.workspace().view(view_id).expect("view").selections.primary();
+    assert_eq!(sel2.from(), ByteOffset(0));
+    assert_eq!(sel2.to(), ByteOffset(5));
+
+    // Drag preservando granularidade Word para "beta" (6..10) -> seleciona 0..10.
+    core.dispatch(
+        InputEvent::PointerDrag {
+            x: text_x + 75.0,
+            y: row0_y,
+        },
+        &measurer,
+    );
+    let sel_word_drag = core.workspace().view(view_id).expect("view").selections.primary();
+    assert_eq!(sel_word_drag.from(), ByteOffset(0));
+    assert_eq!(sel_word_drag.to(), ByteOffset(10));
+
+    // 3. Triplo clique seleciona toda a linha lógica 0 (incluindo '\n') sem materializar!
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: text_x + 27.0,
+            y: row0_y,
+            mods: Modifiers::empty(),
+            timestamp_ms: 1400,
+        },
+        &measurer,
+    );
+    let sel3 = core.workspace().view(view_id).expect("view").selections.primary();
+    let line0_end = "alpha beta ".len() + giant_word.len() + 1;
+    assert_eq!(sel3.from(), ByteOffset(0));
+    assert_eq!(sel3.to(), ByteOffset(line0_end));
+
+    // Drag em granularidade Line até linha 1 -> estende até fim da linha 1.
+    core.dispatch(
+        InputEvent::PointerDrag {
+            x: text_x + 20.0,
+            y: row1_y,
+        },
+        &measurer,
+    );
+    let sel_line_drag = core.workspace().view(view_id).expect("view").selections.primary();
+    assert_eq!(sel_line_drag.from(), ByteOffset(0));
+    assert_eq!(
+        sel_line_drag.to(),
+        ByteOffset(line0_end + "second line\n".len())
+    );
+
+    // 4. Drag para fora da viewport emite ScheduleAutoScroll(true); PointerUp emite false.
+    let eff_out = core.dispatch(
+        InputEvent::PointerDrag {
+            x: text_x + 20.0,
+            y: pane.text_rect.bottom() + 40.0,
+        },
+        &measurer,
+    );
+    assert!(eff_out.iter().any(|e| matches!(
+        e,
+        CoreEffect::ScheduleAutoScroll { active: true, .. }
+    )));
+
+    let eff_up = core.dispatch(
+        InputEvent::PointerUp {
+            x: text_x + 20.0,
+            y: pane.text_rect.bottom() + 40.0,
+        },
+        &measurer,
+    );
+    assert!(eff_up.iter().any(|e| matches!(
+        e,
+        CoreEffect::ScheduleAutoScroll { active: false, .. }
+    )));
+
+    // 5. Duplo clique dentro da palavra gigante (8 KiB) respeita teto rígido de 512 bytes.
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: text_x + 200.0,
+            y: row0_y,
+            mods: Modifiers::empty(),
+            timestamp_ms: 3000,
+        },
+        &measurer,
+    );
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: text_x + 200.0,
+            y: row0_y,
+            mods: Modifiers::empty(),
+            timestamp_ms: 3150,
+        },
+        &measurer,
+    );
+    let giant_sel = core.workspace().view(view_id).expect("view").selections.primary();
+    assert!(
+        giant_sel.len() <= koda_text::MAX_LOCAL_QUERY_BYTES,
+        "duplo clique em palavra gigante excedeu teto de 512 B: {}",
+        giant_sel.len()
+    );
+}
+
+#[test]
+fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+
+    // 1. Múltiplas abas e clique na barra de abas + botão fechar.
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("first.rs"),
+            buffer: TextBuffer::from_str("foo one foo two foo"),
+        },
+        &measurer,
+    );
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("second.rs"),
+            buffer: TextBuffer::from_str("bar baz"),
+        },
+        &measurer,
+    );
+    let frame = core.build_render_frame((900.0, 500.0), &measurer);
+    assert_eq!(frame.tab_bars.len(), 1);
+    assert_eq!(frame.tab_bars[0].tabs.len(), 2);
+    assert!(frame.tab_bars[0].tabs[1].is_active);
+
+    // Ctrl+Tab volta para aba 0 ("first.rs").
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::Tab, Modifiers::CTRL),
+            text: None,
+        },
+        &measurer,
+    );
+    let frame2 = core.build_render_frame((900.0, 500.0), &measurer);
+    assert!(frame2.tab_bars[0].tabs[0].is_active);
+
+    // 2. Ctrl+H abre Find/Replace, digita "foo", obtém destaque imediato no viewport e ReplaceAll atômico.
+    let open_eff = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('h', Modifiers::CTRL),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(open_eff.iter().any(|e| matches!(e, CoreEffect::CancelSearch { .. })));
+
+    for ch in "foo".chars() {
+        let mut s = CompactString::default();
+        s.push(ch);
+        let eff = core.dispatch(
+            InputEvent::Key {
+                stroke: KeyStroke::char(ch, Modifiers::empty()),
+                text: Some(s),
+            },
+            &measurer,
+        );
+        assert!(eff.iter().any(|e| matches!(e, CoreEffect::StartSearch { .. })));
+    }
+
+    let find_frame = core.build_render_frame((900.0, 500.0), &measurer);
+    assert_eq!(find_frame.overlays.len(), 1);
+    assert_eq!(
+        find_frame.panes[0].search_matches.len(),
+        3,
+        "destaque imediato no viewport deve destacar as 3 ocorrências sem aguardar worker"
+    );
+
+    // 3. Ctrl+Shift+P abre Command Palette e Ctrl+P abre Quick Open.
+    let pal_eff = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('p', Modifiers::CTRL | Modifiers::SHIFT),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(pal_eff.iter().any(|e| matches!(
+        e,
+        CoreEffect::FilterPicker {
+            kind: koda_core::PickerKind::CommandPalette,
+            ..
+        }
+    )));
+    let qo_eff = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('p', Modifiers::CTRL),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(qo_eff.iter().any(|e| matches!(
+        e,
+        CoreEffect::FilterPicker {
+            kind: koda_core::PickerKind::QuickOpen,
+            ..
+        }
+    )));
+
+    // 4. Hot-reload de EditorConfig preserva config anterior em caso de erro.
+    let valid_outcome = koda_core::parse_editor_config_toml("[editor]\ntheme = \"light\"\ntab_size = 2\n");
+    let new_cfg = valid_outcome.config.expect("valid toml");
+    core.dispatch(InputEvent::ConfigReloaded { config: new_cfg }, &measurer);
+    assert_eq!(core.config().tab_size, 2);
+    assert_eq!(core.config().theme, koda_core::ThemePreset::Light);
+
+    let bad_outcome = koda_core::parse_editor_config_toml("[editor]\ntab_size = \"oops\"\n");
+    assert!(bad_outcome.config.is_none());
+    core.dispatch(
+        InputEvent::ConfigError {
+            diagnostics: bad_outcome.diagnostics,
+        },
+        &measurer,
+    );
+    // Config válida anterior permanece intacta e erro aparece na status bar.
+    assert_eq!(core.config().tab_size, 2);
+    assert_eq!(core.config().theme, koda_core::ThemePreset::Light);
+    let err_frame = core.build_render_frame((900.0, 500.0), &measurer);
+    assert!(
+        err_frame
+            .status_bar
+            .as_ref()
+            .and_then(|s| s.config_error.as_deref())
+            .is_some_and(|e| e.contains("L2:")),
+        "status bar deve exibir linha exata do erro em config.toml"
+    );
 }

@@ -8,6 +8,7 @@
 use bitflags::bitflags;
 use compact_str::CompactString;
 
+use crate::config::ThemePreset;
 use crate::workspace::SplitAxis;
 
 bitflags! {
@@ -346,8 +347,20 @@ pub enum Action {
     Save,
     /// Divide o painel ativo segundo o [`SplitAxis`] especificado.
     SplitPane(SplitAxis),
-    /// Fecha a view e o painel folha ativos.
+    /// Fecha a view/aba ativa (colapsando o painel BSP se for a última aba de um split).
     CloseView,
+    /// Abre uma nova aba vazia no painel ativo (`Ctrl+T`).
+    NewTab,
+    /// Fecha a aba ativa no painel focado (`Ctrl+W`).
+    CloseTab,
+    /// Alterna para a próxima aba no painel focado (`Ctrl+Tab`).
+    NextTab,
+    /// Alterna para a aba anterior no painel focado (`Ctrl+Shift+Tab`).
+    PrevTab,
+    /// Move a aba ativa uma posição para a esquerda.
+    MoveTabLeft,
+    /// Move a aba ativa uma posição para a direita.
+    MoveTabRight,
     /// Move o foco para o próximo painel folha da árvore BSP.
     FocusNextPane,
     /// Move o foco para o painel folha anterior da árvore BSP.
@@ -358,6 +371,36 @@ pub enum Action {
     Cut,
     /// Solicita colagem da área de transferência ([`crate::CoreEffect::RequestClipboardPaste`]).
     Paste,
+
+    // --- Overlays, Busca e Configuração (Etapa 3.2) ---
+    /// Abre/foca a barra de busca (`Ctrl+F`).
+    OpenFind,
+    /// Abre/foca a barra de busca e substituição (`Ctrl+H`).
+    OpenReplace,
+    /// Salta para a próxima ocorrência de busca (`F3` / `Enter` no Find).
+    FindNext,
+    /// Salta para a ocorrência anterior de busca (`Shift+F3` / `Shift+Enter` no Find).
+    FindPrev,
+    /// Substitui a ocorrência atual e avança para a próxima.
+    ReplaceCurrent,
+    /// Dispara `Replace All` (atômico via `ChangeSet` ou streaming Tier 2 em disco).
+    ReplaceAll,
+    /// Alterna sensibilidade a maiúsculas na busca (`Aa`).
+    ToggleFindCaseSensitive,
+    /// Alterna modo expressão regular na busca (`.*`).
+    ToggleFindRegex,
+    /// Abre a Paleta de Comandos (`Ctrl+Shift+P`).
+    OpenCommandPalette,
+    /// Abre o seletor Quick Open (`Ctrl+P`).
+    OpenQuickOpen,
+    /// Fecha o overlay ativo e retorna foco ao editor (`Escape`).
+    CloseOverlay,
+    /// Alterna quebra visual de linha (*soft-wrap*, `Alt+Z`).
+    ToggleWordWrap,
+    /// Alterna tema visual (`Dark` / `Light`).
+    SetTheme(ThemePreset),
+    /// Abre (ou cria) `config.toml` em uma aba do editor para edição ao vivo.
+    OpenConfig,
 
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).

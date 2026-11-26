@@ -1424,6 +1424,353 @@ fn build_regex_replace_all(
     })
 }
 
+/// Resultado de uma substituição massiva em streaming gravada diretamente em um
+/// `io::Write` ([`stream_replace_all_to_writer`]) com memória $O(1)$.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StreamReplaceOutcome {
+    /// Quantidade total de ocorrências substituídas.
+    pub replacement_count: usize,
+    /// Total de bytes gravados no escritor de destino.
+    pub bytes_written: u64,
+    /// Indica se a operação foi interrompida por [`SearchCancel`].
+    pub cancelled: bool,
+}
+
+/// Executa `Replace All` em streaming diretamente para `writer` com pegada de
+/// memória $O(1)$ e bypass absoluto do `LruPageCache` no Tier 2 (usando o anel
+/// privado `4 × 64 KiB`).
+///
+/// Projetado como fallback seguro quando um `Replace All` sobre arquivos Tier 2
+/// massivos excederia o orçamento de materialização em RAM.
+pub fn stream_replace_all_to_writer<W: io::Write>(
+    buffer: &TextBuffer,
+    query: &SearchQuery,
+    replacement: &str,
+    writer: &mut W,
+    cancel: SearchCancel<'_>,
+) -> Result<StreamReplaceOutcome, SearchError> {
+    let doc_len = buffer.len();
+    if doc_len == 0 {
+        return Ok(StreamReplaceOutcome::default());
+    }
+
+    match &query.kind {
+        CompiledQuery::Empty => {
+            let mut ring: Option<Tier2SearchRing> = None;
+            let bytes_written =
+                write_range_bypass_lru(buffer, &mut ring, 0..doc_len, writer, cancel)?;
+            Ok(StreamReplaceOutcome {
+                replacement_count: 0,
+                bytes_written,
+                cancelled: cancel.is_cancelled(),
+            })
+        }
+        CompiledQuery::LiteralExact(finder) => {
+            stream_literal_replace_to_writer(buffer, finder, false, replacement, writer, cancel)
+        }
+        CompiledQuery::LiteralAsciiFold(finder) => {
+            stream_literal_replace_to_writer(buffer, finder, true, replacement, writer, cancel)
+        }
+        CompiledQuery::Regex(re) => {
+            let template = ReplacementTemplate::parse(replacement);
+            stream_regex_replace_to_writer(buffer, re, &template, writer, cancel)
+        }
+    }
+}
+
+/// Grava `range` de `buffer` em `writer` usando `ring` no Tier 2 (bypass estrito do LRU).
+fn write_range_bypass_lru<W: io::Write>(
+    buffer: &TextBuffer,
+    ring: &mut Option<Tier2SearchRing>,
+    range: Range<usize>,
+    writer: &mut W,
+    cancel: SearchCancel<'_>,
+) -> io::Result<u64> {
+    if range.start >= range.end {
+        return Ok(0);
+    }
+    let mut cursor = buffer.leaf_cursor_at(range.start);
+    let mut pos = range.start;
+    let mut written = 0u64;
+
+    while pos < range.end {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let (seg, chunk_start) = cursor.current_segment();
+        let bytes: &[u8] = match seg {
+            CursorSegment::Inline(b) => b,
+            CursorSegment::FilePiece(piece) => {
+                let storage = buffer
+                    .storage()
+                    .ok_or_else(|| io::Error::other("Tier2Storage ausente ao copiar FilePiece"))?;
+                let ring_ref = ring.get_or_insert_with(Tier2SearchRing::new);
+                let slot = ring_ref.load_piece(storage, piece)?;
+                ring_ref.slot_slice(slot)
+            }
+        };
+        let chunk_end = chunk_start + bytes.len();
+        let slice_start = pos - chunk_start;
+        let slice_end = range.end.min(chunk_end) - chunk_start;
+        let slice = &bytes[slice_start..slice_end];
+        writer.write_all(slice)?;
+        written = written.saturating_add(slice.len() as u64);
+        pos = range.end.min(chunk_end);
+        if pos < range.end && !cursor.step_forward() {
+            break;
+        }
+    }
+    Ok(written)
+}
+
+fn stream_literal_replace_to_writer<W: io::Write>(
+    buffer: &TextBuffer,
+    finder: &Finder<'_>,
+    ascii_fold: bool,
+    replacement: &str,
+    writer: &mut W,
+    cancel: SearchCancel<'_>,
+) -> Result<StreamReplaceOutcome, SearchError> {
+    let needle_len = finder.needle().len();
+    let doc_len = buffer.len();
+    if needle_len == 0 {
+        let mut ring = None;
+        let bytes_written = write_range_bypass_lru(buffer, &mut ring, 0..doc_len, writer, cancel)?;
+        return Ok(StreamReplaceOutcome {
+            replacement_count: 0,
+            bytes_written,
+            cancelled: cancel.is_cancelled(),
+        });
+    }
+
+    let seam_keep = needle_len - 1;
+    let mut pending: Vec<u8> = Vec::with_capacity(SEARCH_RING_SLOT_BYTES + seam_keep);
+    let mut fold_pending: Vec<u8> = if ascii_fold {
+        Vec::with_capacity(SEARCH_RING_SLOT_BYTES + seam_keep)
+    } else {
+        Vec::new()
+    };
+    let repl_bytes = replacement.as_bytes();
+
+    let mut cursor = buffer.leaf_cursor_at(0);
+    let mut ring: Option<Tier2SearchRing> = None;
+    let mut pos = 0usize;
+    let mut replacement_count = 0usize;
+    let mut bytes_written = 0u64;
+
+    while pos < doc_len {
+        if cancel.is_cancelled() {
+            return Ok(StreamReplaceOutcome {
+                replacement_count,
+                bytes_written,
+                cancelled: true,
+            });
+        }
+
+        let (seg, chunk_start) = cursor.current_segment();
+        let raw_chunk: &[u8] = match seg {
+            CursorSegment::Inline(b) => b,
+            CursorSegment::FilePiece(piece) => {
+                let storage = buffer.storage().ok_or_else(|| {
+                    io::Error::other("Tier2Storage ausente em stream_replace_all")
+                })?;
+                let ring_ref = ring.get_or_insert_with(Tier2SearchRing::new);
+                let slot = ring_ref.load_piece(storage, piece)?;
+                ring_ref.slot_slice(slot)
+            }
+        };
+
+        let chunk_end = chunk_start + raw_chunk.len();
+        let local_start = pos - chunk_start;
+        let raw_slice = &raw_chunk[local_start..];
+        pending.extend_from_slice(raw_slice);
+        if ascii_fold {
+            fold_pending.extend(raw_slice.iter().map(u8::to_ascii_lowercase));
+        }
+
+        let mut scan = 0usize;
+        {
+            let hay: &[u8] = if ascii_fold { &fold_pending } else { &pending };
+            while scan + needle_len <= hay.len() {
+                let Some(rel) = finder.find(&hay[scan..]) else {
+                    break;
+                };
+                if rel > 0 {
+                    writer.write_all(&pending[scan..scan + rel])?;
+                    bytes_written = bytes_written.saturating_add(rel as u64);
+                }
+                if !repl_bytes.is_empty() {
+                    writer.write_all(repl_bytes)?;
+                    bytes_written = bytes_written.saturating_add(repl_bytes.len() as u64);
+                }
+                replacement_count += 1;
+                scan += rel + needle_len;
+            }
+        }
+
+        let remaining = pending.len() - scan;
+        let keep = remaining.min(seam_keep);
+        let flush_end = pending.len() - keep;
+        if flush_end > scan {
+            writer.write_all(&pending[scan..flush_end])?;
+            bytes_written = bytes_written.saturating_add((flush_end - scan) as u64);
+        }
+
+        if keep > 0 {
+            pending.copy_within(flush_end.., 0);
+            pending.truncate(keep);
+            if ascii_fold {
+                fold_pending.copy_within(flush_end.., 0);
+                fold_pending.truncate(keep);
+            }
+        } else {
+            pending.clear();
+            if ascii_fold {
+                fold_pending.clear();
+            }
+        }
+
+        pos = chunk_end;
+        if pos < doc_len && !cursor.step_forward() {
+            break;
+        }
+    }
+
+    if !pending.is_empty() {
+        writer.write_all(&pending)?;
+        bytes_written = bytes_written.saturating_add(pending.len() as u64);
+    }
+
+    Ok(StreamReplaceOutcome {
+        replacement_count,
+        bytes_written,
+        cancelled: false,
+    })
+}
+
+fn stream_regex_replace_to_writer<W: io::Write>(
+    buffer: &TextBuffer,
+    re: &CursorRegex,
+    template: &ReplacementTemplate,
+    writer: &mut W,
+    cancel: SearchCancel<'_>,
+) -> Result<StreamReplaceOutcome, SearchError> {
+    let doc_len = buffer.len();
+    let sink = CursorErrorSink::default();
+    let mut cursor = KodaSearchCursor::from_buffer_at(buffer, 0, cancel, Some(&sink))?;
+    let mut input = Input::new(&mut cursor);
+    input.set_span(0..doc_len);
+
+    let mut cache = re.create_cache();
+    let mut caps = re.create_captures();
+    let group_info = re.group_info();
+    let mut aux_ring: Option<Tier2SearchRing> = None;
+
+    let mut last_end = 0usize;
+    let mut last_match_end: Option<usize> = None;
+    let mut replacement_count = 0usize;
+    let mut bytes_written = 0u64;
+    let mut expanded = CompactString::default();
+
+    loop {
+        if cancel.is_cancelled() || sink.is_cancelled() {
+            return Ok(StreamReplaceOutcome {
+                replacement_count,
+                bytes_written,
+                cancelled: true,
+            });
+        }
+        if let Some(err) = sink.take_io_error() {
+            return Err(SearchError::Io(err));
+        }
+
+        re.search_captures_with(&mut cache, &mut input, &mut caps);
+        if let Some(err) = sink.take_io_error() {
+            return Err(SearchError::Io(err));
+        }
+        if cancel.is_cancelled() || sink.is_cancelled() {
+            return Ok(StreamReplaceOutcome {
+                replacement_count,
+                bytes_written,
+                cancelled: true,
+            });
+        }
+
+        let Some(m) = caps.get_match() else {
+            break;
+        };
+
+        if m.start() == m.end() && last_match_end == Some(m.end()) {
+            let next_start = next_char_boundary_in_input(&mut input, m.end(), doc_len);
+            if next_start > doc_len {
+                break;
+            }
+            input.set_start(next_start);
+            continue;
+        }
+
+        if m.start() > last_end {
+            let copied = write_range_bypass_lru(
+                buffer,
+                &mut aux_ring,
+                last_end..m.start(),
+                writer,
+                cancel,
+            )?;
+            bytes_written = bytes_written.saturating_add(copied);
+        }
+
+        expanded.clear();
+        template.expand_into(
+            group_info,
+            &caps,
+            |span, out| read_range_bypass_lru(buffer, &mut aux_ring, span, out),
+            &mut expanded,
+        )?;
+        if !expanded.is_empty() {
+            writer.write_all(expanded.as_bytes())?;
+            bytes_written = bytes_written.saturating_add(expanded.len() as u64);
+        }
+
+        last_end = m.end();
+        last_match_end = Some(m.end());
+        replacement_count += 1;
+
+        let next_start = if m.start() < m.end() {
+            m.end()
+        } else {
+            next_char_boundary_in_input(&mut input, m.end(), doc_len)
+        };
+        if next_start > doc_len {
+            break;
+        }
+        input.set_start(next_start);
+    }
+
+    if let Some(err) = sink.take_io_error() {
+        return Err(SearchError::Io(err));
+    }
+    if cancel.is_cancelled() || sink.is_cancelled() {
+        return Ok(StreamReplaceOutcome {
+            replacement_count,
+            bytes_written,
+            cancelled: true,
+        });
+    }
+
+    if last_end < doc_len {
+        let copied =
+            write_range_bypass_lru(buffer, &mut aux_ring, last_end..doc_len, writer, cancel)?;
+        bytes_written = bytes_written.saturating_add(copied);
+    }
+
+    Ok(StreamReplaceOutcome {
+        replacement_count,
+        bytes_written,
+        cancelled: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

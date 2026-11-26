@@ -12,6 +12,8 @@ use koda_text::{ByteOffset, VisualSpanKind};
 
 use crate::arena::{DocumentId, PaneId, ViewId};
 use crate::document::{LineEnding, Tier2IndexingState};
+use crate::hit_test::OverlayButtonId;
+use crate::overlay::PickerKind;
 use crate::theme::{Rgba8, Style};
 
 /// Retângulo bidimensional em coordenadas de pixels do viewport.
@@ -115,6 +117,19 @@ pub struct SelectionRect {
     pub color: Rgba8,
 }
 
+/// Retângulo destacado de uma ocorrência de busca recortada ao viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchHighlightRect {
+    /// Geometria do destaque em coordenadas de viewport.
+    pub rect: Rect,
+    /// Cor de preenchimento.
+    pub fill: Rgba8,
+    /// Cor opcional de borda (usada na ocorrência atual).
+    pub border: Option<Rgba8>,
+    /// Indica se corresponde à ocorrência atualmente focada.
+    pub is_current: bool,
+}
+
 /// Representação geométrica de um cursor visível no painel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CursorVisual {
@@ -143,6 +158,204 @@ pub struct ImePreeditVisual {
     pub underline_color: Rgba8,
 }
 
+/// Geometria visual da barra de rolagem vertical de um painel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollbarVisual {
+    /// Retângulo da trilha vertical completa.
+    pub track_rect: Rect,
+    /// Retângulo do indicador (*thumb*) proporcional.
+    pub thumb_rect: Rect,
+    /// Cor da trilha.
+    pub track_color: Rgba8,
+    /// Cor do indicador (*thumb*).
+    pub thumb_color: Rgba8,
+    /// Indica se o cálculo está usando proporção `byte_offset / total_bytes` (Tier 2 indexando).
+    pub byte_proportional: bool,
+}
+
+/// Aba individual projetada dentro de uma [`TabBarFrame`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabItemVisual {
+    /// Índice da aba dentro do painel folha.
+    pub index: usize,
+    /// Identificador da view associada.
+    pub view_id: ViewId,
+    /// Retângulo completo da aba na barra.
+    pub rect: Rect,
+    /// Retângulo do botão de fechamento (`×`).
+    pub close_rect: Rect,
+    /// Título exibido (nome do arquivo ou `"[untitled]"`).
+    pub title: CompactString,
+    /// Indica se o documento desta aba possui alterações não salvas.
+    pub is_modified: bool,
+    /// Indica se esta é a aba ativa do painel.
+    pub is_active: bool,
+    /// Cor de fundo da aba.
+    pub bg: Rgba8,
+    /// Cor do texto da aba.
+    pub fg: Rgba8,
+}
+
+/// Barra de abas projetada no topo de um painel BSP folha.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabBarFrame {
+    /// Painel folha dono desta barra de abas.
+    pub pane_id: PaneId,
+    /// Indica se este painel detém o foco ativo.
+    pub is_focused: bool,
+    /// Retângulo completo da barra de abas (usado como clip rect horizontal).
+    pub rect: Rect,
+    /// Cor de fundo da barra de abas.
+    pub background: Rgba8,
+    /// Cor da borda inferior separadora.
+    pub border_color: Rgba8,
+    /// Cor do filete superior de destaque da aba ativa.
+    pub accent_color: Rgba8,
+    /// Abas ordenadas do painel.
+    pub tabs: Vec<TabItemVisual>,
+}
+
+/// Projeção visual de um campo de texto [`crate::MiniInput`] em um overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MiniInputVisual {
+    /// Retângulo externo da caixa de entrada.
+    pub box_rect: Rect,
+    /// Retângulo interno de texto (clip rect).
+    pub text_rect: Rect,
+    /// Texto atual digitado.
+    pub text: CompactString,
+    /// Placeholder exibido quando vazio.
+    pub placeholder: CompactString,
+    /// Posição X do cursor relativa à origem do viewport (quando focado).
+    pub cursor_rect: Option<Rect>,
+    /// Retângulo de seleção dentro do campo, se houver.
+    pub selection_rect: Option<Rect>,
+    /// Indica se o campo detém foco de teclado.
+    pub is_focused: bool,
+    /// Cor de fundo da caixa de entrada.
+    pub bg: Rgba8,
+    /// Cor da borda da caixa de entrada.
+    pub border_color: Rgba8,
+    /// Cor do texto principal.
+    pub fg: Rgba8,
+    /// Cor do placeholder.
+    pub placeholder_fg: Rgba8,
+    /// Cor do cursor.
+    pub cursor_color: Rgba8,
+    /// Cor da seleção.
+    pub selection_color: Rgba8,
+}
+
+/// Botão visual interativo dentro de um overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayButtonVisual {
+    /// Identificador semântico do botão.
+    pub id: OverlayButtonId,
+    /// Retângulo do botão.
+    pub rect: Rect,
+    /// Rótulo curto (`"Aa"`, `".*"`, `"↑"`, `"↓"`, `"Replace"`, `"All"`, `"×"`).
+    pub label: CompactString,
+    /// Indica estado pressionado/ativo (ex.: Case Sensitive ligado).
+    pub is_active: bool,
+    /// Cor de fundo do botão.
+    pub bg: Rgba8,
+    /// Cor da borda do botão.
+    pub border_color: Rgba8,
+    /// Cor do texto do botão.
+    pub fg: Rgba8,
+}
+
+/// Projeção visual da barra flutuante de Find / Replace (`Ctrl+F` / `Ctrl+H`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindReplaceOverlayFrame {
+    /// Retângulo externo do painel flutuante (usado para oclusão de glifos de fundo).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do painel.
+    pub bg: Rgba8,
+    /// Cor da borda SDF do painel.
+    pub border_color: Rgba8,
+    /// Campo de busca.
+    pub query_input: MiniInputVisual,
+    /// Campo de substituição (presente quando `show_replace == true`).
+    pub replace_input: Option<MiniInputVisual>,
+    /// Contador/status exibido ao lado do campo de busca (`"3/42"`, `"Invalid regex"`).
+    pub counter_text: CompactString,
+    /// Retângulo do contador de ocorrências.
+    pub counter_rect: Rect,
+    /// Cor do texto do contador (vermelho em erro de regex).
+    pub counter_fg: Rgba8,
+    /// Botões clicáveis da barra.
+    pub buttons: Vec<OverlayButtonVisual>,
+}
+
+/// Linha individual visível na lista de um Picker (`Command Palette` / `Quick Open`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickerItemVisual {
+    /// Índice absoluto em `PickerState::items`.
+    pub index: usize,
+    /// Retângulo da linha no overlay.
+    pub rect: Rect,
+    /// Texto principal do item.
+    pub label: CompactString,
+    /// Detalhe secundário alinhado à direita (atalho ou diretório).
+    pub detail: Option<CompactString>,
+    /// Índices de caractere (0-based ordenados) destacados em `match_fg`.
+    pub match_indices: Vec<u32>,
+    /// Indica se este item está selecionado.
+    pub is_selected: bool,
+    /// Cor de fundo do item (quando selecionado).
+    pub bg: Option<Rgba8>,
+    /// Cor do texto normal.
+    pub fg: Rgba8,
+    /// Cor de destaque dos caracteres casados.
+    pub match_fg: Rgba8,
+    /// Cor do detalhe secundário.
+    pub detail_fg: Rgba8,
+}
+
+/// Projeção visual do modal `Command Palette` (`Ctrl+Shift+P`) ou `Quick Open` (`Ctrl+P`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickerOverlayFrame {
+    /// Modalidade do picker.
+    pub kind: PickerKind,
+    /// Retângulo externo do painel modal (usado para oclusão de glifos de fundo).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do painel.
+    pub bg: Rgba8,
+    /// Cor da borda SDF do painel.
+    pub border_color: Rgba8,
+    /// Campo de consulta no topo do modal.
+    pub input: MiniInputVisual,
+    /// Texto de contagem/indexação no cabeçalho (`"12 / 1842"`, `"Indexing..."`).
+    pub status_text: CompactString,
+    /// Retângulo do texto de status do cabeçalho.
+    pub status_rect: Rect,
+    /// Cor do texto de status do cabeçalho.
+    pub status_fg: Rgba8,
+    /// Itens visíveis da lista recortados à janela do modal.
+    pub items: Vec<PickerItemVisual>,
+}
+
+/// Quadro visual de um overlay flutuante exportado em [`RenderFrame::overlays`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverlayFrame {
+    /// Barra flutuante de Find / Replace.
+    FindReplace(FindReplaceOverlayFrame),
+    /// Modal de Command Palette ou Quick Open.
+    Picker(PickerOverlayFrame),
+}
+
+impl OverlayFrame {
+    /// Retângulo externo opaco ocupado pelo overlay (para oclusão no Pass 2).
+    #[inline]
+    pub const fn bounds(&self) -> Rect {
+        match self {
+            Self::FindReplace(f) => f.bounds,
+            Self::Picker(p) => p.bounds,
+        }
+    }
+}
+
 /// Quadro renderizável de um painel BSP folha individual.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaneRenderFrame {
@@ -154,7 +367,7 @@ pub struct PaneRenderFrame {
     pub doc_id: DocumentId,
     /// Indica se este painel detém o foco ativo.
     pub is_focused: bool,
-    /// Retângulo total alocado ao painel na árvore BSP.
+    /// Retângulo total alocado ao painel na árvore BSP (incluindo barra de abas).
     pub bounds: Rect,
     /// Retângulo da calha de números de linha (gutter).
     pub gutter_rect: Rect,
@@ -174,12 +387,16 @@ pub struct PaneRenderFrame {
     pub total_logical_lines: u32,
     /// Linhas visíveis recortadas em 2D.
     pub rows: Vec<RenderRow>,
+    /// Destaques de ocorrências de busca visíveis no painel.
+    pub search_matches: Vec<SearchHighlightRect>,
     /// Retângulos de seleção visíveis no painel.
     pub selections: Vec<SelectionRect>,
     /// Cursores visíveis no painel.
     pub cursors: Vec<CursorVisual>,
     /// Composição IME ativa neste painel, quando presente.
     pub ime_preedit: Option<ImePreeditVisual>,
+    /// Barra de rolagem vertical do painel, quando habilitada.
+    pub scrollbar_v: Option<ScrollbarVisual>,
 }
 
 /// Quadro semântico da barra de status na base do viewport.
@@ -205,6 +422,10 @@ pub struct StatusBarFrame {
     pub pending_chord: Option<CompactString>,
     /// Estado atual da indexação incremental Tier 2 do documento ativo.
     pub indexing_state: Tier2IndexingState,
+    /// Resumo do primeiro diagnóstico de erro no `config.toml`, se houver.
+    pub config_error: Option<CompactString>,
+    /// Cor de destaque para mensagens de erro na barra de status.
+    pub error_fg: Rgba8,
 }
 
 /// Quadro completo e independente de GPU produzido por [`crate::EditorCore::build_render_frame`].
@@ -218,8 +439,12 @@ pub struct RenderFrame {
     pub divider_color: Rgba8,
     /// Retângulos dos divisores BSP entre painéis divididos.
     pub dividers: Vec<Rect>,
-    /// Painéis folha visíveis com suas linhas, seleções, cursores e preedit.
+    /// Barras de abas por painel BSP folha.
+    pub tab_bars: Vec<TabBarFrame>,
+    /// Painéis folha visíveis com suas linhas, destaques de busca, seleções, cursores e scrollbar.
     pub panes: Vec<PaneRenderFrame>,
     /// Barra de status inferior (omitida apenas se a altura do viewport for insuficiente).
     pub status_bar: Option<StatusBarFrame>,
+    /// Overlays flutuantes em ordem de Z-order (`Find/Replace`, `Command Palette`, `Quick Open`).
+    pub overlays: Vec<OverlayFrame>,
 }

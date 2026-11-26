@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use koda_text::{
-    BufferSnapshot, EditError, History, IndexingProgress, RevisionId, SelectionSet, TextBuffer,
-    Transaction, TransactionResult, UndoRedoOutcome,
+    BufferSnapshot, BulkApplyResult, ChangeSet, EditError, History, IndexingProgress, RevisionId,
+    SelectionSet, TextBuffer, Transaction, TransactionResult, UndoRedoOutcome,
+    apply_bulk_changeset,
 };
 
 use crate::arena::DocumentId;
@@ -272,6 +273,40 @@ impl Document {
         self.revision = self.revision.saturating_add(1);
         self.saved_history_rev = Some(RevisionId::ROOT);
         self.modified = false;
+    }
+
+    /// Aplica um [`ChangeSet`] em lote (`Replace All`) em passagem única atômica
+    /// registrando um único nó no [`History`] (Undo em 1 passo).
+    pub fn apply_bulk_changeset(
+        &mut self,
+        changeset: &ChangeSet,
+        selection: &mut SelectionSet,
+    ) -> Result<BulkApplyResult, EditError> {
+        let result = apply_bulk_changeset(
+            &mut self.buffer,
+            changeset,
+            Some(selection),
+            Some(&mut self.history),
+            None,
+        )?;
+        if result.hunks_applied > 0 {
+            self.revision = self.revision.saturating_add(1);
+            self.refresh_modified_from_history();
+        }
+        Ok(result)
+    }
+
+    /// Substitui o buffer interno por um novo [`TextBuffer`] gerado por fallback
+    /// streaming em disco (`Replace All` massivo Tier 2), preservando `path` e
+    /// marcando o documento como modificado até o próximo `Save`.
+    pub fn replace_buffer_as_modified(&mut self, buffer: TextBuffer) {
+        self.line_ending = detect_line_ending(&buffer);
+        self.indexing_state = Tier2IndexingState::from_buffer(&buffer);
+        self.buffer = buffer;
+        self.history = History::default();
+        self.revision = self.revision.saturating_add(1);
+        self.saved_history_rev = None;
+        self.modified = true;
     }
 
     /// Sincroniza na raiz local o progresso mais recente publicado pelo indexador

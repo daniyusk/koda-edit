@@ -2,20 +2,25 @@
 //!
 //! Obedece estritamente aos invariantes de consumo zero em repouso (Invariante 5):
 //! - Estado padrão `ControlFlow::Wait` (jamais `ControlFlow::Poll`).
+//! - Usa `ControlFlow::WaitUntil` durante cursor blink ativo, smooth scroll ou
+//!   auto-scroll de arraste, voltando imediatamente a `ControlFlow::Wait` ao soltar.
 //! - Jamais invoca `window.request_redraw()` dentro de `WindowEvent::RedrawRequested`.
 //! - Acumula invalidações em [`DirtyFlags`] durante `window_event` e emite no máximo
 //!   um único `window.request_redraw()` em `about_to_wait()`.
 //! - Bloqueia redraws e cancela timers enquanto `WindowEvent::Occluded(true)`.
-//! - Atualiza `window.set_ime_cursor_area(...)` a cada movimento de cursor ou scroll.
-//! - Realiza drop explícito de [`SystemClipboard`] e encerramento do [`WorkerPool`]
-//!   antes de sair do event loop.
+//! - Realiza hot-reload atômico de `Arc<EditorConfig>` vigiando o diretório pai
+//!   de `config.toml` com debounce de 200 ms.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use koda_core::{CoreEffect, EditorCore, InputEvent, Modifiers, Rect, Tier2IndexingState};
+use compact_str::CompactString;
+use koda_core::{
+    CoreEffect, EditorConfig, EditorCore, InputEvent, Modifiers, Rect, Tier2IndexingState,
+    default_config_toml_template,
+};
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, SystemClipboard,
     TextSystem, WgpuBackend,
@@ -38,11 +43,14 @@ const INITIAL_WINDOW_WIDTH: f64 = 1280.0;
 /// Altura inicial da janela em pixels lógicos.
 const INITIAL_WINDOW_HEIGHT: f64 = 800.0;
 
-/// Tamanho base da fonte em pixels lógicos (escalado pelo `scale_factor` HiDPI).
-const BASE_FONT_SIZE_PX: f32 = 14.0;
-
 /// Altura base da barra de status em pixels lógicos.
 const BASE_STATUS_BAR_HEIGHT_PX: f32 = 24.0;
+
+/// Altura base da barra de abas em pixels lógicos.
+const BASE_TAB_BAR_HEIGHT_PX: f32 = 30.0;
+
+/// Largura base da scrollbar vertical em pixels lógicos.
+const BASE_SCROLLBAR_WIDTH_PX: f32 = 10.0;
 
 /// Margem horizontal base da calha de números de linha em pixels lógicos.
 const BASE_GUTTER_PADDING_PX: f32 = 10.0;
@@ -153,9 +161,17 @@ pub struct KodaApp {
     workers: WorkerPool,
     wake: WakeHandle,
 
+    app_start: Instant,
+    config_path: PathBuf,
+    config_watched: bool,
+    base_config: Arc<EditorConfig>,
+    owned_temp_files: Vec<PathBuf>,
+
     dirty: DirtyFlags,
     blink: CursorBlinkState,
     scroller: SmoothScroller,
+    auto_scroll_next: Option<Instant>,
+    auto_scroll_interval: Duration,
 
     modifiers: Modifiers,
     cursor_pos_px: (f32, f32),
@@ -184,13 +200,11 @@ impl core::fmt::Debug for KodaApp {
 }
 
 impl KodaApp {
-    /// Cria a aplicação e dispara imediatamente a abertura do arquivo CLI (se existente)
-    /// em paralelo à inicialização da janela e do dispositivo GPU.
+    /// Cria a aplicação e dispara imediatamente a abertura do arquivo CLI (se existente),
+    /// a descoberta do workspace e o watcher do diretório pai de `config.toml`.
     pub fn new(opts: LaunchOptions, wake: WakeHandle) -> Self {
-        let font_config = FontConfig {
-            font_size_px: BASE_FONT_SIZE_PX,
-            ..FontConfig::default()
-        };
+        let base_config = Arc::new(EditorConfig::default());
+        let font_config = build_font_config(&base_config, 1.0);
         let measurer = FontTextMeasurer::new(font_config.clone());
         let text_system = TextSystem::new(font_config);
         let mut editor = EditorCore::new();
@@ -198,15 +212,53 @@ impl KodaApp {
 
         let workers = WorkerPool::start(wake.clone());
 
+        // Define a raiz do workspace para o Quick Open (`Ctrl+P`).
+        let workspace_root = opts
+            .initial_file
+            .as_deref()
+            .and_then(|p| {
+                if p.is_dir() {
+                    Some(p.to_path_buf())
+                } else {
+                    p.parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                }
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        workers.submit(WorkerJob::SetWorkspaceRoot {
+            root: workspace_root,
+        });
+
+        // Carrega `config.toml` e registra watcher no diretório pai (debounce 200 ms).
+        let config_path = resolve_config_path();
+        let mut config_watched = false;
+        if let Some(parent) = config_path.parent()
+            && parent.exists()
+            && let Some(file_name) = config_path.file_name().and_then(|n| n.to_str())
+        {
+            workers.submit(WorkerJob::WatchConfig {
+                parent_dir: parent.to_path_buf(),
+                file_name: CompactString::new(file_name),
+            });
+            config_watched = true;
+            if config_path.exists() {
+                workers.submit(WorkerJob::LoadConfig {
+                    path: config_path.clone(),
+                });
+            }
+        }
+
         let mut expects_initial_file = false;
         if let Some(ref path) = opts.initial_file {
-            if path.exists() {
+            if path.is_file() {
                 expects_initial_file = true;
                 workers.submit(WorkerJob::OpenFile { path: path.clone() });
-            } else if let Some(doc_id) = editor.workspace().active_document_id()
+            } else if !path.exists()
+                && let Some(doc_id) = editor.workspace().active_document_id()
                 && let Some(doc) = editor.workspace_mut().document_mut(doc_id)
             {
-                // Novo arquivo ainda não existente em disco: prepara caminho para Ctrl+S.
                 doc.set_path(Some(path.clone()));
             }
         }
@@ -224,9 +276,16 @@ impl KodaApp {
             clipboard: None,
             workers,
             wake,
+            app_start: opts.process_start,
+            config_path,
+            config_watched,
+            base_config,
+            owned_temp_files: Vec::new(),
             dirty: DirtyFlags::all(),
             blink: CursorBlinkState::new(now),
             scroller: SmoothScroller::default(),
+            auto_scroll_next: None,
+            auto_scroll_interval: Duration::from_millis(16),
             modifiers: Modifiers::empty(),
             cursor_pos_px: (0.0, 0.0),
             left_button_down: false,
@@ -251,19 +310,29 @@ impl KodaApp {
             return;
         }
         self.scale_factor = sf;
-        let scaled_font = (BASE_FONT_SIZE_PX * sf).max(8.0);
-        self.measurer.set_font_size_px(scaled_font);
-        self.text_system.set_font_size_px(scaled_font);
+        let cfg = Arc::clone(&self.base_config);
+        self.apply_scaled_config(cfg);
+    }
+
+    fn apply_scaled_config(&mut self, base: Arc<EditorConfig>) {
+        self.base_config = Arc::clone(&base);
+        let sf = self.scale_factor;
+        let font_config = build_font_config(&base, sf);
+        self.measurer.reconfigure(font_config.clone());
+        self.text_system.reconfigure(font_config);
 
         let line_height = self.text_system.metrics().line_height.max(12.0 * sf);
-        let cfg = self.editor.config_mut();
-        cfg.line_height_px = line_height;
-        cfg.status_bar_height_px = (BASE_STATUS_BAR_HEIGHT_PX * sf).round();
-        cfg.gutter_padding_px = (BASE_GUTTER_PADDING_PX * sf).round();
-        cfg.pane_divider_px = (BASE_PANE_DIVIDER_PX * sf).round().max(1.0);
-        cfg.cursor_width_px = (BASE_CURSOR_WIDTH_PX * sf).round().max(1.0);
+        let mut scaled = (*base).clone();
+        scaled.line_height_px = line_height;
+        scaled.status_bar_height_px = (BASE_STATUS_BAR_HEIGHT_PX * sf).round();
+        scaled.tab_bar_height_px = (BASE_TAB_BAR_HEIGHT_PX * sf).round();
+        scaled.scrollbar_width_px = (BASE_SCROLLBAR_WIDTH_PX * sf).round().max(6.0);
+        scaled.gutter_padding_px = (BASE_GUTTER_PADDING_PX * sf).round();
+        scaled.pane_divider_px = (BASE_PANE_DIVIDER_PX * sf).round().max(1.0);
+        scaled.cursor_width_px = (BASE_CURSOR_WIDTH_PX * sf).round().max(1.0);
 
-        self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::RESIZE;
+        self.editor.apply_config(Arc::new(scaled));
+        self.dirty |= DirtyFlags::all();
     }
 
     fn dispatch_core_event(&mut self, event: InputEvent, dirty: DirtyFlags) {
@@ -273,6 +342,7 @@ impl KodaApp {
     }
 
     fn execute_effects(&mut self, effects: Vec<CoreEffect>) {
+        let now = Instant::now();
         for effect in effects {
             match effect {
                 CoreEffect::OpenFile { path } => {
@@ -292,7 +362,9 @@ impl KodaApp {
                     });
                 }
                 CoreEffect::RequestSavePath { doc_id } => {
-                    eprintln!("koda: documento {doc_id:?} sem caminho associado (informe um caminho na CLI)");
+                    eprintln!(
+                        "koda: documento {doc_id:?} sem caminho associado (informe um caminho na CLI)"
+                    );
                 }
                 CoreEffect::WatchParentDir {
                     doc_id,
@@ -326,8 +398,119 @@ impl KodaApp {
                 CoreEffect::UpdateImeArea(rect) => {
                     self.apply_ime_cursor_area(rect);
                 }
+                CoreEffect::ScheduleAutoScroll {
+                    active,
+                    interval_ms,
+                } => {
+                    if active {
+                        let iv = Duration::from_millis(u64::from(interval_ms.clamp(8, 100)));
+                        self.auto_scroll_interval = iv;
+                        self.auto_scroll_next = Some(now + iv);
+                    } else {
+                        self.auto_scroll_next = None;
+                    }
+                }
+                CoreEffect::StartSearch {
+                    generation,
+                    doc_id,
+                    snapshot,
+                    pattern,
+                    case_sensitive,
+                    use_regex,
+                    max_matches,
+                } => {
+                    self.workers.submit(WorkerJob::StartSearch {
+                        generation,
+                        doc_id,
+                        snapshot,
+                        pattern,
+                        case_sensitive,
+                        use_regex,
+                        max_matches,
+                    });
+                }
+                CoreEffect::CancelSearch { generation } => {
+                    self.workers.submit(WorkerJob::CancelSearch { generation });
+                }
+                CoreEffect::StartReplaceAll {
+                    generation,
+                    doc_id,
+                    doc_rev,
+                    snapshot,
+                    pattern,
+                    replacement,
+                    case_sensitive,
+                    use_regex,
+                    ram_budget_bytes,
+                } => {
+                    self.workers.submit(WorkerJob::StartReplaceAll {
+                        generation,
+                        doc_id,
+                        doc_rev,
+                        snapshot,
+                        pattern,
+                        replacement,
+                        case_sensitive,
+                        use_regex,
+                        ram_budget_bytes,
+                    });
+                }
+                CoreEffect::FilterPicker {
+                    generation,
+                    kind,
+                    query,
+                    max_visible,
+                } => {
+                    self.workers.submit(WorkerJob::FilterPicker {
+                        generation,
+                        kind,
+                        query,
+                        max_visible,
+                    });
+                }
+                CoreEffect::OpenConfigFile => {
+                    self.open_or_create_config_file();
+                }
+                CoreEffect::ConfigApplied(cfg) => {
+                    // Atualização originada por comando (ex.: ToggleWordWrap / SetTheme).
+                    self.base_config = cfg;
+                    self.dirty |= DirtyFlags::all();
+                }
             }
         }
+    }
+
+    fn open_or_create_config_file(&mut self) {
+        if let Some(parent) = self.config_path.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                eprintln!(
+                    "koda: falha ao criar diretório de configuração {}: {err}",
+                    parent.display()
+                );
+                return;
+            }
+            if !self.config_watched
+                && let Some(file_name) = self.config_path.file_name().and_then(|n| n.to_str())
+            {
+                self.workers.submit(WorkerJob::WatchConfig {
+                    parent_dir: parent.to_path_buf(),
+                    file_name: CompactString::new(file_name),
+                });
+                self.config_watched = true;
+            }
+        }
+        if !self.config_path.exists()
+            && let Err(err) = std::fs::write(&self.config_path, default_config_toml_template())
+        {
+            eprintln!(
+                "koda: falha ao criar {}: {err}",
+                self.config_path.display()
+            );
+            return;
+        }
+        self.workers.submit(WorkerJob::OpenFile {
+            path: self.config_path.clone(),
+        });
     }
 
     fn ensure_clipboard(&mut self) -> Option<&mut SystemClipboard> {
@@ -344,7 +527,6 @@ impl KodaApp {
     }
 
     fn drain_worker_events(&mut self) {
-        // Limpa o sinalizador atômico ANTES de drenar para impedir lost wakeups.
         self.wake.acknowledge();
 
         let mut events = Vec::new();
@@ -386,7 +568,6 @@ impl KodaApp {
                     );
                 }
                 WorkerEvent::ExternalFileChanged { doc_id, path } => {
-                    // Recarrega automaticamente apenas se o documento não possui edições locais.
                     let can_reload = self
                         .editor
                         .workspace()
@@ -395,6 +576,109 @@ impl KodaApp {
                     if can_reload {
                         self.workers.submit(WorkerJob::ReloadFile { doc_id, path });
                     }
+                }
+                WorkerEvent::SearchResults {
+                    generation,
+                    doc_id,
+                    matches,
+                    replace_existing,
+                    total_matches,
+                    truncated,
+                    finished,
+                    error,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::SearchResults {
+                            generation,
+                            doc_id,
+                            matches,
+                            replace_existing,
+                            total_matches,
+                            truncated,
+                            finished,
+                            error,
+                        },
+                        DirtyFlags::CONTENT | DirtyFlags::SELECTION,
+                    );
+                }
+                WorkerEvent::ReplaceAllReady {
+                    generation,
+                    doc_id,
+                    doc_rev,
+                    changeset,
+                    replacement_count,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::ReplaceAllReady {
+                            generation,
+                            doc_id,
+                            doc_rev,
+                            changeset,
+                            replacement_count,
+                        },
+                        DirtyFlags::CONTENT
+                            | DirtyFlags::SELECTION
+                            | DirtyFlags::CURSOR
+                            | DirtyFlags::LAYOUT,
+                    );
+                }
+                WorkerEvent::ReplaceAllStreamed {
+                    generation,
+                    doc_id,
+                    doc_rev,
+                    buffer,
+                    temp_path,
+                    replacement_count,
+                } => {
+                    self.owned_temp_files.push(temp_path);
+                    self.dispatch_core_event(
+                        InputEvent::ReplaceAllStreamed {
+                            generation,
+                            doc_id,
+                            doc_rev,
+                            buffer,
+                            replacement_count,
+                        },
+                        DirtyFlags::CONTENT
+                            | DirtyFlags::SELECTION
+                            | DirtyFlags::CURSOR
+                            | DirtyFlags::LAYOUT,
+                    );
+                }
+                WorkerEvent::PickerResults {
+                    generation,
+                    kind,
+                    items,
+                    total_candidates,
+                    indexing,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::PickerResults {
+                            generation,
+                            kind,
+                            items,
+                            total_candidates,
+                            indexing,
+                        },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::ConfigReloaded { config } => {
+                    self.apply_scaled_config(config);
+                }
+                WorkerEvent::ConfigError { path, diagnostics } => {
+                    for d in &diagnostics {
+                        eprintln!(
+                            "koda: erro em {} {}: {}",
+                            path.display(),
+                            d.format_short(),
+                            d.message
+                        );
+                    }
+                    self.dispatch_core_event(
+                        InputEvent::ConfigError { diagnostics },
+                        DirtyFlags::CONTENT,
+                    );
                 }
                 WorkerEvent::IoError {
                     operation,
@@ -422,7 +706,10 @@ impl KodaApp {
         }
         self.last_ime_rect = Some(rect);
         if let Some(ref window) = self.window {
-            let pos = PhysicalPosition::new(rect.x.max(0.0).round() as i32, rect.y.max(0.0).round() as i32);
+            let pos = PhysicalPosition::new(
+                rect.x.max(0.0).round() as i32,
+                rect.y.max(0.0).round() as i32,
+            );
             let size = PhysicalSize::new(
                 rect.width.max(1.0).round() as u32,
                 rect.height.max(1.0).round() as u32,
@@ -463,15 +750,14 @@ impl KodaApp {
             return;
         };
 
-        // Limpa `dirty` antes de renderizar; eventual `SurfaceLost` remarca `RESIZE`
-        // para recuperação limpa no próximo `about_to_wait()` sem chamar `request_redraw()` aqui.
         self.dirty = DirtyFlags::empty();
 
         let frame = self.editor.build_render_frame(
             (self.viewport_px.0 as f32, self.viewport_px.1 as f32),
             &self.measurer,
         );
-        self.scene.set_cursor_visible(self.blink.is_visible());
+        let cursor_vis = !self.base_config.cursor_blink || self.blink.is_visible();
+        self.scene.set_cursor_visible(cursor_vis);
 
         match self
             .scene
@@ -493,9 +779,13 @@ impl KodaApp {
     }
 
     fn cleanup_resources(&mut self) {
-        // Drop explícito do clipboard antes de encerrar o event loop (requisito de SO).
         self.clipboard = None;
         self.workers.shutdown();
+        // Fecha documentos/buffers antes de remover arquivos temporários Tier 2 (Windows lock).
+        self.editor = EditorCore::empty();
+        for tmp in self.owned_temp_files.drain(..) {
+            let _ = std::fs::remove_file(tmp);
+        }
     }
 
     fn handle_resize(&mut self, width: u32, height: u32) {
@@ -515,6 +805,11 @@ impl KodaApp {
             },
             DirtyFlags::RESIZE | DirtyFlags::LAYOUT,
         );
+    }
+
+    #[inline]
+    fn timestamp_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.app_start).as_millis() as u64
     }
 }
 
@@ -540,7 +835,6 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         window.set_ime_allowed(true);
         window.set_ime_purpose(ImePurpose::Normal);
 
-        // Calibra intervalo de smooth scroll pela taxa de atualização real do monitor.
         if let Some(monitor) = window.current_monitor()
             && let Some(mhz) = monitor.refresh_rate_millihertz()
             && mhz > 0
@@ -593,6 +887,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 self.blink.set_occluded(occluded, now);
                 if occluded {
                     self.scroller.cancel();
+                    self.auto_scroll_next = None;
                     self.redraw_in_flight = false;
                 } else {
                     self.dirty |= DirtyFlags::RESIZE | DirtyFlags::CONTENT;
@@ -600,8 +895,16 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
-                if !focused {
+                if !focused && self.left_button_down {
                     self.left_button_down = false;
+                    self.auto_scroll_next = None;
+                    self.dispatch_core_event(
+                        InputEvent::PointerUp {
+                            x: self.cursor_pos_px.0,
+                            y: self.cursor_pos_px.1,
+                        },
+                        DirtyFlags::SELECTION,
+                    );
                 }
                 if self.blink.set_focused(focused, now) {
                     self.dirty |= DirtyFlags::CURSOR;
@@ -654,7 +957,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             x: self.cursor_pos_px.0,
                             y: self.cursor_pos_px.1,
                         },
-                        DirtyFlags::SELECTION | DirtyFlags::CURSOR,
+                        DirtyFlags::SELECTION | DirtyFlags::CURSOR | DirtyFlags::LAYOUT,
                     );
                 }
             }
@@ -664,17 +967,31 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         ElementState::Pressed => {
                             self.left_button_down = !self.modifiers.contains(Modifiers::ALT);
                             self.blink.on_activity(now);
+                            let ts = self.timestamp_ms(now);
                             self.dispatch_core_event(
                                 InputEvent::PointerDown {
                                     x: self.cursor_pos_px.0,
                                     y: self.cursor_pos_px.1,
                                     mods: self.modifiers,
+                                    timestamp_ms: ts,
                                 },
-                                DirtyFlags::SELECTION | DirtyFlags::CURSOR,
+                                DirtyFlags::CONTENT
+                                    | DirtyFlags::SELECTION
+                                    | DirtyFlags::CURSOR
+                                    | DirtyFlags::LAYOUT,
                             );
                         }
                         ElementState::Released => {
                             self.left_button_down = false;
+                            // Encerra imediatamente `ControlFlow::WaitUntil` de auto-scroll ao soltar.
+                            self.auto_scroll_next = None;
+                            self.dispatch_core_event(
+                                InputEvent::PointerUp {
+                                    x: self.cursor_pos_px.0,
+                                    y: self.cursor_pos_px.1,
+                                },
+                                DirtyFlags::SELECTION | DirtyFlags::LAYOUT,
+                            );
                         }
                     }
                 }
@@ -683,8 +1000,25 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 let lh = self.editor.config().line_height_px;
                 let cw = self.measurer.metrics().cell_width.max(1.0);
                 let shift_held = self.modifiers.contains(Modifiers::SHIFT);
-                if let Some((dx, dy)) = self.scroller.on_wheel(delta, lh, cw, shift_held, now) {
-                    // Aplicação direta subpixel para `MouseScrollDelta::PixelDelta`.
+                if !self.base_config.smooth_scroll
+                    && let winit::event::MouseScrollDelta::LineDelta(lx, ly) = delta
+                {
+                    let (dx, dy) = if shift_held && lx == 0.0 {
+                        (-ly * 4.0 * cw, 0.0)
+                    } else {
+                        (-lx * 4.0 * cw, -ly * 3.0 * lh)
+                    };
+                    self.dispatch_core_event(
+                        InputEvent::Scroll {
+                            dx,
+                            dy,
+                            in_pixels: true,
+                        },
+                        DirtyFlags::LAYOUT | DirtyFlags::CURSOR,
+                    );
+                } else if let Some((dx, dy)) =
+                    self.scroller.on_wheel(delta, lh, cw, shift_held, now)
+                {
                     self.dispatch_core_event(
                         InputEvent::Scroll {
                             dx,
@@ -694,7 +1028,6 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         DirtyFlags::LAYOUT | DirtyFlags::CURSOR,
                     );
                 }
-                // `LineDelta` acumula no `SmoothScroller` e avança em `about_to_wait()`.
             }
             WindowEvent::RedrawRequested => {
                 self.render_now();
@@ -704,7 +1037,6 @@ impl ApplicationHandler<WakeUp> for KodaApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // 1. Drena quaisquer eventos pendentes dos workers OS em lote único.
         self.drain_worker_events();
 
         if self.occluded {
@@ -713,6 +1045,19 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         }
 
         let now = Instant::now();
+
+        // 1. Passo periódico de auto-scroll durante drag fora da viewport.
+        if let Some(due) = self.auto_scroll_next
+            && now >= due
+            && !self.redraw_in_flight
+        {
+            let dt_ms = self.auto_scroll_interval.as_millis() as u32;
+            self.auto_scroll_next = Some(now + self.auto_scroll_interval);
+            self.dispatch_core_event(
+                InputEvent::AutoScrollTick { dt_ms },
+                DirtyFlags::LAYOUT | DirtyFlags::SELECTION | DirtyFlags::CURSOR,
+            );
+        }
 
         // 2. Avança interpolação exponencial de scroll suave (LineDelta) se ativa.
         if self.scroller.is_active()
@@ -729,8 +1074,8 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             );
         }
 
-        // 3. Avança máquina de piscar do cursor somente quando focada, visível e ativa.
-        if self.blink.advance(now) {
+        // 3. Avança máquina de piscar do cursor somente quando habilitada, focada e ativa.
+        if self.base_config.cursor_blink && self.blink.advance(now) {
             self.dirty |= DirtyFlags::CURSOR;
         }
 
@@ -753,15 +1098,20 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             self.redraw_in_flight = true;
         }
 
-        // 6. ControlFlow estritamente orientado a demanda (`WaitUntil` apenas com timer ativo;
-        //    caso contrário `Wait` com 0% de uso de CPU).
+        // 6. ControlFlow estritamente orientado a demanda: `WaitUntil` apenas quando
+        //    auto-scroll, smooth-scroll ou blink estiver ativo; caso contrário `Wait` (0% CPU).
         let scroll_due = self.scroller.next_deadline(now);
-        let blink_due = self.blink.next_deadline();
-        let next_due = match (scroll_due, blink_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let blink_due = self
+            .base_config
+            .cursor_blink
+            .then(|| self.blink.next_deadline())
+            .flatten();
+        let auto_due = self.auto_scroll_next;
+
+        let next_due = [scroll_due, blink_due, auto_due]
+            .into_iter()
+            .flatten()
+            .min();
 
         match next_due {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
@@ -772,4 +1122,57 @@ impl ApplicationHandler<WakeUp> for KodaApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.cleanup_resources();
     }
+}
+
+fn build_font_config(cfg: &EditorConfig, scale_factor: f32) -> FontConfig {
+    let mut fc = FontConfig {
+        font_size_px: (cfg.font_size_px * scale_factor).clamp(8.0, 128.0),
+        tab_size: cfg.tab_size.max(1),
+        ..FontConfig::default()
+    };
+    if !cfg.font_family.is_empty() {
+        fc.families.insert(0, cfg.font_family.to_string());
+    }
+    fc
+}
+
+fn resolve_config_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("KODA_CONFIG")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
+            return PathBuf::from(appdata).join("koda-edit").join("config.toml");
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE")
+            && !profile.trim().is_empty()
+        {
+            return PathBuf::from(profile)
+                .join(".config")
+                .join("koda-edit")
+                .join("config.toml");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("koda-edit").join("config.toml");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("koda-edit")
+                .join("config.toml");
+        }
+    }
+    PathBuf::from("koda-config.toml")
 }

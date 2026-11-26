@@ -1,63 +1,55 @@
 //! Orquestrador central headless ([`EditorCore`]).
 //!
-//! Conecta [`Workspace`], [`KeyResolver`], [`Theme`] e `koda-text` atrás de uma
-//! interface síncrona, determinística e 100% testável:
+//! Conecta [`Workspace`], [`KeyResolver`], [`Theme`], [`EditorConfig`],
+//! [`HitLayout`], overlays modais (`Find/Replace`, `Command Palette`, `Quick Open`)
+//! e `koda-text` atrás de uma interface síncrona, determinística e 100% testável:
 //! - [`EditorCore::dispatch`]: processa [`InputEvent`] e emite [`CoreEffect`].
-//! - [`EditorCore::build_render_frame`]: projeta todos os painéis BSP em `O(log N + W_viewport)`
-//!   produzindo um [`RenderFrame`] completo pronto para `koda-render`.
+//! - [`EditorCore::build_render_frame`]: projeta todos os painéis BSP, abas,
+//!   scrollbars, destaques de busca e overlays em `O(log N + W_viewport)`.
 
-use std::path::Path;
+use core::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_text::{
-    ByteOffset, DisplayPoint, SelectionRange, SelectionSet, TextBuffer, TextMeasurer, Transaction,
-    VisualRow, VisualSpanKind, WrapMode, try_next_grapheme_boundary, try_next_word_boundary,
-    try_prev_grapheme_boundary, try_prev_word_boundary,
+    ByteOffset, DisplayPoint, MatchSpan, Point, SelectionRange, SelectionSet, TextBuffer,
+    TextMeasurer, Transaction, VisualRow, VisualSpanKind, WrapMode, try_next_grapheme_boundary,
+    try_next_word_boundary, try_prev_grapheme_boundary, try_prev_word_boundary, try_word_range_at,
 };
 
-use crate::action::{Action, Modifiers};
+use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
 use crate::arena::{DocumentId, PaneId, ViewId};
+use crate::config::{ConfigDiagnostic, EditorConfig, ThemePreset};
 use crate::effect::CoreEffect;
+use crate::hit_test::{
+    ClickTracker, DragState, HitLayout, HitPaneRows, HitRow, HitSpan, HitTarget, OverlayButtonId,
+    SelectionGranularity,
+};
 use crate::input::{ImeEvent, InputEvent};
 use crate::keymap::{ContextFlags, EditorMode, FocusTarget, KeyContext, KeyResolution, KeyResolver};
+use crate::overlay::{ActiveOverlay, FindField, FindReplaceState, MiniInput, PickerKind, PickerState};
 use crate::render_frame::{
-    CursorVisual, ImePreeditVisual, PaneRenderFrame, Rect, RenderFrame, RenderRow, RenderSpan,
-    SelectionRect, StatusBarFrame,
+    CursorVisual, FindReplaceOverlayFrame, ImePreeditVisual, MiniInputVisual, OverlayButtonVisual,
+    OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenderFrame,
+    RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect, StatusBarFrame,
+    TabBarFrame, TabItemVisual,
 };
-use crate::theme::{Theme, ThemeRole};
-use crate::workspace::{PaneLayout, Workspace};
+use crate::theme::{Rgba8, Theme, ThemeRole};
+use crate::workspace::{PaneLayout, SplitAxis, Workspace};
 
 /// Limite máximo de bytes copiados por operação de clipboard para evitar OOM
 /// acidental em seleções gigantescas sobre arquivos Tier 2.
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Parâmetros geométricos de layout usados por [`EditorCore::build_render_frame`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct EditorConfig {
-    /// Altura de cada linha visual em pixels.
-    pub line_height_px: f32,
-    /// Espaçamento horizontal (em cada lado) dentro da calha de números de linha.
-    pub gutter_padding_px: f32,
-    /// Altura da barra de status inferior em pixels (`0.0` oculta a barra).
-    pub status_bar_height_px: f32,
-    /// Espessura em pixels dos divisores entre painéis BSP.
-    pub pane_divider_px: f32,
-    /// Largura visual do cursor em pixels.
-    pub cursor_width_px: f32,
-}
+/// Intervalo padrão (ms) entre ticks de auto-scroll durante drag fora da viewport.
+const AUTO_SCROLL_INTERVAL_MS: u32 = 16;
 
-impl Default for EditorConfig {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            line_height_px: 20.0,
-            gutter_padding_px: 10.0,
-            status_bar_height_px: 24.0,
-            pane_divider_px: 2.0,
-            cursor_width_px: 2.0,
-        }
-    }
-}
+/// Altura mínima do thumb da scrollbar vertical em pixels.
+const MIN_SCROLLBAR_THUMB_PX: f32 = 24.0;
+
+/// Quantidade máxima de itens visíveis retornados com `MatchIndices` pelo Picker.
+const MAX_PICKER_VISIBLE_INDICES: usize = 50;
 
 /// Orquestrador síncrono e headless do editor `koda-edit`.
 #[derive(Debug)]
@@ -65,11 +57,21 @@ pub struct EditorCore {
     workspace: Workspace,
     key_resolver: KeyResolver,
     theme: Theme,
-    config: EditorConfig,
+    config: Arc<EditorConfig>,
     mode: EditorMode,
     focus: FocusTarget,
     viewport_px: (f32, f32),
     last_dynamic_action: Option<CompactString>,
+
+    hit_layout: HitLayout,
+    click_tracker: ClickTracker,
+    drag_state: Option<DragState>,
+
+    find_state: FindReplaceState,
+    picker_state: Option<PickerState>,
+    active_overlay: Option<ActiveOverlay>,
+    picker_generation: u64,
+    config_diagnostics: Vec<ConfigDiagnostic>,
 }
 
 impl Default for EditorCore {
@@ -96,11 +98,19 @@ impl EditorCore {
             workspace,
             key_resolver: KeyResolver::with_defaults(),
             theme: Theme::dark(),
-            config: EditorConfig::default(),
+            config: Arc::new(EditorConfig::default()),
             mode: EditorMode::Normal,
             focus: FocusTarget::Editor,
             viewport_px: (800.0, 600.0),
             last_dynamic_action: None,
+            hit_layout: HitLayout::default(),
+            click_tracker: ClickTracker::default(),
+            drag_state: None,
+            find_state: FindReplaceState::new(),
+            picker_state: None,
+            active_overlay: None,
+            picker_generation: 0,
+            config_diagnostics: Vec::new(),
         }
     }
 
@@ -140,16 +150,66 @@ impl EditorCore {
         self.theme = theme;
     }
 
-    /// Referência somente-leitura à [`EditorConfig`].
+    /// Referência somente-leitura à [`EditorConfig`] ativa.
     #[inline]
-    pub const fn config(&self) -> &EditorConfig {
+    pub fn config(&self) -> &EditorConfig {
         &self.config
     }
 
-    /// Referência mutável à [`EditorConfig`].
+    /// Clona o `Arc<EditorConfig>` ativo em $O(1)$.
+    #[inline]
+    pub fn config_arc(&self) -> Arc<EditorConfig> {
+        Arc::clone(&self.config)
+    }
+
+    /// Referência mutável à [`EditorConfig`] (realiza CoW no `Arc` quando compartilhado).
     #[inline]
     pub fn config_mut(&mut self) -> &mut EditorConfig {
-        &mut self.config
+        Arc::make_mut(&mut self.config)
+    }
+
+    /// Aplica atomicamente uma nova `Arc<EditorConfig>`, sincronizando tema,
+    /// `tab_size` e `word_wrap` em todas as views abertas.
+    pub fn apply_config(&mut self, config: Arc<EditorConfig>) {
+        self.theme = match config.theme {
+            ThemePreset::Dark => Theme::dark(),
+            ThemePreset::Light => Theme::light(),
+        };
+        let tab_size = config.tab_size;
+        let word_wrap = config.word_wrap;
+        self.config = config;
+        self.workspace.apply_view_preferences(tab_size, word_wrap);
+        self.config_diagnostics.clear();
+    }
+
+    /// Diagnósticos do último erro de recarga do `config.toml`, se houver.
+    #[inline]
+    pub fn config_diagnostics(&self) -> &[ConfigDiagnostic] {
+        &self.config_diagnostics
+    }
+
+    /// Estado atual da barra de Find/Replace.
+    #[inline]
+    pub const fn find_state(&self) -> &FindReplaceState {
+        &self.find_state
+    }
+
+    /// Estado atual do Picker (`Command Palette` / `Quick Open`), se aberto.
+    #[inline]
+    pub const fn picker_state(&self) -> Option<&PickerState> {
+        self.picker_state.as_ref()
+    }
+
+    /// Cache plano de hit-testing gerado no último [`Self::build_render_frame`].
+    #[inline]
+    pub const fn hit_layout(&self) -> &HitLayout {
+        &self.hit_layout
+    }
+
+    /// Alvo de foco de teclado atual (`Editor` ou `Overlay`).
+    #[inline]
+    pub const fn focus(&self) -> FocusTarget {
+        self.focus
     }
 
     /// Último comando [`Action::Dynamic`] disparado via [`Self::dispatch`], se houver.
@@ -199,36 +259,68 @@ impl EditorCore {
 
         match event {
             InputEvent::Key { stroke, text } => {
-                let ctx = self.key_context();
-                if let KeyResolution::Action(action) =
-                    self.key_resolver.resolve(stroke, text.as_deref(), ctx)
-                {
-                    self.execute_action(action, measurer, &mut effects);
+                if self.focus == FocusTarget::Overlay && self.active_overlay.is_some() {
+                    self.handle_overlay_key(stroke, text.as_deref(), measurer, &mut effects);
+                } else {
+                    let ctx = self.key_context();
+                    if let KeyResolution::Action(action) =
+                        self.key_resolver.resolve(stroke, text.as_deref(), ctx)
+                    {
+                        self.execute_action(action, measurer, &mut effects);
+                    }
                 }
             }
             InputEvent::Action(action) => {
                 self.execute_action(action, measurer, &mut effects);
             }
             InputEvent::Ime(ime_event) => {
-                self.handle_ime(ime_event, measurer, &mut effects);
+                if self.focus == FocusTarget::Overlay && self.active_overlay.is_some() {
+                    self.handle_overlay_ime(ime_event, &mut effects);
+                } else {
+                    self.handle_ime(ime_event, measurer, &mut effects);
+                }
             }
             InputEvent::Scroll { dx, dy, in_pixels } => {
-                let action = if in_pixels {
-                    Action::ScrollPixels { dx, dy }
+                if self.active_overlay == Some(ActiveOverlay::Picker)
+                    && let Some(ref mut picker) = self.picker_state
+                {
+                    let step = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
+                    if step != 0 {
+                        picker.move_selection(step);
+                    }
                 } else {
-                    Action::ScrollLines(dy)
-                };
-                self.execute_action(action, measurer, &mut effects);
+                    let action = if in_pixels {
+                        Action::ScrollPixels { dx, dy }
+                    } else {
+                        Action::ScrollLines(dy)
+                    };
+                    self.execute_action(action, measurer, &mut effects);
+                }
             }
-            InputEvent::PointerDown { x, y, mods } => {
-                self.handle_pointer_down(x, y, mods, measurer);
+            InputEvent::PointerDown {
+                x,
+                y,
+                mods,
+                timestamp_ms,
+            } => {
+                self.handle_pointer_down(x, y, mods, timestamp_ms, measurer, &mut effects);
             }
             InputEvent::PointerDrag { x, y } => {
-                self.handle_pointer_drag(x, y, measurer);
+                self.handle_pointer_drag(x, y, measurer, &mut effects);
+            }
+            InputEvent::PointerUp { .. } => {
+                self.handle_pointer_up(&mut effects);
+            }
+            InputEvent::AutoScrollTick { dt_ms } => {
+                self.handle_auto_scroll_tick(dt_ms, measurer, &mut effects);
             }
             InputEvent::ClipboardPaste(text) => {
                 if !text.is_empty() {
-                    self.insert_str_at_active_view(&text, measurer);
+                    if self.focus == FocusTarget::Overlay && self.active_overlay.is_some() {
+                        self.paste_into_active_overlay(&text, &mut effects);
+                    } else {
+                        self.insert_str_at_active_view(&text, measurer, &mut effects);
+                    }
                 }
             }
             InputEvent::SaveCompleted { doc_id, rev } => {
@@ -237,10 +329,20 @@ impl EditorCore {
                 }
             }
             InputEvent::FileLoaded { path, buffer } => {
-                let (doc_id, _view_id, _pane_id) =
+                let (doc_id, view_id, _pane_id) =
                     self.workspace.open_buffer(buffer, Some(path.clone()));
+                if let Some(v) = self.workspace.view_mut(view_id) {
+                    v.set_tab_size(self.config.tab_size);
+                    if self.config.word_wrap {
+                        let w = v.last_text_area_px().0.max(200.0);
+                        v.set_wrap_mode(WrapMode::Width(w));
+                    }
+                }
                 if let Some(effect) = build_watch_parent_effect(doc_id, &path) {
                     effects.push(effect);
+                }
+                if self.find_state.open {
+                    self.trigger_find_search(&mut effects);
                 }
             }
             InputEvent::ExternalFileReloaded { doc_id, buffer } => {
@@ -253,10 +355,134 @@ impl EditorCore {
                 {
                     doc.reload_from_buffer(buffer);
                     self.workspace.reset_views_for_document(doc_id);
+                    if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
+                        self.trigger_find_search(&mut effects);
+                    }
                 }
+            }
+            InputEvent::SearchResults {
+                generation,
+                doc_id,
+                matches,
+                replace_existing,
+                total_matches,
+                truncated,
+                finished,
+                error,
+            } => {
+                if generation == self.find_state.generation
+                    && self.find_state.target_doc == Some(doc_id)
+                {
+                    if let Some(err) = error {
+                        self.find_state.regex_error = Some(err);
+                        self.find_state.searching = false;
+                        self.find_state.all_matches.clear();
+                        self.find_state.total_matches = 0;
+                        self.find_state.current_match_idx = None;
+                    } else {
+                        self.find_state.regex_error = None;
+                        if replace_existing {
+                            self.find_state.all_matches = matches;
+                        } else {
+                            self.find_state.all_matches.extend(matches);
+                        }
+                        self.find_state.total_matches = total_matches;
+                        self.find_state.truncated = truncated;
+                        self.find_state.searching = !finished;
+                        self.sync_current_match_index();
+                    }
+                }
+            }
+            InputEvent::ReplaceAllReady {
+                generation,
+                doc_id,
+                doc_rev,
+                changeset,
+                replacement_count,
+            } => {
+                if generation == self.find_state.generation
+                    && self
+                        .workspace
+                        .document(doc_id)
+                        .is_some_and(|d| d.revision() == doc_rev)
+                    && let Some(view_id) = self.workspace.active_view_id()
+                    && self
+                        .workspace
+                        .view(view_id)
+                        .is_some_and(|v| v.doc_id() == doc_id)
+                {
+                    let applied = if let Some((doc, view)) = self.workspace.active_doc_and_view_mut()
+                    {
+                        doc.apply_bulk_changeset(&changeset, &mut view.selections)
+                            .is_ok()
+                    } else {
+                        false
+                    };
+                    if applied {
+                        self.workspace.reset_views_for_document(doc_id);
+                        self.find_state.all_matches.clear();
+                        self.find_state.total_matches = 0;
+                        self.find_state.current_match_idx = None;
+                        self.find_state.searching = false;
+                        self.find_state.status_message = Some(CompactString::new(format!(
+                            "Replaced {replacement_count}"
+                        )));
+                    }
+                }
+            }
+            InputEvent::ReplaceAllStreamed {
+                generation,
+                doc_id,
+                doc_rev,
+                buffer,
+                replacement_count,
+            } => {
+                if generation == self.find_state.generation
+                    && self
+                        .workspace
+                        .document(doc_id)
+                        .is_some_and(|d| d.revision() == doc_rev)
+                    && let Some(doc) = self.workspace.document_mut(doc_id)
+                {
+                    doc.replace_buffer_as_modified(buffer);
+                    self.workspace.reset_views_for_document(doc_id);
+                    self.find_state.all_matches.clear();
+                    self.find_state.total_matches = 0;
+                    self.find_state.current_match_idx = None;
+                    self.find_state.searching = false;
+                    self.find_state.status_message = Some(CompactString::new(format!(
+                        "Replaced {replacement_count} (Tier 2)"
+                    )));
+                }
+            }
+            InputEvent::PickerResults {
+                generation,
+                kind,
+                items,
+                total_candidates,
+                indexing,
+            } => {
+                if let Some(ref mut picker) = self.picker_state
+                    && picker.kind == kind
+                    && picker.generation == generation
+                {
+                    picker.apply_results(items, total_candidates, indexing);
+                }
+            }
+            InputEvent::ConfigReloaded { config } => {
+                self.apply_config(Arc::clone(&config));
+                effects.push(CoreEffect::ConfigApplied(config));
+            }
+            InputEvent::ConfigError { diagnostics } => {
+                // Invariante 6 da Fase 3: preserva `self.config` válida anterior intacta.
+                self.config_diagnostics = diagnostics;
             }
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
+                if self.config.word_wrap {
+                    self.workspace
+                        .apply_view_preferences(self.config.tab_size, true);
+                }
             }
         }
 
@@ -265,8 +491,6 @@ impl EditorCore {
 
     /// Sincroniza na raiz local o progresso publicado pelos indexadores Tier 2
     /// de todos os documentos abertos e atualiza os `DisplayMap`s afetados.
-    ///
-    /// Retorna `true` se houve avanço observável em pelo menos um documento.
     pub fn poll_all_indexing(&mut self) -> bool {
         let doc_ids: Vec<DocumentId> = self
             .workspace
@@ -289,7 +513,7 @@ impl EditorCore {
     }
 
     /// Constrói o [`RenderFrame`] completo para o viewport `viewport_px`,
-    /// projetando cada painel BSP estritamente em `O(log N + W_viewport)`.
+    /// reconstruindo o cache plano [`HitLayout`] em `O(log N + W_viewport)`.
     pub fn build_render_frame(
         &mut self,
         viewport_px: (f32, f32),
@@ -298,34 +522,59 @@ impl EditorCore {
         let width = viewport_px.0.max(0.0);
         let height = viewport_px.1.max(0.0);
         self.viewport_px = (width, height);
+        self.hit_layout.clear();
 
         let (workspace_rect, status_rect) = self.split_workspace_and_status_rects(width, height);
-        let (pane_layouts, dividers) = self
+        let (pane_layouts, divider_layouts) = self
             .workspace
             .layout_panes(workspace_rect, self.config.pane_divider_px);
 
+        let mut dividers = Vec::with_capacity(divider_layouts.len());
+        for div in divider_layouts {
+            self.hit_layout
+                .push_divider(div.rect, div.node_id, div.axis, div.split_bounds);
+            dividers.push(div.rect);
+        }
+
         let active_pane = self.workspace.active_pane();
         let mut panes = Vec::with_capacity(pane_layouts.len());
+        let mut tab_bars = Vec::with_capacity(pane_layouts.len());
 
         for layout in pane_layouts {
+            let is_focused = active_pane == Some(layout.pane_id);
+            let (tab_bar_opt, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
+            if let Some(tb_rect) = tab_bar_opt
+                && let Some(tab_bar) =
+                    self.build_tab_bar_frame(layout.pane_id, is_focused, tb_rect, measurer)
+            {
+                tab_bars.push(tab_bar);
+            }
+
             if let Some(pane_frame) =
-                self.build_pane_frame(layout, active_pane == Some(layout.pane_id), measurer)
+                self.build_pane_frame(layout, content_rect, is_focused, measurer)
             {
                 panes.push(pane_frame);
             }
         }
 
         let status_bar = status_rect.map(|rect| self.build_status_bar(rect));
+        let overlays = self.build_overlays(workspace_rect, measurer);
 
         RenderFrame {
             viewport_px: (width, height),
             clear_color: self.theme.bg_or_fg(ThemeRole::EditorBg),
             divider_color: self.theme.bg_or_fg(ThemeRole::PaneDivider),
             dividers,
+            tab_bars,
             panes,
             status_bar,
+            overlays,
         }
     }
+
+    // ========================================================================
+    // Execução de Actions
+    // ========================================================================
 
     fn execute_action(
         &mut self,
@@ -335,13 +584,13 @@ impl EditorCore {
     ) {
         match action {
             Action::InsertText(text) => {
-                self.insert_str_at_active_view(&text, measurer);
+                self.insert_str_at_active_view(&text, measurer, effects);
             }
             Action::Backspace => {
-                self.apply_edit_tx(Transaction::delete_backward, measurer);
+                self.apply_edit_tx(Transaction::delete_backward, measurer, effects);
             }
             Action::Delete => {
-                self.apply_edit_tx(Transaction::delete_forward, measurer);
+                self.apply_edit_tx(Transaction::delete_forward, measurer, effects);
             }
             Action::Newline => {
                 let newline = self
@@ -349,13 +598,13 @@ impl EditorCore {
                     .active_document_id()
                     .and_then(|id| self.workspace.document(id))
                     .map_or("\n", |doc| doc.line_ending().as_str());
-                self.insert_str_at_active_view(newline, measurer);
+                self.insert_str_at_active_view(newline, measurer, effects);
             }
             Action::Undo => {
-                self.apply_undo_redo(true, measurer);
+                self.apply_undo_redo(true, measurer, effects);
             }
             Action::Redo => {
-                self.apply_undo_redo(false, measurer);
+                self.apply_undo_redo(false, measurer, effects);
             }
             Action::MoveLeft { extend_selection } => {
                 self.move_horizontal(MoveHorizKind::GraphemeLeft, extend_selection, measurer);
@@ -442,11 +691,56 @@ impl EditorCore {
                 }
             }
             Action::SplitPane(axis) => {
-                let _ = self.workspace.split_active_pane(axis, 0.5);
+                if let Some((_, new_view)) = self.workspace.split_active_pane(axis, 0.5)
+                    && let Some(v) = self.workspace.view_mut(new_view)
+                {
+                    v.set_tab_size(self.config.tab_size);
+                }
             }
             Action::CloseView => {
                 if let Some(pane_id) = self.workspace.active_pane() {
                     let _ = self.workspace.close_pane(pane_id);
+                }
+            }
+            Action::NewTab => {
+                let (_, view_id, _) = self.workspace.open_empty_document();
+                if let Some(v) = self.workspace.view_mut(view_id) {
+                    v.set_tab_size(self.config.tab_size);
+                }
+            }
+            Action::CloseTab => {
+                let _ = self.workspace.close_active_tab();
+                if self.find_state.open {
+                    self.trigger_find_search(effects);
+                }
+            }
+            Action::NextTab => {
+                let _ = self.workspace.next_tab();
+                if self.find_state.open {
+                    self.trigger_find_search(effects);
+                }
+            }
+            Action::PrevTab => {
+                let _ = self.workspace.prev_tab();
+                if self.find_state.open {
+                    self.trigger_find_search(effects);
+                }
+            }
+            Action::MoveTabLeft => {
+                if let Some(pane_id) = self.workspace.active_pane()
+                    && let Some(active) = self.workspace.pane(pane_id).map(|p| p.active_tab)
+                    && active > 0
+                {
+                    self.workspace.reorder_tab(pane_id, active, active - 1);
+                }
+            }
+            Action::MoveTabRight => {
+                if let Some(pane_id) = self.workspace.active_pane()
+                    && let Some((active, len)) =
+                        self.workspace.pane(pane_id).map(|p| (p.active_tab, p.tabs.len()))
+                    && active + 1 < len
+                {
+                    self.workspace.reorder_tab(pane_id, active, active + 1);
                 }
             }
             Action::FocusNextPane => {
@@ -463,17 +757,1206 @@ impl EditorCore {
             Action::Cut => {
                 if let Some(copied) = self.extract_active_selection_text() {
                     effects.push(CoreEffect::SetClipboard(copied));
-                    self.insert_str_at_active_view("", measurer);
+                    self.insert_str_at_active_view("", measurer, effects);
                 }
             }
             Action::Paste => {
                 effects.push(CoreEffect::RequestClipboardPaste);
+            }
+            Action::OpenFind => {
+                self.open_find_replace(false, effects);
+            }
+            Action::OpenReplace => {
+                self.open_find_replace(true, effects);
+            }
+            Action::FindNext => {
+                self.jump_to_match(true, measurer);
+            }
+            Action::FindPrev => {
+                self.jump_to_match(false, measurer);
+            }
+            Action::ReplaceCurrent => {
+                self.replace_current_match(measurer, effects);
+            }
+            Action::ReplaceAll => {
+                self.trigger_replace_all(effects);
+            }
+            Action::ToggleFindCaseSensitive => {
+                self.find_state.case_sensitive = !self.find_state.case_sensitive;
+                self.trigger_find_search(effects);
+            }
+            Action::ToggleFindRegex => {
+                self.find_state.use_regex = !self.find_state.use_regex;
+                self.trigger_find_search(effects);
+            }
+            Action::OpenCommandPalette => {
+                self.open_picker(PickerKind::CommandPalette, effects);
+            }
+            Action::OpenQuickOpen => {
+                self.open_picker(PickerKind::QuickOpen, effects);
+            }
+            Action::CloseOverlay => {
+                self.close_active_overlay(effects);
+            }
+            Action::ToggleWordWrap => {
+                let next_wrap = !self.config.word_wrap;
+                let mut next = (*self.config).clone();
+                next.word_wrap = next_wrap;
+                let arc = Arc::new(next);
+                self.apply_config(Arc::clone(&arc));
+                effects.push(CoreEffect::ConfigApplied(arc));
+            }
+            Action::SetTheme(preset) => {
+                let mut next = (*self.config).clone();
+                next.theme = preset;
+                let arc = Arc::new(next);
+                self.apply_config(Arc::clone(&arc));
+                effects.push(CoreEffect::ConfigApplied(arc));
+            }
+            Action::OpenConfig => {
+                effects.push(CoreEffect::OpenConfigFile);
             }
             Action::Dynamic(name) => {
                 self.last_dynamic_action = Some(name);
             }
         }
     }
+
+    // ========================================================================
+    // Overlays Modais: Find/Replace, Command Palette, Quick Open
+    // ========================================================================
+
+    fn open_find_replace(&mut self, show_replace: bool, effects: &mut Vec<CoreEffect>) {
+        // Fecha Picker se aberto.
+        self.picker_state = None;
+        self.mode = EditorMode::Normal;
+        self.find_state.open = true;
+        self.find_state.show_replace = show_replace;
+        self.find_state.focused_field = FindField::Query;
+        self.active_overlay = Some(ActiveOverlay::FindReplace);
+        self.focus = FocusTarget::Overlay;
+
+        // Pré-preenche com a seleção ativa curta (<= 256 B e sem quebra de linha).
+        if let Some(sel_text) = self.extract_short_single_line_selection() {
+            self.find_state.query.set_text(&sel_text, true);
+        } else {
+            self.find_state.query.select_all();
+        }
+        self.trigger_find_search(effects);
+    }
+
+    fn open_picker(&mut self, kind: PickerKind, effects: &mut Vec<CoreEffect>) {
+        self.picker_generation = self.picker_generation.saturating_add(1);
+        let generation = self.picker_generation;
+        self.picker_state = Some(PickerState::new(kind, generation));
+        self.active_overlay = Some(ActiveOverlay::Picker);
+        self.focus = FocusTarget::Overlay;
+        self.mode = EditorMode::CommandPalette;
+        effects.push(CoreEffect::FilterPicker {
+            generation,
+            kind,
+            query: String::new(),
+            max_visible: MAX_PICKER_VISIBLE_INDICES,
+        });
+    }
+
+    fn close_active_overlay(&mut self, effects: &mut Vec<CoreEffect>) {
+        match self.active_overlay {
+            Some(ActiveOverlay::Picker) => {
+                self.picker_state = None;
+                self.mode = EditorMode::Normal;
+                self.active_overlay = None;
+                self.focus = FocusTarget::Editor;
+            }
+            Some(ActiveOverlay::FindReplace) => {
+                self.find_state.open = false;
+                let generation = self.find_state.bump_generation();
+                self.find_state.searching = false;
+                self.find_state.regex_error = None;
+                self.active_overlay = None;
+                self.focus = FocusTarget::Editor;
+                effects.push(CoreEffect::CancelSearch { generation });
+            }
+            None => {
+                if self.find_state.open {
+                    self.find_state.open = false;
+                    let generation = self.find_state.bump_generation();
+                    self.find_state.searching = false;
+                    effects.push(CoreEffect::CancelSearch { generation });
+                }
+                self.focus = FocusTarget::Editor;
+                self.mode = EditorMode::Normal;
+            }
+        }
+    }
+
+    fn trigger_find_search(&mut self, effects: &mut Vec<CoreEffect>) {
+        let generation = self.find_state.bump_generation();
+        let Some(doc_id) = self.workspace.active_document_id() else {
+            self.find_state.searching = false;
+            return;
+        };
+        let Some(doc) = self.workspace.document(doc_id) else {
+            self.find_state.searching = false;
+            return;
+        };
+        self.find_state.target_doc = Some(doc_id);
+        self.find_state.target_doc_rev = doc.revision();
+
+        let pattern = self.find_state.query.text().to_owned();
+        if pattern.is_empty() {
+            self.find_state.regex_error = None;
+            self.find_state.searching = false;
+            effects.push(CoreEffect::CancelSearch { generation });
+            return;
+        }
+
+        if let Err(err) = self.find_state.compile_query() {
+            self.find_state.regex_error = Some(err);
+            self.find_state.searching = false;
+            effects.push(CoreEffect::CancelSearch { generation });
+            return;
+        }
+
+        self.find_state.regex_error = None;
+        self.find_state.searching = true;
+        effects.push(CoreEffect::StartSearch {
+            generation,
+            doc_id,
+            snapshot: doc.snapshot(),
+            pattern,
+            case_sensitive: self.find_state.case_sensitive,
+            use_regex: self.find_state.use_regex,
+            max_matches: self.config.max_search_matches,
+        });
+    }
+
+    fn sync_current_match_index(&mut self) {
+        let cursor_byte = self
+            .workspace
+            .active_view_id()
+            .and_then(|vid| self.workspace.view(vid))
+            .map_or(0, |v| v.selections.primary().from().0);
+        self.find_state.current_match_idx = self.find_state.next_match_index(cursor_byte);
+    }
+
+    fn jump_to_match(&mut self, forward: bool, measurer: &dyn TextMeasurer) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some(view) = self.workspace.view(view_id) else {
+            return;
+        };
+        let doc_id = view.doc_id();
+        if self.find_state.target_doc != Some(doc_id) || self.find_state.all_matches.is_empty() {
+            return;
+        }
+
+        let primary = view.selections.primary();
+        let next_idx = if forward {
+            let search_from = primary.to().0.max(primary.from().0.saturating_add(1));
+            self.find_state.next_match_index(search_from)
+        } else {
+            self.find_state.prev_match_index(primary.from().0)
+        };
+
+        let Some(idx) = next_idx else {
+            return;
+        };
+        let span = self.find_state.all_matches[idx];
+        self.find_state.current_match_idx = Some(idx);
+
+        let lh = self.config.line_height_px;
+        if let Some(view) = self.workspace.view_mut(view_id) {
+            view.selections = SelectionSet::single(SelectionRange::new(
+                ByteOffset(span.start_byte),
+                ByteOffset(span.end_byte),
+            ));
+            view.preferred_x = None;
+            view.ensure_primary_cursor_visible(lh, measurer);
+        }
+    }
+
+    fn replace_current_match(
+        &mut self,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        if !self.find_state.open || self.find_state.query.text().is_empty() {
+            return;
+        }
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some(doc_id) = self.workspace.view(view_id).map(|v| v.doc_id()) else {
+            return;
+        };
+        let Some(primary) = self
+            .workspace
+            .view(view_id)
+            .map(|v| v.selections.primary())
+        else {
+            return;
+        };
+
+        // Se a seleção atual já coincide com uma ocorrência, substitui; caso contrário salta para a próxima.
+        let matches_selection = self.find_state.all_matches.iter().any(|m| {
+            m.start_byte == primary.from().0 && m.end_byte == primary.to().0
+        });
+        if !matches_selection {
+            self.jump_to_match(true, measurer);
+            return;
+        }
+
+        let replacement = self.find_state.replace.text().to_owned();
+        if self.find_state.use_regex {
+            // Expande capturas regex apenas sobre a fatia selecionada (sem varrer o documento).
+            let Some(doc) = self.workspace.document(doc_id) else {
+                return;
+            };
+            if let Ok(query) = self.find_state.compile_query()
+                && let Some(selected) =
+                    extract_bounded_range(doc.buffer(), primary.from()..primary.to())
+            {
+                let mini_buf = TextBuffer::from_str(&selected);
+                if let Ok(build) = koda_text::build_replace_all_changeset(
+                    &mini_buf,
+                    &query,
+                    &replacement,
+                    koda_text::SearchCancel::None,
+                ) {
+                    let mut out_buf = mini_buf;
+                    if build.changeset.apply(&mut out_buf).is_ok() {
+                        let expanded = out_buf.to_string();
+                        self.insert_str_at_active_view(&expanded, measurer, effects);
+                        self.jump_to_match(true, measurer);
+                        return;
+                    }
+                }
+            }
+        }
+
+        self.insert_str_at_active_view(&replacement, measurer, effects);
+        self.jump_to_match(true, measurer);
+    }
+
+    fn trigger_replace_all(&mut self, effects: &mut Vec<CoreEffect>) {
+        if self.find_state.query.text().is_empty() {
+            return;
+        }
+        if let Err(err) = self.find_state.compile_query() {
+            self.find_state.regex_error = Some(err);
+            return;
+        }
+        let Some(doc_id) = self.workspace.active_document_id() else {
+            return;
+        };
+        let Some(doc) = self.workspace.document(doc_id) else {
+            return;
+        };
+        let generation = self.find_state.bump_generation();
+        self.find_state.target_doc = Some(doc_id);
+        self.find_state.target_doc_rev = doc.revision();
+        self.find_state.searching = true;
+        self.find_state.status_message = Some(CompactString::const_new("Replacing..."));
+
+        effects.push(CoreEffect::StartReplaceAll {
+            generation,
+            doc_id,
+            doc_rev: doc.revision(),
+            snapshot: doc.snapshot(),
+            pattern: self.find_state.query.text().to_owned(),
+            replacement: self.find_state.replace.text().to_owned(),
+            case_sensitive: self.find_state.case_sensitive,
+            use_regex: self.find_state.use_regex,
+            ram_budget_bytes: self.config.replace_all_ram_budget_bytes,
+        });
+    }
+
+    fn handle_overlay_key(
+        &mut self,
+        stroke: KeyStroke,
+        text: Option<&str>,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let ctrl = stroke.mods.contains(Modifiers::CTRL);
+        let shift = stroke.mods.contains(Modifiers::SHIFT);
+        let alt = stroke.mods.contains(Modifiers::ALT);
+
+        // Atalhos globais de alternância/fechamento de overlays.
+        match stroke.normalized_key() {
+            CoreKey::Named(NamedKey::Escape) if stroke.mods.is_empty() => {
+                self.close_active_overlay(effects);
+                return;
+            }
+            CoreKey::Character('f') if ctrl && !alt && !shift => {
+                self.open_find_replace(false, effects);
+                return;
+            }
+            CoreKey::Character('h') if ctrl && !alt && !shift => {
+                self.open_find_replace(true, effects);
+                return;
+            }
+            CoreKey::Character('p') if ctrl && !alt && shift => {
+                self.open_picker(PickerKind::CommandPalette, effects);
+                return;
+            }
+            CoreKey::Character('p') if ctrl && !alt && !shift => {
+                self.open_picker(PickerKind::QuickOpen, effects);
+                return;
+            }
+            CoreKey::Named(NamedKey::F(3)) if !ctrl && !alt => {
+                self.jump_to_match(!shift, measurer);
+                return;
+            }
+            _ => {}
+        }
+
+        match self.active_overlay {
+            Some(ActiveOverlay::Picker) => {
+                self.handle_picker_key(stroke, text, measurer, effects);
+            }
+            Some(ActiveOverlay::FindReplace) => {
+                self.handle_find_key(stroke, text, measurer, effects);
+            }
+            None => {}
+        }
+    }
+
+    fn handle_picker_key(
+        &mut self,
+        stroke: KeyStroke,
+        text: Option<&str>,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let ctrl = stroke.mods.contains(Modifiers::CTRL);
+        let alt = stroke.mods.contains(Modifiers::ALT);
+
+        match stroke.normalized_key() {
+            CoreKey::Named(NamedKey::ArrowUp) => {
+                if let Some(ref mut p) = self.picker_state {
+                    p.move_selection(-1);
+                }
+                return;
+            }
+            CoreKey::Named(NamedKey::ArrowDown) => {
+                if let Some(ref mut p) = self.picker_state {
+                    p.move_selection(1);
+                }
+                return;
+            }
+            CoreKey::Named(NamedKey::PageUp) => {
+                if let Some(ref mut p) = self.picker_state {
+                    p.move_selection(-6);
+                }
+                return;
+            }
+            CoreKey::Named(NamedKey::PageDown) => {
+                if let Some(ref mut p) = self.picker_state {
+                    p.move_selection(6);
+                }
+                return;
+            }
+            CoreKey::Named(NamedKey::Enter) if !ctrl && !alt => {
+                self.confirm_picker_selection(measurer, effects);
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(ref mut picker) = self.picker_state else {
+            return;
+        };
+        let (changed, clipboard_eff) = apply_mini_input_key(&mut picker.input, stroke, text);
+        if let Some(eff) = clipboard_eff {
+            effects.push(eff);
+        }
+        if changed {
+            self.picker_generation = self.picker_generation.saturating_add(1);
+            let generation = self.picker_generation;
+            picker.generation = generation;
+            picker.selected_index = 0;
+            picker.scroll_offset = 0;
+            let kind = picker.kind;
+            let query = picker.input.text().to_owned();
+            if kind == PickerKind::CommandPalette && query.is_empty() {
+                let all = PickerState::all_builtin_command_items();
+                let count = all.len();
+                picker.apply_results(all, count, false);
+            }
+            effects.push(CoreEffect::FilterPicker {
+                generation,
+                kind,
+                query,
+                max_visible: MAX_PICKER_VISIBLE_INDICES,
+            });
+        }
+    }
+
+    fn handle_find_key(
+        &mut self,
+        stroke: KeyStroke,
+        text: Option<&str>,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let ctrl = stroke.mods.contains(Modifiers::CTRL);
+        let shift = stroke.mods.contains(Modifiers::SHIFT);
+        let alt = stroke.mods.contains(Modifiers::ALT);
+
+        match stroke.normalized_key() {
+            CoreKey::Named(NamedKey::Tab) if !ctrl && !alt && self.find_state.show_replace => {
+                self.find_state.focused_field = match self.find_state.focused_field {
+                    FindField::Query => FindField::Replace,
+                    FindField::Replace => FindField::Query,
+                };
+                self.find_state.active_input_mut().select_all();
+                return;
+            }
+            CoreKey::Named(NamedKey::Enter) => {
+                if ctrl && alt && self.find_state.show_replace {
+                    self.trigger_replace_all(effects);
+                } else if self.find_state.focused_field == FindField::Replace
+                    && self.find_state.show_replace
+                {
+                    self.replace_current_match(measurer, effects);
+                } else {
+                    self.jump_to_match(!shift, measurer);
+                }
+                return;
+            }
+            CoreKey::Character('c') if alt && !ctrl => {
+                self.execute_action(Action::ToggleFindCaseSensitive, measurer, effects);
+                return;
+            }
+            CoreKey::Character('r') if alt && !ctrl => {
+                self.execute_action(Action::ToggleFindRegex, measurer, effects);
+                return;
+            }
+            _ => {}
+        }
+
+        let is_query = self.find_state.focused_field == FindField::Query;
+        let (changed, clipboard_eff) =
+            apply_mini_input_key(self.find_state.active_input_mut(), stroke, text);
+        if let Some(eff) = clipboard_eff {
+            effects.push(eff);
+        }
+        if changed && is_query {
+            self.trigger_find_search(effects);
+        }
+    }
+
+    fn handle_overlay_ime(&mut self, ime_event: ImeEvent, effects: &mut Vec<CoreEffect>) {
+        match ime_event {
+            ImeEvent::Preedit { text, .. } => {
+                if let Some(input) = self.active_overlay_input_mut() {
+                    input.set_preedit(Some(text));
+                }
+            }
+            ImeEvent::Commit(text) => {
+                if let Some(input) = self.active_overlay_input_mut() {
+                    input.set_preedit(None);
+                }
+                if !text.is_empty() {
+                    self.paste_into_active_overlay(&text, effects);
+                }
+            }
+            ImeEvent::Disabled => {
+                if let Some(input) = self.active_overlay_input_mut() {
+                    input.set_preedit(None);
+                }
+            }
+            ImeEvent::Enabled => {}
+        }
+    }
+
+    fn paste_into_active_overlay(&mut self, text: &str, effects: &mut Vec<CoreEffect>) {
+        match self.active_overlay {
+            Some(ActiveOverlay::Picker) => {
+                if let Some(ref mut picker) = self.picker_state
+                    && picker.input.insert_str(text)
+                {
+                    self.picker_generation = self.picker_generation.saturating_add(1);
+                    let generation = self.picker_generation;
+                    picker.generation = generation;
+                    picker.selected_index = 0;
+                    picker.scroll_offset = 0;
+                    effects.push(CoreEffect::FilterPicker {
+                        generation,
+                        kind: picker.kind,
+                        query: picker.input.text().to_owned(),
+                        max_visible: MAX_PICKER_VISIBLE_INDICES,
+                    });
+                }
+            }
+            Some(ActiveOverlay::FindReplace) => {
+                let is_query = self.find_state.focused_field == FindField::Query;
+                if self.find_state.active_input_mut().insert_str(text) && is_query {
+                    self.trigger_find_search(effects);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn active_overlay_input_mut(&mut self) -> Option<&mut MiniInput> {
+        match self.active_overlay {
+            Some(ActiveOverlay::Picker) => self.picker_state.as_mut().map(|p| &mut p.input),
+            Some(ActiveOverlay::FindReplace) => Some(self.find_state.active_input_mut()),
+            None => None,
+        }
+    }
+
+    fn confirm_picker_selection(
+        &mut self,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some(picker) = self.picker_state.take() else {
+            return;
+        };
+        self.active_overlay = None;
+        self.focus = FocusTarget::Editor;
+        self.mode = EditorMode::Normal;
+
+        let Some(item) = picker.selected_item() else {
+            return;
+        };
+
+        match picker.kind {
+            PickerKind::QuickOpen => {
+                effects.push(CoreEffect::OpenFile {
+                    path: PathBuf::from(item.id.as_str()),
+                });
+            }
+            PickerKind::CommandPalette => {
+                if let Some(action) = command_id_to_action(item.id.as_str()) {
+                    self.execute_action(action, measurer, effects);
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // Mouse Hit-Testing, Multi-Click, Drag-Selection e Auto-Scroll
+    // ========================================================================
+
+    fn handle_pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+        timestamp_ms: u64,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        // Se `hit_layout` ainda não foi populado (ex.: teste que despachou clique antes
+        // do primeiro `build_render_frame`), constrói a geometria uma vez.
+        if self.hit_layout.hit_test(x, y).is_none() && self.workspace.active_pane().is_some() {
+            let _ = self.build_render_frame(self.viewport_px, measurer);
+        }
+
+        let Some(target) = self.hit_layout.hit_test(x, y) else {
+            return;
+        };
+
+        match target {
+            HitTarget::FindInput { field, text_rect } => {
+                self.click_tracker.reset();
+                self.active_overlay = Some(ActiveOverlay::FindReplace);
+                self.focus = FocusTarget::Overlay;
+                self.find_state.focused_field = field;
+                let input = self.find_state.active_input_mut();
+                let off = measurer.hit_test_x(input.text(), text_rect.x, x);
+                input.set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
+            }
+            HitTarget::OverlayButton(btn) => {
+                self.click_tracker.reset();
+                match btn {
+                    OverlayButtonId::FindCaseSensitive => {
+                        self.execute_action(Action::ToggleFindCaseSensitive, measurer, effects);
+                    }
+                    OverlayButtonId::FindRegex => {
+                        self.execute_action(Action::ToggleFindRegex, measurer, effects);
+                    }
+                    OverlayButtonId::FindPrev => {
+                        self.execute_action(Action::FindPrev, measurer, effects);
+                    }
+                    OverlayButtonId::FindNext => {
+                        self.execute_action(Action::FindNext, measurer, effects);
+                    }
+                    OverlayButtonId::ReplaceCurrent => {
+                        self.execute_action(Action::ReplaceCurrent, measurer, effects);
+                    }
+                    OverlayButtonId::ReplaceAll => {
+                        self.execute_action(Action::ReplaceAll, measurer, effects);
+                    }
+                    OverlayButtonId::FindClose => {
+                        self.active_overlay = Some(ActiveOverlay::FindReplace);
+                        self.close_active_overlay(effects);
+                    }
+                }
+            }
+            HitTarget::PickerInput { text_rect } => {
+                self.click_tracker.reset();
+                if let Some(ref mut picker) = self.picker_state {
+                    let off = measurer.hit_test_x(picker.input.text(), text_rect.x, x);
+                    picker.input.set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
+                }
+            }
+            HitTarget::PickerItem(idx) => {
+                self.click_tracker.reset();
+                if let Some(ref mut picker) = self.picker_state
+                    && idx < picker.items.len()
+                {
+                    picker.selected_index = idx;
+                }
+                self.confirm_picker_selection(measurer, effects);
+            }
+            HitTarget::OverlayPanel => {
+                self.click_tracker.reset();
+            }
+            HitTarget::PickerBackdrop => {
+                self.click_tracker.reset();
+                self.close_active_overlay(effects);
+            }
+            HitTarget::TabClose { pane_id, tab_index } => {
+                self.click_tracker.reset();
+                let _ = self.workspace.close_tab(pane_id, tab_index);
+                if self.find_state.open {
+                    self.trigger_find_search(effects);
+                }
+            }
+            HitTarget::TabItem {
+                pane_id, tab_index, ..
+            } => {
+                self.click_tracker.reset();
+                self.workspace.select_tab(pane_id, tab_index);
+                self.focus = FocusTarget::Editor;
+                if self.active_overlay == Some(ActiveOverlay::Picker) {
+                    self.picker_state = None;
+                    self.mode = EditorMode::Normal;
+                }
+                self.active_overlay = None;
+                self.drag_state = Some(DragState::TabReorder {
+                    pane_id,
+                    tab_index,
+                    start_x: x,
+                });
+                if self.find_state.open {
+                    self.trigger_find_search(effects);
+                }
+            }
+            HitTarget::TabBar { pane_id } => {
+                self.click_tracker.reset();
+                self.workspace.set_active_pane(pane_id);
+            }
+            HitTarget::PaneDivider {
+                node_id,
+                axis,
+                split_bounds,
+            } => {
+                self.click_tracker.reset();
+                self.drag_state = Some(DragState::PaneDivider {
+                    node_id,
+                    axis,
+                    split_bounds,
+                });
+            }
+            HitTarget::ScrollbarThumb {
+                pane_id,
+                view_id,
+                track_rect,
+                thumb_rect,
+            } => {
+                self.click_tracker.reset();
+                self.workspace.set_active_pane(pane_id);
+                self.drag_state = Some(DragState::ScrollbarThumb {
+                    pane_id,
+                    view_id,
+                    track_rect,
+                    thumb_height: thumb_rect.height,
+                    grab_offset_y: y - thumb_rect.y,
+                });
+            }
+            HitTarget::ScrollbarTrack {
+                pane_id,
+                view_id,
+                track_rect,
+            } => {
+                self.click_tracker.reset();
+                self.workspace.set_active_pane(pane_id);
+                let frac = ((y - track_rect.y) / track_rect.height.max(1.0)).clamp(0.0, 1.0);
+                self.scroll_view_to_fraction(view_id, frac);
+            }
+            HitTarget::Gutter { pane_id, view_id } => {
+                self.click_tracker.reset();
+                self.focus_editor_from_click();
+                self.workspace.set_active_pane(pane_id);
+                let Some((row, _)) = self
+                    .hit_layout
+                    .pane_rows(pane_id)
+                    .and_then(|p| p.hit_test_text(x, y, measurer))
+                else {
+                    return;
+                };
+                let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
+                    return;
+                };
+                let Some(line_span) = self
+                    .workspace
+                    .document(doc_id)
+                    .map(|d| logical_line_span_no_materialize(d.buffer(), row))
+                else {
+                    return;
+                };
+                if let Some(view) = self.workspace.view_mut(view_id) {
+                    view.selections =
+                        SelectionSet::single(SelectionRange::new(line_span.start, line_span.end));
+                    view.preferred_x = None;
+                }
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.break_history_coalesce();
+                }
+                self.drag_state = Some(DragState::TextSelection {
+                    pane_id,
+                    view_id,
+                    granularity: SelectionGranularity::Line,
+                    anchor_range: line_span,
+                    last_pos: (x, y),
+                    auto_scroll_active: false,
+                });
+            }
+            HitTarget::TextArea {
+                pane_id, view_id, ..
+            } => {
+                self.focus_editor_from_click();
+                self.workspace.set_active_pane(pane_id);
+
+                let Some((logical_row, offset)) = self
+                    .hit_layout
+                    .pane_rows(pane_id)
+                    .and_then(|p| p.hit_test_text(x, y, measurer))
+                else {
+                    return;
+                };
+
+                let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
+                    return;
+                };
+                let (click_count, granularity) =
+                    self.click_tracker.register_click(pane_id, x, y, timestamp_ms);
+                let extend = mods.contains(Modifiers::SHIFT);
+                let add_cursor = mods.contains(Modifiers::ALT);
+
+                if add_cursor && click_count == 1 {
+                    if let Some(view) = self.workspace.view_mut(view_id) {
+                        let mut ranges = view.selections.ranges().to_vec();
+                        ranges.push(SelectionRange::point(offset));
+                        let primary_idx = ranges.len() - 1;
+                        if let Ok(sel) = SelectionSet::new(ranges, primary_idx) {
+                            view.selections = sel;
+                        }
+                        view.preferred_x = None;
+                    }
+                    if let Some(doc) = self.workspace.document_mut(doc_id) {
+                        doc.break_history_coalesce();
+                    }
+                    return;
+                }
+
+                let anchor_range = match granularity {
+                    SelectionGranularity::Char => {
+                        let anchor = if extend {
+                            self.workspace
+                                .view(view_id)
+                                .map_or(offset, |v| v.selections.primary().anchor)
+                        } else {
+                            offset
+                        };
+                        if let Some(view) = self.workspace.view_mut(view_id) {
+                            view.selections =
+                                SelectionSet::single(SelectionRange::new(anchor, offset));
+                            view.preferred_x = None;
+                        }
+                        anchor..anchor
+                    }
+                    SelectionGranularity::Word => {
+                        // Duplo clique com teto rígido de ±512 B (imunidade a linhas gigantes).
+                        let range = self
+                            .workspace
+                            .document(doc_id)
+                            .and_then(|d| try_word_range_at(d.buffer(), offset).ok())
+                            .unwrap_or(offset..offset);
+                        if let Some(view) = self.workspace.view_mut(view_id) {
+                            view.selections = SelectionSet::single(SelectionRange::new(
+                                range.start,
+                                range.end,
+                            ));
+                            view.preferred_x = None;
+                        }
+                        range
+                    }
+                    SelectionGranularity::Line => {
+                        // Triplo clique via `try_point_to_byte` sem materializar a linha lógica.
+                        let range = self
+                            .workspace
+                            .document(doc_id)
+                            .map_or(offset..offset, |d| {
+                                logical_line_span_no_materialize(d.buffer(), logical_row)
+                            });
+                        if let Some(view) = self.workspace.view_mut(view_id) {
+                            view.selections = SelectionSet::single(SelectionRange::new(
+                                range.start,
+                                range.end,
+                            ));
+                            view.preferred_x = None;
+                        }
+                        range
+                    }
+                };
+
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.break_history_coalesce();
+                }
+
+                self.drag_state = Some(DragState::TextSelection {
+                    pane_id,
+                    view_id,
+                    granularity,
+                    anchor_range,
+                    last_pos: (x, y),
+                    auto_scroll_active: false,
+                });
+            }
+        }
+    }
+
+    fn handle_pointer_drag(
+        &mut self,
+        x: f32,
+        y: f32,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some(drag) = self.drag_state.clone() else {
+            return;
+        };
+
+        match drag {
+            DragState::PaneDivider {
+                node_id,
+                axis,
+                split_bounds,
+            } => {
+                let ratio = match axis {
+                    SplitAxis::Horizontal => {
+                        (x - split_bounds.x) / split_bounds.width.max(1.0)
+                    }
+                    SplitAxis::Vertical => {
+                        (y - split_bounds.y) / split_bounds.height.max(1.0)
+                    }
+                };
+                self.workspace.set_split_ratio(node_id, ratio);
+            }
+            DragState::ScrollbarThumb {
+                view_id,
+                track_rect,
+                thumb_height,
+                grab_offset_y,
+                ..
+            } => {
+                let usable = (track_rect.height - thumb_height).max(1.0);
+                let top = y - grab_offset_y - track_rect.y;
+                let frac = (top / usable).clamp(0.0, 1.0);
+                self.scroll_view_to_fraction(view_id, frac);
+            }
+            DragState::TabReorder {
+                pane_id,
+                tab_index,
+                start_x,
+            } => {
+                if (x - start_x).abs() < 4.0 {
+                    return;
+                }
+                let tabs = self.hit_layout.tab_items_for_pane(pane_id);
+                if let Some((target_idx, _)) = tabs.iter().find(|(idx, rect)| {
+                    *idx != tab_index && x >= rect.x && x < rect.right()
+                }) {
+                    let target_idx = *target_idx;
+                    if self.workspace.reorder_tab(pane_id, tab_index, target_idx) {
+                        self.drag_state = Some(DragState::TabReorder {
+                            pane_id,
+                            tab_index: target_idx,
+                            start_x: x,
+                        });
+                    }
+                }
+            }
+            DragState::TextSelection {
+                pane_id,
+                view_id,
+                granularity,
+                anchor_range,
+                auto_scroll_active,
+                ..
+            } => {
+                let text_rect = self
+                    .hit_layout
+                    .pane_rows(pane_id)
+                    .map(|p| p.text_rect)
+                    .unwrap_or(Rect::ZERO);
+                self.update_drag_selection_at(
+                    pane_id,
+                    view_id,
+                    granularity,
+                    &anchor_range,
+                    x,
+                    y,
+                    measurer,
+                );
+
+                let outside = !text_rect.is_empty()
+                    && (y < text_rect.y
+                        || y > text_rect.bottom()
+                        || (self
+                            .workspace
+                            .view(view_id)
+                            .is_some_and(|v| matches!(v.wrap_mode(), WrapMode::None))
+                            && (x < text_rect.x || x > text_rect.right())));
+
+                if outside && !auto_scroll_active {
+                    effects.push(CoreEffect::ScheduleAutoScroll {
+                        active: true,
+                        interval_ms: AUTO_SCROLL_INTERVAL_MS,
+                    });
+                } else if !outside && auto_scroll_active {
+                    effects.push(CoreEffect::ScheduleAutoScroll {
+                        active: false,
+                        interval_ms: 0,
+                    });
+                }
+
+                self.drag_state = Some(DragState::TextSelection {
+                    pane_id,
+                    view_id,
+                    granularity,
+                    anchor_range,
+                    last_pos: (x, y),
+                    auto_scroll_active: outside,
+                });
+            }
+        }
+    }
+
+    fn handle_pointer_up(&mut self, effects: &mut Vec<CoreEffect>) {
+        if let Some(DragState::TextSelection {
+            auto_scroll_active: true,
+            ..
+        }) = self.drag_state
+        {
+            effects.push(CoreEffect::ScheduleAutoScroll {
+                active: false,
+                interval_ms: 0,
+            });
+        }
+        self.drag_state = None;
+    }
+
+    fn handle_auto_scroll_tick(
+        &mut self,
+        dt_ms: u32,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some(DragState::TextSelection {
+            pane_id,
+            view_id,
+            granularity,
+            anchor_range,
+            last_pos: (x, y),
+            auto_scroll_active: true,
+        }) = self.drag_state.clone()
+        else {
+            effects.push(CoreEffect::ScheduleAutoScroll {
+                active: false,
+                interval_ms: 0,
+            });
+            return;
+        };
+
+        let Some(text_rect) = self.hit_layout.pane_rows(pane_id).map(|p| p.text_rect) else {
+            return;
+        };
+
+        let dt_secs = (dt_ms.clamp(4, 100) as f32) / 1000.0;
+        let dy = if y < text_rect.y {
+            -((text_rect.y - y) * 10.0).clamp(160.0, 2800.0) * dt_secs
+        } else if y > text_rect.bottom() {
+            ((y - text_rect.bottom()) * 10.0).clamp(160.0, 2800.0) * dt_secs
+        } else {
+            0.0
+        };
+        let dx = if x < text_rect.x {
+            -((text_rect.x - x) * 10.0).clamp(120.0, 2400.0) * dt_secs
+        } else if x > text_rect.right() {
+            ((x - text_rect.right()) * 10.0).clamp(120.0, 2400.0) * dt_secs
+        } else {
+            0.0
+        };
+
+        let lh = self.config.line_height_px.max(1.0);
+        if let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) {
+            let total_lines = self
+                .workspace
+                .document(doc_id)
+                .map_or(1, |d| d.buffer().line_count());
+            if let Some(view) = self.workspace.view_mut(view_id) {
+                view.scroll_by_pixels(dx, dy, lh, total_lines);
+            }
+        }
+
+        // Atualiza a seleção no limite da viewport após a rolagem.
+        let clamped_x = x.clamp(text_rect.x, text_rect.right());
+        let clamped_y = y.clamp(text_rect.y, text_rect.bottom());
+        if let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) {
+            let total_lines = self
+                .workspace
+                .document(doc_id)
+                .map_or(1, |d| d.buffer().line_count());
+            let target_pos = self.workspace.view_mut(view_id).and_then(|view| {
+                let rel_y = (clamped_y - text_rect.y + view.scroll_y).max(0.0);
+                let rel_x = (clamped_x - text_rect.x + view.scroll_x).max(0.0);
+                let row = ((rel_y / lh).floor() as u32).min(total_lines.saturating_sub(1));
+                view.display_to_buffer(DisplayPoint::new(row, 0, rel_x), measurer)
+                    .ok()
+                    .map(|off| (row, off))
+            });
+            if let Some((row, off)) = target_pos {
+                self.apply_granularity_drag_selection(
+                    doc_id,
+                    view_id,
+                    granularity,
+                    &anchor_range,
+                    row,
+                    off,
+                );
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn update_drag_selection_at(
+        &mut self,
+        pane_id: PaneId,
+        view_id: ViewId,
+        granularity: SelectionGranularity,
+        anchor_range: &Range<ByteOffset>,
+        x: f32,
+        y: f32,
+        measurer: &dyn TextMeasurer,
+    ) {
+        let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
+            return;
+        };
+        let Some((row, offset)) = self
+            .hit_layout
+            .pane_rows(pane_id)
+            .and_then(|p| p.hit_test_text(x, y, measurer))
+        else {
+            return;
+        };
+        self.apply_granularity_drag_selection(doc_id, view_id, granularity, anchor_range, row, offset);
+    }
+
+    fn apply_granularity_drag_selection(
+        &mut self,
+        doc_id: DocumentId,
+        view_id: ViewId,
+        granularity: SelectionGranularity,
+        anchor_range: &Range<ByteOffset>,
+        row: u32,
+        offset: ByteOffset,
+    ) {
+        let next_sel = match granularity {
+            SelectionGranularity::Char => SelectionRange::new(anchor_range.start, offset),
+            SelectionGranularity::Word => {
+                let cur_word = self
+                    .workspace
+                    .document(doc_id)
+                    .and_then(|d| try_word_range_at(d.buffer(), offset).ok())
+                    .unwrap_or(offset..offset);
+                if cur_word.start >= anchor_range.start {
+                    SelectionRange::new(anchor_range.start, cur_word.end.max(anchor_range.end))
+                } else {
+                    SelectionRange::new(anchor_range.end, cur_word.start)
+                }
+            }
+            SelectionGranularity::Line => {
+                let cur_line = self
+                    .workspace
+                    .document(doc_id)
+                    .map_or(offset..offset, |d| {
+                        logical_line_span_no_materialize(d.buffer(), row)
+                    });
+                if cur_line.start >= anchor_range.start {
+                    SelectionRange::new(anchor_range.start, cur_line.end.max(anchor_range.end))
+                } else {
+                    SelectionRange::new(anchor_range.end, cur_line.start)
+                }
+            }
+        };
+
+        if let Some(view) = self.workspace.view_mut(view_id) {
+            view.selections = SelectionSet::single(next_sel);
+            view.preferred_x = None;
+        }
+    }
+
+    fn scroll_view_to_fraction(&mut self, view_id: ViewId, fraction: f32) {
+        let frac = fraction.clamp(0.0, 1.0);
+        let lh = self.config.line_height_px.max(1.0);
+        let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
+            return;
+        };
+        let target_scroll_y = {
+            let Some(doc) = self.workspace.document(doc_id) else {
+                return;
+            };
+            let buf = doc.buffer();
+            if !buf.is_fully_indexed() {
+                // Modo Tier 2 ainda indexando: posiciona por proporção `byte_offset / total_bytes`.
+                let target_byte = ((buf.len() as f64) * f64::from(frac)) as usize;
+                let row = buf
+                    .try_byte_to_point(ByteOffset(target_byte.min(buf.len())))
+                    .map_or(0, |p| p.row);
+                (row as f32) * lh
+            } else {
+                let total_lines = buf.line_count();
+                let max_y = (total_lines.saturating_sub(1) as f32) * lh;
+                frac * max_y
+            }
+        };
+        if let Some(view) = self.workspace.view_mut(view_id) {
+            view.scroll_y = target_scroll_y.max(0.0);
+        }
+    }
+
+    fn focus_editor_from_click(&mut self) {
+        if self.active_overlay == Some(ActiveOverlay::Picker) {
+            self.picker_state = None;
+            self.mode = EditorMode::Normal;
+        }
+        self.active_overlay = None;
+        self.focus = FocusTarget::Editor;
+    }
+
+    // ========================================================================
+    // Edição, IME e Navegação
+    // ========================================================================
 
     fn handle_ime(
         &mut self,
@@ -508,7 +1991,7 @@ impl EditorCore {
                     view.ime_preedit = None;
                 }
                 if !text.is_empty() {
-                    self.insert_str_at_active_view(&text, measurer);
+                    self.insert_str_at_active_view(&text, measurer, effects);
                 }
                 if let Some(rect) = self.active_cursor_ime_rect(measurer) {
                     effects.push(CoreEffect::UpdateImeArea(rect));
@@ -520,104 +2003,6 @@ impl EditorCore {
                 {
                     view.ime_preedit = None;
                 }
-            }
-        }
-    }
-
-    fn handle_pointer_down(
-        &mut self,
-        x: f32,
-        y: f32,
-        mods: Modifiers,
-        measurer: &dyn TextMeasurer,
-    ) {
-        let (workspace_rect, _) =
-            self.split_workspace_and_status_rects(self.viewport_px.0, self.viewport_px.1);
-        let Some(hit) = self
-            .workspace
-            .pane_at_point(workspace_rect, self.config.pane_divider_px, x, y)
-        else {
-            return;
-        };
-
-        self.workspace.set_active_pane(hit.pane_id);
-        let Some(doc_id) = self.workspace.view(hit.view_id).map(|v| v.doc_id()) else {
-            return;
-        };
-        let total_lines = self
-            .workspace
-            .document(doc_id)
-            .map_or(1, |d| d.buffer().line_count());
-        let (_, text_rect) = self.pane_sub_rects(hit.rect, total_lines, measurer);
-
-        let lh = self.config.line_height_px.max(1.0);
-        let extend = mods.contains(Modifiers::SHIFT);
-        let add_cursor = mods.contains(Modifiers::ALT);
-
-        if let Some(view) = self.workspace.view_mut(hit.view_id) {
-            let rel_y = (y - text_rect.y + view.scroll_y).max(0.0);
-            let rel_x = (x - text_rect.x + view.scroll_x).max(0.0);
-            let logical_row = ((rel_y / lh).floor() as u32).min(total_lines.saturating_sub(1));
-            if let Ok(offset) =
-                view.display_to_buffer(DisplayPoint::new(logical_row, 0, rel_x), measurer)
-            {
-                if add_cursor {
-                    let mut ranges = view.selections.ranges().to_vec();
-                    let new_range = SelectionRange::point(offset);
-                    ranges.push(new_range);
-                    let primary_idx = ranges.len() - 1;
-                    if let Ok(sel) = SelectionSet::new(ranges, primary_idx) {
-                        view.selections = sel;
-                    }
-                } else {
-                    let next_range = if extend {
-                        SelectionRange::new(view.selections.primary().anchor, offset)
-                    } else {
-                        SelectionRange::point(offset)
-                    };
-                    view.selections = SelectionSet::single(next_range);
-                }
-                view.preferred_x = None;
-            }
-        }
-
-        if let Some(doc) = self.workspace.document_mut(doc_id) {
-            doc.break_history_coalesce();
-        }
-    }
-
-    fn handle_pointer_drag(&mut self, x: f32, y: f32, measurer: &dyn TextMeasurer) {
-        let Some(active_pane) = self.workspace.active_pane() else {
-            return;
-        };
-        let (workspace_rect, _) =
-            self.split_workspace_and_status_rects(self.viewport_px.0, self.viewport_px.1);
-        let (layouts, _) = self
-            .workspace
-            .layout_panes(workspace_rect, self.config.pane_divider_px);
-        let Some(layout) = layouts.into_iter().find(|l| l.pane_id == active_pane) else {
-            return;
-        };
-        let Some(doc_id) = self.workspace.view(layout.view_id).map(|v| v.doc_id()) else {
-            return;
-        };
-        let total_lines = self
-            .workspace
-            .document(doc_id)
-            .map_or(1, |d| d.buffer().line_count());
-        let (_, text_rect) = self.pane_sub_rects(layout.rect, total_lines, measurer);
-        let lh = self.config.line_height_px.max(1.0);
-
-        if let Some(view) = self.workspace.view_mut(layout.view_id) {
-            let rel_y = (y - text_rect.y + view.scroll_y).max(0.0);
-            let rel_x = (x - text_rect.x + view.scroll_x).max(0.0);
-            let logical_row = ((rel_y / lh).floor() as u32).min(total_lines.saturating_sub(1));
-            if let Ok(offset) =
-                view.display_to_buffer(DisplayPoint::new(logical_row, 0, rel_x), measurer)
-            {
-                let anchor = view.selections.primary().anchor;
-                view.selections = SelectionSet::single(SelectionRange::new(anchor, offset));
-                view.preferred_x = None;
             }
         }
     }
@@ -672,15 +2057,25 @@ impl EditorCore {
         view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
     }
 
-    fn insert_str_at_active_view(&mut self, text: &str, measurer: &dyn TextMeasurer) {
+    fn insert_str_at_active_view(
+        &mut self,
+        text: &str,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
         self.apply_edit_tx(
             |buf, sel| Transaction::replace_selection(buf, sel, text),
             measurer,
+            effects,
         );
     }
 
-    fn apply_edit_tx<F>(&mut self, build_tx: F, measurer: &dyn TextMeasurer)
-    where
+    fn apply_edit_tx<F>(
+        &mut self,
+        build_tx: F,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) where
         F: FnOnce(&TextBuffer, &SelectionSet) -> Result<Transaction, koda_text::EditError>,
     {
         let Some(view_id) = self.workspace.active_view_id() else {
@@ -720,9 +2115,18 @@ impl EditorCore {
         if let Some(view) = self.workspace.view_mut(view_id) {
             view.ensure_primary_cursor_visible(lh, measurer);
         }
+
+        if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
+            self.trigger_find_search(effects);
+        }
     }
 
-    fn apply_undo_redo(&mut self, is_undo: bool, measurer: &dyn TextMeasurer) {
+    fn apply_undo_redo(
+        &mut self,
+        is_undo: bool,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
         let Some(view_id) = self.workspace.active_view_id() else {
             return;
         };
@@ -773,6 +2177,10 @@ impl EditorCore {
         let lh = self.config.line_height_px;
         if let Some(view) = self.workspace.view_mut(view_id) {
             view.ensure_primary_cursor_visible(lh, measurer);
+        }
+
+        if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
+            self.trigger_find_search(effects);
         }
     }
 
@@ -853,7 +2261,6 @@ impl EditorCore {
         let total_len = doc.buffer().len();
         let primary_idx = view.selections.primary_idx();
 
-        // Calcula ou preserva `preferred_x` a partir do cursor primário.
         let primary_target_x = match view.preferred_x {
             Some(px) => px,
             None => {
@@ -956,6 +2363,22 @@ impl EditorCore {
         Some(out)
     }
 
+    fn extract_short_single_line_selection(&self) -> Option<String> {
+        let view_id = self.workspace.active_view_id()?;
+        let view = self.workspace.view(view_id)?;
+        let primary = view.selections.primary();
+        if primary.is_empty() || primary.len() > 256 {
+            return None;
+        }
+        let doc = self.workspace.document(view.doc_id())?;
+        let s = extract_bounded_range(doc.buffer(), primary.from()..primary.to())?;
+        if s.contains('\n') || s.contains('\r') {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
     /// Retorna o retângulo âncora do cursor primário no painel focado em pixels
     /// do viewport, utilizado pelo host para posicionar a janela de candidatos IME.
     pub fn active_cursor_ime_rect(&mut self, measurer: &dyn TextMeasurer) -> Option<Rect> {
@@ -966,9 +2389,10 @@ impl EditorCore {
             .workspace
             .layout_panes(workspace_rect, self.config.pane_divider_px);
         let layout = layouts.into_iter().find(|l| l.pane_id == active_pane)?;
+        let (_, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
         let doc_id = self.workspace.view(layout.view_id)?.doc_id();
         let total_lines = self.workspace.document(doc_id)?.buffer().line_count();
-        let (_, text_rect) = self.pane_sub_rects(layout.rect, total_lines, measurer);
+        let (_, text_rect, _) = self.pane_sub_rects(content_rect, total_lines, measurer);
 
         let lh = self.config.line_height_px.max(1.0);
         let view = self.workspace.view_mut(layout.view_id)?;
@@ -979,27 +2403,135 @@ impl EditorCore {
         Some(Rect::new(x, y.max(text_rect.y), self.config.cursor_width_px, lh))
     }
 
+    // ========================================================================
+    // Projeção de RenderFrame (Abas, Painéis, Scrollbars, Busca e Overlays)
+    // ========================================================================
+
+    fn build_tab_bar_frame(
+        &mut self,
+        pane_id: PaneId,
+        is_focused: bool,
+        rect: Rect,
+        measurer: &dyn TextMeasurer,
+    ) -> Option<TabBarFrame> {
+        let pane = self.workspace.pane(pane_id)?;
+        let tab_scroll_x = pane.tab_scroll_x;
+        let active_tab = pane.active_tab;
+        let tab_views: Vec<ViewId> = pane.tabs.clone();
+
+        let bar_bg = self.theme.bg_or_fg(ThemeRole::TabBarBg);
+        let active_bg = self.theme.bg_or_fg(ThemeRole::TabActiveBg);
+        let active_fg = self.theme.style(ThemeRole::TabActiveFg).fg;
+        let inactive_fg = self.theme.style(ThemeRole::TabInactiveFg).fg;
+        let accent = self.theme.style(ThemeRole::TabAccent).fg;
+        let border = self.theme.bg_or_fg(ThemeRole::PaneDivider);
+
+        self.hit_layout
+            .push_tab(rect, HitTarget::TabBar { pane_id });
+
+        let cell_w = measurer.nominal_cell_width().max(6.0);
+        let pad_x = (cell_w * 1.4).round();
+        let close_w = (cell_w * 2.2).max(18.0).round();
+        let min_tab_w = (cell_w * 12.0).max(96.0).round();
+        let max_tab_w = (cell_w * 28.0).max(220.0).round();
+
+        let mut x = rect.x - tab_scroll_x;
+        let mut tabs = Vec::with_capacity(tab_views.len());
+
+        for (index, view_id) in tab_views.into_iter().enumerate() {
+            let (title, is_modified) = self
+                .workspace
+                .view(view_id)
+                .and_then(|v| self.workspace.document(v.doc_id()))
+                .map_or_else(
+                    || (CompactString::const_new("[untitled]"), false),
+                    |d| (d.display_name(), d.is_modified()),
+                );
+
+            let label_chars = title.chars().count() + usize::from(is_modified) * 2;
+            let tab_w = ((label_chars as f32) * cell_w + pad_x * 2.0 + close_w)
+                .clamp(min_tab_w, max_tab_w)
+                .round();
+            let tab_rect = Rect::new(x, rect.y, tab_w, rect.height);
+            let close_rect = Rect::new(
+                tab_rect.right() - close_w - 4.0,
+                rect.y + (rect.height - close_w).max(0.0) * 0.5,
+                close_w,
+                close_w.min(rect.height),
+            );
+            let is_active = index == active_tab;
+
+            // Registra hit-testing recortado à barra de abas: corpo da aba e botão `×`.
+            if let Some(vis_tab) = intersect_rect(tab_rect, rect) {
+                self.hit_layout.push_tab(
+                    vis_tab,
+                    HitTarget::TabItem {
+                        pane_id,
+                        tab_index: index,
+                        rect: tab_rect,
+                    },
+                );
+            }
+            if let Some(vis_close) = intersect_rect(close_rect, rect) {
+                self.hit_layout.push_tab(
+                    vis_close,
+                    HitTarget::TabClose {
+                        pane_id,
+                        tab_index: index,
+                    },
+                );
+            }
+
+            tabs.push(TabItemVisual {
+                index,
+                view_id,
+                rect: tab_rect,
+                close_rect,
+                title,
+                is_modified,
+                is_active,
+                bg: if is_active { active_bg } else { bar_bg },
+                fg: if is_active { active_fg } else { inactive_fg },
+            });
+            x += tab_w;
+        }
+
+        Some(TabBarFrame {
+            pane_id,
+            is_focused,
+            rect,
+            background: bar_bg,
+            border_color: border,
+            accent_color: accent,
+            tabs,
+        })
+    }
+
     fn build_pane_frame(
         &mut self,
         layout: PaneLayout,
+        content_rect: Rect,
         is_focused: bool,
         measurer: &dyn TextMeasurer,
     ) -> Option<PaneRenderFrame> {
         let doc_id = self.workspace.view(layout.view_id)?.doc_id();
         let total_logical_lines = self.workspace.document(doc_id)?.buffer().line_count();
-        let (gutter_rect, text_rect) = self.pane_sub_rects(layout.rect, total_logical_lines, measurer);
+        let (gutter_rect, text_rect, scrollbar_track) =
+            self.pane_sub_rects(content_rect, total_logical_lines, measurer);
         let lh = self.config.line_height_px.max(1.0);
 
         let editor_fg_style = self.theme.style(ThemeRole::EditorFg);
         let tab_style = self.theme.style(ThemeRole::TabIndicatorFg);
         let selection_color = self.theme.bg_or_fg(ThemeRole::SelectionBg);
+        let search_match_bg = self.theme.bg_or_fg(ThemeRole::SearchMatchBg);
+        let search_cur_bg = self.theme.bg_or_fg(ThemeRole::SearchCurrentMatchBg);
+        let search_cur_border = self.theme.style(ThemeRole::SearchCurrentMatchBorder).fg;
         let cursor_primary_color = self.theme.style(ThemeRole::CursorPrimary).fg;
         let cursor_secondary_color = self.theme.style(ThemeRole::CursorSecondary).fg;
         let preedit_style = self.theme.style(ThemeRole::PreeditFg);
         let preedit_underline = self.theme.style(ThemeRole::PreeditUnderline).fg;
         let cursor_w = self.config.cursor_width_px.max(1.0);
 
-        // Projeta cursor primário e seleções antes de mutar viewport.
         let view = self.workspace.view_mut(layout.view_id)?;
         let primary_head = view.selections.primary().head;
         let primary_idx = view.selections.primary_idx();
@@ -1017,8 +2549,8 @@ impl EditorCore {
         } else {
             0.0
         };
+        let scroll_y = view.scroll_y;
 
-        // Projeta cada cursor (em O(log N + W_viewport)) antes de emprestar `view.viewport`.
         let mut cursor_display_points: Vec<(DisplayPoint, bool)> =
             Vec::with_capacity(ranges_snapshot.len());
         for (idx, r) in ranges_snapshot.iter().enumerate() {
@@ -1032,8 +2564,18 @@ impl EditorCore {
             .project_viewport((text_rect.width, text_rect.height), lh, measurer)
             .ok()?;
 
+        // Coleta ocorrências de busca restritas estritamente à faixa visível do `Viewport2D`.
+        let vp_byte_range = match (viewport.rows.first(), viewport.rows.last()) {
+            (Some(first), Some(last)) => first.byte_range.start..last.byte_range.end,
+            _ => ByteOffset::ZERO..ByteOffset::ZERO,
+        };
+        let (visible_matches, current_match_span) =
+            collect_visible_search_matches(&self.find_state, doc_id, &snapshot_buf, vp_byte_range);
+
         let mut rows = Vec::with_capacity(viewport.rows.len());
+        let mut hit_rows = Vec::with_capacity(viewport.rows.len());
         let mut selections = Vec::new();
+        let mut search_matches = Vec::new();
         let cell_w = measurer.nominal_cell_width().max(1.0);
 
         for (row_idx, vrow) in viewport.rows.iter().enumerate() {
@@ -1041,6 +2583,7 @@ impl EditorCore {
             let is_active_line = vrow.logical_row == primary_logical_row;
 
             let mut spans = Vec::with_capacity(vrow.spans.len());
+            let mut hit_spans = Vec::with_capacity(vrow.spans.len());
             for span in &vrow.spans {
                 let style = match span.kind {
                     VisualSpanKind::Tab => tab_style,
@@ -1054,13 +2597,51 @@ impl EditorCore {
                     width: (span.x_end - span.x_start).max(0.0),
                     style,
                 });
+                hit_spans.push(HitSpan {
+                    kind: span.kind,
+                    byte_range: span.byte_range.clone(),
+                    doc_x_start: span.x_start,
+                    doc_x_end: span.x_end,
+                    text: span.text.clone(),
+                });
             }
 
-            // Calcula retângulos de seleção estritamente sobre a linha visível recortada.
             let line_range = snapshot_buf
                 .try_line_byte_range(vrow.logical_row)
                 .unwrap_or_else(|_| vrow.byte_range.clone());
 
+            // Destaques de busca recortados ao viewport.
+            for m in &visible_matches {
+                if m.end_byte < line_range.start.0 || m.start_byte > line_range.end.0 {
+                    continue;
+                }
+                let m_sel = SelectionRange::new(ByteOffset(m.start_byte), ByteOffset(m.end_byte));
+                if let Some(m_rect) = compute_row_selection_rect(
+                    vrow,
+                    line_range.clone(),
+                    m_sel,
+                    text_rect,
+                    row_y,
+                    lh,
+                    scroll_x,
+                    cell_w,
+                    measurer,
+                ) {
+                    let is_current = current_match_span == Some(*m);
+                    search_matches.push(SearchHighlightRect {
+                        rect: m_rect,
+                        fill: if is_current {
+                            search_cur_bg
+                        } else {
+                            search_match_bg
+                        },
+                        border: is_current.then_some(search_cur_border),
+                        is_current,
+                    });
+                }
+            }
+
+            // Seleções recortadas ao viewport.
             for sel in &ranges_snapshot {
                 if sel.is_empty() {
                     continue;
@@ -1083,6 +2664,16 @@ impl EditorCore {
                 }
             }
 
+            hit_rows.push(HitRow {
+                logical_row: vrow.logical_row,
+                wrap_subrow: vrow.wrap_subrow,
+                y: row_y,
+                height: lh,
+                byte_range: vrow.byte_range.clone(),
+                doc_x_start: vrow.x_start,
+                doc_x_end: vrow.x_end,
+                spans: hit_spans,
+            });
             rows.push(RenderRow {
                 logical_row: vrow.logical_row,
                 wrap_subrow: vrow.wrap_subrow,
@@ -1092,6 +2683,65 @@ impl EditorCore {
                 spans,
             });
         }
+
+        // Scrollbar vertical (usa `byte_offset / total_bytes` enquanto Tier 2 indexa!).
+        let scrollbar_v = scrollbar_track.map(|track| {
+            let byte_proportional = !snapshot_buf.is_fully_indexed();
+            let (ratio, thumb_frac) = if byte_proportional {
+                let top_byte = hit_rows.first().map_or(0, |r| r.byte_range.start.0);
+                let end_byte = hit_rows.last().map_or(top_byte, |r| r.byte_range.end.0);
+                let total_bytes = snapshot_buf.len().max(1) as f64;
+                let r = (top_byte as f64 / total_bytes).clamp(0.0, 1.0) as f32;
+                let vis = (end_byte.saturating_sub(top_byte) as f64 / total_bytes).clamp(0.0, 1.0)
+                    as f32;
+                (r, vis)
+            } else {
+                let max_scroll_y = (total_logical_lines.saturating_sub(1) as f32) * lh;
+                let r = if max_scroll_y > 0.0 {
+                    (scroll_y / max_scroll_y).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let total_h = (total_logical_lines.max(1) as f32) * lh;
+                let vis = (text_rect.height / total_h.max(1.0)).clamp(0.0, 1.0);
+                (r, vis)
+            };
+
+            let thumb_h = (thumb_frac * track.height).clamp(
+                MIN_SCROLLBAR_THUMB_PX.min(track.height),
+                track.height,
+            );
+            let thumb_y = track.y + ratio * (track.height - thumb_h).max(0.0);
+            let thumb_rect = Rect::new(track.x + 1.0, thumb_y, (track.width - 2.0).max(2.0), thumb_h);
+            let is_dragging = matches!(
+                self.drag_state,
+                Some(DragState::ScrollbarThumb { pane_id, .. }) if pane_id == layout.pane_id
+            );
+
+            self.hit_layout
+                .push_scrollbar(layout.pane_id, layout.view_id, track, thumb_rect);
+
+            ScrollbarVisual {
+                track_rect: track,
+                thumb_rect,
+                track_color: self.theme.bg_or_fg(ThemeRole::ScrollbarTrack),
+                thumb_color: if is_dragging {
+                    self.theme.bg_or_fg(ThemeRole::ScrollbarThumbActive)
+                } else {
+                    self.theme.bg_or_fg(ThemeRole::ScrollbarThumb)
+                },
+                byte_proportional,
+            }
+        });
+
+        self.hit_layout.push_pane_rows(HitPaneRows {
+            pane_id: layout.pane_id,
+            view_id: layout.view_id,
+            gutter_rect,
+            text_rect,
+            scroll_x,
+            rows: hit_rows,
+        });
 
         // Projeta cursores e preedit IME nas linhas visíveis.
         let mut cursors = Vec::with_capacity(cursor_display_points.len());
@@ -1133,7 +2783,7 @@ impl EditorCore {
             pane_id: layout.pane_id,
             view_id: layout.view_id,
             doc_id,
-            is_focused,
+            is_focused: is_focused && self.focus == FocusTarget::Editor,
             bounds: layout.rect,
             gutter_rect,
             text_rect,
@@ -1144,15 +2794,393 @@ impl EditorCore {
             active_line_bg: self.theme.bg_or_fg(ThemeRole::ActiveLineBg),
             total_logical_lines,
             rows,
+            search_matches,
             selections,
             cursors,
             ime_preedit,
+            scrollbar_v,
         })
+    }
+
+    fn build_overlays(
+        &mut self,
+        workspace_rect: Rect,
+        measurer: &dyn TextMeasurer,
+    ) -> Vec<OverlayFrame> {
+        let mut overlays = Vec::new();
+
+        if self.find_state.open
+            && let Some(find_overlay) = self.build_find_overlay(workspace_rect, measurer)
+        {
+            overlays.push(OverlayFrame::FindReplace(find_overlay));
+        }
+
+        if self.picker_state.is_some()
+            && let Some(picker_overlay) = self.build_picker_overlay(workspace_rect, measurer)
+        {
+            overlays.push(OverlayFrame::Picker(picker_overlay));
+        }
+
+        overlays
+    }
+
+    fn build_find_overlay(
+        &mut self,
+        workspace_rect: Rect,
+        measurer: &dyn TextMeasurer,
+    ) -> Option<FindReplaceOverlayFrame> {
+        if workspace_rect.width < 180.0 || workspace_rect.height < 60.0 {
+            return None;
+        }
+        let lh = self.config.line_height_px.max(16.0);
+        let row_h = (lh + 8.0).round();
+        let pad = 8.0;
+        let gap = 6.0;
+        let show_replace = self.find_state.show_replace;
+        let panel_w = (workspace_rect.width - 24.0).clamp(260.0, 520.0).round();
+        let panel_h = if show_replace {
+            pad * 2.0 + row_h * 2.0 + gap
+        } else {
+            pad * 2.0 + row_h
+        };
+        let panel_x = (workspace_rect.right() - panel_w - 18.0).max(workspace_rect.x + 8.0);
+        let panel_y = workspace_rect.y + self.config.tab_bar_height_px + 8.0;
+        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+        let bg = self.theme.bg_or_fg(ThemeRole::OverlayBg);
+        let border = self.theme.style(ThemeRole::OverlayBorder).fg;
+        let active_border = self.theme.style(ThemeRole::TabAccent).fg;
+        let input_bg = self.theme.bg_or_fg(ThemeRole::OverlayInputBg);
+        let fg = self.theme.style(ThemeRole::EditorFg).fg;
+        let placeholder_fg = self.theme.style(ThemeRole::TabInactiveFg).fg;
+        let error_fg = self.theme.style(ThemeRole::ErrorFg).fg;
+
+        self.hit_layout.push_overlay(bounds, HitTarget::OverlayPanel);
+
+        // Linha 1: Query input + contador + botões [Aa] [.*] [↑] [↓] [×]
+        let btn_h = row_h;
+        let btn_w = (lh * 1.4).max(26.0).round();
+        let counter_w = (lh * 4.4).max(76.0).round();
+        let right_controls_w = counter_w + btn_w * 5.0 + gap * 5.0;
+        let query_w = (panel_w - pad * 2.0 - right_controls_w - gap).max(90.0);
+
+        let row1_y = panel_y + pad;
+        let query_box = Rect::new(panel_x + pad, row1_y, query_w, row_h);
+        let query_focused = self.focus == FocusTarget::Overlay
+            && self.active_overlay == Some(ActiveOverlay::FindReplace)
+            && self.find_state.focused_field == FindField::Query;
+        let query_input = self.build_mini_input_visual(
+            &self.find_state.query,
+            query_box,
+            query_focused,
+            input_bg,
+            if query_focused { active_border } else { border },
+            fg,
+            placeholder_fg,
+            measurer,
+        );
+        self.hit_layout.push_overlay(
+            query_input.box_rect,
+            HitTarget::FindInput {
+                field: FindField::Query,
+                text_rect: query_input.text_rect,
+            },
+        );
+
+        let counter_rect = Rect::new(query_box.right() + gap, row1_y, counter_w, row_h);
+        let counter_text = self.find_state.counter_label();
+        let counter_fg = if self.find_state.regex_error.is_some() {
+            error_fg
+        } else {
+            placeholder_fg
+        };
+
+        let mut buttons = Vec::with_capacity(7);
+        let mut bx = counter_rect.right() + gap;
+        let row1_btns = [
+            (OverlayButtonId::FindCaseSensitive, "Aa", self.find_state.case_sensitive),
+            (OverlayButtonId::FindRegex, ".*", self.find_state.use_regex),
+            (OverlayButtonId::FindPrev, "↑", false),
+            (OverlayButtonId::FindNext, "↓", false),
+            (OverlayButtonId::FindClose, "×", false),
+        ];
+        for (id, label, active) in row1_btns {
+            let r = Rect::new(bx, row1_y, btn_w, btn_h);
+            self.hit_layout
+                .push_overlay(r, HitTarget::OverlayButton(id));
+            buttons.push(OverlayButtonVisual {
+                id,
+                rect: r,
+                label: CompactString::const_new(label),
+                is_active: active,
+                bg: if active {
+                    self.theme.bg_or_fg(ThemeRole::OverlayItemSelectedBg)
+                } else {
+                    input_bg
+                },
+                border_color: if active { active_border } else { border },
+                fg,
+            });
+            bx += btn_w + gap;
+        }
+
+        // Linha 2 (opcional): Replace input + botões [Replace] [All]
+        let replace_input = if show_replace {
+            let row2_y = row1_y + row_h + gap;
+            let repl_btn_w = (lh * 3.5).max(62.0).round();
+            let all_btn_w = (lh * 2.2).max(40.0).round();
+            let repl_input_w = (panel_w - pad * 2.0 - repl_btn_w - all_btn_w - gap * 2.0).max(90.0);
+            let repl_box = Rect::new(panel_x + pad, row2_y, repl_input_w, row_h);
+            let repl_focused = self.focus == FocusTarget::Overlay
+                && self.active_overlay == Some(ActiveOverlay::FindReplace)
+                && self.find_state.focused_field == FindField::Replace;
+            let visual = self.build_mini_input_visual(
+                &self.find_state.replace,
+                repl_box,
+                repl_focused,
+                input_bg,
+                if repl_focused { active_border } else { border },
+                fg,
+                placeholder_fg,
+                measurer,
+            );
+            self.hit_layout.push_overlay(
+                visual.box_rect,
+                HitTarget::FindInput {
+                    field: FindField::Replace,
+                    text_rect: visual.text_rect,
+                },
+            );
+
+            let r1 = Rect::new(repl_box.right() + gap, row2_y, repl_btn_w, btn_h);
+            let r2 = Rect::new(r1.right() + gap, row2_y, all_btn_w, btn_h);
+            self.hit_layout
+                .push_overlay(r1, HitTarget::OverlayButton(OverlayButtonId::ReplaceCurrent));
+            self.hit_layout
+                .push_overlay(r2, HitTarget::OverlayButton(OverlayButtonId::ReplaceAll));
+            buttons.push(OverlayButtonVisual {
+                id: OverlayButtonId::ReplaceCurrent,
+                rect: r1,
+                label: CompactString::const_new("Replace"),
+                is_active: false,
+                bg: input_bg,
+                border_color: border,
+                fg,
+            });
+            buttons.push(OverlayButtonVisual {
+                id: OverlayButtonId::ReplaceAll,
+                rect: r2,
+                label: CompactString::const_new("All"),
+                is_active: false,
+                bg: input_bg,
+                border_color: border,
+                fg,
+            });
+
+            Some(visual)
+        } else {
+            None
+        };
+
+        Some(FindReplaceOverlayFrame {
+            bounds,
+            bg,
+            border_color: border,
+            query_input,
+            replace_input,
+            counter_text,
+            counter_rect,
+            counter_fg,
+            buttons,
+        })
+    }
+
+    fn build_picker_overlay(
+        &mut self,
+        workspace_rect: Rect,
+        measurer: &dyn TextMeasurer,
+    ) -> Option<PickerOverlayFrame> {
+        let picker = self.picker_state.as_ref()?.clone();
+        if workspace_rect.width < 200.0 || workspace_rect.height < 100.0 {
+            return None;
+        }
+
+        let lh = self.config.line_height_px.max(16.0);
+        let input_h = (lh + 10.0).round();
+        let item_h = (lh + 6.0).round();
+        let pad = 8.0;
+        let visible_count = picker
+            .items
+            .len()
+            .saturating_sub(picker.scroll_offset)
+            .min(PickerState::MAX_VISIBLE_ROWS);
+
+        let panel_w = (workspace_rect.width - 40.0).clamp(280.0, 640.0).round();
+        let panel_h = (pad * 2.0 + input_h + if visible_count > 0 { 6.0 + (visible_count as f32) * item_h } else { 0.0 })
+            .min(workspace_rect.height - 24.0);
+        let panel_x = (workspace_rect.x + (workspace_rect.width - panel_w) * 0.5).round();
+        let panel_y = (workspace_rect.y + 36.0).round();
+        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+        let bg = self.theme.bg_or_fg(ThemeRole::OverlayBg);
+        let border = self.theme.style(ThemeRole::OverlayBorder).fg;
+        let active_border = self.theme.style(ThemeRole::TabAccent).fg;
+        let input_bg = self.theme.bg_or_fg(ThemeRole::OverlayInputBg);
+        let sel_bg = self.theme.bg_or_fg(ThemeRole::OverlayItemSelectedBg);
+        let fg = self.theme.style(ThemeRole::EditorFg).fg;
+        let match_fg = self.theme.style(ThemeRole::OverlayMatchFg).fg;
+        let detail_fg = self.theme.style(ThemeRole::TabInactiveFg).fg;
+
+        // Backdrop consome cliques fora do modal para fechá-lo.
+        self.hit_layout
+            .push_overlay(workspace_rect, HitTarget::PickerBackdrop);
+        self.hit_layout.push_overlay(bounds, HitTarget::OverlayPanel);
+
+        let status_w = (lh * 5.0).max(88.0).round();
+        let input_box = Rect::new(
+            panel_x + pad,
+            panel_y + pad,
+            (panel_w - pad * 2.0 - status_w - 6.0).max(120.0),
+            input_h,
+        );
+        let input_visual = self.build_mini_input_visual(
+            &picker.input,
+            input_box,
+            true,
+            input_bg,
+            active_border,
+            fg,
+            detail_fg,
+            measurer,
+        );
+        self.hit_layout.push_overlay(
+            input_visual.box_rect,
+            HitTarget::PickerInput {
+                text_rect: input_visual.text_rect,
+            },
+        );
+
+        let status_rect = Rect::new(input_box.right() + 6.0, panel_y + pad, status_w, input_h);
+        let status_text = if picker.indexing {
+            CompactString::new(format!("Indexing ({})", picker.total_candidates))
+        } else {
+            CompactString::new(format!("{}/{}", picker.items.len(), picker.total_candidates))
+        };
+
+        let mut items = Vec::with_capacity(visible_count);
+        let list_y = input_box.bottom() + 6.0;
+        for row_i in 0..visible_count {
+            let abs_idx = picker.scroll_offset + row_i;
+            let Some(item) = picker.items.get(abs_idx) else {
+                break;
+            };
+            let item_rect = Rect::new(
+                panel_x + pad,
+                list_y + (row_i as f32) * item_h,
+                panel_w - pad * 2.0,
+                item_h,
+            );
+            if item_rect.bottom() > bounds.bottom() {
+                break;
+            }
+            let is_selected = abs_idx == picker.selected_index;
+            self.hit_layout
+                .push_overlay(item_rect, HitTarget::PickerItem(abs_idx));
+            items.push(PickerItemVisual {
+                index: abs_idx,
+                rect: item_rect,
+                label: item.label.clone(),
+                detail: item.detail.clone(),
+                match_indices: item.match_indices.clone(),
+                is_selected,
+                bg: is_selected.then_some(sel_bg),
+                fg,
+                match_fg,
+                detail_fg,
+            });
+        }
+
+        Some(PickerOverlayFrame {
+            kind: picker.kind,
+            bounds,
+            bg,
+            border_color: border,
+            input: input_visual,
+            status_text,
+            status_rect,
+            status_fg: detail_fg,
+            items,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn build_mini_input_visual(
+        &self,
+        input: &MiniInput,
+        box_rect: Rect,
+        is_focused: bool,
+        bg: Rgba8,
+        border_color: Rgba8,
+        fg: Rgba8,
+        placeholder_fg: Rgba8,
+        measurer: &dyn TextMeasurer,
+    ) -> MiniInputVisual {
+        let pad_x = 6.0;
+        let text_rect = Rect::new(
+            box_rect.x + pad_x,
+            box_rect.y + 2.0,
+            (box_rect.width - pad_x * 2.0).max(0.0),
+            (box_rect.height - 4.0).max(0.0),
+        );
+        let text = input.text();
+        let cursor_w = self.config.cursor_width_px.max(1.5);
+        let cursor_prefix = &text[..input.cursor().min(text.len())];
+        let (_, cursor_x_off) = measurer.fit_prefix(cursor_prefix, 0.0, f32::INFINITY);
+
+        let cursor_rect = is_focused.then(|| {
+            Rect::new(
+                (text_rect.x + cursor_x_off).min(text_rect.right() - cursor_w),
+                text_rect.y + 2.0,
+                cursor_w,
+                (text_rect.height - 4.0).max(4.0),
+            )
+        });
+
+        let selection_rect = input.selection_range().and_then(|(a, b)| {
+            let (_, x0) = measurer.fit_prefix(&text[..a], 0.0, f32::INFINITY);
+            let (_, x1) = measurer.fit_prefix(&text[..b], 0.0, f32::INFINITY);
+            let left = (text_rect.x + x0).clamp(text_rect.x, text_rect.right());
+            let right = (text_rect.x + x1).clamp(text_rect.x, text_rect.right());
+            (right > left).then(|| {
+                Rect::new(left, text_rect.y + 2.0, right - left, (text_rect.height - 4.0).max(4.0))
+            })
+        });
+
+        MiniInputVisual {
+            box_rect,
+            text_rect,
+            text: CompactString::new(text),
+            placeholder: CompactString::new(input.placeholder()),
+            cursor_rect,
+            selection_rect,
+            is_focused,
+            bg,
+            border_color,
+            fg,
+            placeholder_fg,
+            cursor_color: self.theme.style(ThemeRole::CursorPrimary).fg,
+            selection_color: self.theme.bg_or_fg(ThemeRole::SelectionBg),
+        }
     }
 
     fn build_status_bar(&self, rect: Rect) -> StatusBarFrame {
         let style = self.theme.style(ThemeRole::StatusBarFg);
+        let error_fg = self.theme.style(ThemeRole::ErrorFg).fg;
         let pending_chord = self.key_resolver.pending_label().map(CompactString::new);
+        let config_error = self
+            .config_diagnostics
+            .first()
+            .map(|d| CompactString::new(format!("config.toml {}", d.format_short())));
 
         if let Some(view_id) = self.workspace.active_view_id()
             && let Some(view) = self.workspace.view(view_id)
@@ -1171,6 +3199,8 @@ impl EditorCore {
                 line_ending: doc.line_ending(),
                 pending_chord,
                 indexing_state: doc.indexing_state().clone(),
+                config_error,
+                error_fg,
             };
         }
 
@@ -1185,6 +3215,8 @@ impl EditorCore {
             line_ending: crate::document::LineEnding::Lf,
             pending_chord,
             indexing_state: crate::document::Tier2IndexingState::NotApplicable,
+            config_error,
+            error_fg,
         }
     }
 
@@ -1201,24 +3233,57 @@ impl EditorCore {
         }
     }
 
+    fn split_pane_tab_bar_rect(&self, pane_rect: Rect) -> (Option<Rect>, Rect) {
+        let tb_h = self.config.tab_bar_height_px.max(0.0);
+        if tb_h > 0.0 && pane_rect.height > tb_h + 10.0 {
+            (
+                Some(Rect::new(pane_rect.x, pane_rect.y, pane_rect.width, tb_h)),
+                Rect::new(
+                    pane_rect.x,
+                    pane_rect.y + tb_h,
+                    pane_rect.width,
+                    pane_rect.height - tb_h,
+                ),
+            )
+        } else {
+            (None, pane_rect)
+        }
+    }
+
     fn pane_sub_rects(
         &self,
-        pane_rect: Rect,
+        content_rect: Rect,
         total_logical_lines: u32,
         measurer: &dyn TextMeasurer,
-    ) -> (Rect, Rect) {
+    ) -> (Rect, Rect, Option<Rect>) {
+        let sb_w = self.config.scrollbar_width_px.max(0.0);
+        let (body_w, scrollbar_rect) = if sb_w > 0.0 && content_rect.width > sb_w + 40.0 {
+            let bw = content_rect.width - sb_w;
+            (
+                bw,
+                Some(Rect::new(
+                    content_rect.x + bw,
+                    content_rect.y,
+                    sb_w,
+                    content_rect.height,
+                )),
+            )
+        } else {
+            (content_rect.width, None)
+        };
+
         let digits = total_logical_lines.max(1).ilog10().saturating_add(1).max(3);
         let cell_w = measurer.nominal_cell_width().max(1.0);
         let desired_gutter = (digits as f32) * cell_w + self.config.gutter_padding_px * 2.0;
-        let gutter_w = desired_gutter.min(pane_rect.width * 0.4).floor();
-        let gutter_rect = Rect::new(pane_rect.x, pane_rect.y, gutter_w, pane_rect.height);
+        let gutter_w = desired_gutter.min(body_w * 0.4).floor();
+        let gutter_rect = Rect::new(content_rect.x, content_rect.y, gutter_w, content_rect.height);
         let text_rect = Rect::new(
-            pane_rect.x + gutter_w,
-            pane_rect.y,
-            (pane_rect.width - gutter_w).max(0.0),
-            pane_rect.height,
+            content_rect.x + gutter_w,
+            content_rect.y,
+            (body_w - gutter_w).max(0.0),
+            content_rect.height,
         );
-        (gutter_rect, text_rect)
+        (gutter_rect, text_rect, scrollbar_rect)
     }
 
     fn count_views_for_document(&self, doc_id: DocumentId) -> usize {
@@ -1240,6 +3305,176 @@ enum MoveHorizKind {
     LineEnd,
     DocStart,
     DocEnd,
+}
+
+/// Extrai uma fatia limitada de bytes UTF-8 de `buf` via `try_chunks_in_range`.
+fn extract_bounded_range(buf: &TextBuffer, range: Range<ByteOffset>) -> Option<String> {
+    if range.start >= range.end {
+        return Some(String::new());
+    }
+    let chunks = buf.try_chunks_in_range(range.clone()).ok()?;
+    let mut out = String::with_capacity(range.end.0 - range.start.0);
+    for chunk_res in chunks {
+        let chunk = chunk_res.ok()?;
+        out.push_str(chunk.as_str());
+    }
+    Some(out)
+}
+
+fn collect_visible_search_matches(
+    find_state: &FindReplaceState,
+    doc_id: DocumentId,
+    buf: &TextBuffer,
+    vp_range: Range<ByteOffset>,
+) -> (Vec<MatchSpan>, Option<MatchSpan>) {
+    if !find_state.open
+        || find_state.query.text().is_empty()
+        || find_state.target_doc != Some(doc_id)
+        || vp_range.start >= vp_range.end
+    {
+        return (Vec::new(), None);
+    }
+
+    let current_span = find_state
+        .current_match_idx
+        .and_then(|i| find_state.all_matches.get(i).copied());
+
+    // Enquanto o worker ainda não cobriu o viewport (ou nos primeiros ms), executa
+    // destaque síncrono imediato estritamente na janela do `Viewport2D`.
+    let has_bg_coverage =
+        !find_state.searching && (!find_state.all_matches.is_empty() || !find_state.truncated);
+    if has_bg_coverage {
+        let start_idx = find_state
+            .all_matches
+            .partition_point(|m| m.end_byte <= vp_range.start.0);
+        let mut out = Vec::new();
+        for &m in &find_state.all_matches[start_idx..] {
+            if m.start_byte > vp_range.end.0 {
+                break;
+            }
+            out.push(m);
+        }
+        return (out, current_span);
+    }
+
+    let sync_matches = find_state.search_viewport_sync(buf, vp_range);
+    (sync_matches, current_span)
+}
+
+/// Retorna o intervalo completo de bytes da linha lógica `row` (incluindo sua
+/// terminação `\n`/`\r\n`, se houver) estritamente via `try_point_to_byte` em
+/// $O(\log N)$ sem materializar a linha.
+fn logical_line_span_no_materialize(buf: &TextBuffer, row: u32) -> Range<ByteOffset> {
+    let total_lines = buf.line_count();
+    if total_lines == 0 {
+        return ByteOffset::ZERO..ByteOffset::ZERO;
+    }
+    let clamped_row = row.min(total_lines - 1);
+    let start = buf
+        .try_point_to_byte(Point::new(clamped_row, 0))
+        .unwrap_or(ByteOffset::ZERO);
+    let end = if clamped_row + 1 < total_lines {
+        buf.try_point_to_byte(Point::new(clamped_row + 1, 0))
+            .unwrap_or(ByteOffset(buf.len()))
+    } else {
+        ByteOffset(buf.len())
+    };
+    start..end
+}
+
+fn apply_mini_input_key(
+    input: &mut MiniInput,
+    stroke: KeyStroke,
+    text: Option<&str>,
+) -> (bool, Option<CoreEffect>) {
+    let ctrl = stroke.mods.contains(Modifiers::CTRL);
+    let shift = stroke.mods.contains(Modifiers::SHIFT);
+    let alt = stroke.mods.contains(Modifiers::ALT);
+
+    match stroke.normalized_key() {
+        CoreKey::Named(NamedKey::Backspace) => return (input.backspace(), None),
+        CoreKey::Named(NamedKey::Delete) => return (input.delete(), None),
+        CoreKey::Named(NamedKey::ArrowLeft) => {
+            input.move_left(shift);
+            return (false, None);
+        }
+        CoreKey::Named(NamedKey::ArrowRight) => {
+            input.move_right(shift);
+            return (false, None);
+        }
+        CoreKey::Named(NamedKey::Home) => {
+            input.move_home(shift);
+            return (false, None);
+        }
+        CoreKey::Named(NamedKey::End) => {
+            input.move_end(shift);
+            return (false, None);
+        }
+        CoreKey::Character('a') if ctrl && !alt => {
+            input.select_all();
+            return (false, None);
+        }
+        CoreKey::Character('c') if ctrl && !alt => {
+            let eff = input
+                .selected_text()
+                .map(|s| CoreEffect::SetClipboard(s.to_owned()));
+            return (false, eff);
+        }
+        CoreKey::Character('x') if ctrl && !alt => {
+            if let Some(sel) = input.selected_text().map(str::to_owned) {
+                let changed = input.backspace();
+                return (changed, Some(CoreEffect::SetClipboard(sel)));
+            }
+            return (false, None);
+        }
+        CoreKey::Character('v') if ctrl && !alt => {
+            return (false, Some(CoreEffect::RequestClipboardPaste));
+        }
+        _ => {}
+    }
+
+    if let Some(raw) = text
+        && !raw.is_empty()
+        && !raw.chars().all(char::is_control)
+    {
+        return (input.insert_str(raw), None);
+    }
+
+    (false, None)
+}
+
+fn command_id_to_action(id: &str) -> Option<Action> {
+    Some(match id {
+        "file.save" => Action::Save,
+        "file.new_tab" => Action::NewTab,
+        "file.close_tab" => Action::CloseTab,
+        "file.quick_open" => Action::OpenQuickOpen,
+        "file.open_config" => Action::OpenConfig,
+        "edit.find" => Action::OpenFind,
+        "edit.replace" => Action::OpenReplace,
+        "edit.undo" => Action::Undo,
+        "edit.redo" => Action::Redo,
+        "edit.select_all" => Action::SelectAll,
+        "view.split_horizontal" => Action::SplitPane(SplitAxis::Horizontal),
+        "view.split_vertical" => Action::SplitPane(SplitAxis::Vertical),
+        "view.next_tab" => Action::NextTab,
+        "view.prev_tab" => Action::PrevTab,
+        "view.focus_next_pane" => Action::FocusNextPane,
+        "view.focus_prev_pane" => Action::FocusPrevPane,
+        "view.toggle_word_wrap" => Action::ToggleWordWrap,
+        "theme.dark" => Action::SetTheme(ThemePreset::Dark),
+        "theme.light" => Action::SetTheme(ThemePreset::Light),
+        _ => return None,
+    })
+}
+
+#[inline]
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 fn build_watch_parent_effect(doc_id: DocumentId, path: &Path) -> Option<CoreEffect> {
@@ -1265,7 +3500,7 @@ fn build_watch_parent_effect(doc_id: DocumentId, path: &Path) -> Option<CoreEffe
 )]
 fn compute_row_selection_rect(
     vrow: &VisualRow,
-    line_range: core::ops::Range<ByteOffset>,
+    line_range: Range<ByteOffset>,
     sel: SelectionRange,
     text_rect: Rect,
     row_y: f32,
@@ -1287,7 +3522,6 @@ fn compute_row_selection_rect(
     let clamped_from = sel_from.max(line_range.start);
     let clamped_to = sel_to.min(line_range.end);
 
-    // Seleção que atravessa uma linha vazia destaca 1 célula no início da linha.
     if clamped_from == clamped_to && !crosses_newline {
         return None;
     }
@@ -1352,6 +3586,5 @@ fn offset_to_x_in_visible_row(
     vrow.x_end
 }
 
-// Garante em tempo de compilação que `PaneId` continua sendo usado na API pública.
 const _: fn(&EditorCore) -> Option<PaneId> = |core| core.workspace().active_pane();
 const _: fn(&EditorCore) -> Option<ViewId> = |core| core.workspace().active_view_id();

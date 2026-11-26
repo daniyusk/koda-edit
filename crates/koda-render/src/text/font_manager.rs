@@ -353,6 +353,33 @@ impl FontManager {
         }
     }
 
+    /// Reconfigura famílias, tamanho de fonte e `tab_size` (ex.: hot-reload de `config.toml`),
+    /// invalidando apenas caches afetados e recalculando métricas da fonte primária.
+    pub fn reconfigure(&mut self, config: FontConfig) {
+        let families_changed = self.config.families != config.families;
+        let locale_changed = self.config.locale != config.locale;
+        self.config.families = config.families;
+        self.config.tab_size = config.tab_size.max(1);
+        self.config.font_size_px = if config.font_size_px.is_finite() {
+            config.font_size_px.clamp(6.0, 128.0)
+        } else {
+            14.0
+        };
+        if locale_changed {
+            self.locale = config
+                .locale
+                .as_deref()
+                .and_then(|tag| tag.parse::<Language>().ok());
+            self.config.locale = config.locale;
+        }
+        if families_changed || locale_changed {
+            self.primary_by_style.clear();
+            self.fallback_cache.clear();
+            self.fallback_order.clear();
+        }
+        self.refresh_primary_metrics();
+    }
+
     /// Retorna as métricas verticais/horizontais escaladas da fonte primária.
     #[inline]
     pub const fn metrics(&self) -> FontMetrics {

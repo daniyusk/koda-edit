@@ -90,6 +90,11 @@ impl TextSystem {
         self.fonts.set_font_size_px(font_size_px);
     }
 
+    /// Reconfigura famílias, tamanho da fonte e `tab_size` (hot-reload de `config.toml`).
+    pub fn reconfigure(&mut self, config: FontConfig) {
+        self.fonts.reconfigure(config);
+    }
+
     /// Inicia um novo frame no [`GlyphAtlas`] para proteção LRU.
     #[inline]
     pub fn begin_frame(&mut self) {

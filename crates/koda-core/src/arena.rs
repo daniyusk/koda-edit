@@ -81,8 +81,13 @@ define_arena_id!(
 );
 
 define_arena_id!(
-    /// Identificador geracional estável de um [`crate::PaneNode`] na árvore BSP.
+    /// Identificador geracional estável de um [`crate::Pane`] folha (container de abas).
     PaneId
+);
+
+define_arena_id!(
+    /// Identificador geracional estável de um nó [`crate::PaneNode`] na árvore BSP.
+    BspNodeId
 );
 
 // Contratos de layout em memória: 8 bytes com niche optimization para `Option<Id>`.
@@ -92,6 +97,8 @@ const _: () = assert!(core::mem::size_of::<ViewId>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<ViewId>>() == 8);
 const _: () = assert!(core::mem::size_of::<PaneId>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<PaneId>>() == 8);
+const _: () = assert!(core::mem::size_of::<BspNodeId>() == 8);
+const _: () = assert!(core::mem::size_of::<Option<BspNodeId>>() == 8);
 
 #[derive(Debug, Clone)]
 enum Slot<T> {

@@ -74,6 +74,12 @@ impl TextMeasurer for CountingMeasurer {
         self.inner.fit_prefix(text, start_x, max_width)
     }
 
+    fn hit_test_x(&self, text: &str, start_x: f32, target_x: f32) -> usize {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.bytes_measured.fetch_add(text.len(), Ordering::Relaxed);
+        self.inner.hit_test_x(text, start_x, target_x)
+    }
+
     fn nominal_cell_width(&self) -> f32 {
         self.inner.nominal_cell_width()
     }

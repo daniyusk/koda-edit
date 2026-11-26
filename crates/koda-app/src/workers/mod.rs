@@ -1,33 +1,44 @@
 //! Pool enxuto de workers OS (`std::thread` + `crossbeam-channel`, zero runtime async).
 //!
-//! Responsável por executar efeitos colaterais de disco fora da thread principal:
-//! - Abertura de arquivos (Tier 1 e Tier 2) com monitoramento progressivo de
-//!   indexação em background notificando a UI via [`WakeHandle`].
-//! - Salvamento atômico em streaming a partir de [`BufferSnapshot`] (`Arc` CoW)
-//!   para arquivo temporário no mesmo diretório + `sync_all` + `rename`.
+//! Responsável por executar efeitos colaterais fora da thread principal:
+//! - Abertura e salvamento atômico em streaming a partir de [`BufferSnapshot`].
+//! - Busca e `Replace All` streaming canceláveis via `AtomicU64` (`search_worker`).
+//! - Indexação de workspace (`ignore::WalkParallel`) e filtro fuzzy em 2 estágios
+//!   (`frizbee` + folding PT-BR) para Command Palette e Quick Open (`picker`).
 //! - Monitoramento de alterações externas via `notify` vigiando estritamente o
-//!   **diretório pai** (Invariante 6 da Fase 2) com debounce de 400 ms e
-//!   exclusão de `.git`, `target` e `node_modules`.
+//!   **diretório pai**: documentos com debounce de 400 ms e `config.toml` com
+//!   debounce de 200 ms + parsing recuperável via `toml-spanner` fora da thread principal.
+
+mod picker;
+mod search_worker;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use koda_core::DocumentId;
-use koda_text::{BufferSnapshot, TextBuffer};
+use koda_core::{
+    ConfigDiagnostic, DocumentId, EditorConfig, PickerItem, PickerKind, parse_editor_config_toml,
+};
+use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, TextBuffer};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::dirty::WakeHandle;
+use picker::{PickerJob, run_picker_worker};
+use search_worker::{SearchJob, run_search_worker};
 
 /// Quantidade de threads dedicadas a I/O de abertura e salvamento.
 const IO_WORKER_COUNT: usize = 2;
 
-/// Janela de *debounce* para eventos externos do sistema de arquivos (300–500 ms).
+/// Janela de *debounce* para eventos externos de documentos (300–500 ms).
 const WATCHER_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Janela de *debounce* para recarregamento ao vivo do `config.toml` (200 ms).
+const CONFIG_WATCHER_DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Janela de supressão após salvamento atômico próprio para não disparar falso reload.
 const SELF_SAVE_SUPPRESS_WINDOW: Duration = Duration::from_millis(1200);
@@ -73,6 +84,77 @@ pub enum WorkerJob {
         /// Nome do arquivo filtrado dentro de `parent_dir`.
         file_name: CompactString,
     },
+    /// Registra o diretório pai de `config.toml` no watcher `notify` (debounce 200 ms).
+    WatchConfig {
+        /// Diretório pai vigiado (`RecursiveMode::NonRecursive`).
+        parent_dir: PathBuf,
+        /// Nome do arquivo de configuração (`"config.toml"`).
+        file_name: CompactString,
+    },
+    /// Lê e valida `config.toml` fora da thread principal (ex.: no startup).
+    LoadConfig {
+        /// Caminho completo do `config.toml`.
+        path: PathBuf,
+    },
+    /// Dispara busca streaming cancelável sobre `snapshot`.
+    StartSearch {
+        /// Geração monotônica (gravada imediatamente em `active_search_gen`).
+        generation: u64,
+        /// Documento pesquisado.
+        doc_id: DocumentId,
+        /// Snapshot imutável `Arc` CoW.
+        snapshot: BufferSnapshot,
+        /// Padrão literal ou regex.
+        pattern: String,
+        /// Sensibilidade a maiúsculas.
+        case_sensitive: bool,
+        /// Modo regex.
+        use_regex: bool,
+        /// Teto de matches materializados.
+        max_matches: usize,
+    },
+    /// Cancela busca em andamento avançando `active_search_gen`.
+    CancelSearch {
+        /// Nova geração mínima válida.
+        generation: u64,
+    },
+    /// Dispara `Replace All` (atômico via `ChangeSet` ou streaming Tier 2 em arquivo temporário).
+    StartReplaceAll {
+        /// Geração monotônica.
+        generation: u64,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada do documento.
+        doc_rev: u64,
+        /// Snapshot imutável `Arc` CoW.
+        snapshot: BufferSnapshot,
+        /// Padrão literal ou regex.
+        pattern: String,
+        /// Substituição literal ou template regex.
+        replacement: String,
+        /// Sensibilidade a maiúsculas.
+        case_sensitive: bool,
+        /// Modo regex.
+        use_regex: bool,
+        /// Orçamento de materialização em RAM antes de streaming em disco.
+        ram_budget_bytes: usize,
+    },
+    /// Define a raiz do workspace para indexação `ignore::WalkParallel`.
+    SetWorkspaceRoot {
+        /// Diretório raiz do workspace.
+        root: PathBuf,
+    },
+    /// Solicita filtragem fuzzy em 2 estágios (`frizbee`) para Command Palette / Quick Open.
+    FilterPicker {
+        /// Geração da consulta.
+        generation: u64,
+        /// Modalidade do picker.
+        kind: PickerKind,
+        /// Consulta do usuário.
+        query: String,
+        /// Quantidade máxima de itens com `MatchIndices`.
+        max_visible: usize,
+    },
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -108,6 +190,78 @@ pub enum WorkerEvent {
         /// Caminho completo do arquivo alterado.
         path: PathBuf,
     },
+    /// Lote progressivo ou final de ocorrências da busca streaming.
+    SearchResults {
+        /// Geração da busca.
+        generation: u64,
+        /// Documento pesquisado.
+        doc_id: DocumentId,
+        /// Ocorrências encontradas.
+        matches: Vec<MatchSpan>,
+        /// Substitui (`true`) ou anexa (`false`) à lista de matches.
+        replace_existing: bool,
+        /// Total de ocorrências encontradas.
+        total_matches: usize,
+        /// Indica truncamento pelo teto `max_matches`.
+        truncated: bool,
+        /// Indica conclusão da busca.
+        finished: bool,
+        /// Mensagem de erro, se houver.
+        error: Option<CompactString>,
+    },
+    /// `Replace All` pronto em caminho rápido atômico (`ChangeSet`).
+    ReplaceAllReady {
+        /// Geração da operação.
+        generation: u64,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada do documento.
+        doc_rev: u64,
+        /// `ChangeSet` completo em passagem única.
+        changeset: ChangeSet,
+        /// Quantidade de ocorrências substituídas.
+        replacement_count: usize,
+    },
+    /// `Replace All` concluído em streaming para arquivo temporário reaberto em Tier 2.
+    ReplaceAllStreamed {
+        /// Geração da operação.
+        generation: u64,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada do documento.
+        doc_rev: u64,
+        /// Novo `TextBuffer` Tier 2 apontando para `temp_path`.
+        buffer: TextBuffer,
+        /// Arquivo temporário de backing a ser limpo quando descartado ou ao encerrar.
+        temp_path: PathBuf,
+        /// Quantidade de ocorrências substituídas.
+        replacement_count: usize,
+    },
+    /// Resultados filtrados pelo worker `frizbee` para Command Palette / Quick Open.
+    PickerResults {
+        /// Geração da consulta.
+        generation: u64,
+        /// Modalidade do picker.
+        kind: PickerKind,
+        /// Itens ordenados com `match_indices`.
+        items: Vec<PickerItem>,
+        /// Total de candidatos conhecidos.
+        total_candidates: usize,
+        /// Indica se o indexador `ignore::WalkParallel` ainda está rodando.
+        indexing: bool,
+    },
+    /// Nova `Arc<EditorConfig>` válida recarregada do `config.toml` fora da thread principal.
+    ConfigReloaded {
+        /// Configuração validada pronta para troca atômica.
+        config: Arc<EditorConfig>,
+    },
+    /// Erros recuperáveis encontrados ao ler/validar `config.toml` (mantém config ativa intacta).
+    ConfigError {
+        /// Caminho do arquivo de configuração.
+        path: PathBuf,
+        /// Diagnósticos com linha/coluna exatas.
+        diagnostics: Vec<ConfigDiagnostic>,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -120,8 +274,12 @@ pub enum WorkerEvent {
 }
 
 enum WatcherCmd {
-    Watch {
+    WatchDoc {
         doc_id: DocumentId,
+        parent_dir: PathBuf,
+        file_name: CompactString,
+    },
+    WatchConfig {
         parent_dir: PathBuf,
         file_name: CompactString,
     },
@@ -136,9 +294,15 @@ type SelfSaveMap = Arc<Mutex<HashMap<PathBuf, Instant>>>;
 pub struct WorkerPool {
     io_tx: Option<Sender<WorkerJob>>,
     watch_tx: Option<Sender<WatcherCmd>>,
+    search_tx: Option<Sender<SearchJob>>,
+    picker_tx: Option<Sender<PickerJob>>,
+    active_search_gen: Arc<AtomicU64>,
+    active_picker_gen: Arc<AtomicU64>,
     event_rx: Receiver<WorkerEvent>,
     io_threads: Vec<JoinHandle<()>>,
     watcher_thread: Option<JoinHandle<()>>,
+    search_thread: Option<JoinHandle<()>>,
+    picker_thread: Option<JoinHandle<()>>,
     self_saves: SelfSaveMap,
 }
 
@@ -147,8 +311,12 @@ impl WorkerPool {
     pub fn start(wake: WakeHandle) -> Self {
         let (io_tx, io_rx) = unbounded::<WorkerJob>();
         let (watch_tx, watch_rx) = unbounded::<WatcherCmd>();
+        let (search_tx, search_rx) = unbounded::<SearchJob>();
+        let (picker_tx, picker_rx) = unbounded::<PickerJob>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
+        let active_search_gen = Arc::new(AtomicU64::new(0));
+        let active_picker_gen = Arc::new(AtomicU64::new(0));
 
         let mut io_threads = Vec::with_capacity(IO_WORKER_COUNT);
         for idx in 0..IO_WORKER_COUNT {
@@ -165,19 +333,50 @@ impl WorkerPool {
         }
 
         let watch_event_tx = event_tx.clone();
-        let watch_wake = wake;
+        let watch_wake = wake.clone();
         let watch_saves = Arc::clone(&self_saves);
         let watcher_thread = thread::Builder::new()
             .name("koda-fs-watcher".to_owned())
             .spawn(move || run_watcher_thread(watch_rx, watch_event_tx, watch_wake, watch_saves))
             .ok();
 
+        let search_event_tx = event_tx.clone();
+        let search_wake = wake.clone();
+        let search_gen_clone = Arc::clone(&active_search_gen);
+        let search_thread = thread::Builder::new()
+            .name("koda-search-worker".to_owned())
+            .spawn(move || run_search_worker(search_rx, search_event_tx, search_wake, search_gen_clone))
+            .ok();
+
+        let picker_self_tx = picker_tx.clone();
+        let picker_event_tx = event_tx;
+        let picker_wake = wake;
+        let picker_gen_clone = Arc::clone(&active_picker_gen);
+        let picker_thread = thread::Builder::new()
+            .name("koda-picker-worker".to_owned())
+            .spawn(move || {
+                run_picker_worker(
+                    picker_rx,
+                    picker_self_tx,
+                    picker_event_tx,
+                    picker_wake,
+                    picker_gen_clone,
+                )
+            })
+            .ok();
+
         Self {
             io_tx: Some(io_tx),
             watch_tx: Some(watch_tx),
+            search_tx: Some(search_tx),
+            picker_tx: Some(picker_tx),
+            active_search_gen,
+            active_picker_gen,
             event_rx,
             io_threads,
             watcher_thread,
+            search_thread,
+            picker_thread,
             self_saves,
         }
     }
@@ -191,10 +390,93 @@ impl WorkerPool {
                 file_name,
             } => {
                 if let Some(ref tx) = self.watch_tx {
-                    let _ = tx.send(WatcherCmd::Watch {
+                    let _ = tx.send(WatcherCmd::WatchDoc {
                         doc_id,
                         parent_dir,
                         file_name,
+                    });
+                }
+            }
+            WorkerJob::WatchConfig {
+                parent_dir,
+                file_name,
+            } => {
+                if let Some(ref tx) = self.watch_tx {
+                    let _ = tx.send(WatcherCmd::WatchConfig {
+                        parent_dir,
+                        file_name,
+                    });
+                }
+            }
+            WorkerJob::StartSearch {
+                generation,
+                doc_id,
+                snapshot,
+                pattern,
+                case_sensitive,
+                use_regex,
+                max_matches,
+            } => {
+                self.active_search_gen.store(generation, Ordering::Relaxed);
+                if let Some(ref tx) = self.search_tx {
+                    let _ = tx.send(SearchJob::Search {
+                        generation,
+                        doc_id,
+                        snapshot,
+                        pattern,
+                        case_sensitive,
+                        use_regex,
+                        max_matches,
+                    });
+                }
+            }
+            WorkerJob::CancelSearch { generation } => {
+                self.active_search_gen.store(generation, Ordering::Relaxed);
+            }
+            WorkerJob::StartReplaceAll {
+                generation,
+                doc_id,
+                doc_rev,
+                snapshot,
+                pattern,
+                replacement,
+                case_sensitive,
+                use_regex,
+                ram_budget_bytes,
+            } => {
+                self.active_search_gen.store(generation, Ordering::Relaxed);
+                if let Some(ref tx) = self.search_tx {
+                    let _ = tx.send(SearchJob::ReplaceAll {
+                        generation,
+                        doc_id,
+                        doc_rev,
+                        snapshot,
+                        pattern,
+                        replacement,
+                        case_sensitive,
+                        use_regex,
+                        ram_budget_bytes,
+                    });
+                }
+            }
+            WorkerJob::SetWorkspaceRoot { root } => {
+                if let Some(ref tx) = self.picker_tx {
+                    let _ = tx.send(PickerJob::SetWorkspaceRoot(root));
+                }
+            }
+            WorkerJob::FilterPicker {
+                generation,
+                kind,
+                query,
+                max_visible,
+            } => {
+                self.active_picker_gen.store(generation, Ordering::Relaxed);
+                if let Some(ref tx) = self.picker_tx {
+                    let _ = tx.send(PickerJob::Filter {
+                        generation,
+                        kind,
+                        query,
+                        max_visible,
                     });
                 }
             }
@@ -212,9 +494,15 @@ impl WorkerPool {
         self.event_rx.try_recv().ok()
     }
 
-    /// Encerra canais, derruba o watcher `notify` e aguarda todas as threads OS.
+    /// Encerra canais, cancela buscas/pickers em curso, derruba o watcher `notify` e aguarda threads OS.
     pub fn shutdown(&mut self) {
+        self.active_search_gen.fetch_add(1, Ordering::Relaxed);
+        self.active_picker_gen.fetch_add(1, Ordering::Relaxed);
         self.io_tx.take();
+        self.search_tx.take();
+        if let Some(tx) = self.picker_tx.take() {
+            let _ = tx.send(PickerJob::Shutdown);
+        }
         if let Some(tx) = self.watch_tx.take() {
             let _ = tx.send(WatcherCmd::Shutdown);
         }
@@ -222,6 +510,12 @@ impl WorkerPool {
             let _ = handle.join();
         }
         if let Some(handle) = self.watcher_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.search_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.picker_thread.take() {
             let _ = handle.join();
         }
         if let Ok(mut map) = self.self_saves.lock() {
@@ -272,9 +566,47 @@ fn run_io_worker(
                 }
                 wake.wake();
             }
-            WorkerJob::WatchParentDir { .. } => {}
+            WorkerJob::LoadConfig { path } => {
+                load_and_emit_config(&path, &event_tx, &wake);
+            }
+            _ => {}
         }
     }
+}
+
+fn load_and_emit_config(path: &Path, event_tx: &Sender<WorkerEvent>, wake: &WakeHandle) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return;
+            }
+            let _ = event_tx.send(WorkerEvent::ConfigError {
+                path: path.to_path_buf(),
+                diagnostics: vec![ConfigDiagnostic {
+                    line: 1,
+                    col: 1,
+                    message: CompactString::new(format!("I/O error: {err}")),
+                }],
+            });
+            wake.wake();
+            return;
+        }
+    };
+
+    let outcome = parse_editor_config_toml(&raw);
+    match outcome.config {
+        Some(config) => {
+            let _ = event_tx.send(WorkerEvent::ConfigReloaded { config });
+        }
+        None => {
+            let _ = event_tx.send(WorkerEvent::ConfigError {
+                path: path.to_path_buf(),
+                diagnostics: outcome.diagnostics,
+            });
+        }
+    }
+    wake.wake();
 }
 
 fn handle_open_file(
@@ -315,8 +647,6 @@ fn handle_open_file(
     }
 }
 
-/// Thread leve efêmera que acompanha a indexação incremental Tier 2 sem ocupar
-/// o pool principal de I/O e encerra assim que `is_complete == true`.
 fn spawn_tier2_progress_monitor(
     buffer: TextBuffer,
     event_tx: Sender<WorkerEvent>,
@@ -347,7 +677,8 @@ fn spawn_tier2_progress_monitor(
 }
 
 /// Gerencia o `notify::RecommendedWatcher` vigiando exclusivamente diretórios pai
-/// com debounce explícito de 400 ms e 0% de CPU quando não há eventos pendentes.
+/// com debounce explícito (400 ms para documentos, 200 ms para `config.toml`) e
+/// 0% de CPU quando não há eventos pendentes.
 fn run_watcher_thread(
     cmd_rx: Receiver<WatcherCmd>,
     event_tx: Sender<WorkerEvent>,
@@ -362,18 +693,24 @@ fn run_watcher_thread(
         .ok();
 
     let mut watched_dirs: HashSet<PathBuf> = HashSet::new();
-    // Chave: (diretório pai normalizado, nome do arquivo) -> lista de documentos interessados.
-    let mut targets: HashMap<(PathBuf, String), Vec<(DocumentId, PathBuf)>> = HashMap::new();
-    // Pendências aguardando janela de debounce: (doc_id, path) -> deadline de emissão.
-    let mut pending_debounce: HashMap<DocumentId, (PathBuf, Instant)> = HashMap::new();
+    let mut doc_targets: HashMap<(PathBuf, String), Vec<(DocumentId, PathBuf)>> = HashMap::new();
+    let mut pending_docs: HashMap<DocumentId, (PathBuf, Instant)> = HashMap::new();
+
+    // Alvo opcional de `config.toml` vigiado pelo diretório pai com debounce de 200 ms.
+    let mut config_target: Option<((PathBuf, String), PathBuf)> = None;
+    let mut pending_config: Option<(PathBuf, Instant)> = None;
 
     loop {
-        // Calcula o menor deadline pendente de debounce (ou bloqueia sem timeout -> 0% CPU).
-        let next_due = pending_debounce.values().map(|(_, due)| *due).min();
+        let next_doc_due = pending_docs.values().map(|(_, due)| *due).min();
+        let next_cfg_due = pending_config.as_ref().map(|(_, due)| *due);
+        let next_due = match (next_doc_due, next_cfg_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
 
         let timeout = next_due.map(|due| due.saturating_duration_since(Instant::now()));
 
-        // Seleciona simultaneamente comandos da UI e eventos crus do `notify`.
         let mut sel = crossbeam_channel::Select::new();
         let cmd_idx = sel.recv(&cmd_rx);
         let raw_idx = sel.recv(&raw_rx);
@@ -385,30 +722,30 @@ fn run_watcher_thread(
 
         match ready {
             Ok(oper) if oper.index() == cmd_idx => match oper.recv(&cmd_rx) {
-                Ok(WatcherCmd::Watch {
+                Ok(WatcherCmd::WatchDoc {
                     doc_id,
                     parent_dir,
                     file_name,
                 }) => {
                     let norm_dir = normalize_dir(&parent_dir);
                     let full_path = norm_dir.join(file_name.as_str());
-                    if watched_dirs.insert(norm_dir.clone())
-                        && let Some(ref mut w) = watcher
-                        && let Err(err) = w.watch(&norm_dir, RecursiveMode::NonRecursive)
-                    {
-                        let _ = event_tx.send(WorkerEvent::IoError {
-                            operation: "watch",
-                            path: norm_dir.clone(),
-                            message: err.to_string(),
-                        });
-                        wake.wake();
-                    }
+                    register_watch_dir(&mut watcher, &mut watched_dirs, &norm_dir, &event_tx, &wake);
 
                     let key = (norm_dir, normalize_filename(file_name.as_str()));
-                    let entry = targets.entry(key).or_default();
+                    let entry = doc_targets.entry(key).or_default();
                     if !entry.iter().any(|(id, _)| *id == doc_id) {
                         entry.push((doc_id, full_path));
                     }
+                }
+                Ok(WatcherCmd::WatchConfig {
+                    parent_dir,
+                    file_name,
+                }) => {
+                    let norm_dir = normalize_dir(&parent_dir);
+                    let full_path = norm_dir.join(file_name.as_str());
+                    register_watch_dir(&mut watcher, &mut watched_dirs, &norm_dir, &event_tx, &wake);
+                    let key = (norm_dir, normalize_filename(file_name.as_str()));
+                    config_target = Some((key, full_path));
                 }
                 Ok(WatcherCmd::Shutdown) | Err(_) => break,
             },
@@ -416,9 +753,11 @@ fn run_watcher_thread(
                 Ok(Ok(fs_event)) => {
                     process_notify_event(
                         &fs_event,
-                        &targets,
+                        &doc_targets,
+                        config_target.as_ref(),
                         &self_saves,
-                        &mut pending_debounce,
+                        &mut pending_docs,
+                        &mut pending_config,
                         Instant::now(),
                     );
                 }
@@ -429,33 +768,65 @@ fn run_watcher_thread(
             Ok(_) => {}
         }
 
-        // Emite quaisquer eventos cujo debounce de 400 ms venceu.
         let now = Instant::now();
+
+        // 1. Emite eventos de documentos cujo debounce de 400 ms venceu.
         let mut ready_docs = Vec::new();
-        for (&doc_id, (path, due)) in &pending_debounce {
+        for (&doc_id, (path, due)) in &pending_docs {
             if now >= *due {
                 ready_docs.push((doc_id, path.clone()));
             }
         }
         if !ready_docs.is_empty() {
             for (doc_id, path) in ready_docs {
-                pending_debounce.remove(&doc_id);
+                pending_docs.remove(&doc_id);
                 if !is_recently_self_saved(&self_saves, &path, now) {
                     let _ = event_tx.send(WorkerEvent::ExternalFileChanged { doc_id, path });
                 }
             }
             wake.wake();
         }
+
+        // 2. Recarrega e valida `config.toml` fora da thread principal após debounce de 200 ms.
+        // Nota: recarrega mesmo após self-save (editar `config.toml` dentro do próprio `koda`!).
+        if let Some((path, due)) = pending_config.clone()
+            && now >= due
+        {
+            pending_config = None;
+            load_and_emit_config(&path, &event_tx, &wake);
+        }
     }
 
     drop(watcher);
 }
 
+fn register_watch_dir(
+    watcher: &mut Option<RecommendedWatcher>,
+    watched_dirs: &mut HashSet<PathBuf>,
+    norm_dir: &Path,
+    event_tx: &Sender<WorkerEvent>,
+    wake: &WakeHandle,
+) {
+    if watched_dirs.insert(norm_dir.to_path_buf())
+        && let Some(w) = watcher.as_mut()
+        && let Err(err) = w.watch(norm_dir, RecursiveMode::NonRecursive)
+    {
+        let _ = event_tx.send(WorkerEvent::IoError {
+            operation: "watch",
+            path: norm_dir.to_path_buf(),
+            message: err.to_string(),
+        });
+        wake.wake();
+    }
+}
+
 fn process_notify_event(
     event: &Event,
-    targets: &HashMap<(PathBuf, String), Vec<(DocumentId, PathBuf)>>,
+    doc_targets: &HashMap<(PathBuf, String), Vec<(DocumentId, PathBuf)>>,
+    config_target: Option<&((PathBuf, String), PathBuf)>,
     self_saves: &SelfSaveMap,
-    pending_debounce: &mut HashMap<DocumentId, (PathBuf, Instant)>,
+    pending_docs: &mut HashMap<DocumentId, (PathBuf, Instant)>,
+    pending_config: &mut Option<(PathBuf, Instant)>,
     now: Instant,
 ) {
     if matches!(event.kind, EventKind::Access(_)) {
@@ -475,15 +846,19 @@ fn process_notify_event(
             .unwrap_or_else(|| Path::new("."));
         let key = (normalize_dir(parent), normalize_filename(file_name));
 
-        let Some(docs) = targets.get(&key) else {
-            continue;
-        };
+        if let Some((cfg_key, cfg_path)) = config_target
+            && *cfg_key == key
+        {
+            *pending_config = Some((cfg_path.clone(), now + CONFIG_WATCHER_DEBOUNCE));
+        }
 
-        for &(doc_id, ref registered_path) in docs {
-            if is_recently_self_saved(self_saves, registered_path, now) {
-                continue;
+        if let Some(docs) = doc_targets.get(&key) {
+            for &(doc_id, ref registered_path) in docs {
+                if is_recently_self_saved(self_saves, registered_path, now) {
+                    continue;
+                }
+                pending_docs.insert(doc_id, (registered_path.clone(), now + WATCHER_DEBOUNCE));
             }
-            pending_debounce.insert(doc_id, (registered_path.clone(), now + WATCHER_DEBOUNCE));
         }
     }
 }
@@ -549,8 +924,8 @@ fn is_recently_self_saved(self_saves: &SelfSaveMap, path: &Path, now: Instant) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use koda_core::{Arena, Document};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use koda_core::{Arena, Document, ThemePreset};
+    use std::sync::atomic::AtomicUsize;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -581,7 +956,6 @@ mod tests {
         let wake = WakeHandle::for_test(Arc::clone(&wake_count));
         let mut pool = WorkerPool::start(wake.clone());
 
-        // 1. OpenFile
         pool.submit(WorkerJob::OpenFile {
             path: file_path.clone(),
         });
@@ -593,7 +967,6 @@ mod tests {
         assert_eq!(loaded_buf.to_string(), "olá mundo\r\nlinha 2");
         assert!(wake_count.load(Ordering::SeqCst) >= 1);
 
-        // 2. SaveSnapshot (atomic streaming write)
         let mut arena: Arena<DocumentId, Document> = Arena::new();
         let doc_id = arena.insert_with(|id| {
             Document::from_text(id, "conteúdo salvo atomicamente 🎉", Some(file_path.clone()))
@@ -618,16 +991,13 @@ mod tests {
             "conteúdo salvo atomicamente 🎉"
         );
 
-        // 3. WatchParentDir resiliente a atomic save externo via rename (após janela de self-save).
         pool.submit(WorkerJob::WatchParentDir {
             doc_id,
             parent_dir: dir.clone(),
             file_name: CompactString::const_new("sample.txt"),
         });
-        // Aguarda watcher registrar e expirar janela de supressão do self-save anterior.
         thread::sleep(Duration::from_millis(1300));
 
-        // Simula atomic save externo (escreve temp + rename sobre sample.txt).
         let ext_tmp = dir.join(".ext_tmp_sample");
         std::fs::write(&ext_tmp, "alterado externamente").expect("write ext tmp");
         std::fs::rename(&ext_tmp, &file_path).expect("atomic rename");
@@ -640,6 +1010,46 @@ mod tests {
             changed.is_some(),
             "parent-dir watcher must detect external atomic save via rename"
         );
+
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_parent_dir_watcher_hot_reloads_valid_toml_and_reports_syntax_errors() {
+        let dir = temp_test_dir("config_hot_reload");
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, "[editor]\ntheme = \"dark\"\n").expect("seed config");
+
+        let wake = WakeHandle::for_test(Arc::new(AtomicUsize::new(0)));
+        let mut pool = WorkerPool::start(wake);
+        pool.submit(WorkerJob::WatchConfig {
+            parent_dir: dir.clone(),
+            file_name: CompactString::const_new("config.toml"),
+        });
+        thread::sleep(Duration::from_millis(150));
+
+        // 1. Atomic rename com TOML válido -> ConfigReloaded após debounce de 200 ms.
+        let tmp = dir.join(".config.toml.tmp");
+        std::fs::write(&tmp, "[editor]\ntheme = \"light\"\ntab_size = 2\n").expect("write tmp");
+        std::fs::rename(&tmp, &cfg_path).expect("rename valid config");
+
+        let reloaded = wait_for_event(&pool, Duration::from_secs(3), |ev| match ev {
+            WorkerEvent::ConfigReloaded { config } => Some(config),
+            _ => None,
+        })
+        .expect("ConfigReloaded event");
+        assert_eq!(reloaded.theme, ThemePreset::Light);
+        assert_eq!(reloaded.tab_size, 2);
+
+        // 2. TOML inválido -> ConfigError com linha exata sem derrubar worker.
+        std::fs::write(&cfg_path, "[editor]\ntab_size = \"bad\"\n").expect("write invalid");
+        let diags = wait_for_event(&pool, Duration::from_secs(3), |ev| match ev {
+            WorkerEvent::ConfigError { diagnostics, .. } => Some(diagnostics),
+            _ => None,
+        })
+        .expect("ConfigError event");
+        assert!(diags.iter().any(|d| d.line == 2));
 
         pool.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

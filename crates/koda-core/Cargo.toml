@@ -14,3 +14,4 @@ workspace = true
 bitflags = "2"
 compact_str = "0.8"
 koda-text = { path = "../koda-text" }
+toml-spanner = { version = "1.0.3", default-features = false, features = ["from-toml"] }

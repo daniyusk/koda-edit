@@ -205,3 +205,52 @@ fn wgsl_shaders_validate_against_wgpu_30_when_adapter_is_available() {
         });
     }
 }
+
+#[test]
+fn scene_builder_projects_tabs_scrollbars_search_matches_and_overlays_in_two_draw_calls() {
+    let config = FontConfig::default();
+    let measurer = FontTextMeasurer::new(config.clone());
+    let mut text_system = TextSystem::new(config);
+
+    let mut editor = koda_core::EditorCore::new();
+    editor.config_mut().line_height_px = measurer.metrics().line_height;
+    editor.dispatch(
+        InputEvent::Action(Action::InsertText(
+            "needle alpha\nneedle beta\nneedle gamma\n".into(),
+        )),
+        &measurer,
+    );
+    editor.dispatch(InputEvent::Action(Action::OpenReplace), &measurer);
+    for ch in "needle".chars() {
+        editor.dispatch(
+            InputEvent::Key {
+                stroke: koda_core::KeyStroke::char(ch, koda_core::Modifiers::empty()),
+                text: Some(String::from(ch).into()),
+            },
+            &measurer,
+        );
+    }
+
+    let frame = editor.build_render_frame((1024.0, 768.0), &measurer);
+    assert_eq!(frame.tab_bars.len(), 1);
+    assert!(frame.panes[0].scrollbar_v.is_some());
+    assert_eq!(frame.panes[0].search_matches.len(), 3);
+    assert_eq!(frame.overlays.len(), 1);
+
+    let mut scene = SceneBuilder::new();
+    let mut backend = NullBackend::new(1024, 768, 1.0);
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend)
+        .expect("render with Find/Replace overlay");
+    assert_eq!(backend.frame_count, 1);
+    assert!(backend.last_quads.len() >= 16);
+
+    // Command Palette overlay também renderiza nos mesmos 2 draw calls.
+    editor.dispatch(InputEvent::Action(Action::OpenCommandPalette), &measurer);
+    let palette_frame = editor.build_render_frame((1024.0, 768.0), &measurer);
+    assert!(!palette_frame.overlays.is_empty());
+    scene
+        .render_to_backend(&palette_frame, &mut text_system, &mut backend)
+        .expect("render with Command Palette overlay");
+    assert_eq!(backend.frame_count, 2);
+}

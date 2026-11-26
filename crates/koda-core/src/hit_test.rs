@@ -1,0 +1,642 @@
+//! Cache plano de geometria interativa ([`HitLayout`]), rastreador determinístico
+//! de múltiplos cliques ([`ClickTracker`]) e máquina de estado de arraste ([`DragState`]).
+//!
+//! O [`HitLayout`] é reconstruído a cada [`crate::EditorCore::build_render_frame`]
+//! e consultado em ordem reversa de Z-order:
+//! `overlays -> abas -> divisores BSP -> scrollbars -> gutter -> área de texto`.
+
+use core::ops::Range;
+
+use compact_str::CompactString;
+use koda_text::{ByteOffset, TextMeasurer, VisualSpanKind};
+
+use crate::arena::{BspNodeId, PaneId, ViewId};
+use crate::overlay::FindField;
+use crate::render_frame::Rect;
+use crate::workspace::SplitAxis;
+
+/// Intervalo máximo em milissegundos entre cliques consecutivos para compor
+/// duplo ou triplo clique.
+pub const MULTI_CLICK_MAX_DT_MS: u64 = 400;
+
+/// Distância euclidiana máxima em pixels entre cliques consecutivos para compor
+/// duplo ou triplo clique.
+pub const MULTI_CLICK_MAX_DIST_PX: f32 = 4.0;
+
+/// Margem extra (em pixels de cada lado) aplicada ao retângulo de hit dos divisores BSP.
+pub const DIVIDER_HIT_SLOP_PX: f32 = 3.0;
+
+/// Identificador de botão clicável dentro de um overlay (ex.: barra Find/Replace).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverlayButtonId {
+    /// Alternar sensibilidade a maiúsculas (`Aa`).
+    FindCaseSensitive,
+    /// Alternar modo expressão regular (`.*`).
+    FindRegex,
+    /// Ocorrência anterior (`↑`).
+    FindPrev,
+    /// Próxima ocorrência (`↓`).
+    FindNext,
+    /// Substituir ocorrência atual.
+    ReplaceCurrent,
+    /// Substituir todas as ocorrências.
+    ReplaceAll,
+    /// Fechar barra de busca.
+    FindClose,
+}
+
+/// Alvo lógico resolvido por [`HitLayout::hit_test`] em ordem reversa de Z-order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HitTarget {
+    /// Campo de entrada da barra Find/Replace.
+    FindInput {
+        /// Campo clicado (`Query` ou `Replace`).
+        field: FindField,
+        /// Retângulo interno de texto do campo.
+        text_rect: Rect,
+    },
+    /// Botão clicável dentro do overlay Find/Replace.
+    OverlayButton(OverlayButtonId),
+    /// Campo de entrada de texto do Picker (`Command Palette` / `Quick Open`).
+    PickerInput {
+        /// Retângulo interno de texto do campo.
+        text_rect: Rect,
+    },
+    /// Item da lista do Picker (índice absoluto em `PickerState::items`).
+    PickerItem(usize),
+    /// Área neutra de um painel de overlay (consome clique sem repassar ao editor).
+    OverlayPanel,
+    /// Clique fora do Picker modal (fecha o picker).
+    PickerBackdrop,
+    /// Botão `×` de fechamento em uma aba de um painel BSP.
+    TabClose {
+        /// Painel folha dono da aba.
+        pane_id: PaneId,
+        /// Índice da aba no painel.
+        tab_index: usize,
+    },
+    /// Corpo de uma aba clicável/arrastável.
+    TabItem {
+        /// Painel folha dono da aba.
+        pane_id: PaneId,
+        /// Índice da aba no painel.
+        tab_index: usize,
+        /// Retângulo da aba na barra.
+        rect: Rect,
+    },
+    /// Área livre da barra de abas.
+    TabBar {
+        /// Painel folha dono da barra.
+        pane_id: PaneId,
+    },
+    /// Divisor entre sub-árvores BSP.
+    PaneDivider {
+        /// Nó `Split` correspondente na arena BSP.
+        node_id: BspNodeId,
+        /// Eixo de divisão do split.
+        axis: SplitAxis,
+        /// Retângulo total do nó `Split` para recalcular `ratio`.
+        split_bounds: Rect,
+    },
+    /// Thumb da barra de rolagem vertical.
+    ScrollbarThumb {
+        /// Painel folha dono da scrollbar.
+        pane_id: PaneId,
+        /// View rolada pela scrollbar.
+        view_id: ViewId,
+        /// Retângulo da trilha completa.
+        track_rect: Rect,
+        /// Retângulo atual do thumb.
+        thumb_rect: Rect,
+    },
+    /// Trilha (fora do thumb) da barra de rolagem vertical.
+    ScrollbarTrack {
+        /// Painel folha dono da scrollbar.
+        pane_id: PaneId,
+        /// View rolada pela scrollbar.
+        view_id: ViewId,
+        /// Retângulo da trilha completa.
+        track_rect: Rect,
+    },
+    /// Calha de números de linha (gutter).
+    Gutter {
+        /// Painel folha dono do gutter.
+        pane_id: PaneId,
+        /// View correspondente.
+        view_id: ViewId,
+    },
+    /// Área útil de texto de um painel folha.
+    TextArea {
+        /// Painel folha clicado.
+        pane_id: PaneId,
+        /// View correspondente.
+        view_id: ViewId,
+        /// Retângulo de texto do painel.
+        text_rect: Rect,
+    },
+}
+
+/// Span horizontal recortado ao `Viewport2D` retido para `TextMeasurer::hit_test_x`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitSpan {
+    /// Classificação do span (`Text`, `Tab`, etc.).
+    pub kind: VisualSpanKind,
+    /// Intervalo canônico em bytes UTF-8 no buffer.
+    pub byte_range: Range<ByteOffset>,
+    /// Posição horizontal inicial no documento (antes de subtrair `scroll_x`).
+    pub doc_x_start: f32,
+    /// Posição horizontal final no documento.
+    pub doc_x_end: f32,
+    /// Fatia UTF-8 estritamente recortada ao `Viewport2D`.
+    pub text: CompactString,
+}
+
+/// Linha visual recortada retida no [`HitLayout`] para hit-testing preciso.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitRow {
+    /// Linha lógica 0-based.
+    pub logical_row: u32,
+    /// Sublinha visual 0-based.
+    pub wrap_subrow: u32,
+    /// Topo da linha em pixels do viewport.
+    pub y: f32,
+    /// Altura da linha em pixels.
+    pub height: f32,
+    /// Intervalo visível de bytes nesta linha.
+    pub byte_range: Range<ByteOffset>,
+    /// Coordenada horizontal inicial no documento.
+    pub doc_x_start: f32,
+    /// Coordenada horizontal final no documento.
+    pub doc_x_end: f32,
+    /// Spans recortados ao `Viewport2D`.
+    pub spans: Vec<HitSpan>,
+}
+
+/// Geometria de texto retida por painel no [`HitLayout`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitPaneRows {
+    /// Painel folha.
+    pub pane_id: PaneId,
+    /// View ativa do painel.
+    pub view_id: ViewId,
+    /// Retângulo da calha de números de linha.
+    pub gutter_rect: Rect,
+    /// Retângulo da área útil de texto.
+    pub text_rect: Rect,
+    /// Deslocamento horizontal (`scroll_x`) utilizado na projeção.
+    pub scroll_x: f32,
+    /// Linhas visíveis recortadas.
+    pub rows: Vec<HitRow>,
+}
+
+impl HitPaneRows {
+    /// Encontra a [`HitRow`] mais próxima de `y` (clamped para cima/baixo durante drag).
+    pub fn row_at_y(&self, y: f32) -> Option<&HitRow> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        if y < self.rows[0].y {
+            return Some(&self.rows[0]);
+        }
+        for row in &self.rows {
+            if y >= row.y && y < row.y + row.height {
+                return Some(row);
+            }
+        }
+        self.rows.last()
+    }
+
+    /// Resolve o [`ByteOffset`] exato clicado em `(x, y)` usando estritamente
+    /// `TextMeasurer::hit_test_x` sobre a fatia recortada pelo `Viewport2D`.
+    pub fn hit_test_text(
+        &self,
+        x: f32,
+        y: f32,
+        measurer: &dyn TextMeasurer,
+    ) -> Option<(u32, ByteOffset)> {
+        let row = self.row_at_y(y)?;
+        let doc_x = (x - self.text_rect.x) + self.scroll_x;
+
+        if row.spans.is_empty() {
+            return Some((row.logical_row, row.byte_range.start));
+        }
+
+        if doc_x <= row.spans[0].doc_x_start {
+            return Some((row.logical_row, row.spans[0].byte_range.start));
+        }
+
+        for span in &row.spans {
+            if doc_x <= span.doc_x_end {
+                if span.kind == VisualSpanKind::Tab {
+                    let mid = (span.doc_x_start + span.doc_x_end) * 0.5;
+                    let off = if doc_x < mid {
+                        span.byte_range.start
+                    } else {
+                        span.byte_range.end
+                    };
+                    return Some((row.logical_row, off));
+                }
+                let rel = measurer.hit_test_x(&span.text, span.doc_x_start, doc_x);
+                let clamped_rel = rel.min(span.byte_range.end.0 - span.byte_range.start.0);
+                return Some((row.logical_row, ByteOffset(span.byte_range.start.0 + clamped_rel)));
+            }
+        }
+
+        let last = row.spans.last()?;
+        Some((row.logical_row, last.byte_range.end))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HitRegion {
+    rect: Rect,
+    target: HitTarget,
+}
+
+/// Cache plano de hit-testing retido a cada `build_render_frame`.
+///
+/// Armazena regiões separadas por camada de Z-order para resolução determinística
+/// em ordem reversa (`overlays -> abas -> divisores -> scrollbars -> gutter -> texto`).
+#[derive(Debug, Default, Clone)]
+pub struct HitLayout {
+    overlay_regions: Vec<HitRegion>,
+    tab_regions: Vec<HitRegion>,
+    divider_regions: Vec<HitRegion>,
+    scrollbar_regions: Vec<HitRegion>,
+    pane_rows: Vec<HitPaneRows>,
+}
+
+impl HitLayout {
+    /// Limpa todas as camadas mantendo a capacidade alocada entre frames.
+    pub fn clear(&mut self) {
+        self.overlay_regions.clear();
+        self.tab_regions.clear();
+        self.divider_regions.clear();
+        self.scrollbar_regions.clear();
+        self.pane_rows.clear();
+    }
+
+    /// Registra uma região de overlay (camada mais alta).
+    pub fn push_overlay(&mut self, rect: Rect, target: HitTarget) {
+        if !rect.is_empty() {
+            self.overlay_regions.push(HitRegion { rect, target });
+        }
+    }
+
+    /// Registra uma região da barra de abas.
+    pub fn push_tab(&mut self, rect: Rect, target: HitTarget) {
+        if !rect.is_empty() {
+            self.tab_regions.push(HitRegion { rect, target });
+        }
+    }
+
+    /// Registra um divisor BSP expandido com [`DIVIDER_HIT_SLOP_PX`].
+    pub fn push_divider(
+        &mut self,
+        visual_rect: Rect,
+        node_id: BspNodeId,
+        axis: SplitAxis,
+        split_bounds: Rect,
+    ) {
+        let hit_rect = match axis {
+            SplitAxis::Horizontal => Rect::new(
+                visual_rect.x - DIVIDER_HIT_SLOP_PX,
+                visual_rect.y,
+                visual_rect.width + DIVIDER_HIT_SLOP_PX * 2.0,
+                visual_rect.height,
+            ),
+            SplitAxis::Vertical => Rect::new(
+                visual_rect.x,
+                visual_rect.y - DIVIDER_HIT_SLOP_PX,
+                visual_rect.width,
+                visual_rect.height + DIVIDER_HIT_SLOP_PX * 2.0,
+            ),
+        };
+        if !hit_rect.is_empty() {
+            self.divider_regions.push(HitRegion {
+                rect: hit_rect,
+                target: HitTarget::PaneDivider {
+                    node_id,
+                    axis,
+                    split_bounds,
+                },
+            });
+        }
+    }
+
+    /// Registra trilha e thumb de scrollbar vertical de um painel.
+    pub fn push_scrollbar(
+        &mut self,
+        pane_id: PaneId,
+        view_id: ViewId,
+        track_rect: Rect,
+        thumb_rect: Rect,
+    ) {
+        if !track_rect.is_empty() {
+            self.scrollbar_regions.push(HitRegion {
+                rect: track_rect,
+                target: HitTarget::ScrollbarTrack {
+                    pane_id,
+                    view_id,
+                    track_rect,
+                },
+            });
+        }
+        if !thumb_rect.is_empty() {
+            self.scrollbar_regions.push(HitRegion {
+                rect: thumb_rect,
+                target: HitTarget::ScrollbarThumb {
+                    pane_id,
+                    view_id,
+                    track_rect,
+                    thumb_rect,
+                },
+            });
+        }
+    }
+
+    /// Registra a geometria de gutter e linhas visíveis recortadas de um painel.
+    pub fn push_pane_rows(&mut self, pane: HitPaneRows) {
+        self.pane_rows.push(pane);
+    }
+
+    /// Consulta os dados de linhas recortadas para `pane_id`.
+    pub fn pane_rows(&self, pane_id: PaneId) -> Option<&HitPaneRows> {
+        self.pane_rows.iter().find(|p| p.pane_id == pane_id)
+    }
+
+    /// Lista os retângulos das abas registradas para `pane_id` (útil para arraste/reordenação).
+    pub fn tab_items_for_pane(&self, pane_id: PaneId) -> Vec<(usize, Rect)> {
+        self.tab_regions
+            .iter()
+            .filter_map(|r| match r.target {
+                HitTarget::TabItem {
+                    pane_id: pid,
+                    tab_index,
+                    rect,
+                } if pid == pane_id => Some((tab_index, rect)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Executa hit-testing determinístico em ordem reversa de Z-order:
+    /// `overlays -> abas -> divisores BSP -> scrollbars -> gutter -> área de texto`.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<HitTarget> {
+        if let Some(region) = self
+            .overlay_regions
+            .iter()
+            .rev()
+            .find(|r| r.rect.contains(x, y))
+        {
+            return Some(region.target);
+        }
+        if let Some(region) = self
+            .tab_regions
+            .iter()
+            .rev()
+            .find(|r| r.rect.contains(x, y))
+        {
+            return Some(region.target);
+        }
+        if let Some(region) = self
+            .divider_regions
+            .iter()
+            .rev()
+            .find(|r| r.rect.contains(x, y))
+        {
+            return Some(region.target);
+        }
+        if let Some(region) = self
+            .scrollbar_regions
+            .iter()
+            .rev()
+            .find(|r| r.rect.contains(x, y))
+        {
+            return Some(region.target);
+        }
+        for pane in self.pane_rows.iter().rev() {
+            if pane.gutter_rect.contains(x, y) {
+                return Some(HitTarget::Gutter {
+                    pane_id: pane.pane_id,
+                    view_id: pane.view_id,
+                });
+            }
+            if pane.text_rect.contains(x, y) {
+                return Some(HitTarget::TextArea {
+                    pane_id: pane.pane_id,
+                    view_id: pane.view_id,
+                    text_rect: pane.text_rect,
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Granularidade inicial preservada durante uma seleção por arraste (*drag-selection*).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SelectionGranularity {
+    /// Seleção caractere a caractere (1º clique).
+    #[default]
+    Char,
+    /// Seleção por palavra com teto rígido de ±512 B (2º clique).
+    Word,
+    /// Seleção por linha lógica sem materialização (3º clique).
+    Line,
+}
+
+/// Rastreador 100% determinístico de clique simples / duplo / triplo baseado em
+/// `timestamp_ms: u64` (`dt <= 400 ms`, `dist <= 4 px`), sem dependência de relógio do SO.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ClickTracker {
+    last_timestamp_ms: Option<u64>,
+    last_pos: (f32, f32),
+    last_pane: Option<PaneId>,
+    click_count: u8,
+}
+
+impl ClickTracker {
+    /// Registra um novo clique em `(x, y)` no instante `timestamp_ms` sobre `pane_id`
+    /// e retorna a contagem atual (`1`, `2` ou `3`) e a [`SelectionGranularity`].
+    pub fn register_click(
+        &mut self,
+        pane_id: PaneId,
+        x: f32,
+        y: f32,
+        timestamp_ms: u64,
+    ) -> (u8, SelectionGranularity) {
+        let same_sequence = self.last_pane == Some(pane_id)
+            && self.last_timestamp_ms.is_some_and(|prev| {
+                timestamp_ms >= prev && timestamp_ms.saturating_sub(prev) <= MULTI_CLICK_MAX_DT_MS
+            })
+            && (x - self.last_pos.0).hypot(y - self.last_pos.1) <= MULTI_CLICK_MAX_DIST_PX;
+
+        self.click_count = if same_sequence {
+            match self.click_count {
+                1 => 2,
+                2 => 3,
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.last_timestamp_ms = Some(timestamp_ms);
+        self.last_pos = (x, y);
+        self.last_pane = Some(pane_id);
+
+        let granularity = match self.click_count {
+            2 => SelectionGranularity::Word,
+            3 => SelectionGranularity::Line,
+            _ => SelectionGranularity::Char,
+        };
+        (self.click_count, granularity)
+    }
+
+    /// Reinicia o rastreador (ex.: clique em outro elemento ou perda de foco).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.last_timestamp_ms = None;
+        self.last_pane = None;
+        self.click_count = 0;
+    }
+}
+
+/// Estado ativo de uma operação de arraste com o botão primário do mouse.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragState {
+    /// Seleção de texto preservando a granularidade inicial (`Char | Word | Line`).
+    TextSelection {
+        /// Painel folha onde o drag iniciou.
+        pane_id: PaneId,
+        /// View onde o drag iniciou.
+        view_id: ViewId,
+        /// Granularidade inicial travada no `PointerDown`.
+        granularity: SelectionGranularity,
+        /// Intervalo âncora inicial (ponto, palavra ou linha do clique original).
+        anchor_range: Range<ByteOffset>,
+        /// Última posição do ponteiro em pixels do viewport.
+        last_pos: (f32, f32),
+        /// Indica se o timer de auto-scroll está agendado no host.
+        auto_scroll_active: bool,
+    },
+    /// Arraste do thumb da barra de rolagem vertical.
+    ScrollbarThumb {
+        /// Painel folha.
+        pane_id: PaneId,
+        /// View rolada.
+        view_id: ViewId,
+        /// Retângulo da trilha vertical.
+        track_rect: Rect,
+        /// Altura do thumb no início do arraste.
+        thumb_height: f32,
+        /// Deslocamento vertical entre o ponto clicado e o topo do thumb.
+        grab_offset_y: f32,
+    },
+    /// Arraste de um divisor BSP para redimensionar sub-árvores.
+    PaneDivider {
+        /// Nó `Split` redimensionado.
+        node_id: BspNodeId,
+        /// Eixo de partição.
+        axis: SplitAxis,
+        /// Retângulo total do nó `Split`.
+        split_bounds: Rect,
+    },
+    /// Reordenação horizontal de uma aba dentro do seu painel folha.
+    TabReorder {
+        /// Painel folha dono das abas.
+        pane_id: PaneId,
+        /// Índice atual da aba sendo arrastada.
+        tab_index: usize,
+        /// Posição X onde o drag começou.
+        start_x: f32,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::{Arena, PaneId};
+
+    #[test]
+    fn click_tracker_detects_single_double_triple_and_resets_on_timeout_or_distance() {
+        let mut panes: Arena<PaneId, ()> = Arena::new();
+        let p1 = panes.insert(());
+        let p2 = panes.insert(());
+        let mut tracker = ClickTracker::default();
+
+        assert_eq!(tracker.register_click(p1, 100.0, 50.0, 1000), (1, SelectionGranularity::Char));
+        assert_eq!(tracker.register_click(p1, 102.0, 51.0, 1300), (2, SelectionGranularity::Word));
+        assert_eq!(tracker.register_click(p1, 101.0, 52.0, 1650), (3, SelectionGranularity::Line));
+        // 4º clique reinicia em 1.
+        assert_eq!(tracker.register_click(p1, 101.0, 52.0, 1800), (1, SelectionGranularity::Char));
+
+        // Ultrapassa 400 ms -> reinicia em 1.
+        assert_eq!(tracker.register_click(p1, 101.0, 52.0, 2201), (1, SelectionGranularity::Char));
+        // Ultrapassa 4 px -> reinicia em 1.
+        assert_eq!(tracker.register_click(p1, 106.0, 52.0, 2300), (1, SelectionGranularity::Char));
+        // Outro painel -> reinicia em 1.
+        assert_eq!(tracker.register_click(p2, 106.0, 52.0, 2350), (1, SelectionGranularity::Char));
+    }
+
+    #[test]
+    fn hit_layout_respects_reverse_z_order() {
+        let mut panes: Arena<PaneId, ()> = Arena::new();
+        let mut views: Arena<ViewId, ()> = Arena::new();
+        let p = panes.insert(());
+        let v = views.insert(());
+
+        let mut layout = HitLayout::default();
+        layout.push_pane_rows(HitPaneRows {
+            pane_id: p,
+            view_id: v,
+            gutter_rect: Rect::new(0.0, 30.0, 40.0, 300.0),
+            text_rect: Rect::new(40.0, 30.0, 500.0, 300.0),
+            scroll_x: 0.0,
+            rows: Vec::new(),
+        });
+        layout.push_tab(
+            Rect::new(0.0, 0.0, 120.0, 30.0),
+            HitTarget::TabItem {
+                pane_id: p,
+                tab_index: 0,
+                rect: Rect::new(0.0, 0.0, 120.0, 30.0),
+            },
+        );
+        layout.push_tab(
+            Rect::new(100.0, 5.0, 16.0, 20.0),
+            HitTarget::TabClose {
+                pane_id: p,
+                tab_index: 0,
+            },
+        );
+        layout.push_overlay(
+            Rect::new(50.0, 20.0, 200.0, 80.0),
+            HitTarget::OverlayPanel,
+        );
+
+        // Sobreposição: overlay vence sobre tab e texto.
+        assert_eq!(layout.hit_test(105.0, 25.0), Some(HitTarget::OverlayPanel));
+        // Fora do overlay: botão de fechar aba vence sobre o corpo da aba.
+        assert_eq!(
+            layout.hit_test(105.0, 10.0),
+            Some(HitTarget::TabClose {
+                pane_id: p,
+                tab_index: 0
+            })
+        );
+        // Gutter abaixo do overlay.
+        assert_eq!(
+            layout.hit_test(10.0, 150.0),
+            Some(HitTarget::Gutter {
+                pane_id: p,
+                view_id: v
+            })
+        );
+        // Área de texto abaixo do overlay.
+        assert!(matches!(
+            layout.hit_test(200.0, 200.0),
+            Some(HitTarget::TextArea { .. })
+        ));
+    }
+}

@@ -147,11 +147,45 @@ pub enum ThemeRole {
     PreeditUnderline = 14,
     /// Cor sutil para indicadores visuais de tabulação.
     TabIndicatorFg = 15,
+    /// Fundo da barra de abas por painel BSP.
+    TabBarBg = 16,
+    /// Fundo da aba ativa.
+    TabActiveBg = 17,
+    /// Texto da aba ativa.
+    TabActiveFg = 18,
+    /// Texto de abas inativas.
+    TabInactiveFg = 19,
+    /// Filete de destaque superior da aba ativa.
+    TabAccent = 20,
+    /// Fundo da trilha da scrollbar.
+    ScrollbarTrack = 21,
+    /// Cor padrão do indicador (thumb) da scrollbar.
+    ScrollbarThumb = 22,
+    /// Cor do indicador (thumb) da scrollbar durante arraste.
+    ScrollbarThumbActive = 23,
+    /// Fundo de destaque de ocorrências de busca no viewport.
+    SearchMatchBg = 24,
+    /// Fundo de destaque da ocorrência de busca atualmente selecionada.
+    SearchCurrentMatchBg = 25,
+    /// Borda de destaque da ocorrência de busca atual.
+    SearchCurrentMatchBorder = 26,
+    /// Fundo principal de painéis overlay (Find/Replace, Palette, Quick Open).
+    OverlayBg = 27,
+    /// Borda dos painéis overlay.
+    OverlayBorder = 28,
+    /// Fundo de caixas de texto `MiniInput` dentro de overlays.
+    OverlayInputBg = 29,
+    /// Fundo do item selecionado na lista de um Picker.
+    OverlayItemSelectedBg = 30,
+    /// Cor de destaque dos caracteres casados (*fuzzy match indices*) no Picker.
+    OverlayMatchFg = 31,
+    /// Cor semântica de erro (regex inválido, erro no `config.toml`).
+    ErrorFg = 32,
 }
 
 impl ThemeRole {
     /// Quantidade total de papéis semânticos suportados pelo [`Theme`].
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 33;
 
     #[inline]
     const fn index(self) -> usize {
@@ -192,6 +226,24 @@ impl Theme {
         let preedit_underline = Rgba8::from_hex_rgb(0xF59E0B);
         let tab_indicator = Rgba8::from_hex_rgb(0x3B4454);
 
+        let tab_bar_bg = Rgba8::from_hex_rgb(0x111318);
+        let tab_active_bg = Rgba8::from_hex_rgb(0x1B1F27);
+        let tab_active_fg = Rgba8::from_hex_rgb(0xF1F5F9);
+        let tab_inactive_fg = Rgba8::from_hex_rgb(0x8892A4);
+        let tab_accent = Rgba8::from_hex_rgb(0x60A5FA);
+        let sb_track = Rgba8::from_hex_rgb(0x13151A);
+        let sb_thumb = Rgba8::rgba(0x94, 0xA3, 0xB8, 0x55);
+        let sb_thumb_active = Rgba8::rgba(0x94, 0xA3, 0xB8, 0xAA);
+        let search_match = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x45);
+        let search_cur_bg = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x88);
+        let search_cur_border = Rgba8::from_hex_rgb(0xFBBF24);
+        let overlay_bg = Rgba8::from_hex_rgb(0x1C2029);
+        let overlay_border = Rgba8::from_hex_rgb(0x374151);
+        let overlay_input_bg = Rgba8::from_hex_rgb(0x12151B);
+        let overlay_item_sel = Rgba8::from_hex_rgb(0x283347);
+        let overlay_match_fg = Rgba8::from_hex_rgb(0x60A5FA);
+        let error_fg = Rgba8::from_hex_rgb(0xF87171);
+
         Self {
             styles: [
                 Style::fg_bg(editor_fg, editor_bg),                                       // EditorBg
@@ -210,6 +262,23 @@ impl Theme {
                 Style::fg_bg(preedit_fg, preedit_bg).with_attrs(StyleAttrs::UNDERLINE),   // PreeditFg
                 Style::fg(preedit_underline),                                             // PreeditUnderline
                 Style::fg(tab_indicator).with_attrs(StyleAttrs::DIM),                     // TabIndicatorFg
+                Style::fg_bg(tab_inactive_fg, tab_bar_bg),                                // TabBarBg
+                Style::fg_bg(tab_active_fg, tab_active_bg),                               // TabActiveBg
+                Style::fg_bg(tab_active_fg, tab_active_bg),                               // TabActiveFg
+                Style::fg_bg(tab_inactive_fg, tab_bar_bg),                                // TabInactiveFg
+                Style::fg(tab_accent),                                                    // TabAccent
+                Style::fg_bg(sb_track, sb_track),                                         // ScrollbarTrack
+                Style::fg_bg(sb_thumb, sb_thumb),                                         // ScrollbarThumb
+                Style::fg_bg(sb_thumb_active, sb_thumb_active),                           // ScrollbarThumbActive
+                Style::fg_bg(editor_fg, search_match),                                    // SearchMatchBg
+                Style::fg_bg(editor_fg, search_cur_bg),                                   // SearchCurrentMatchBg
+                Style::fg(search_cur_border),                                             // SearchCurrentMatchBorder
+                Style::fg_bg(editor_fg, overlay_bg),                                      // OverlayBg
+                Style::fg(overlay_border),                                                // OverlayBorder
+                Style::fg_bg(editor_fg, overlay_input_bg),                                // OverlayInputBg
+                Style::fg_bg(tab_active_fg, overlay_item_sel),                            // OverlayItemSelectedBg
+                Style::fg(overlay_match_fg).with_attrs(StyleAttrs::BOLD),                 // OverlayMatchFg
+                Style::fg(error_fg),                                                      // ErrorFg
             ],
         }
     }
@@ -233,6 +302,24 @@ impl Theme {
         let preedit_underline = Rgba8::from_hex_rgb(0xD97706);
         let tab_indicator = Rgba8::from_hex_rgb(0x94A3B8);
 
+        let tab_bar_bg = Rgba8::from_hex_rgb(0xE8EEF5);
+        let tab_active_bg = Rgba8::from_hex_rgb(0xFAFBFD);
+        let tab_active_fg = Rgba8::from_hex_rgb(0x0F172A);
+        let tab_inactive_fg = Rgba8::from_hex_rgb(0x64748B);
+        let tab_accent = Rgba8::from_hex_rgb(0x2563EB);
+        let sb_track = Rgba8::from_hex_rgb(0xF1F5F9);
+        let sb_thumb = Rgba8::rgba(0x64, 0x74, 0x8B, 0x55);
+        let sb_thumb_active = Rgba8::rgba(0x47, 0x55, 0x69, 0x99);
+        let search_match = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x40);
+        let search_cur_bg = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x88);
+        let search_cur_border = Rgba8::from_hex_rgb(0xD97706);
+        let overlay_bg = Rgba8::from_hex_rgb(0xFFFFFF);
+        let overlay_border = Rgba8::from_hex_rgb(0xCBD5E1);
+        let overlay_input_bg = Rgba8::from_hex_rgb(0xF1F5F9);
+        let overlay_item_sel = Rgba8::from_hex_rgb(0xDBEAFE);
+        let overlay_match_fg = Rgba8::from_hex_rgb(0x1D4ED8);
+        let error_fg = Rgba8::from_hex_rgb(0xDC2626);
+
         Self {
             styles: [
                 Style::fg_bg(editor_fg, editor_bg),
@@ -251,6 +338,23 @@ impl Theme {
                 Style::fg_bg(preedit_fg, preedit_bg).with_attrs(StyleAttrs::UNDERLINE),
                 Style::fg(preedit_underline),
                 Style::fg(tab_indicator).with_attrs(StyleAttrs::DIM),
+                Style::fg_bg(tab_inactive_fg, tab_bar_bg),
+                Style::fg_bg(tab_active_fg, tab_active_bg),
+                Style::fg_bg(tab_active_fg, tab_active_bg),
+                Style::fg_bg(tab_inactive_fg, tab_bar_bg),
+                Style::fg(tab_accent),
+                Style::fg_bg(sb_track, sb_track),
+                Style::fg_bg(sb_thumb, sb_thumb),
+                Style::fg_bg(sb_thumb_active, sb_thumb_active),
+                Style::fg_bg(editor_fg, search_match),
+                Style::fg_bg(editor_fg, search_cur_bg),
+                Style::fg(search_cur_border),
+                Style::fg_bg(editor_fg, overlay_bg),
+                Style::fg(overlay_border),
+                Style::fg_bg(editor_fg, overlay_input_bg),
+                Style::fg_bg(tab_active_fg, overlay_item_sel),
+                Style::fg(overlay_match_fg).with_attrs(StyleAttrs::BOLD),
+                Style::fg(error_fg),
             ],
         }
     }

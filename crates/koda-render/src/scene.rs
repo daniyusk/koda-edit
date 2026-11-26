@@ -4,14 +4,15 @@
 //! slices planos (`&[QuadInstance]` e `&[GlyphInstance]`), reutilizando `Vec`s e
 //! buffers temporários entre frames para zero alocações na heap no caminho quente.
 //!
-//! Executa recorte geométrico/UV exato por painel BSP em CPU para que múltiplos
-//! painéis divididos continuem sendo desenhados nos exatamente **2 draw calls**
-//! instanciados por frame.
+//! Executa recorte geométrico/UV exato por painel BSP e oclusão em CPU de glifos
+//! sob overlays opacos para que abas, scrollbars, destaques de busca e overlays
+//! continuem sendo desenhados nos exatamente **2 draw calls** instanciados por frame.
 
 use core::fmt::Write;
 
 use koda_core::{
-    PaneRenderFrame, Rect, RenderFrame, Rgba8, StatusBarFrame, StyleAttrs, Tier2IndexingState,
+    FindReplaceOverlayFrame, MiniInputVisual, OverlayFrame, PaneRenderFrame, PickerOverlayFrame,
+    Rect, RenderFrame, Rgba8, StatusBarFrame, StyleAttrs, TabBarFrame, Tier2IndexingState,
 };
 use koda_text::VisualSpanKind;
 
@@ -25,17 +26,24 @@ const GUTTER_RIGHT_PADDING_PX: f32 = 8.0;
 /// Margem horizontal interna da barra de status (pixels).
 const STATUS_BAR_PADDING_X_PX: f32 = 10.0;
 
-/// Raio sutil dos retângulos de seleção (pixels).
+/// Raio sutil dos retângulos de seleção e busca (pixels).
 const SELECTION_CORNER_RADIUS_PX: f32 = 2.0;
 
 /// Raio sutil dos cursores (pixels).
 const CURSOR_CORNER_RADIUS_PX: f32 = 0.5;
+
+/// Raio dos painéis de overlay (pixels).
+const OVERLAY_CORNER_RADIUS_PX: f32 = 6.0;
+
+/// Raio das caixas de entrada e botões dentro de overlays (pixels).
+const CONTROL_CORNER_RADIUS_PX: f32 = 4.0;
 
 /// Construtor de instâncias GPU reutilizável entre frames.
 #[derive(Debug)]
 pub struct SceneBuilder {
     quads: Vec<QuadInstance>,
     glyphs: Vec<GlyphInstance>,
+    overlay_occluders: Vec<Rect>,
     scratch_left: String,
     scratch_right: String,
     shaped_scratch: Vec<ShapedGlyph>,
@@ -52,8 +60,9 @@ impl SceneBuilder {
     /// Cria um [`SceneBuilder`] com buffers pré-alocados para o caminho quente.
     pub fn new() -> Self {
         Self {
-            quads: Vec::with_capacity(256),
-            glyphs: Vec::with_capacity(2048),
+            quads: Vec::with_capacity(512),
+            glyphs: Vec::with_capacity(4096),
+            overlay_occluders: Vec::with_capacity(4),
             scratch_left: String::with_capacity(128),
             scratch_right: String::with_capacity(64),
             shaped_scratch: Vec::with_capacity(256),
@@ -91,13 +100,29 @@ impl SceneBuilder {
     ) -> (&[QuadInstance], &[GlyphInstance]) {
         self.quads.clear();
         self.glyphs.clear();
+        self.overlay_occluders.clear();
         text.begin_frame();
 
+        // Coleta retângulos opacos de overlays para ocluir glifos de fundo no Pass 2
+        // mantendo estritamente os exatamente 2 draw calls instanciados por frame.
+        for overlay in &frame.overlays {
+            let b = overlay.bounds();
+            if !b.is_empty() {
+                self.overlay_occluders.push(b);
+            }
+        }
+
+        // 1. Painéis folha BSP (texto, gutter, busca, seleções, cursores, scrollbar).
         for pane in &frame.panes {
             self.emit_pane(pane, frame.divider_color, text, subpixel_lcd);
         }
 
-        // Divisores da árvore BSP entre painéis.
+        // 2. Barras de abas por folha BSP.
+        for tab_bar in &frame.tab_bars {
+            self.emit_tab_bar(tab_bar, text, subpixel_lcd);
+        }
+
+        // 3. Divisores da árvore BSP entre painéis.
         for &divider in &frame.dividers {
             if !divider.is_empty() {
                 self.quads.push(QuadInstance::solid(
@@ -110,9 +135,21 @@ impl SceneBuilder {
             }
         }
 
-        // Barra de status inferior.
+        // 4. Barra de status inferior.
         if let Some(ref status) = frame.status_bar {
             self.emit_status_bar(status, frame.divider_color, text, subpixel_lcd);
+        }
+
+        // 5. Overlays flutuantes (Find/Replace, Command Palette, Quick Open).
+        for overlay in &frame.overlays {
+            match overlay {
+                OverlayFrame::FindReplace(f) => {
+                    self.emit_find_replace_overlay(f, text, subpixel_lcd);
+                }
+                OverlayFrame::Picker(p) => {
+                    self.emit_picker_overlay(p, text, subpixel_lcd);
+                }
+            }
         }
 
         (&self.quads, &self.glyphs)
@@ -129,6 +166,122 @@ impl SceneBuilder {
         let (quads, glyphs) = self.build(frame, text, subpixel_lcd);
         text.flush_atlas(backend)?;
         backend.render_frame(frame.clear_color, quads, glyphs)
+    }
+
+    fn emit_tab_bar(
+        &mut self,
+        bar: &TabBarFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        if bar.rect.is_empty() {
+            return;
+        }
+
+        self.quads.push(QuadInstance::solid(
+            bar.rect.x,
+            bar.rect.y,
+            bar.rect.width,
+            bar.rect.height,
+            bar.background,
+        ));
+        // Borda inferior separadora da barra de abas.
+        self.quads.push(QuadInstance::solid(
+            bar.rect.x,
+            (bar.rect.bottom() - 1.0).max(bar.rect.y),
+            bar.rect.width,
+            1.0,
+            bar.border_color,
+        ));
+
+        let metrics = text.metrics();
+        let baseline_y =
+            compute_baseline_y(bar.rect.y, bar.rect.height, metrics.ascent, metrics.descent);
+
+        for tab in &bar.tabs {
+            let Some(clipped_tab) = clip_rect(tab.rect, bar.rect) else {
+                continue;
+            };
+
+            // Fundo da aba ativa + filete superior de acento.
+            if tab.is_active {
+                self.quads.push(QuadInstance::solid(
+                    clipped_tab.x,
+                    clipped_tab.y,
+                    clipped_tab.width,
+                    clipped_tab.height,
+                    tab.bg,
+                ));
+                if bar.is_focused {
+                    self.quads.push(QuadInstance::solid(
+                        clipped_tab.x,
+                        clipped_tab.y,
+                        clipped_tab.width,
+                        2.0,
+                        bar.accent_color,
+                    ));
+                }
+            }
+
+            // Separador vertical direito entre abas.
+            if let Some(sep) = clip_rect(
+                Rect::new(tab.rect.right() - 1.0, tab.rect.y, 1.0, tab.rect.height),
+                bar.rect,
+            ) {
+                self.quads.push(QuadInstance::solid(
+                    sep.x,
+                    sep.y,
+                    sep.width,
+                    sep.height,
+                    bar.border_color,
+                ));
+            }
+
+            // Rótulo da aba (recortado antes do botão `×`).
+            let label_clip = Rect::new(
+                tab.rect.x + 8.0,
+                tab.rect.y,
+                (tab.close_rect.x - tab.rect.x - 10.0).max(0.0),
+                tab.rect.height,
+            );
+            if let Some(eff_clip) = clip_rect(label_clip, bar.rect) {
+                self.scratch_left.clear();
+                self.scratch_left.push_str(&tab.title);
+                if tab.is_modified {
+                    self.scratch_left.push_str(" •");
+                }
+                let style = FontStyleKey {
+                    bold: tab.is_active,
+                    italic: false,
+                };
+                text.shape_into(&self.scratch_left, style, &mut self.shaped_scratch);
+                self.emit_shaped_glyphs(
+                    tab.rect.x + 8.0,
+                    baseline_y,
+                    tab.fg,
+                    eff_clip,
+                    text,
+                    subpixel_lcd,
+                    true,
+                );
+            }
+
+            // Botão `×` de fechamento.
+            if let Some(close_clip) = clip_rect(tab.close_rect, bar.rect) {
+                let close_w =
+                    text.shape_into("×", FontStyleKey::default(), &mut self.shaped_scratch);
+                let cx = tab.close_rect.x + (tab.close_rect.width - close_w) * 0.5;
+                self.emit_shaped_glyphs(
+                    cx,
+                    baseline_y,
+                    tab.fg,
+                    close_clip,
+                    text,
+                    subpixel_lcd,
+                    true,
+                );
+            }
+        }
     }
 
     fn emit_pane(
@@ -156,7 +309,6 @@ impl SceneBuilder {
                 pane.gutter_rect.height,
                 pane.gutter_bg,
             ));
-            // Separador vertical sutil de 1 px entre gutter e texto.
             self.quads.push(QuadInstance::solid(
                 (pane.gutter_rect.right() - 1.0).max(pane.gutter_rect.x),
                 pane.gutter_rect.y,
@@ -187,7 +339,6 @@ impl SceneBuilder {
 
             let baseline_y = compute_baseline_y(row.y, row.height, metrics.ascent, metrics.descent);
 
-            // Número da linha no gutter (somente na sublinha 0 da linha lógica).
             if row.wrap_subrow == 0 && !pane.gutter_rect.is_empty() {
                 self.scratch_left.clear();
                 let _ = write!(self.scratch_left, "{}", row.logical_row.saturating_add(1));
@@ -212,11 +363,36 @@ impl SceneBuilder {
                     pane.gutter_rect,
                     text,
                     subpixel_lcd,
+                    true,
                 );
             }
         }
 
-        // 3. Seleções destacadas.
+        // 3. Destaques de busca (`MatchSpan` recortados ao viewport).
+        for m in &pane.search_matches {
+            if let Some(clipped) = clip_rect(m.rect, pane.text_rect) {
+                if let Some(border) = m.border {
+                    self.quads.push(QuadInstance::bordered(
+                        [clipped.x, clipped.y, clipped.width, clipped.height],
+                        m.fill,
+                        border,
+                        1.0,
+                        SELECTION_CORNER_RADIUS_PX,
+                    ));
+                } else {
+                    self.quads.push(QuadInstance::rounded(
+                        clipped.x,
+                        clipped.y,
+                        clipped.width,
+                        clipped.height,
+                        m.fill,
+                        SELECTION_CORNER_RADIUS_PX,
+                    ));
+                }
+            }
+        }
+
+        // 4. Seleções destacadas.
         for sel in &pane.selections {
             if let Some(clipped) = clip_rect(sel.rect, pane.text_rect) {
                 self.quads.push(QuadInstance::rounded(
@@ -230,11 +406,10 @@ impl SceneBuilder {
             }
         }
 
-        // 4. Spans visíveis do texto (decorações em Pass 1 + glifos em Pass 2).
+        // 5. Spans visíveis do texto (decorações em Pass 1 + glifos em Pass 2).
         for row in &pane.rows {
             let baseline_y = compute_baseline_y(row.y, row.height, metrics.ascent, metrics.descent);
             for span in &row.spans {
-                // Fundo explícito do span quando difere do fundo padrão do painel.
                 if let Some(span_bg) = span.style.bg
                     && span_bg != pane.background
                     && let Some(clipped) = clip_rect(
@@ -253,7 +428,6 @@ impl SceneBuilder {
 
                 let fg = apply_dim(span.style.fg, span.style.attrs);
 
-                // Sublinhado e tachado em Pass 1.
                 if span.style.attrs.contains(StyleAttrs::UNDERLINE)
                     && let Some(clipped) = clip_rect(
                         Rect::new(
@@ -300,11 +474,19 @@ impl SceneBuilder {
 
                 let style_key = FontStyleKey::from_style_attrs(span.style.attrs);
                 text.shape_into(&span.text, style_key, &mut self.shaped_scratch);
-                self.emit_shaped_glyphs(span.x, baseline_y, fg, pane.text_rect, text, subpixel_lcd);
+                self.emit_shaped_glyphs(
+                    span.x,
+                    baseline_y,
+                    fg,
+                    pane.text_rect,
+                    text,
+                    subpixel_lcd,
+                    true,
+                );
             }
         }
 
-        // 5. Sobreposição de composição IME (preedit).
+        // 6. Sobreposição de composição IME (preedit).
         if let Some(ref preedit) = pane.ime_preedit
             && !preedit.text.is_empty()
         {
@@ -358,10 +540,11 @@ impl SceneBuilder {
                 pane.text_rect,
                 text,
                 subpixel_lcd,
+                true,
             );
         }
 
-        // 6. Cursores (primário e secundários), respeitando foco e ciclo de piscar.
+        // 7. Cursores (primário e secundários), respeitando foco e ciclo de piscar.
         if pane.is_focused && (self.cursor_visible || pane.ime_preedit.is_some()) {
             for cursor in &pane.cursors {
                 if let Some(clipped) = clip_rect(cursor.rect, pane.text_rect) {
@@ -375,6 +558,336 @@ impl SceneBuilder {
                     ));
                 }
             }
+        }
+
+        // 8. Barra de rolagem vertical (trilha + thumb arredondado via SDF).
+        if let Some(sb) = pane.scrollbar_v
+            && !sb.track_rect.is_empty()
+        {
+            self.quads.push(QuadInstance::solid(
+                sb.track_rect.x,
+                sb.track_rect.y,
+                sb.track_rect.width,
+                sb.track_rect.height,
+                sb.track_color,
+            ));
+            if !sb.thumb_rect.is_empty() {
+                self.quads.push(QuadInstance::rounded(
+                    sb.thumb_rect.x,
+                    sb.thumb_rect.y,
+                    sb.thumb_rect.width,
+                    sb.thumb_rect.height,
+                    sb.thumb_color,
+                    (sb.thumb_rect.width * 0.45).max(2.0),
+                ));
+            }
+        }
+    }
+
+    fn emit_find_replace_overlay(
+        &mut self,
+        find: &FindReplaceOverlayFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        // Painel flutuante opaco com cantos arredondados e borda SDF.
+        self.quads.push(QuadInstance::bordered(
+            [find.bounds.x, find.bounds.y, find.bounds.width, find.bounds.height],
+            find.bg,
+            find.border_color,
+            1.0,
+            OVERLAY_CORNER_RADIUS_PX,
+        ));
+
+        self.emit_mini_input(&find.query_input, text, subpixel_lcd);
+        if let Some(ref repl) = find.replace_input {
+            self.emit_mini_input(repl, text, subpixel_lcd);
+        }
+
+        let metrics = text.metrics();
+        if !find.counter_text.is_empty() && !find.counter_rect.is_empty() {
+            let baseline_y = compute_baseline_y(
+                find.counter_rect.y,
+                find.counter_rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+            text.shape_into(
+                &find.counter_text,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
+            );
+            self.emit_shaped_glyphs(
+                find.counter_rect.x + 4.0,
+                baseline_y,
+                find.counter_fg,
+                find.counter_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+
+        for btn in &find.buttons {
+            self.quads.push(QuadInstance::bordered(
+                [btn.rect.x, btn.rect.y, btn.rect.width, btn.rect.height],
+                btn.bg,
+                btn.border_color,
+                1.0,
+                CONTROL_CORNER_RADIUS_PX,
+            ));
+            let baseline_y = compute_baseline_y(
+                btn.rect.y,
+                btn.rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+            let style = FontStyleKey {
+                bold: btn.is_active,
+                italic: false,
+            };
+            let label_w = text.shape_into(&btn.label, style, &mut self.shaped_scratch);
+            let lx = btn.rect.x + (btn.rect.width - label_w) * 0.5;
+            self.emit_shaped_glyphs(
+                lx,
+                baseline_y,
+                btn.fg,
+                btn.rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+    }
+
+    fn emit_picker_overlay(
+        &mut self,
+        picker: &PickerOverlayFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        self.quads.push(QuadInstance::bordered(
+            [
+                picker.bounds.x,
+                picker.bounds.y,
+                picker.bounds.width,
+                picker.bounds.height,
+            ],
+            picker.bg,
+            picker.border_color,
+            1.0,
+            OVERLAY_CORNER_RADIUS_PX,
+        ));
+
+        self.emit_mini_input(&picker.input, text, subpixel_lcd);
+
+        let metrics = text.metrics();
+        if !picker.status_text.is_empty() && !picker.status_rect.is_empty() {
+            let baseline_y = compute_baseline_y(
+                picker.status_rect.y,
+                picker.status_rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+            let sw = text.shape_into(
+                &picker.status_text,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
+            );
+            let sx = (picker.status_rect.right() - sw - 4.0).max(picker.status_rect.x);
+            self.emit_shaped_glyphs(
+                sx,
+                baseline_y,
+                picker.status_fg,
+                picker.status_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+
+        for item in &picker.items {
+            if let Some(bg) = item.bg {
+                self.quads.push(QuadInstance::rounded(
+                    item.rect.x,
+                    item.rect.y,
+                    item.rect.width,
+                    item.rect.height,
+                    bg,
+                    CONTROL_CORNER_RADIUS_PX,
+                ));
+            }
+
+            let baseline_y = compute_baseline_y(
+                item.rect.y,
+                item.rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+
+            // Detalhe alinhado à direita (atalho ou diretório).
+            let mut label_right = item.rect.right() - 8.0;
+            if let Some(ref detail) = item.detail
+                && !detail.is_empty()
+            {
+                let dw = text.shape_into(detail, FontStyleKey::default(), &mut self.shaped_scratch);
+                let dx = (item.rect.right() - 8.0 - dw).max(item.rect.x + 8.0);
+                self.emit_shaped_glyphs(
+                    dx,
+                    baseline_y,
+                    item.detail_fg,
+                    item.rect,
+                    text,
+                    subpixel_lcd,
+                    false,
+                );
+                label_right = (dx - 10.0).max(item.rect.x + 8.0);
+            }
+
+            let label_clip = Rect::new(
+                item.rect.x + 8.0,
+                item.rect.y,
+                (label_right - (item.rect.x + 8.0)).max(0.0),
+                item.rect.height,
+            );
+            if label_clip.is_empty() {
+                continue;
+            }
+
+            if item.match_indices.is_empty() {
+                text.shape_into(&item.label, FontStyleKey::default(), &mut self.shaped_scratch);
+                self.emit_shaped_glyphs(
+                    label_clip.x,
+                    baseline_y,
+                    item.fg,
+                    label_clip,
+                    text,
+                    subpixel_lcd,
+                    false,
+                );
+            } else {
+                // Segmenta o rótulo em runs contínuos (normal vs match destacado em `match_fg`).
+                let mut pen_x = label_clip.x;
+                let mut run_start = 0usize;
+                let mut run_matched = false;
+                let mut has_run = false;
+
+                for (char_idx, (byte_idx, ch)) in item.label.char_indices().enumerate() {
+                    let is_match = item.match_indices.binary_search(&(char_idx as u32)).is_ok();
+                    if !has_run {
+                        run_start = byte_idx;
+                        run_matched = is_match;
+                        has_run = true;
+                    } else if is_match != run_matched {
+                        let slice = &item.label[run_start..byte_idx];
+                        let style = FontStyleKey {
+                            bold: run_matched,
+                            italic: false,
+                        };
+                        let adv = text.shape_into(slice, style, &mut self.shaped_scratch);
+                        self.emit_shaped_glyphs(
+                            pen_x,
+                            baseline_y,
+                            if run_matched { item.match_fg } else { item.fg },
+                            label_clip,
+                            text,
+                            subpixel_lcd,
+                            false,
+                        );
+                        pen_x += adv;
+                        run_start = byte_idx;
+                        run_matched = is_match;
+                    }
+                    let _ = ch;
+                }
+                if has_run && run_start < item.label.len() {
+                    let slice = &item.label[run_start..];
+                    let style = FontStyleKey {
+                        bold: run_matched,
+                        italic: false,
+                    };
+                    text.shape_into(slice, style, &mut self.shaped_scratch);
+                    self.emit_shaped_glyphs(
+                        pen_x,
+                        baseline_y,
+                        if run_matched { item.match_fg } else { item.fg },
+                        label_clip,
+                        text,
+                        subpixel_lcd,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    fn emit_mini_input(
+        &mut self,
+        input: &MiniInputVisual,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        self.quads.push(QuadInstance::bordered(
+            [
+                input.box_rect.x,
+                input.box_rect.y,
+                input.box_rect.width,
+                input.box_rect.height,
+            ],
+            input.bg,
+            input.border_color,
+            if input.is_focused { 1.5 } else { 1.0 },
+            CONTROL_CORNER_RADIUS_PX,
+        ));
+
+        if let Some(sel_rect) = input.selection_rect {
+            self.quads.push(QuadInstance::rounded(
+                sel_rect.x,
+                sel_rect.y,
+                sel_rect.width,
+                sel_rect.height,
+                input.selection_color,
+                SELECTION_CORNER_RADIUS_PX,
+            ));
+        }
+
+        if input.is_focused
+            && self.cursor_visible
+            && let Some(cursor_rect) = input.cursor_rect
+        {
+            self.quads.push(QuadInstance::rounded(
+                cursor_rect.x,
+                cursor_rect.y,
+                cursor_rect.width,
+                cursor_rect.height,
+                input.cursor_color,
+                CURSOR_CORNER_RADIUS_PX,
+            ));
+        }
+
+        let metrics = text.metrics();
+        let baseline_y = compute_baseline_y(
+            input.text_rect.y,
+            input.text_rect.height,
+            metrics.ascent,
+            metrics.descent,
+        );
+        let (display_str, color) = if input.text.is_empty() {
+            (input.placeholder.as_str(), input.placeholder_fg)
+        } else {
+            (input.text.as_str(), input.fg)
+        };
+        if !display_str.is_empty() {
+            text.shape_into(display_str, FontStyleKey::default(), &mut self.shaped_scratch);
+            self.emit_shaped_glyphs(
+                input.text_rect.x,
+                baseline_y,
+                color,
+                input.text_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
         }
     }
 
@@ -396,7 +909,6 @@ impl SceneBuilder {
             status.rect.height,
             bg,
         ));
-        // Borda superior de 1 px separando o workspace da barra de status.
         self.quads.push(QuadInstance::solid(
             status.rect.x,
             status.rect.y,
@@ -461,13 +973,13 @@ impl SceneBuilder {
             status.rect,
             text,
             subpixel_lcd,
+            true,
         );
 
-        // Recorta o segmento esquerdo antes de colidir com o segmento direito.
         let left_clip_w = (right_x - STATUS_BAR_PADDING_X_PX - status.rect.x).max(0.0);
         if left_clip_w > 0.0 {
             let left_clip = Rect::new(status.rect.x, status.rect.y, left_clip_w, status.rect.height);
-            text.shape_into(&self.scratch_left, style_key, &mut self.shaped_scratch);
+            let left_w = text.shape_into(&self.scratch_left, style_key, &mut self.shaped_scratch);
             self.emit_shaped_glyphs(
                 status.rect.x + STATUS_BAR_PADDING_X_PX,
                 baseline_y,
@@ -475,10 +987,35 @@ impl SceneBuilder {
                 left_clip,
                 text,
                 subpixel_lcd,
+                true,
             );
+
+            // Diagnóstico de erro em `config.toml` destacado em `status.error_fg`.
+            if let Some(ref cfg_err) = status.config_error {
+                let err_x = status.rect.x + STATUS_BAR_PADDING_X_PX + left_w + 16.0;
+                if err_x < left_clip.right() {
+                    let err_clip = Rect::new(
+                        err_x,
+                        status.rect.y,
+                        (left_clip.right() - err_x).max(0.0),
+                        status.rect.height,
+                    );
+                    text.shape_into(cfg_err, style_key, &mut self.shaped_scratch);
+                    self.emit_shaped_glyphs(
+                        err_x,
+                        baseline_y,
+                        status.error_fg,
+                        err_clip,
+                        text,
+                        subpixel_lcd,
+                        true,
+                    );
+                }
+            }
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn emit_shaped_glyphs(
         &mut self,
         origin_x: f32,
@@ -487,6 +1024,7 @@ impl SceneBuilder {
         clip: Rect,
         text: &mut TextSystem,
         subpixel_lcd: bool,
+        occlude_by_overlays: bool,
     ) {
         if clip.is_empty() || self.shaped_scratch.is_empty() {
             return;
@@ -501,7 +1039,6 @@ impl SceneBuilder {
             let gy = baseline - sg.y_offset;
             pen_x += sg.x_advance;
 
-            // Descarte rápido fora da janela horizontal de recorte.
             if gx + sg.x_advance + 64.0 < clip.x || gx - 64.0 > clip.right() {
                 continue;
             }
@@ -517,6 +1054,18 @@ impl SceneBuilder {
             let quad_w = f32::from(cached.width);
             let quad_h = f32::from(cached.height);
 
+            // Oclusão em CPU contra retângulos opacos de overlays: evita vazamento de
+            // glifos de fundo sobre painéis flutuantes no Pass 2 sem criar draw calls extras.
+            if occlude_by_overlays
+                && !self.overlay_occluders.is_empty()
+                && rect_intersects_any(
+                    Rect::new(quad_x, quad_y, quad_w, quad_h),
+                    &self.overlay_occluders,
+                )
+            {
+                continue;
+            }
+
             if let Some((clipped_pos, clipped_uv)) =
                 clip_glyph_rect([quad_x, quad_y, quad_w, quad_h], cached.uv_rect, cached.kind, clip)
             {
@@ -529,6 +1078,16 @@ impl SceneBuilder {
             }
         }
     }
+}
+
+#[inline]
+fn rect_intersects_any(r: Rect, occluders: &[Rect]) -> bool {
+    for &o in occluders {
+        if r.x < o.right() && r.right() > o.x && r.y < o.bottom() && r.bottom() > o.y {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -581,7 +1140,6 @@ fn clip_glyph_rect(
         return None;
     }
 
-    // Caso comum: totalmente dentro do painel (sem ajuste de UV).
     if (x0 - x).abs() < 1e-4
         && (y0 - y).abs() < 1e-4
         && (x1 - (x + w)).abs() < 1e-4
@@ -601,7 +1159,6 @@ fn clip_glyph_rect(
     let ty1 = ((y1 - y) / h).clamp(0.0, 1.0);
 
     let (nu0, nu1) = if kind == GlyphAtlasKind::SubpixelLcd {
-        // Mantém alinhamento em múltiplos de 3 texels para leitura (R, G, B) exata.
         let total_px = ((uv_x_max - uv_x_min) / 3.0).round().max(1.0);
         let px_start = (tx0 * total_px).floor();
         let px_end = (tx1 * total_px).ceil().max(px_start + 1.0).min(total_px);

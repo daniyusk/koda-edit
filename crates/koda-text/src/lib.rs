@@ -36,7 +36,7 @@ pub use marks::{
 pub use search::{
     KodaSearchCursor, MatchSpan, ReplaceAllBuild, ReplacementTemplate, SEARCH_RING_SLOT_BYTES,
     SEARCH_RING_SLOTS, SearchCancel, SearchError, SearchOptions, SearchOutcome, SearchQuery,
-    build_replace_all_changeset,
+    StreamReplaceOutcome, build_replace_all_changeset, stream_replace_all_to_writer,
 };
 pub use storage::{
     CacheStats, FileId, IndexingProgress, LruPageCache, MemoryReader, OpenConfig, OsFileReader,

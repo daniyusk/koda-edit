@@ -429,3 +429,83 @@ fn estimate_tier2_touched_bytes_is_zero_io_and_deduplicates_per_piece() {
         "apply_bulk_changeset deve preservar peças Tier 2 intocadas: antes={pieces_before}, depois={pieces_after}"
     );
 }
+
+#[test]
+fn stream_replace_all_to_writer_handles_tier2_captures_cancellation_and_bypasses_lru() {
+    // 256 KiB em Tier 2 (4 peças de 64 KiB) com ocorrências cruzando divisa de 64 KiB.
+    let mut text = String::new();
+    text.push_str(&"x".repeat(65_530));
+    text.push_str("key=alpha_1\n");
+    text.push_str(&"y".repeat(65_520));
+    text.push_str("KEY=BETA_2\n");
+    text.push_str(&"z".repeat(131_072));
+    text.push_str("key=gamma_3");
+
+    let reader = Arc::new(MemoryReader::from_str(&text));
+    let config = OpenConfig::default()
+        .with_tier2_threshold(128 * 1024)
+        .with_sync_prefix_bytes(64 * 1024);
+    let mut buf =
+        TextBuffer::open_reader(reader as Arc<dyn PositionalReader>, config).expect("open tier2");
+    buf.wait_for_indexing().expect("index");
+
+    let stats_before = buf.cache_stats().expect("tier2 cache stats");
+
+    // 1. Literal case-insensitive cruzando divisa de 64 KiB.
+    let mut out_lit = Vec::new();
+    let q_lit = SearchQuery::literal_case_insensitive("key=");
+    let res_lit = koda_text::stream_replace_all_to_writer(
+        &buf,
+        &q_lit,
+        "id:",
+        &mut out_lit,
+        SearchCancel::None,
+    )
+    .expect("stream literal");
+    assert!(!res_lit.cancelled);
+    assert_eq!(res_lit.replacement_count, 3);
+    assert_eq!(res_lit.bytes_written as usize, out_lit.len());
+    let lit_str = String::from_utf8(out_lit).expect("utf8");
+    assert!(lit_str.contains("id:alpha_1"));
+    assert!(lit_str.contains("id:BETA_2"));
+    assert!(lit_str.contains("id:gamma_3"));
+
+    // 2. Regex com expansão de capturas ($name / $1 / $$).
+    let mut out_re = Vec::new();
+    let q_re = SearchQuery::regex(r"(?i)key=(?P<val>[a-z]+)_(\d+)", true).expect("regex");
+    let res_re = koda_text::stream_replace_all_to_writer(
+        &buf,
+        &q_re,
+        "[${val}#$2$$]",
+        &mut out_re,
+        SearchCancel::None,
+    )
+    .expect("stream regex");
+    assert!(!res_re.cancelled);
+    assert_eq!(res_re.replacement_count, 3);
+    let re_str = String::from_utf8(out_re).expect("utf8");
+    assert!(re_str.contains("[alpha#1$]"));
+    assert!(re_str.contains("[BETA#2$]"));
+    assert!(re_str.contains("[gamma#3$]"));
+
+    // 3. Zero poluição do LruPageCache interativo do viewport!
+    let stats_after = buf.cache_stats().expect("tier2 cache stats");
+    assert_eq!(stats_before.hits, stats_after.hits);
+    assert_eq!(stats_before.misses, stats_after.misses);
+
+    // 4. Cancelamento cooperativo via AtomicU64.
+    let generation = AtomicU64::new(99);
+    let mut out_cancel = Vec::new();
+    let res_cancel = koda_text::stream_replace_all_to_writer(
+        &buf,
+        &q_lit,
+        "id:",
+        &mut out_cancel,
+        SearchCancel::Generation {
+            counter: &generation,
+            expected: 1,
+        },
+    )
+    .expect("cancelled");
+    assert!(res_cancel.cancelled);
+}

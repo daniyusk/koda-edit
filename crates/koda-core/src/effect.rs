@@ -5,11 +5,14 @@
 //! testes) executa os efeitos retornados por [`crate::EditorCore::dispatch`].
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_text::BufferSnapshot;
 
 use crate::arena::DocumentId;
+use crate::config::EditorConfig;
+use crate::overlay::PickerKind;
 use crate::render_frame::Rect;
 
 /// Intenção de efeito colateral produzida pelo núcleo headless para o host.
@@ -56,4 +59,72 @@ pub enum CoreEffect {
     /// Atualiza o retângulo âncora do IME no sistema operacional para posicionar
     /// a janela de candidatos junto ao cursor primário.
     UpdateImeArea(Rect),
+    /// Ativa ou desativa o timer periódico de auto-scroll durante arraste de seleção
+    /// fora da viewport (`ControlFlow::WaitUntil` enquanto `active == true`,
+    /// retornando imediatamente a `ControlFlow::Wait` quando `active == false`).
+    ScheduleAutoScroll {
+        /// `true` para agendar ticks de auto-scroll; `false` para cancelar imediatamente.
+        active: bool,
+        /// Intervalo alvo em milissegundos entre ticks (ex.: `16`).
+        interval_ms: u32,
+    },
+    /// Dispara uma busca streaming cancelável em background sobre um [`BufferSnapshot`].
+    StartSearch {
+        /// Geração monotônica desta busca.
+        generation: u64,
+        /// Documento pesquisado.
+        doc_id: DocumentId,
+        /// Snapshot imutável $O(1)$ (`Arc` CoW).
+        snapshot: BufferSnapshot,
+        /// Padrão literal ou expressão regular.
+        pattern: String,
+        /// Sensibilidade a maiúsculas/minúsculas.
+        case_sensitive: bool,
+        /// Modo expressão regular.
+        use_regex: bool,
+        /// Teto máximo de ocorrências materializadas em `Vec<MatchSpan>`.
+        max_matches: usize,
+    },
+    /// Cancela qualquer busca em andamento em background.
+    CancelSearch {
+        /// Nova geração mínima válida (qualquer execução anterior é descartada).
+        generation: u64,
+    },
+    /// Dispara `Replace All` em background (caminho atômico `ChangeSet` ou fallback
+    /// streaming em arquivo temporário + reabertura Tier 2).
+    StartReplaceAll {
+        /// Geração da operação.
+        generation: u64,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão do documento no momento do disparo.
+        doc_rev: u64,
+        /// Snapshot imutável $O(1)$ (`Arc` CoW).
+        snapshot: BufferSnapshot,
+        /// Padrão literal ou regex.
+        pattern: String,
+        /// Texto/template de substituição.
+        replacement: String,
+        /// Sensibilidade a maiúsculas/minúsculas.
+        case_sensitive: bool,
+        /// Modo expressão regular.
+        use_regex: bool,
+        /// Orçamento máximo de materialização em RAM em bytes antes de recorrer a streaming em disco.
+        ram_budget_bytes: usize,
+    },
+    /// Solicita filtragem fuzzy em 2 estágios (`frizbee`) para `CommandPalette` ou `QuickOpen`.
+    FilterPicker {
+        /// Geração monotônica da consulta.
+        generation: u64,
+        /// Modalidade do picker.
+        kind: PickerKind,
+        /// Consulta digitada pelo usuário.
+        query: String,
+        /// Quantidade máxima de itens visíveis que precisam de `MatchIndices`.
+        max_visible: usize,
+    },
+    /// Solicita ao host abrir (criando se não existir) o arquivo `config.toml` em uma aba.
+    OpenConfigFile,
+    /// Notifica o host que uma nova `Arc<EditorConfig>` foi aplicada no núcleo.
+    ConfigApplied(Arc<EditorConfig>),
 }

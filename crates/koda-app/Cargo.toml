@@ -18,6 +18,8 @@ workspace = true
 bitflags = "2"
 compact_str = "0.8"
 crossbeam-channel = "0.5"
+frizbee = { version = "0.13", default-features = false, features = ["std"] }
+ignore = "0.4"
 koda-core = { path = "../koda-core" }
 koda-render = { path = "../koda-render" }
 koda-text = { path = "../koda-text" }

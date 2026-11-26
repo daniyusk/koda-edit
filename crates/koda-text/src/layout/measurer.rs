@@ -25,6 +25,12 @@ pub trait TextMeasurer {
     /// Retorna `(bytes_consumidos, largura_consumida)`.
     fn fit_prefix(&self, text: &str, start_x: f32, max_width: f32) -> (usize, f32);
 
+    /// Resolve o offset de byte válido (fronteira de *grapheme cluster* / cluster
+    /// OpenType) dentro de `text` (fatia já recortada horizontalmente pelo
+    /// `Viewport2D`, iniciando em `start_x`) mais próximo de `target_x`,
+    /// encaixando o cursor na metade da largura do glifo.
+    fn hit_test_x(&self, text: &str, start_x: f32, target_x: f32) -> usize;
+
     /// Largura nominal de uma célula ASCII média, utilizada como heurística ao
     /// converter `scroll_x` diretamente para um [`crate::ByteOffset`] alvo em
     /// linhas gigantes no modo sem quebra de linha.
@@ -49,6 +55,11 @@ impl<T: TextMeasurer + ?Sized> TextMeasurer for &T {
     #[inline]
     fn fit_prefix(&self, text: &str, start_x: f32, max_width: f32) -> (usize, f32) {
         (**self).fit_prefix(text, start_x, max_width)
+    }
+
+    #[inline]
+    fn hit_test_x(&self, text: &str, start_x: f32, target_x: f32) -> usize {
+        (**self).hit_test_x(text, start_x, target_x)
     }
 
     #[inline]
@@ -198,6 +209,34 @@ impl TextMeasurer for MonospaceMeasurer {
         (consumed, width)
     }
 
+    fn hit_test_x(&self, text: &str, start_x: f32, target_x: f32) -> usize {
+        if text.is_empty() || !target_x.is_finite() || target_x <= start_x {
+            return 0;
+        }
+        let rel_x = target_x - start_x;
+        let bytes = text.as_bytes();
+
+        // Fast-path ASCII O(1) monoespaçado sem `\t`: encaixa na metade da célula.
+        if bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+            let col = ((rel_x / self.cell_width) + 0.5).floor().max(0.0) as usize;
+            return col.min(bytes.len());
+        }
+
+        let mut x = 0.0f32;
+        for (idx, grapheme) in text.grapheme_indices(true) {
+            let w = if grapheme == "\t" {
+                self.tab_advance(start_x + x)
+            } else {
+                self.measure_grapheme(grapheme)
+            };
+            if rel_x < x + w * 0.5 {
+                return idx;
+            }
+            x += w;
+        }
+        text.len()
+    }
+
     #[inline]
     fn nominal_cell_width(&self) -> f32 {
         self.cell_width
@@ -225,6 +264,33 @@ mod tests {
         let (bytes_tab, width_tab) = m.fit_prefix("a\tb", 0.0, 4.0);
         assert_eq!(bytes_tab, 2); // "a\t" ocupa 1 + 3 = 4 células
         assert!((width_tab - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hit_test_x_snaps_at_half_cell_for_ascii_tabs_and_unicode() {
+        let m = MonospaceMeasurer::new(10.0, 4);
+        assert_eq!(m.hit_test_x("abcdef", 0.0, -5.0), 0);
+        assert_eq!(m.hit_test_x("abcdef", 0.0, 4.9), 0);
+        assert_eq!(m.hit_test_x("abcdef", 0.0, 5.1), 1);
+        assert_eq!(m.hit_test_x("abcdef", 0.0, 24.9), 2);
+        assert_eq!(m.hit_test_x("abcdef", 0.0, 25.1), 3);
+        assert_eq!(m.hit_test_x("abcdef", 0.0, 999.0), 6);
+        assert_eq!(m.hit_test_x("abcdef", 100.0, 115.1), 2);
+
+        // Tab: 'a' = [0, 10), '\t' = [10, 40) (meio em 25), 'b' = [40, 50)
+        assert_eq!(m.hit_test_x("a\tb", 0.0, 24.9), 1);
+        assert_eq!(m.hit_test_x("a\tb", 0.0, 25.1), 2);
+        assert_eq!(m.hit_test_x("a\tb", 0.0, 46.0), 3);
+
+        #[cfg(feature = "monospace")]
+        {
+            // "e\u{0301}" (3 bytes, largura 10), "中" (3 bytes, largura 20)
+            let s = "e\u{0301}中";
+            assert_eq!(m.hit_test_x(s, 0.0, 4.9), 0);
+            assert_eq!(m.hit_test_x(s, 0.0, 5.1), "e\u{0301}".len());
+            assert_eq!(m.hit_test_x(s, 0.0, 19.9), "e\u{0301}".len());
+            assert_eq!(m.hit_test_x(s, 0.0, 20.1), s.len());
+        }
     }
 
     #[cfg(feature = "monospace")]

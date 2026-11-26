@@ -2,10 +2,11 @@
 //! (`fontique` + `harfrust` + `skrifa`).
 //!
 //! - **Fast-path ASCII $O(1)$:** tabela fixa `[f32; 128]` pré-calculada sem locks
-//!   nem alocações para `measure_grapheme` e o laço rápido de `fit_prefix`.
-//! - **Cache LRU Unicode:** cache limitado em `RefCell` para *grapheme clusters*
-//!   não-ASCII medidos sob demanda via `harfrust`, garantindo complexidade
-//!   `O(log N + W_viewport)` sem nunca moldar linhas inteiras fora do viewport.
+//!   nem alocações para `measure_grapheme`, `fit_prefix` e `hit_test_x`.
+//! - **Cache LRU Unicode & Busca Binária `harfrust`:** cache limitado em `RefCell`
+//!   para *grapheme clusters* não-ASCII medidos sob demanda via `harfrust` e busca
+//!   binária $O(\log K)$ sobre clusters OpenType/ligaduras em `hit_test_x`,
+//!   operando estritamente sobre a fatia horizontal recortada pelo `Viewport2D`.
 
 use core::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -13,16 +14,26 @@ use std::collections::{HashMap, VecDeque};
 use koda_text::TextMeasurer;
 
 use super::font_manager::{FontConfig, FontManager, FontMetrics, FontStyleKey};
-use super::shaper::TextShaper;
+use super::shaper::{ShapedGlyph, TextShaper};
 
 /// Capacidade padrão do cache LRU de larguras de grafemas Unicode.
 const UNICODE_MEASURE_CACHE_CAPACITY: usize = 4096;
+
+#[derive(Debug, Clone, Copy)]
+struct HitCluster {
+    byte_start: usize,
+    byte_end: usize,
+    x_start: f32,
+    x_end: f32,
+}
 
 struct UnicodeMeasureCache {
     fonts: FontManager,
     shaper: TextShaper,
     entries: HashMap<String, f32>,
     order: VecDeque<String>,
+    shaped_scratch: Vec<ShapedGlyph>,
+    cluster_scratch: Vec<HitCluster>,
     capacity: usize,
     hits: u64,
     misses: u64,
@@ -46,6 +57,8 @@ impl UnicodeMeasureCache {
             shaper: TextShaper::new(),
             entries: HashMap::with_capacity(256),
             order: VecDeque::with_capacity(256),
+            shaped_scratch: Vec::with_capacity(128),
+            cluster_scratch: Vec::with_capacity(128),
             capacity: capacity.max(64),
             hits: 0,
             misses: 0,
@@ -75,14 +88,105 @@ impl UnicodeMeasureCache {
         self.order.push_back(key);
         width
     }
+
+    /// Executa hit-testing em um segmento sem `\t` via shaping `harfrust` + busca
+    /// binária sobre os clusters produzidos (encaixando na metade da largura do glifo).
+    fn hit_test_segment(
+        &mut self,
+        segment: &str,
+        seg_start_x: f32,
+        target_x: f32,
+        font_size_px: f32,
+    ) -> (usize, f32, bool) {
+        self.shaped_scratch.clear();
+        self.cluster_scratch.clear();
+
+        let total_adv = self.shaper.shape_into(
+            segment,
+            FontStyleKey::default(),
+            font_size_px,
+            &mut self.fonts,
+            &mut self.shaped_scratch,
+        );
+
+        if target_x >= seg_start_x + total_adv {
+            return (segment.len(), total_adv, false);
+        }
+
+        if self.shaped_scratch.is_empty() {
+            // Fallback determinístico quando nenhuma fonte está carregada no ambiente.
+            let cell = self.fonts.metrics().cell_width.max(1.0);
+            let mut x = seg_start_x;
+            for (idx, g) in split_grapheme_indices(segment) {
+                let w = cell;
+                self.cluster_scratch.push(HitCluster {
+                    byte_start: idx,
+                    byte_end: idx + g.len(),
+                    x_start: x,
+                    x_end: x + w,
+                });
+                x += w;
+            }
+        } else {
+            // Agrupa glifos adjacentes com o mesmo `cluster_byte` preservando monotonicidade.
+            let mut pen_x = seg_start_x;
+            for &sg in &self.shaped_scratch {
+                let c_byte = (sg.cluster_byte as usize).min(segment.len());
+                let adv = sg.x_advance.max(0.0);
+                if let Some(last) = self.cluster_scratch.last_mut()
+                    && last.byte_start == c_byte
+                {
+                    last.x_end += adv;
+                } else {
+                    if let Some(prev) = self.cluster_scratch.last_mut() {
+                        prev.byte_end = c_byte.max(prev.byte_start);
+                    }
+                    self.cluster_scratch.push(HitCluster {
+                        byte_start: c_byte,
+                        byte_end: segment.len(),
+                        x_start: pen_x,
+                        x_end: pen_x + adv,
+                    });
+                }
+                pen_x += adv;
+            }
+            if let Some(last) = self.cluster_scratch.last_mut() {
+                last.byte_end = segment.len();
+            }
+        }
+
+        if self.cluster_scratch.is_empty() {
+            return (0, total_adv, true);
+        }
+
+        // Busca binária O(log K) pelo primeiro cluster cujo `x_end > target_x`.
+        let idx = self
+            .cluster_scratch
+            .partition_point(|c| c.x_end <= target_x);
+        if idx >= self.cluster_scratch.len() {
+            return (segment.len(), total_adv, true);
+        }
+
+        let cluster = self.cluster_scratch[idx];
+        let mid = (cluster.x_start + cluster.x_end) * 0.5;
+        let chosen = if target_x < mid {
+            cluster.byte_start
+        } else {
+            cluster.byte_end
+        };
+        let aligned = clamp_to_char_boundary(segment, chosen);
+        (aligned, total_adv, true)
+    }
 }
 
 /// Medidor tipográfico para o `DisplayMap` de `koda-text`.
 ///
 /// Combina fast-path ASCII $O(1)$ (tabela de 128 entradas) com cache LRU Unicode
-/// alimentado sob demanda por `harfrust` + `fontique`.
+/// e busca binária sobre clusters `harfrust` em `hit_test_x`.
 pub struct FontTextMeasurer {
     ascii_advances: [f32; 128],
+    is_uniform_monospace_ascii: bool,
+    has_loaded_font: bool,
     nominal_cell_width: f32,
     tab_size: u8,
     font_size_px: f32,
@@ -94,6 +198,7 @@ impl core::fmt::Debug for FontTextMeasurer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FontTextMeasurer")
             .field("nominal_cell_width", &self.nominal_cell_width)
+            .field("is_uniform_monospace_ascii", &self.is_uniform_monospace_ascii)
             .field("tab_size", &self.tab_size)
             .field("font_size_px", &self.font_size_px)
             .field("metrics", &self.metrics)
@@ -119,9 +224,14 @@ impl FontTextMeasurer {
         } else {
             metrics.cell_width.max(1.0)
         };
+        let is_uniform_monospace_ascii =
+            check_uniform_monospace_ascii(&ascii_advances, nominal_cell_width);
+        let has_loaded_font = fonts.loaded_face_count() > 0;
 
         Self {
             ascii_advances,
+            is_uniform_monospace_ascii,
+            has_loaded_font,
             nominal_cell_width,
             tab_size,
             font_size_px,
@@ -153,18 +263,38 @@ impl FontTextMeasurer {
 
     /// Atualiza o tamanho da fonte e reconstrói a tabela ASCII e o cache LRU.
     pub fn set_font_size_px(&mut self, font_size_px: f32) {
-        let mut cache = self.unicode_cache.borrow_mut();
-        cache.fonts.set_font_size_px(font_size_px);
-        self.ascii_advances = cache.fonts.build_ascii_advance_table();
-        self.metrics = cache.fonts.metrics();
-        self.font_size_px = cache.fonts.font_size_px();
+        self.unicode_cache.get_mut().fonts.set_font_size_px(font_size_px);
+        self.refresh_from_cache();
+    }
+
+    /// Reconfigura famílias, tamanho de fonte e `tab_size` (ex.: hot-reload de `config.toml`).
+    pub fn reconfigure(&mut self, config: FontConfig) {
+        self.unicode_cache.get_mut().fonts.reconfigure(config);
+        self.refresh_from_cache();
+    }
+
+    fn refresh_from_cache(&mut self) {
+        let cache = self.unicode_cache.get_mut();
+        let ascii_advances = cache.fonts.build_ascii_advance_table();
+        let metrics = cache.fonts.metrics();
+        let tab_size = cache.fonts.config().tab_size.max(1);
+        let font_size_px = cache.fonts.font_size_px();
+        let has_loaded_font = cache.fonts.loaded_face_count() > 0;
+        cache.entries.clear();
+        cache.order.clear();
+
+        self.ascii_advances = ascii_advances;
+        self.metrics = metrics;
+        self.tab_size = tab_size;
+        self.font_size_px = font_size_px;
         self.nominal_cell_width = if self.ascii_advances[b' ' as usize] > 0.0 {
             self.ascii_advances[b' ' as usize]
         } else {
             self.metrics.cell_width.max(1.0)
         };
-        cache.entries.clear();
-        cache.order.clear();
+        self.is_uniform_monospace_ascii =
+            check_uniform_monospace_ascii(&self.ascii_advances, self.nominal_cell_width);
+        self.has_loaded_font = has_loaded_font;
     }
 }
 
@@ -221,7 +351,6 @@ impl TextMeasurer for FontTextMeasurer {
             }
             let w = self.ascii_advances[usize::from(b)];
             if ascii_width + w > max_width + 1e-5 {
-                // Verifica que o próximo byte não inicia marca combinante (`>= 0x80`).
                 if bytes.get(i).copied().unwrap_or(0) < 0x80 {
                     return (ascii_consumed, ascii_width);
                 }
@@ -254,10 +383,102 @@ impl TextMeasurer for FontTextMeasurer {
         (consumed, width)
     }
 
+    fn hit_test_x(&self, text: &str, start_x: f32, target_x: f32) -> usize {
+        if text.is_empty() || !target_x.is_finite() || target_x <= start_x {
+            return 0;
+        }
+
+        let bytes = text.as_bytes();
+        let is_plain_ascii = bytes.iter().all(|&b| (0x20..=0x7E).contains(&b));
+
+        // Fast-path O(1) para trechos ASCII monoespaçados (sem tabs e sem pares de ligadura).
+        if is_plain_ascii
+            && self.is_uniform_monospace_ascii
+            && (!self.has_loaded_font || !may_contain_coding_ligature(bytes))
+        {
+            let rel_x = target_x - start_x;
+            let col = ((rel_x / self.nominal_cell_width) + 0.5).floor().max(0.0) as usize;
+            return col.min(bytes.len());
+        }
+
+        // Caminho geral: segmenta por `\t` e executa busca binária sobre clusters do `harfrust`.
+        let mut cache = self.unicode_cache.borrow_mut();
+        let mut cur_x = start_x;
+        let mut seg_start = 0usize;
+
+        while seg_start < text.len() {
+            let rel_tab = text[seg_start..].find('\t');
+            let seg_end = match rel_tab {
+                Some(rel) => seg_start + rel,
+                None => text.len(),
+            };
+
+            if seg_end > seg_start {
+                let seg = &text[seg_start..seg_end];
+                let (local_off, adv, hit) =
+                    cache.hit_test_segment(seg, cur_x, target_x, self.font_size_px);
+                if hit {
+                    return seg_start + local_off;
+                }
+                cur_x += adv;
+            }
+
+            if rel_tab.is_some() {
+                let tab_w = self.tab_advance(cur_x);
+                if target_x < cur_x + tab_w * 0.5 {
+                    return seg_end;
+                }
+                if target_x < cur_x + tab_w {
+                    return seg_end + 1;
+                }
+                cur_x += tab_w;
+                seg_start = seg_end + 1;
+            } else {
+                break;
+            }
+        }
+
+        text.len()
+    }
+
     #[inline]
     fn nominal_cell_width(&self) -> f32 {
         self.nominal_cell_width
     }
+}
+
+#[inline]
+fn check_uniform_monospace_ascii(table: &[f32; 128], cell: f32) -> bool {
+    if !cell.is_finite() || cell <= 0.0 {
+        return false;
+    }
+    (0x20usize..=0x7Eusize).all(|i| (table[i] - cell).abs() < 1e-2)
+}
+
+#[inline]
+fn may_contain_coding_ligature(bytes: &[u8]) -> bool {
+    // Detecta dois operadores/pontuação adjacentes capazes de formar ligadura OpenType (`->`, `!=`, `===`).
+    let mut prev_op = false;
+    for &b in bytes {
+        let is_op = matches!(
+            b,
+            b'!' | b'=' | b'<' | b'>' | b'-' | b'+' | b'*' | b'/' | b'&' | b'|' | b':' | b'.' | b'~'
+        );
+        if is_op && prev_op {
+            return true;
+        }
+        prev_op = is_op;
+    }
+    false
+}
+
+#[inline]
+fn clamp_to_char_boundary(s: &str, mut pos: usize) -> usize {
+    pos = pos.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
 }
 
 /// Segmenta `text` em fronteiras de *grapheme clusters* (CRLF, marcas combinantes,
@@ -274,7 +495,6 @@ fn split_grapheme_indices(text: &str) -> impl Iterator<Item = (usize, &str)> {
         let mut chars = rest.char_indices().peekable();
         let (_, first) = chars.next()?;
 
-        // Par CRLF inseparável.
         if first == '\r'
             && let Some(&(_, '\n')) = chars.peek()
         {
@@ -328,7 +548,7 @@ fn is_grapheme_extend(ch: char) -> bool {
     let cp = ch as u32;
     matches!(
         cp,
-        0x0300..=0x036F      // Combining Diacritical Marks
+        0x0300..=0x036F
             | 0x0483..=0x0489
             | 0x0591..=0x05BD
             | 0x05BF
@@ -348,14 +568,14 @@ fn is_grapheme_extend(ch: char) -> bool {
             | 0x0E31
             | 0x0E34..=0x0E3A
             | 0x0E47..=0x0E4E
-            | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
-            | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
-            | 0x200C          // ZWNJ
-            | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
-            | 0xFE00..=0xFE0F // Variation Selectors (inclui U+FE0E e U+FE0F)
-            | 0xFE20..=0xFE2F // Combining Half Marks
-            | 0x1F3FB..=0x1F3FF // Emoji Fitzpatrick Skin Tone Modifiers
-            | 0xE0100..=0xE01EF // Variation Selectors Supplement
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200C
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
     )
 }
 
@@ -389,5 +609,35 @@ mod tests {
         let (hits, misses) = measurer.unicode_cache_stats();
         assert_eq!(misses, 1);
         assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn hit_test_x_supports_ascii_o1_tabs_and_harfrust_unicode_clusters() {
+        // 1. Modo sem fontes do sistema: valida fast-path ASCII O(1) e fallback determinístico.
+        let m_no_sys = FontTextMeasurer::new(FontConfig {
+            use_system_fonts: false,
+            font_size_px: 16.0,
+            tab_size: 4,
+            ..FontConfig::default()
+        });
+        let cell = m_no_sys.nominal_cell_width();
+        assert_eq!(m_no_sys.hit_test_x("abcdef", 0.0, cell * 0.4), 0);
+        assert_eq!(m_no_sys.hit_test_x("abcdef", 0.0, cell * 0.6), 1);
+        assert_eq!(m_no_sys.hit_test_x("abcdef", 10.0, 10.0 + cell * 2.6), 3);
+        assert_eq!(m_no_sys.hit_test_x("a\tb", 0.0, cell * 2.1), 1);
+        assert_eq!(m_no_sys.hit_test_x("a\tb", 0.0, cell * 2.9), 2);
+
+        // 2. Com fontes do sistema (quando disponíveis): valida busca binária em clusters harfrust.
+        let m_sys = FontTextMeasurer::new(FontConfig::default());
+        let unicode_sample = "olá -> 🚀 fim";
+        let cell_sys = m_sys.nominal_cell_width();
+        for step in 0..20 {
+            let x = (step as f32) * cell_sys * 0.7;
+            let off = m_sys.hit_test_x(unicode_sample, 0.0, x);
+            assert!(
+                off <= unicode_sample.len() && unicode_sample.is_char_boundary(off),
+                "hit_test_x deve sempre retornar fronteira UTF-8 válida (x={x}, off={off})"
+            );
+        }
     }
 }

@@ -321,6 +321,14 @@ pub enum Action {
         /// Se `true`, preserva `anchor` estendendo a seleção.
         extend_selection: bool,
     },
+    /// Seleciona todo o conteúdo do documento em `O(1)`.
+    SelectAll,
+    /// Colapsa múltiplos cursores e/ou seleção ativa para o cursor primário.
+    CollapseCursors,
+    /// Adiciona um cursor adicional na linha imediatamente acima mantendo a coluna visual.
+    AddCursorAbove,
+    /// Adiciona um cursor adicional na linha imediatamente abaixo mantendo a coluna visual.
+    AddCursorBelow,
 
     // --- Viewport ---
     /// Rola verticalmente a quantidade informada de linhas (positivo desce).

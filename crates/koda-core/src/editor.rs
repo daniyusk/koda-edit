@@ -223,6 +223,9 @@ impl EditorCore {
             InputEvent::PointerDown { x, y, mods } => {
                 self.handle_pointer_down(x, y, mods, measurer);
             }
+            InputEvent::PointerDrag { x, y } => {
+                self.handle_pointer_drag(x, y, measurer);
+            }
             InputEvent::ClipboardPaste(text) => {
                 if !text.is_empty() {
                     self.insert_str_at_active_view(&text, measurer);
@@ -240,12 +243,49 @@ impl EditorCore {
                     effects.push(effect);
                 }
             }
+            InputEvent::ExternalFileReloaded { doc_id, buffer } => {
+                let should_reload = self
+                    .workspace
+                    .document(doc_id)
+                    .is_some_and(|doc| !doc.is_modified());
+                if should_reload
+                    && let Some(doc) = self.workspace.document_mut(doc_id)
+                {
+                    doc.reload_from_buffer(buffer);
+                    self.workspace.reset_views_for_document(doc_id);
+                }
+            }
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
             }
         }
 
         effects
+    }
+
+    /// Sincroniza na raiz local o progresso publicado pelos indexadores Tier 2
+    /// de todos os documentos abertos e atualiza os `DisplayMap`s afetados.
+    ///
+    /// Retorna `true` se houve avanço observável em pelo menos um documento.
+    pub fn poll_all_indexing(&mut self) -> bool {
+        let doc_ids: Vec<DocumentId> = self
+            .workspace
+            .documents()
+            .iter()
+            .map(|(id, _)| id)
+            .collect();
+        let mut any_changed = false;
+        for doc_id in doc_ids {
+            let changed = self
+                .workspace
+                .document_mut(doc_id)
+                .is_some_and(|doc| doc.poll_indexing());
+            if changed {
+                self.workspace.reset_views_for_document(doc_id);
+                any_changed = true;
+            }
+        }
+        any_changed
     }
 
     /// Constrói o [`RenderFrame`] completo para o viewport `viewport_px`,
@@ -346,6 +386,29 @@ impl EditorCore {
             }
             Action::MoveDown { extend_selection } => {
                 self.move_vertical(1, extend_selection, measurer);
+            }
+            Action::SelectAll => {
+                if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
+                    doc.break_history_coalesce();
+                    let end = ByteOffset(doc.buffer().len());
+                    view.selections =
+                        SelectionSet::single(SelectionRange::new(ByteOffset::ZERO, end));
+                    view.preferred_x = None;
+                }
+            }
+            Action::CollapseCursors => {
+                if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
+                    doc.break_history_coalesce();
+                    let head = view.selections.primary().head;
+                    view.selections = SelectionSet::point(head);
+                    view.preferred_x = None;
+                }
+            }
+            Action::AddCursorAbove => {
+                self.add_cursor_vertical(-1, measurer);
+            }
+            Action::AddCursorBelow => {
+                self.add_cursor_vertical(1, measurer);
             }
             Action::ScrollLines(delta) => {
                 let lh = self.config.line_height_px;
@@ -489,6 +552,7 @@ impl EditorCore {
 
         let lh = self.config.line_height_px.max(1.0);
         let extend = mods.contains(Modifiers::SHIFT);
+        let add_cursor = mods.contains(Modifiers::ALT);
 
         if let Some(view) = self.workspace.view_mut(hit.view_id) {
             let rel_y = (y - text_rect.y + view.scroll_y).max(0.0);
@@ -497,12 +561,22 @@ impl EditorCore {
             if let Ok(offset) =
                 view.display_to_buffer(DisplayPoint::new(logical_row, 0, rel_x), measurer)
             {
-                let next_range = if extend {
-                    SelectionRange::new(view.selections.primary().anchor, offset)
+                if add_cursor {
+                    let mut ranges = view.selections.ranges().to_vec();
+                    let new_range = SelectionRange::point(offset);
+                    ranges.push(new_range);
+                    let primary_idx = ranges.len() - 1;
+                    if let Ok(sel) = SelectionSet::new(ranges, primary_idx) {
+                        view.selections = sel;
+                    }
                 } else {
-                    SelectionRange::point(offset)
-                };
-                view.selections = SelectionSet::single(next_range);
+                    let next_range = if extend {
+                        SelectionRange::new(view.selections.primary().anchor, offset)
+                    } else {
+                        SelectionRange::point(offset)
+                    };
+                    view.selections = SelectionSet::single(next_range);
+                }
                 view.preferred_x = None;
             }
         }
@@ -510,6 +584,92 @@ impl EditorCore {
         if let Some(doc) = self.workspace.document_mut(doc_id) {
             doc.break_history_coalesce();
         }
+    }
+
+    fn handle_pointer_drag(&mut self, x: f32, y: f32, measurer: &dyn TextMeasurer) {
+        let Some(active_pane) = self.workspace.active_pane() else {
+            return;
+        };
+        let (workspace_rect, _) =
+            self.split_workspace_and_status_rects(self.viewport_px.0, self.viewport_px.1);
+        let (layouts, _) = self
+            .workspace
+            .layout_panes(workspace_rect, self.config.pane_divider_px);
+        let Some(layout) = layouts.into_iter().find(|l| l.pane_id == active_pane) else {
+            return;
+        };
+        let Some(doc_id) = self.workspace.view(layout.view_id).map(|v| v.doc_id()) else {
+            return;
+        };
+        let total_lines = self
+            .workspace
+            .document(doc_id)
+            .map_or(1, |d| d.buffer().line_count());
+        let (_, text_rect) = self.pane_sub_rects(layout.rect, total_lines, measurer);
+        let lh = self.config.line_height_px.max(1.0);
+
+        if let Some(view) = self.workspace.view_mut(layout.view_id) {
+            let rel_y = (y - text_rect.y + view.scroll_y).max(0.0);
+            let rel_x = (x - text_rect.x + view.scroll_x).max(0.0);
+            let logical_row = ((rel_y / lh).floor() as u32).min(total_lines.saturating_sub(1));
+            if let Ok(offset) =
+                view.display_to_buffer(DisplayPoint::new(logical_row, 0, rel_x), measurer)
+            {
+                let anchor = view.selections.primary().anchor;
+                view.selections = SelectionSet::single(SelectionRange::new(anchor, offset));
+                view.preferred_x = None;
+            }
+        }
+    }
+
+    fn add_cursor_vertical(&mut self, row_delta: i32, measurer: &dyn TextMeasurer) {
+        let Some((doc, view)) = self.workspace.active_doc_and_view_mut() else {
+            return;
+        };
+        doc.break_history_coalesce();
+        let total_lines = doc.buffer().line_count();
+        let last_row = total_lines.saturating_sub(1);
+
+        let anchor_head = if row_delta < 0 {
+            view.selections
+                .ranges()
+                .first()
+                .map_or(ByteOffset::ZERO, |r| r.head)
+        } else {
+            view.selections
+                .ranges()
+                .last()
+                .map_or(ByteOffset::ZERO, |r| r.head)
+        };
+
+        let Ok(dp) = view.buffer_to_display(anchor_head, measurer) else {
+            return;
+        };
+        let target_row = if row_delta < 0 {
+            if dp.logical_row == 0 {
+                return;
+            }
+            dp.logical_row - 1
+        } else {
+            if dp.logical_row >= last_row {
+                return;
+            }
+            dp.logical_row + 1
+        };
+
+        let Ok(new_offset) =
+            view.display_to_buffer(DisplayPoint::new(target_row, 0, dp.x), measurer)
+        else {
+            return;
+        };
+
+        let mut ranges = view.selections.ranges().to_vec();
+        ranges.push(SelectionRange::point(new_offset));
+        let primary_idx = ranges.len() - 1;
+        if let Ok(sel) = SelectionSet::new(ranges, primary_idx) {
+            view.selections = sel;
+        }
+        view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
     }
 
     fn insert_str_at_active_view(&mut self, text: &str, measurer: &dyn TextMeasurer) {
@@ -796,7 +956,9 @@ impl EditorCore {
         Some(out)
     }
 
-    fn active_cursor_ime_rect(&mut self, measurer: &dyn TextMeasurer) -> Option<Rect> {
+    /// Retorna o retângulo âncora do cursor primário no painel focado em pixels
+    /// do viewport, utilizado pelo host para posicionar a janela de candidatos IME.
+    pub fn active_cursor_ime_rect(&mut self, measurer: &dyn TextMeasurer) -> Option<Rect> {
         let active_pane = self.workspace.active_pane()?;
         let (workspace_rect, _) =
             self.split_workspace_and_status_rects(self.viewport_px.0, self.viewport_px.1);

@@ -439,3 +439,79 @@ fn clipboard_copy_cut_and_paste_emit_effects_and_mutate_buffer() {
         "alpha gamma"
     );
 }
+
+#[test]
+fn multi_cursor_add_select_all_drag_collapse_and_external_reload() {
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("multi.txt"),
+            buffer: TextBuffer::from_str("aaa\nbbb\nccc"),
+        },
+        &measurer,
+    );
+    let _ = core.build_render_frame((600.0, 300.0), &measurer);
+
+    // Adiciona 2 cursores abaixo (Ctrl+Alt+Down x2) e digita em paralelo.
+    core.dispatch(InputEvent::Action(Action::AddCursorBelow), &measurer);
+    core.dispatch(InputEvent::Action(Action::AddCursorBelow), &measurer);
+    let view_id = core.workspace().active_view_id().expect("view");
+    assert_eq!(core.workspace().view(view_id).expect("view").selections.len(), 3);
+
+    core.dispatch(
+        InputEvent::Action(Action::InsertText(CompactString::const_new(">"))),
+        &measurer,
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+    assert_eq!(
+        core.workspace().document(doc_id).expect("doc").buffer().to_string(),
+        ">aaa\n>bbb\n>ccc"
+    );
+
+    // Escape com MULTI_CURSOR colapsa para 1 cursor.
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::Escape, Modifiers::empty()),
+            text: None,
+        },
+        &measurer,
+    );
+    assert_eq!(core.workspace().view(view_id).expect("view").selections.len(), 1);
+
+    // ExternalFileReloaded NÃO sobrescreve documento com edições não salvas.
+    core.dispatch(
+        InputEvent::ExternalFileReloaded {
+            doc_id,
+            buffer: TextBuffer::from_str("external"),
+        },
+        &measurer,
+    );
+    assert_eq!(
+        core.workspace().document(doc_id).expect("doc").buffer().to_string(),
+        ">aaa\n>bbb\n>ccc"
+    );
+
+    // Após SaveCompleted, ExternalFileReloaded recarrega normalmente.
+    let rev = core.workspace().document(doc_id).expect("doc").revision();
+    core.dispatch(InputEvent::SaveCompleted { doc_id, rev }, &measurer);
+    core.dispatch(
+        InputEvent::ExternalFileReloaded {
+            doc_id,
+            buffer: TextBuffer::from_str("external"),
+        },
+        &measurer,
+    );
+    assert_eq!(
+        core.workspace().document(doc_id).expect("doc").buffer().to_string(),
+        "external"
+    );
+
+    // SelectAll + active_cursor_ime_rect público.
+    core.dispatch(InputEvent::Action(Action::SelectAll), &measurer);
+    assert_eq!(
+        core.workspace().view(view_id).expect("view").selections.primary().len(),
+        "external".len()
+    );
+    assert!(core.active_cursor_ime_rect(&measurer).is_some());
+}

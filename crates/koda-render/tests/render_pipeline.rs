@@ -92,6 +92,25 @@ fn editor_core_render_frame_translates_into_two_flat_gpu_slices_without_hot_real
         patches_after_warmup,
         "GlyphAtlas must hit cache on steady-state frames without re-uploading"
     );
+
+    // Ocultar cursor para o ciclo de piscar deve omitir o quad do cursor quando não há preedit.
+    editor.dispatch(InputEvent::Ime(ImeEvent::Disabled), &measurer);
+    let clean_frame = editor.build_render_frame((1024.0, 768.0), &measurer);
+    scene.set_cursor_visible(true);
+    scene
+        .render_to_backend(&clean_frame, &mut text_system, &mut backend)
+        .expect("render with cursor");
+    let quads_with_cursor = backend.last_quads.len();
+
+    scene.set_cursor_visible(false);
+    scene
+        .render_to_backend(&clean_frame, &mut text_system, &mut backend)
+        .expect("render without cursor");
+    let quads_without_cursor = backend.last_quads.len();
+    assert!(
+        quads_without_cursor < quads_with_cursor,
+        "hiding cursor blink must omit cursor quad(s)"
+    );
 }
 
 #[test]

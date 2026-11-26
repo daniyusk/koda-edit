@@ -39,6 +39,7 @@ pub struct SceneBuilder {
     scratch_left: String,
     scratch_right: String,
     shaped_scratch: Vec<ShapedGlyph>,
+    cursor_visible: bool,
 }
 
 impl Default for SceneBuilder {
@@ -56,7 +57,20 @@ impl SceneBuilder {
             scratch_left: String::with_capacity(128),
             scratch_right: String::with_capacity(64),
             shaped_scratch: Vec::with_capacity(256),
+            cursor_visible: true,
         }
+    }
+
+    /// Controla a visibilidade do cursor no painel focado (ex.: ciclo de piscar).
+    #[inline]
+    pub fn set_cursor_visible(&mut self, visible: bool) {
+        self.cursor_visible = visible;
+    }
+
+    /// Indica se os cursores do painel focado serão emitidos no próximo frame.
+    #[inline]
+    pub const fn cursor_visible(&self) -> bool {
+        self.cursor_visible
     }
 
     /// Retorna as capacidades atuais `(quads_cap, glyphs_cap)` dos buffers internos.
@@ -347,17 +361,19 @@ impl SceneBuilder {
             );
         }
 
-        // 6. Cursores (primário e secundários).
-        for cursor in &pane.cursors {
-            if let Some(clipped) = clip_rect(cursor.rect, pane.text_rect) {
-                self.quads.push(QuadInstance::rounded(
-                    clipped.x,
-                    clipped.y,
-                    clipped.width,
-                    clipped.height,
-                    cursor.color,
-                    CURSOR_CORNER_RADIUS_PX,
-                ));
+        // 6. Cursores (primário e secundários), respeitando foco e ciclo de piscar.
+        if pane.is_focused && (self.cursor_visible || pane.ime_preedit.is_some()) {
+            for cursor in &pane.cursors {
+                if let Some(clipped) = clip_rect(cursor.rect, pane.text_rect) {
+                    self.quads.push(QuadInstance::rounded(
+                        clipped.x,
+                        clipped.y,
+                        clipped.width,
+                        clipped.height,
+                        cursor.color,
+                        CURSOR_CORNER_RADIUS_PX,
+                    ));
+                }
             }
         }
     }

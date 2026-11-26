@@ -358,6 +358,7 @@ impl KeyResolver {
         let shift = Modifiers::SHIFT;
         let ctrl = Modifiers::CTRL;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
 
         // Edição básica
         r.bind(KeyStroke::named(NamedKey::Backspace, none), Action::Backspace);
@@ -459,7 +460,34 @@ impl KeyResolver {
             Action::DocEnd { extend_selection: true },
         );
 
-        // Workspace e clipboard
+        // Workspace, seleção global, multi-cursor e clipboard
+        r.bind(KeyStroke::char('a', ctrl), Action::SelectAll);
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowUp, ctrl_alt),
+            Action::AddCursorAbove,
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowDown, ctrl_alt),
+            Action::AddCursorBelow,
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::PageUp, none),
+            Action::ScrollLines(-20.0),
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::PageDown, none),
+            Action::ScrollLines(20.0),
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Escape, none),
+            ContextMatcher::always().require_flags(ContextFlags::MULTI_CURSOR),
+            Action::CollapseCursors,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Escape, none),
+            ContextMatcher::always().require_flags(ContextFlags::HAS_SELECTION),
+            Action::CollapseCursors,
+        );
         r.bind(KeyStroke::char('s', ctrl), Action::Save);
         r.bind(KeyStroke::char('c', ctrl), Action::Copy);
         r.bind(KeyStroke::char('x', ctrl), Action::Cut);

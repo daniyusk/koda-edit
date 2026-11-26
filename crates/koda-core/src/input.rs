@@ -60,8 +60,16 @@ pub enum InputEvent {
         x: f32,
         /// Coordenada vertical em pixels.
         y: f32,
-        /// Modificadores ativos durante o clique (ex.: `SHIFT` estende seleção).
+        /// Modificadores ativos durante o clique (ex.: `SHIFT` estende seleção, `ALT` adiciona cursor).
         mods: Modifiers,
+    },
+    /// Arraste com botão primário pressionado em coordenadas `(x, y)` em pixels,
+    /// estendendo a seleção primária sem quebrar o ponto âncora inicial.
+    PointerDrag {
+        /// Coordenada horizontal em pixels.
+        x: f32,
+        /// Coordenada vertical em pixels.
+        y: f32,
     },
     /// Texto entregue pelo host em resposta a [`crate::CoreEffect::RequestClipboardPaste`].
     ClipboardPaste(String),
@@ -77,6 +85,14 @@ pub enum InputEvent {
         /// Caminho do arquivo aberto.
         path: PathBuf,
         /// Buffer carregado via `TextBuffer::open_file`.
+        buffer: TextBuffer,
+    },
+    /// Notificação do host de que um documento aberto foi recarregado do disco após
+    /// alteração externa detectada no diretório pai (aplicado apenas se não modificado).
+    ExternalFileReloaded {
+        /// Documento alvo do recarregamento.
+        doc_id: DocumentId,
+        /// Novo buffer recarregado via `TextBuffer::open_file`.
         buffer: TextBuffer,
     },
     /// Redimensionamento do viewport da janela em pixels.

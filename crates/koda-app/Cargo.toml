@@ -15,6 +15,11 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+bitflags = "2"
+compact_str = "0.8"
+crossbeam-channel = "0.5"
 koda-core = { path = "../koda-core" }
 koda-render = { path = "../koda-render" }
 koda-text = { path = "../koda-text" }
+notify = "9"
+winit = "0.30.13"

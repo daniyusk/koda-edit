@@ -1,0 +1,816 @@
+//! Sistema de atalhos em árvore de prefixos ([`KeyTrie`]) e resolvedor contextual
+//! ([`KeyResolver`]).
+//!
+//! Suporta:
+//! - Avaliação `O(1)` de [`KeyContext`] (`ContextFlags` + `EditorMode` + `FocusTarget`).
+//! - Sequências multi-tecla (*chords*, ex.: `Ctrl+K Ctrl+C`) e nós *sticky*.
+//! - Anulação explícita via [`BindingTarget::Unbind`] sobrescrevendo camadas inferiores.
+//! - Matching por tecla lógica (`CoreKey`) com fallback para código físico (`PhysicalCode`).
+//! - Fallback seguro para texto digitado (`KeyEvent::text`), preservando *dead keys*
+//!   (ABNT2 / US-Intl) e AltGr sem vazar caracteres de controle.
+
+use bitflags::bitflags;
+use compact_str::CompactString;
+
+use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
+use crate::workspace::SplitAxis;
+
+bitflags! {
+    /// Flags de contexto avaliadas durante a resolução de atalhos.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct ContextFlags: u16 {
+        /// Existe ao menos uma seleção não vazia na view ativa.
+        const HAS_SELECTION = 1 << 0;
+        /// Existem múltiplos cursores ativos na view (`selections.len() > 1`).
+        const MULTI_CURSOR  = 1 << 1;
+        /// Composição IME em andamento (`ime_preedit.is_some()`).
+        const IME_COMPOSING = 1 << 2;
+        /// Documento ativo marcado como somente-leitura.
+        const READ_ONLY     = 1 << 3;
+        /// Há um prefixo de *chord* pendente no [`KeyResolver`].
+        const CHORD_PENDING = 1 << 4;
+        /// Documento ativo possui alterações não salvas.
+        const MODIFIED      = 1 << 5;
+    }
+}
+
+/// Modo operacional lógico do editor.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EditorMode {
+    /// Modo padrão de edição direta.
+    #[default]
+    Normal,
+    /// Paleta de comandos ou prompt ativo.
+    CommandPalette,
+}
+
+/// Elemento lógico que detém o foco de teclado.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FocusTarget {
+    /// Área de edição de texto do painel ativo.
+    #[default]
+    Editor,
+    /// Barra de status.
+    StatusBar,
+    /// Sobreposição / diálogo / paleta.
+    Overlay,
+}
+
+/// Instantâneo de contexto avaliado pelo [`KeyResolver`] a cada evento de teclado.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyContext {
+    /// Flags booleanas ativas.
+    pub flags: ContextFlags,
+    /// Modo lógico ativo do editor.
+    pub mode: EditorMode,
+    /// Alvo de foco atual.
+    pub focus: FocusTarget,
+}
+
+/// Predicado declarativo avaliado contra um [`KeyContext`] em `O(1)`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ContextMatcher {
+    /// Todas estas flags devem estar ligadas.
+    pub required_flags: ContextFlags,
+    /// Nenhuma destas flags pode estar ligada.
+    pub forbidden_flags: ContextFlags,
+    /// Modo exigido, se especificado.
+    pub mode: Option<EditorMode>,
+    /// Alvo de foco exigido, se especificado.
+    pub focus: Option<FocusTarget>,
+}
+
+impl ContextMatcher {
+    /// Predicado irrestrito que casa com qualquer [`KeyContext`].
+    #[inline]
+    pub const fn always() -> Self {
+        Self {
+            required_flags: ContextFlags::empty(),
+            forbidden_flags: ContextFlags::empty(),
+            mode: None,
+            focus: None,
+        }
+    }
+
+    /// Exige que todas as `flags` estejam ativas.
+    #[inline]
+    pub const fn require_flags(mut self, flags: ContextFlags) -> Self {
+        self.required_flags = self.required_flags.union(flags);
+        self
+    }
+
+    /// Proíbe que qualquer flag de `flags` esteja ativa.
+    #[inline]
+    pub const fn forbid_flags(mut self, flags: ContextFlags) -> Self {
+        self.forbidden_flags = self.forbidden_flags.union(flags);
+        self
+    }
+
+    /// Restringe o binding a um [`EditorMode`] específico.
+    #[inline]
+    pub const fn in_mode(mut self, mode: EditorMode) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Restringe o binding a um [`FocusTarget`] específico.
+    #[inline]
+    pub const fn in_focus(mut self, focus: FocusTarget) -> Self {
+        self.focus = Some(focus);
+        self
+    }
+
+    /// Avalia se `ctx` satisfaz todas as restrições deste predicado.
+    #[inline]
+    pub const fn matches(&self, ctx: KeyContext) -> bool {
+        if !ctx.flags.contains(self.required_flags) {
+            return false;
+        }
+        if ctx.flags.intersects(self.forbidden_flags) {
+            return false;
+        }
+        if let Some(mode) = self.mode
+            && (mode as u8) != (ctx.mode as u8)
+        {
+            return false;
+        }
+        if let Some(focus) = self.focus
+            && (focus as u8) != (ctx.focus as u8)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Alvo terminal de um binding no [`KeyTrie`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BindingTarget {
+    /// Executa a [`Action`] especificada.
+    Action(Action),
+    /// Anula explicitamente qualquer binding anterior ou herdado para esta sequência.
+    Unbind,
+}
+
+/// Entrada filha em um [`KeyTrie::Node`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyTrieEntry {
+    /// Tecla/modificadores que disparam esta aresta.
+    pub stroke: KeyStroke,
+    /// Filtro de contexto que precisa ser satisfeito.
+    pub when: ContextMatcher,
+    /// Sub-árvore ou folha alcançada.
+    pub trie: KeyTrie,
+}
+
+/// Árvore de prefixos para resolução de atalhos simples, *chords* e nós *sticky*.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyTrie {
+    /// Folha terminal produzindo [`BindingTarget::Action`] ou [`BindingTarget::Unbind`].
+    Leaf(BindingTarget),
+    /// Nó interno contendo bindings filhos para o prefixo atual.
+    Node {
+        /// Rótulo legível deste nó/prefixo (ex.: `"Ctrl+K"`), exibível na status bar.
+        label: CompactString,
+        /// Quando `true`, mantém o cursor do resolver neste nó após executar
+        /// uma folha filha até receber `Escape` ou tecla não mapeada.
+        is_sticky: bool,
+        /// Arestas filhas avaliadas em ordem reversa (última inserida tem precedência).
+        children: Vec<KeyTrieEntry>,
+    },
+}
+
+impl KeyTrie {
+    /// Cria um nó interno vazio com rótulo e flag `is_sticky`.
+    #[inline]
+    pub fn node(label: impl Into<CompactString>, is_sticky: bool) -> Self {
+        Self::Node {
+            label: label.into(),
+            is_sticky,
+            children: Vec::new(),
+        }
+    }
+
+    /// Insere ou sobrescreve `sequence` nesta árvore com predicado `when` e alvo `target`.
+    pub fn insert_sequence(
+        &mut self,
+        sequence: &[KeyStroke],
+        when: ContextMatcher,
+        target: BindingTarget,
+    ) {
+        let Some((&first, rest)) = sequence.split_first() else {
+            return;
+        };
+
+        let Self::Node { children, .. } = self else {
+            return;
+        };
+
+        if rest.is_empty() {
+            children.retain(|e| !(e.stroke == first && e.when == when));
+            children.push(KeyTrieEntry {
+                stroke: first,
+                when,
+                trie: Self::Leaf(target),
+            });
+            return;
+        }
+
+        // Procura nó intermediário compatível já existente para estender o chord.
+        if let Some(pos) = children
+            .iter()
+            .rposition(|e| e.stroke == first && e.when == when && matches!(e.trie, Self::Node { .. }))
+        {
+            children[pos].trie.insert_sequence(rest, when, target);
+            return;
+        }
+
+        let mut child_node = Self::node(format_stroke(first), false);
+        child_node.insert_sequence(rest, when, target);
+        children.push(KeyTrieEntry {
+            stroke: first,
+            when,
+            trie: child_node,
+        });
+    }
+
+    /// Configura rótulo e comportamento `is_sticky` em um nó intermediário existente
+    /// (ou o cria caso ainda não exista).
+    pub fn configure_node(
+        &mut self,
+        prefix: &[KeyStroke],
+        when: ContextMatcher,
+        label: impl Into<CompactString>,
+        is_sticky: bool,
+    ) {
+        let Some((&first, rest)) = prefix.split_first() else {
+            if let Self::Node {
+                label: node_label,
+                is_sticky: sticky,
+                ..
+            } = self
+            {
+                *node_label = label.into();
+                *sticky = is_sticky;
+            }
+            return;
+        };
+
+        let Self::Node { children, .. } = self else {
+            return;
+        };
+
+        if let Some(pos) = children
+            .iter()
+            .rposition(|e| e.stroke == first && e.when == when && matches!(e.trie, Self::Node { .. }))
+        {
+            children[pos]
+                .trie
+                .configure_node(rest, when, label, is_sticky);
+            return;
+        }
+
+        let mut child_node = Self::node(format_stroke(first), false);
+        child_node.configure_node(rest, when, label, is_sticky);
+        children.push(KeyTrieEntry {
+            stroke: first,
+            when,
+            trie: child_node,
+        });
+    }
+
+    /// Busca a entrada filha de maior precedência compatível com `(stroke, ctx)`.
+    fn lookup(&self, stroke: KeyStroke, ctx: KeyContext) -> Option<&KeyTrieEntry> {
+        let Self::Node { children, .. } = self else {
+            return None;
+        };
+
+        let event_key = stroke.normalized_key();
+
+        // 1. Prioridade para correspondência exata de tecla lógica + modificadores.
+        if let Some(entry) = children.iter().rev().find(|e| {
+            e.stroke.mods == stroke.mods
+                && e.stroke.normalized_key() == event_key
+                && e.when.matches(ctx)
+        }) {
+            return Some(entry);
+        }
+
+        // 2. Fallback por código físico quando tanto o evento quanto o binding o especificam.
+        if let Some(event_phys) = stroke.physical {
+            return children.iter().rev().find(|e| {
+                e.stroke.mods == stroke.mods
+                    && e.stroke.physical == Some(event_phys)
+                    && e.when.matches(ctx)
+            });
+        }
+
+        None
+    }
+}
+
+/// Resultado da resolução de um evento de teclado pelo [`KeyResolver`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyResolution {
+    /// Ação resolvida pronta para execução no [`crate::EditorCore`].
+    Action(Action),
+    /// Prefixo de *chord* aceito; aguardando próxima tecla da sequência.
+    Pending {
+        /// Rótulo legível do prefixo ativo (ex.: `"Ctrl+K"`).
+        label: CompactString,
+    },
+    /// Sequência explicitamente anulada por [`BindingTarget::Unbind`].
+    Unbound,
+    /// *Chord* ou modo *sticky* cancelado sem vazar a tecla como inserção de texto.
+    ChordCancelled,
+    /// Nenhum binding nem fallback textual aplicável.
+    Ignored,
+}
+
+/// Máquina de estados determinística que resolve [`KeyStroke`] + `text` sobre um [`KeyTrie`].
+#[derive(Debug, Clone)]
+pub struct KeyResolver {
+    root: KeyTrie,
+    pending_path: Vec<(KeyStroke, KeyContext)>,
+    pending_label: Option<CompactString>,
+}
+
+impl Default for KeyResolver {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl KeyResolver {
+    /// Cria um [`KeyResolver`] vazio sem bindings pré-registrados.
+    pub fn empty() -> Self {
+        Self {
+            root: KeyTrie::node(CompactString::const_new("root"), false),
+            pending_path: Vec::new(),
+            pending_label: None,
+        }
+    }
+
+    /// Cria um [`KeyResolver`] populado com os atalhos padrão do editor.
+    pub fn with_defaults() -> Self {
+        let mut r = Self::empty();
+        let none = Modifiers::empty();
+        let shift = Modifiers::SHIFT;
+        let ctrl = Modifiers::CTRL;
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+
+        // Edição básica
+        r.bind(KeyStroke::named(NamedKey::Backspace, none), Action::Backspace);
+        r.bind(KeyStroke::named(NamedKey::Delete, none), Action::Delete);
+        r.bind(KeyStroke::named(NamedKey::Enter, none), Action::Newline);
+        r.bind(
+            KeyStroke::named(NamedKey::Tab, none),
+            Action::InsertText(CompactString::const_new("\t")),
+        );
+
+        // Undo / Redo
+        r.bind(KeyStroke::char('z', ctrl), Action::Undo);
+        r.bind(KeyStroke::char('y', ctrl), Action::Redo);
+        r.bind(KeyStroke::char('z', ctrl_shift), Action::Redo);
+
+        // Movimentação simples e com extensão de seleção
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowLeft, none),
+            Action::MoveLeft { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowLeft, shift),
+            Action::MoveLeft { extend_selection: true },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowRight, none),
+            Action::MoveRight { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowRight, shift),
+            Action::MoveRight { extend_selection: true },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowUp, none),
+            Action::MoveUp { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowUp, shift),
+            Action::MoveUp { extend_selection: true },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowDown, none),
+            Action::MoveDown { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowDown, shift),
+            Action::MoveDown { extend_selection: true },
+        );
+
+        // Palavras
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowLeft, ctrl),
+            Action::WordLeft { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowLeft, ctrl_shift),
+            Action::WordLeft { extend_selection: true },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowRight, ctrl),
+            Action::WordRight { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::ArrowRight, ctrl_shift),
+            Action::WordRight { extend_selection: true },
+        );
+
+        // Início / fim de linha e documento
+        r.bind(
+            KeyStroke::named(NamedKey::Home, none),
+            Action::LineStart { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::Home, shift),
+            Action::LineStart { extend_selection: true },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::End, none),
+            Action::LineEnd { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::End, shift),
+            Action::LineEnd { extend_selection: true },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::Home, ctrl),
+            Action::DocStart { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::Home, ctrl_shift),
+            Action::DocStart { extend_selection: true },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::End, ctrl),
+            Action::DocEnd { extend_selection: false },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::End, ctrl_shift),
+            Action::DocEnd { extend_selection: true },
+        );
+
+        // Workspace e clipboard
+        r.bind(KeyStroke::char('s', ctrl), Action::Save);
+        r.bind(KeyStroke::char('c', ctrl), Action::Copy);
+        r.bind(KeyStroke::char('x', ctrl), Action::Cut);
+        r.bind(KeyStroke::char('v', ctrl), Action::Paste);
+        r.bind(
+            KeyStroke::char('\\', ctrl),
+            Action::SplitPane(SplitAxis::Horizontal),
+        );
+        r.bind(KeyStroke::char('w', ctrl), Action::CloseView);
+
+        // Chords de painel sob prefixo Ctrl+K
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('h', ctrl)],
+            Action::SplitPane(SplitAxis::Horizontal),
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('v', ctrl)],
+            Action::SplitPane(SplitAxis::Vertical),
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('w', ctrl)],
+            Action::CloseView,
+        );
+
+        r
+    }
+
+    /// Referência somente-leitura ao [`KeyTrie`] raiz.
+    #[inline]
+    pub const fn root(&self) -> &KeyTrie {
+        &self.root
+    }
+
+    /// Indica se existe um prefixo de *chord* ativo aguardando continuação.
+    #[inline]
+    pub fn has_pending_chord(&self) -> bool {
+        !self.pending_path.is_empty()
+    }
+
+    /// Rótulo do prefixo de *chord* pendente, se houver.
+    #[inline]
+    pub fn pending_label(&self) -> Option<&str> {
+        self.pending_label.as_deref()
+    }
+
+    /// Limpa qualquer estado de *chord* pendente.
+    #[inline]
+    pub fn reset_pending(&mut self) {
+        self.pending_path.clear();
+        self.pending_label = None;
+    }
+
+    /// Registra um atalho simples irrestrito.
+    pub fn bind(&mut self, stroke: KeyStroke, action: Action) {
+        self.bind_with_context(stroke, ContextMatcher::always(), action);
+    }
+
+    /// Registra um atalho simples condicionado a `when`.
+    pub fn bind_with_context(&mut self, stroke: KeyStroke, when: ContextMatcher, action: Action) {
+        self.root
+            .insert_sequence(&[stroke], when, BindingTarget::Action(action));
+    }
+
+    /// Registra uma sequência multi-tecla (*chord*) irrestrita.
+    pub fn bind_chord(&mut self, sequence: &[KeyStroke], action: Action) {
+        self.bind_chord_with_context(sequence, ContextMatcher::always(), action);
+    }
+
+    /// Registra uma sequência multi-tecla (*chord*) condicionada a `when`.
+    pub fn bind_chord_with_context(
+        &mut self,
+        sequence: &[KeyStroke],
+        when: ContextMatcher,
+        action: Action,
+    ) {
+        self.root
+            .insert_sequence(sequence, when, BindingTarget::Action(action));
+    }
+
+    /// Configura um nó intermediário (ex.: para ativar `is_sticky` ou customizar rótulo).
+    pub fn configure_node(
+        &mut self,
+        prefix: &[KeyStroke],
+        when: ContextMatcher,
+        label: impl Into<CompactString>,
+        is_sticky: bool,
+    ) {
+        self.root.configure_node(prefix, when, label, is_sticky);
+    }
+
+    /// Anula explicitamente um atalho simples (inserindo [`BindingTarget::Unbind`]).
+    pub fn unbind(&mut self, stroke: KeyStroke) {
+        self.unbind_with_context(&[stroke], ContextMatcher::always());
+    }
+
+    /// Anula explicitamente uma sequência de teclas condicionada a `when`.
+    pub fn unbind_with_context(&mut self, sequence: &[KeyStroke], when: ContextMatcher) {
+        self.root
+            .insert_sequence(sequence, when, BindingTarget::Unbind);
+    }
+
+    /// Resolve um evento `(stroke, text)` sob `ctx`, atualizando o estado de *chord*.
+    pub fn resolve(
+        &mut self,
+        stroke: KeyStroke,
+        text: Option<&str>,
+        ctx: KeyContext,
+    ) -> KeyResolution {
+        // Se há chord pendente, `Escape` sempre cancela o prefixo ativo.
+        if !self.pending_path.is_empty()
+            && stroke.key == CoreKey::Named(NamedKey::Escape)
+            && stroke.mods.is_empty()
+        {
+            self.reset_pending();
+            return KeyResolution::ChordCancelled;
+        }
+
+        // Navega até o nó corrente do `KeyTrie` seguindo `pending_path`.
+        let mut current = &self.root;
+        let mut current_is_sticky = false;
+        for &(step_stroke, step_ctx) in &self.pending_path {
+            if let Some(entry) = current.lookup(step_stroke, step_ctx) {
+                current = &entry.trie;
+                if let KeyTrie::Node { is_sticky, .. } = current {
+                    current_is_sticky = *is_sticky;
+                }
+            } else {
+                self.reset_pending();
+                current = &self.root;
+                current_is_sticky = false;
+                break;
+            }
+        }
+
+        if let Some(entry) = current.lookup(stroke, ctx) {
+            match &entry.trie {
+                KeyTrie::Leaf(BindingTarget::Action(action)) => {
+                    let resolved = action.clone();
+                    if !current_is_sticky {
+                        self.reset_pending();
+                    }
+                    return KeyResolution::Action(resolved);
+                }
+                KeyTrie::Leaf(BindingTarget::Unbind) => {
+                    self.reset_pending();
+                    return KeyResolution::Unbound;
+                }
+                KeyTrie::Node { label, .. } => {
+                    let next_label = label.clone();
+                    self.pending_path.push((stroke, ctx));
+                    self.pending_label = Some(next_label.clone());
+                    return KeyResolution::Pending { label: next_label };
+                }
+            }
+        }
+
+        // Tecla não mapeada durante um chord pendente cancela o chord sem vazar texto.
+        if !self.pending_path.is_empty() {
+            self.reset_pending();
+            return KeyResolution::ChordCancelled;
+        }
+
+        // Fallback de texto digitado (respeita `KeyEvent::text` + dead keys / AltGr,
+        // ignorando sequências puramente de controle como Ctrl+A -> "\x01").
+        if let Some(raw) = text
+            && is_insertable_text(raw)
+            && !ctx.flags.contains(ContextFlags::READ_ONLY)
+            && ctx.focus == FocusTarget::Editor
+        {
+            return KeyResolution::Action(Action::InsertText(CompactString::new(raw)));
+        }
+
+        KeyResolution::Ignored
+    }
+}
+
+/// Verifica se `text` contém texto imprimível válido vindo de `KeyEvent::text`.
+#[inline]
+fn is_insertable_text(text: &str) -> bool {
+    !text.is_empty() && !text.chars().all(char::is_control)
+}
+
+fn format_stroke(stroke: KeyStroke) -> CompactString {
+    let mut s = CompactString::default();
+    if stroke.mods.contains(Modifiers::CTRL) {
+        s.push_str("Ctrl+");
+    }
+    if stroke.mods.contains(Modifiers::ALT) {
+        s.push_str("Alt+");
+    }
+    if stroke.mods.contains(Modifiers::SHIFT) {
+        s.push_str("Shift+");
+    }
+    if stroke.mods.contains(Modifiers::SUPER) {
+        s.push_str("Super+");
+    }
+    match stroke.key {
+        CoreKey::Character(c) => {
+            for up in c.to_uppercase() {
+                s.push(up);
+            }
+        }
+        CoreKey::Named(named) => {
+            let name = match named {
+                NamedKey::Enter => "Enter",
+                NamedKey::Tab => "Tab",
+                NamedKey::Backspace => "Backspace",
+                NamedKey::Delete => "Delete",
+                NamedKey::Escape => "Esc",
+                NamedKey::Space => "Space",
+                NamedKey::ArrowLeft => "Left",
+                NamedKey::ArrowRight => "Right",
+                NamedKey::ArrowUp => "Up",
+                NamedKey::ArrowDown => "Down",
+                NamedKey::Home => "Home",
+                NamedKey::End => "End",
+                NamedKey::PageUp => "PageUp",
+                NamedKey::PageDown => "PageDown",
+                NamedKey::Insert => "Insert",
+                NamedKey::F(n) => {
+                    s.push('F');
+                    let mut buf = [0u8; 3];
+                    let mut num = n;
+                    let mut len = 0usize;
+                    if num == 0 {
+                        buf[0] = b'0';
+                        len = 1;
+                    } else {
+                        while num > 0 {
+                            buf[len] = b'0' + (num % 10);
+                            num /= 10;
+                            len += 1;
+                        }
+                        buf[..len].reverse();
+                    }
+                    if let Ok(digits) = core::str::from_utf8(&buf[..len]) {
+                        s.push_str(digits);
+                    }
+                    return s;
+                }
+            };
+            s.push_str(name);
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::PhysicalCode;
+
+    #[test]
+    fn resolves_chords_sticky_nodes_unbind_context_and_text_fallback() {
+        let mut resolver = KeyResolver::with_defaults();
+        let ctrl = Modifiers::CTRL;
+        let ctx = KeyContext::default();
+
+        // 1. Chord Ctrl+K Ctrl+C -> Dynamic("editor.comment")
+        resolver.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('c', ctrl)],
+            Action::Dynamic(CompactString::const_new("editor.comment")),
+        );
+
+        let step1 = resolver.resolve(KeyStroke::char('k', ctrl), None, ctx);
+        assert!(matches!(step1, KeyResolution::Pending { .. }));
+        assert!(resolver.has_pending_chord());
+
+        let step2 = resolver.resolve(KeyStroke::char('c', ctrl), None, ctx);
+        assert_eq!(
+            step2,
+            KeyResolution::Action(Action::Dynamic(CompactString::const_new("editor.comment")))
+        );
+        assert!(!resolver.has_pending_chord());
+
+        // 2. Unbind explícito anula Ctrl+S padrão
+        resolver.unbind(KeyStroke::char('s', ctrl));
+        assert_eq!(
+            resolver.resolve(KeyStroke::char('s', ctrl), None, ctx),
+            KeyResolution::Unbound
+        );
+
+        // 3. Nó sticky permanece ativo até Escape
+        let prefix = KeyStroke::char('g', ctrl);
+        resolver.bind_chord(
+            &[prefix, KeyStroke::char('j', Modifiers::empty())],
+            Action::ScrollLines(1.0),
+        );
+        resolver.configure_node(&[prefix], ContextMatcher::always(), "Scroll", true);
+
+        assert!(matches!(
+            resolver.resolve(prefix, None, ctx),
+            KeyResolution::Pending { ref label } if label == "Scroll"
+        ));
+        assert_eq!(
+            resolver.resolve(KeyStroke::char('j', Modifiers::empty()), Some("j"), ctx),
+            KeyResolution::Action(Action::ScrollLines(1.0))
+        );
+        assert!(resolver.has_pending_chord());
+        assert_eq!(
+            resolver.resolve(KeyStroke::char('j', Modifiers::empty()), Some("j"), ctx),
+            KeyResolution::Action(Action::ScrollLines(1.0))
+        );
+        assert_eq!(
+            resolver.resolve(KeyStroke::named(NamedKey::Escape, Modifiers::empty()), None, ctx),
+            KeyResolution::ChordCancelled
+        );
+        assert!(!resolver.has_pending_chord());
+
+        // 4. Contexto condicional + fallback de texto (dead keys ABNT2: "á")
+        resolver.bind_with_context(
+            KeyStroke::named(NamedKey::Escape, Modifiers::empty()),
+            ContextMatcher::always().require_flags(ContextFlags::HAS_SELECTION),
+            Action::Dynamic(CompactString::const_new("clear_selection")),
+        );
+        assert_eq!(
+            resolver.resolve(KeyStroke::named(NamedKey::Escape, Modifiers::empty()), None, ctx),
+            KeyResolution::Ignored
+        );
+        let sel_ctx = KeyContext {
+            flags: ContextFlags::HAS_SELECTION,
+            ..ctx
+        };
+        assert_eq!(
+            resolver.resolve(
+                KeyStroke::named(NamedKey::Escape, Modifiers::empty()),
+                None,
+                sel_ctx
+            ),
+            KeyResolution::Action(Action::Dynamic(CompactString::const_new("clear_selection")))
+        );
+
+        // Fallback textual para acentuação e rejeição de caractere de controle.
+        assert_eq!(
+            resolver.resolve(KeyStroke::char('á', Modifiers::empty()), Some("á"), ctx),
+            KeyResolution::Action(Action::InsertText(CompactString::const_new("á")))
+        );
+        assert_eq!(
+            resolver.resolve(KeyStroke::char('q', ctrl), Some("\x11"), ctx),
+            KeyResolution::Ignored
+        );
+
+        // 5. Fallback por PhysicalCode (ex.: teclado não-latino com atalho físico Ctrl+KeyB)
+        resolver.bind(
+            KeyStroke::char('b', ctrl).with_physical(PhysicalCode::KeyB),
+            Action::Dynamic(CompactString::const_new("toggle_sidebar")),
+        );
+        let non_latin_event = KeyStroke::char('и', ctrl).with_physical(PhysicalCode::KeyB);
+        assert_eq!(
+            resolver.resolve(non_latin_event, None, ctx),
+            KeyResolution::Action(Action::Dynamic(CompactString::const_new("toggle_sidebar")))
+        );
+    }
+}

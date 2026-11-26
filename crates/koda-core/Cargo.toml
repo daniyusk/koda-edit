@@ -1,6 +1,6 @@
 [package]
 name = "koda-core"
-description = "Headless editor orchestrator, document lifecycle, commands and synchronous disk I/O for koda-edit."
+description = "Headless editor orchestrator, document lifecycle, commands and session state for koda-edit."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,4 +11,6 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+bitflags = "2"
+compact_str = "0.8"
 koda-text = { path = "../koda-text" }

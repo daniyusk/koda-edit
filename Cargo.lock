@@ -381,6 +381,8 @@ dependencies = [
 name = "koda-core"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
+ "compact_str",
  "koda-text",
 ]
 

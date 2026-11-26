@@ -1,0 +1,357 @@
+//! Tipos de entrada de teclado independentes de frontend ([`KeyStroke`]) e
+//! ações zero-allocation ([`Action`]) do editor.
+//!
+//! [`Action`] utiliza [`CompactString`] inline (até 24 bytes na pilha sem
+//! alocação na heap) para `InsertText` e `Dynamic`, garantindo caminho quente
+//! sem alocações durante digitação normal e disparo de comandos.
+
+use bitflags::bitflags;
+use compact_str::CompactString;
+
+use crate::workspace::SplitAxis;
+
+bitflags! {
+    /// Conjunto de teclas modificadoras ativas em um evento ou atalho.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct Modifiers: u8 {
+        /// Tecla Shift.
+        const SHIFT = 1 << 0;
+        /// Tecla Control.
+        const CTRL  = 1 << 1;
+        /// Tecla Alt / Option.
+        const ALT   = 1 << 2;
+        /// Tecla Super / Command / Windows.
+        const SUPER = 1 << 3;
+    }
+}
+
+/// Teclas nomeadas (não imprimíveis ou de controle/navegação).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NamedKey {
+    /// Tecla Enter / Return.
+    Enter,
+    /// Tecla Tab.
+    Tab,
+    /// Tecla Backspace.
+    Backspace,
+    /// Tecla Delete.
+    Delete,
+    /// Tecla Escape.
+    Escape,
+    /// Barra de espaço.
+    Space,
+    /// Seta para a esquerda.
+    ArrowLeft,
+    /// Seta para a direita.
+    ArrowRight,
+    /// Seta para cima.
+    ArrowUp,
+    /// Seta para baixo.
+    ArrowDown,
+    /// Tecla Home.
+    Home,
+    /// Tecla End.
+    End,
+    /// Tecla PageUp.
+    PageUp,
+    /// Tecla PageDown.
+    PageDown,
+    /// Tecla Insert.
+    Insert,
+    /// Tecla de função (`F1`..=`F24`).
+    F(u8),
+}
+
+/// Tecla lógica independente de plataforma e sem dependência de `winit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoreKey {
+    /// Caractere Unicode lógico (ex.: `'a'`, `'k'`, `'\\'`, `'/'`).
+    Character(char),
+    /// Tecla nomeada de controle ou navegação.
+    Named(NamedKey),
+}
+
+/// Código físico independente de layout de teclado (equivalente ao W3C `KeyboardEvent.code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhysicalCode {
+    /// Tecla física A.
+    KeyA,
+    /// Tecla física B.
+    KeyB,
+    /// Tecla física C.
+    KeyC,
+    /// Tecla física D.
+    KeyD,
+    /// Tecla física E.
+    KeyE,
+    /// Tecla física F.
+    KeyF,
+    /// Tecla física G.
+    KeyG,
+    /// Tecla física H.
+    KeyH,
+    /// Tecla física I.
+    KeyI,
+    /// Tecla física J.
+    KeyJ,
+    /// Tecla física K.
+    KeyK,
+    /// Tecla física L.
+    KeyL,
+    /// Tecla física M.
+    KeyM,
+    /// Tecla física N.
+    KeyN,
+    /// Tecla física O.
+    KeyO,
+    /// Tecla física P.
+    KeyP,
+    /// Tecla física Q.
+    KeyQ,
+    /// Tecla física R.
+    KeyR,
+    /// Tecla física S.
+    KeyS,
+    /// Tecla física T.
+    KeyT,
+    /// Tecla física U.
+    KeyU,
+    /// Tecla física V.
+    KeyV,
+    /// Tecla física W.
+    KeyW,
+    /// Tecla física X.
+    KeyX,
+    /// Tecla física Y.
+    KeyY,
+    /// Tecla física Z.
+    KeyZ,
+    /// Dígito 0 da fileira superior.
+    Digit0,
+    /// Dígito 1 da fileira superior.
+    Digit1,
+    /// Dígito 2 da fileira superior.
+    Digit2,
+    /// Dígito 3 da fileira superior.
+    Digit3,
+    /// Dígito 4 da fileira superior.
+    Digit4,
+    /// Dígito 5 da fileira superior.
+    Digit5,
+    /// Dígito 6 da fileira superior.
+    Digit6,
+    /// Dígito 7 da fileira superior.
+    Digit7,
+    /// Dígito 8 da fileira superior.
+    Digit8,
+    /// Dígito 9 da fileira superior.
+    Digit9,
+    /// Hífen / Menos.
+    Minus,
+    /// Igual.
+    Equal,
+    /// Colchete esquerdo.
+    BracketLeft,
+    /// Colchete direito.
+    BracketRight,
+    /// Barra invertida (`\`).
+    Backslash,
+    /// Ponto e vírgula.
+    Semicolon,
+    /// Aspas simples.
+    Quote,
+    /// Crase / Backquote.
+    Backquote,
+    /// Vírgula.
+    Comma,
+    /// Ponto final.
+    Period,
+    /// Barra (`/`).
+    Slash,
+    /// Espaço.
+    Space,
+    /// Enter.
+    Enter,
+    /// Tab.
+    Tab,
+    /// Backspace.
+    Backspace,
+    /// Delete.
+    Delete,
+    /// Escape.
+    Escape,
+    /// Seta para a esquerda.
+    ArrowLeft,
+    /// Seta para a direita.
+    ArrowRight,
+    /// Seta para cima.
+    ArrowUp,
+    /// Seta para baixo.
+    ArrowDown,
+    /// Home.
+    Home,
+    /// End.
+    End,
+    /// PageUp.
+    PageUp,
+    /// PageDown.
+    PageDown,
+    /// Insert.
+    Insert,
+    /// Tecla de função (`F1`..=`F24`).
+    F(u8),
+}
+
+/// Combinação canônica de tecla lógica, código físico opcional e modificadores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyStroke {
+    /// Tecla lógica produzida pelo layout atual.
+    pub key: CoreKey,
+    /// Código físico opcional para atalhos independentes de layout (ex.: ABNT2/Cyrillic).
+    pub physical: Option<PhysicalCode>,
+    /// Modificadores ativos.
+    pub mods: Modifiers,
+}
+
+impl KeyStroke {
+    /// Cria um [`KeyStroke`] a partir de um caractere lógico e modificadores.
+    #[inline]
+    pub const fn char(ch: char, mods: Modifiers) -> Self {
+        Self {
+            key: CoreKey::Character(ch),
+            physical: None,
+            mods,
+        }
+    }
+
+    /// Cria um [`KeyStroke`] a partir de uma [`NamedKey`] e modificadores.
+    #[inline]
+    pub const fn named(key: NamedKey, mods: Modifiers) -> Self {
+        Self {
+            key: CoreKey::Named(key),
+            physical: None,
+            mods,
+        }
+    }
+
+    /// Associa um [`PhysicalCode`] explícito a este [`KeyStroke`].
+    #[inline]
+    pub const fn with_physical(mut self, physical: PhysicalCode) -> Self {
+        self.physical = Some(physical);
+        self
+    }
+
+    /// Normaliza letras ASCII para minúsculas quando combinadas com modificadores de comando.
+    #[inline]
+    pub fn normalized_key(self) -> CoreKey {
+        match self.key {
+            CoreKey::Character(c) if c.is_ascii_alphabetic() => {
+                CoreKey::Character(c.to_ascii_lowercase())
+            }
+            other => other,
+        }
+    }
+}
+
+/// Comandos semânticos zero-allocation despachados pelo [`crate::EditorCore`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    // --- Edição ---
+    /// Insere texto UTF-8 em todos os cursores ativos (armazenado inline até 24 B).
+    InsertText(CompactString),
+    /// Remove seleção ativa ou o *grapheme cluster* imediatamente anterior.
+    Backspace,
+    /// Remove seleção ativa ou o *grapheme cluster* imediatamente seguinte.
+    Delete,
+    /// Insere quebra de linha respeitando o [`crate::LineEnding`] do documento.
+    Newline,
+    /// Desfaz a última revisão na árvore [`koda_text::History`].
+    Undo,
+    /// Refaz a revisão mais recente no ramo ativo do [`koda_text::History`].
+    Redo,
+
+    // --- Movimentação ---
+    /// Move um *grapheme cluster* para a esquerda.
+    MoveLeft {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+    /// Move um *grapheme cluster* para a direita.
+    MoveRight {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+    /// Move uma linha visual/lógica para cima preservando `preferred_x`.
+    MoveUp {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+    /// Move uma linha visual/lógica para baixo preservando `preferred_x`.
+    MoveDown {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+    /// Move até a fronteira de palavra anterior (teto rígido de 512 B).
+    WordLeft {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+    /// Move até a fronteira de palavra seguinte (teto rígido de 512 B).
+    WordRight {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+    /// Move ao início da linha lógica atual em `O(log N)`.
+    LineStart {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+    /// Move ao final do conteúdo da linha lógica atual em `O(log N)`.
+    LineEnd {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+    /// Move ao início absoluto do documento (`ByteOffset::ZERO`).
+    DocStart {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+    /// Move ao final absoluto do documento (`ByteOffset(len)`).
+    DocEnd {
+        /// Se `true`, preserva `anchor` estendendo a seleção.
+        extend_selection: bool,
+    },
+
+    // --- Viewport ---
+    /// Rola verticalmente a quantidade informada de linhas (positivo desce).
+    ScrollLines(f32),
+    /// Rola horizontal e verticalmente em pixels.
+    ScrollPixels {
+        /// Deslocamento horizontal em pixels.
+        dx: f32,
+        /// Deslocamento vertical em pixels.
+        dy: f32,
+    },
+
+    // --- Workspace e Clipboard ---
+    /// Solicita gravação do documento ativo (emite [`crate::CoreEffect::SaveSnapshot`]).
+    Save,
+    /// Divide o painel ativo segundo o [`SplitAxis`] especificado.
+    SplitPane(SplitAxis),
+    /// Fecha a view e o painel folha ativos.
+    CloseView,
+    /// Move o foco para o próximo painel folha da árvore BSP.
+    FocusNextPane,
+    /// Move o foco para o painel folha anterior da árvore BSP.
+    FocusPrevPane,
+    /// Copia o texto selecionado para a área de transferência ([`crate::CoreEffect::SetClipboard`]).
+    Copy,
+    /// Recorta o texto selecionado para a área de transferência.
+    Cut,
+    /// Solicita colagem da área de transferência ([`crate::CoreEffect::RequestClipboardPaste`]).
+    Paste,
+
+    // --- Extensão dinâmica ---
+    /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).
+    Dynamic(CompactString),
+}

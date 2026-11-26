@@ -1143,6 +1143,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "koda-lsp"
+version = "0.1.0"
+dependencies = [
+ "koda-text",
+]
+
+[[package]]
 name = "koda-render"
 version = "0.1.0"
 dependencies = [

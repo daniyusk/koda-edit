@@ -14,9 +14,10 @@ Este arquivo define as regras obrigatórias para qualquer engenheiro humano ou a
 - **Separação estrita de camadas (sem acoplamento reverso):**
   - `crates/koda-text` é uma *Text Engine* puramente headless. Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional ou LSP dentro de `koda-text`.
   - `crates/koda-syntax` é o motor headless de análise e destaque sintático incremental construído exclusivamente sobre `koda-text`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async dentro de `koda-syntax`.
-  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI ou runtimes async dentro de `koda-core`.
+  - `crates/koda-lsp` é o cliente headless do protocolo LSP 3.17/3.18 construído sobre `koda-text`, operando sobre `std::thread` dedicadas e `crossbeam-channel`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async (`tokio`/`smol`) dentro de `koda-lsp`.
+  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI, `koda-lsp`, `serde_json`, `url` ou runtimes async dentro de `koda-core`.
   - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, traduzindo `koda_core::RenderFrame` em instâncias GPU sem conhecer o loop de eventos (`ApplicationHandler`) nem mutar o estado de sessão de `koda-core`.
-  - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core` e ao `koda-render`.
+  - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core`, ao `koda-render`, ao `koda-syntax` e ao `koda-lsp`.
 
 ---
 
@@ -142,16 +143,48 @@ Qualquer alteração na Fase 3 que quebre um dos 6 invariantes abaixo deve ser r
 
 ---
 
-## 5. Disciplina de `unsafe` e Qualidade de Código
+## 5. Invariantes Inegociáveis da Fase 4 (`koda-lsp`, Inteligência de Código e Undercurls SDF)
+
+Qualquer alteração na Fase 4 que quebre um dos 5 invariantes abaixo deve ser rejeitada imediatamente:
+
+1. **Isolamento Total do LSP:**
+   - `koda-text` e `koda-core` **jamais** podem depender de `koda-lsp`, `serde_json`, `url` ou qualquer runtime async (`tokio`/`smol`).
+   - Toda comunicação entre o núcleo síncrono e o subsistema LSP cruza a fronteira exclusivamente via `CoreEffect` (saída do núcleo) e `WorkerEvent` (entrada assíncrona entregue ao host) com `WakeHandle` coalescido.
+
+2. **Transporte Próprio e Serialização Segura (`koda-lsp`):**
+   - Implementar framing `Content-Length` próprio sobre pipes `stdin`/`stdout` em `std::thread` dedicadas, com drenagem obrigatória de `stderr` em paralelo (prevenindo *deadlock* por buffer cheio de pipe) e coordenador dirigido por `crossbeam-channel`.
+   - Utilizar `serde_json` com `Box<RawValue>` no envelope JSON-RPC 2.0 para roteamento/despacho seguro e preguiçoso.
+   - É **estritamente proibido** utilizar `sonic-rs` e proibido utilizar o crate legado `lsp-types` com `fluent-uri`; URIs de documentos e workspace devem usar exclusivamente `url::Url`.
+
+3. **Gestão Segura de Processos Filhos:**
+   - Iniciar servidores de linguagem estritamente sob demanda (*lazy start*) por linguagem aberta na sessão.
+   - Exigir portão explícito de **Workspace Trust** antes de executar qualquer binário ou comando de servidor configurado pelo repositório aberto.
+   - Isolar cada processo filho de servidor em seu próprio grupo de processos (`process_group(0)` no Unix e **Job Object** no Windows).
+   - Encerrar servidores seguindo a sequência ordenada: requisição `shutdown` → notificação `exit` → sinal gracioso → `waitpid` explícito com coleta do processo filho (nunca encerrar apenas com `SIGKILL` ou `kill_on_drop`).
+
+4. **Sincronização Causal UTF-16 e Guarda Tier 2:**
+   - Anunciar `positionEncodings: ["utf-8", "utf-16"]` no handshake `initialize`, adaptando conversões de coordenadas ao encoding negociado.
+   - Serializar múltiplos `contentChanges` em uma única edição/transação estritamente em **ordem decrescente de offset** (garantindo validade sequencial das coordenadas no servidor).
+   - Impor **barreira causal**: executar *flush* obrigatório de todos os `didChange` pendentes antes de despachar qualquer requisição interativa (ex.: *hover*, *completion*, *definition*, *inlayHint*, *codeAction*).
+   - Validar a tripla `(doc_id, lsp_version, generation)` em todas as respostas recebidas (especialmente após `$/cancelRequest`), descartando qualquer resposta obsoleta.
+   - Bloquear `didOpen`/`didChange` em $O(1)$ via `TextSummary` para documentos que excedam `max_lsp_bytes` ou `max_lsp_line_bytes`, protegendo tanto o editor quanto o servidor de linguagem contra arquivos Tier 2 e linhas minificadas.
+
+5. **MarkTree, InlayMap e 2 Draw Calls:**
+   - Diagnósticos e *Inlay Hints* residem em camadas dedicadas na `MarkTree` com gravidade explícita (`Bias::Right`/`Bias::Left`), integrados à projeção visual via `InlayMap` sem violar a virtualização 2D $O(\log N + W_{\text{viewport}})$.
+   - Undercurls de diagnóstico são desenhados no **Pass 1** (`QuadInstance` de **32 bytes**) via SDF senoidal analítico com correção de gradiente $\sqrt{1 + (dy/dx)^2}$ no WGSL, sem textura auxiliar nem draw call adicional.
+
+---
+
+## 6. Disciplina de `unsafe` e Qualidade de Código
 
 - `unsafe_op_in_unsafe_fn` e `clippy::undocumented_unsafe_blocks` estão configurados como **`deny`** no workspace.
-- Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/`, wrappers de I/O posicional ou carregamento FFI via `libloading` em `koda-syntax`) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
+- Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/`, wrappers de I/O posicional, carregamento FFI via `libloading` em `koda-syntax` ou isolamento de processos filho via `process_group`/Job Object em `koda-lsp`) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
 - Evite `.clone()` gratuito em caminhos quentes; prefira empréstimo (`&T`, `&str`, `&[u8]`) e pré-alocação quando o tamanho for conhecido.
 - Toda API pública do workspace deve possuir documentação (`missing_docs = "warn"`).
 
 ---
 
-## 6. Anti-Patterns Proibidos
+## 7. Anti-Patterns Proibidos
 
 - `enum Node { Internal(InternalNode), Leaf(LeafNode) }` — viola o Invariante 2 de `koda-text`.
 - `memmap2` ou `mmap` retornando `&[u8]` no core — viola o Invariante 3 de `koda-text`.
@@ -170,11 +203,16 @@ Qualquer alteração na Fase 3 que quebre um dos 6 invariantes abaixo deve ser r
 - Executar busca Tier 2 passando pelo LRU Page Cache interativo do viewport ou acumular edições de `Replace All` fora de `ChangeSet` atômico / fallback streaming em disco — viola o Invariante 4 da Fase 3.
 - Passar linha lógica inteira para `TextMeasurer::hit_test_x`, fazer seleção de palavra ilimitada no duplo clique ou adicionar `ropey`, `rayon`, `tokio` ou `serde` ao núcleo — viola o Invariante 5 da Fase 3.
 - Derrubar a sessão ou corromper o estado ativo ao recarregar um `config.toml` inválido — viola o Invariante 6 da Fase 3.
+- Adicionar `koda-lsp`, `serde_json`, `url`, `tokio` ou `smol` em `koda-text` ou `koda-core`, ou acoplar o protocolo LSP fora da fronteira `CoreEffect`/`WorkerEvent` + `WakeHandle` — viola o Invariante 1 da Fase 4.
+- Usar `sonic-rs`, `lsp-types` legado com `fluent-uri`, omitir drenagem concorrente de `stderr` ou usar runtime async para o transporte LSP — viola o Invariante 2 da Fase 4.
+- Executar binários configurados pelo repositório sem portão de Workspace Trust, deixar processos filhos fora de `process_group(0)`/Job Object ou encerrar servidores apenas com `SIGKILL`/`kill_on_drop` sem `shutdown` → `exit` → sinal gracioso → `waitpid` — viola o Invariante 3 da Fase 4.
+- Enviar `contentChanges` múltiplos fora da ordem decrescente de offset, despachar requisição interativa sem barreira causal de `didChange`, aceitar respostas sem validar `(doc_id, lsp_version, generation)` ou enviar `didOpen`/`didChange` para documentos acima de `max_lsp_bytes`/`max_lsp_line_bytes` — viola o Invariante 4 da Fase 4.
+- Armazenar diagnósticos/inlays fora da `MarkTree`, quebrar a virtualização 2D com `InlayMap` ou adicionar textura/draw call extra para undercurls em vez do SDF senoidal no Pass 1 (`QuadInstance` 32 B) — viola o Invariante 5 da Fase 4.
 - `unwrap()` ou `expect()` em caminhos alcançáveis por entrada de usuário ou falhas de I/O.
 
 ---
 
-## 7. Skills e Validação Obrigatória
+## 8. Skills e Validação Obrigatória
 
 Consulte as skills instaladas em `.agents/skills/` para diretrizes idiomáticas de Rust, performance, segurança de memória, revisão de código, Clean Code, filosofia de design de software e SOLID.
 

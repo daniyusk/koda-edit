@@ -12,3 +12,5 @@ pub mod layout;
 pub mod storage;
 pub mod tree;
 pub mod unicode;
+
+pub use tree::{ByteOffset, Point, PointUtf16, TextSummary};

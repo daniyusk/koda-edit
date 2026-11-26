@@ -9,3 +9,9 @@ authors.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+memchr = "2.8"
+
+[dev-dependencies]
+proptest = "1.7"

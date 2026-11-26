@@ -11,4 +11,20 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+koda-core = { path = "../koda-core" }
 koda-text = { path = "../koda-text" }
+winit = "0.30.13"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+fontique = "0.13"
+harfrust = "0.16"
+skrifa = "0.31"
+zeno = "0.3"
+etagere = "0.3"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = { version = "3.7", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }

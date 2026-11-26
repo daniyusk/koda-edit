@@ -1,5 +1,181 @@
-//! Pilha tipográfica sob demanda e atlas de glifos.
+//! Pilha tipográfica sob demanda e atlas de glifos (`fontique` + `harfrust` +
+//! `skrifa` + `zeno` + `etagere`).
 //!
-//! Compõe `fontique` (descoberta/fallback), `harfrust` (shaping), `skrifa`
-//! (métricas/outlines/`COLRv1`), `zeno` (rasterização) e `etagere` (atlas 2D),
-//! integrando medição ao `koda_text::TextMeasurer` sem `cosmic-text` ou `swash`.
+//! - [`FontManager`]: descoberta *lazy* e fallback por script/idioma/variation selectors.
+//! - [`TextShaper`]: shaping OpenType restrito às fatias recortadas do `Viewport2D`.
+//! - [`GlyphRasterizer`]: rasterização via `skrifa` (`HintingInstance` + `OutlineGlyph` +
+//!   `ColorPainter` para `COLRv0`/`COLRv1`) e `zeno`.
+//! - [`GlyphAtlas`]: atlas duplo (`R8Unorm` 512→2048 LRU + `Rgba8UnormSrgb` lazy 512→1024 LRU).
+//! - [`FontTextMeasurer`]: implementa [`koda_text::TextMeasurer`] com fast-path ASCII $O(1)$
+//!   e cache LRU Unicode.
+//! - [`TextSystem`]: fachada unificada consumida pelo [`crate::SceneBuilder`].
+
+pub mod atlas;
+pub mod font_manager;
+pub mod measurer;
+pub mod rasterizer;
+pub mod shaper;
+
+use koda_core::Rgba8;
+
+use crate::backend::{RenderError, SurfaceBackend};
+use crate::primitives::GlyphAtlasKind;
+
+pub use atlas::{
+    COLOR_ATLAS_INITIAL_DIM, COLOR_ATLAS_MAX_DIM, CachedGlyph, GlyphAtlas, GlyphKey,
+    MONO_ATLAS_INITIAL_DIM, MONO_ATLAS_MAX_DIM,
+};
+pub use font_manager::{FontConfig, FontId, FontManager, FontMetrics, FontStyleKey, VS_EMOJI, VS_TEXT};
+pub use measurer::FontTextMeasurer;
+pub use rasterizer::{GlyphRasterizer, RasterizedGlyph};
+pub use shaper::{ShapedGlyph, TextShaper};
+
+/// Fachada tipográfica coesa que coordena descoberta, shaping, rasterização e atlas.
+#[derive(Debug)]
+pub struct TextSystem {
+    fonts: FontManager,
+    shaper: TextShaper,
+    rasterizer: GlyphRasterizer,
+    atlas: GlyphAtlas,
+}
+
+impl TextSystem {
+    /// Cria um [`TextSystem`] com a configuração tipográfica especificada.
+    pub fn new(config: FontConfig) -> Self {
+        Self {
+            fonts: FontManager::new(config),
+            shaper: TextShaper::new(),
+            rasterizer: GlyphRasterizer::new(),
+            atlas: GlyphAtlas::new(),
+        }
+    }
+
+    /// Registra uma fonte em memória (TTF/OTF/TTC) no [`FontManager`].
+    pub fn register_font_bytes(&mut self, bytes: Vec<u8>) -> Vec<fontique::FamilyId> {
+        self.fonts.register_font_bytes(bytes)
+    }
+
+    /// Acesso somente-leitura ao [`FontManager`].
+    #[inline]
+    pub const fn fonts(&self) -> &FontManager {
+        &self.fonts
+    }
+
+    /// Acesso mutável ao [`FontManager`].
+    #[inline]
+    pub fn fonts_mut(&mut self) -> &mut FontManager {
+        &mut self.fonts
+    }
+
+    /// Acesso somente-leitura ao [`GlyphAtlas`].
+    #[inline]
+    pub const fn atlas(&self) -> &GlyphAtlas {
+        &self.atlas
+    }
+
+    /// Métricas da fonte primária no tamanho configurado.
+    #[inline]
+    pub const fn metrics(&self) -> FontMetrics {
+        self.fonts.metrics()
+    }
+
+    /// Tamanho da fonte atual em pixels.
+    #[inline]
+    pub const fn font_size_px(&self) -> f32 {
+        self.fonts.font_size_px()
+    }
+
+    /// Atualiza o tamanho da fonte em pixels.
+    pub fn set_font_size_px(&mut self, font_size_px: f32) {
+        self.fonts.set_font_size_px(font_size_px);
+    }
+
+    /// Inicia um novo frame no [`GlyphAtlas`] para proteção LRU.
+    #[inline]
+    pub fn begin_frame(&mut self) {
+        self.atlas.begin_frame();
+    }
+
+    /// Executa shaping de uma fatia visível (`Viewport2D`) preenchendo `out` sem realocar.
+    pub fn shape_into(
+        &mut self,
+        text: &str,
+        style: FontStyleKey,
+        out: &mut Vec<ShapedGlyph>,
+    ) -> f32 {
+        let size = self.fonts.font_size_px();
+        self.shaper
+            .shape_into(text, style, size, &mut self.fonts, out)
+    }
+
+    /// Obtém (ou rasteriza e insere sob demanda no [`GlyphAtlas`]) o glifo solicitado.
+    pub fn get_or_rasterize_glyph(
+        &mut self,
+        font_id: FontId,
+        glyph_id: u32,
+        subpixel_x_pos: f32,
+        subpixel_lcd: bool,
+        foreground: Rgba8,
+    ) -> Option<CachedGlyph> {
+        let font_size_px = self.fonts.font_size_px();
+        let size_q4 = GlyphKey::quantize_size(font_size_px);
+        let (subpixel_bin, subpixel_x) = GlyphKey::quantize_subpixel_x(subpixel_x_pos);
+        let loaded = self.fonts.face(font_id)?;
+
+        let expected_kind = if loaded.has_color_tables() {
+            // Verifica primeiro cache colorido para faces com tabelas COLR/CBDT/sbix.
+            let color_key = GlyphKey {
+                font_id,
+                glyph_id,
+                size_q4,
+                subpixel_bin: 0,
+                kind: GlyphAtlasKind::Color,
+            };
+            if let Some(hit) = self.atlas.get(&color_key) {
+                return Some(hit);
+            }
+            if subpixel_lcd {
+                GlyphAtlasKind::SubpixelLcd
+            } else {
+                GlyphAtlasKind::Mono
+            }
+        } else if subpixel_lcd {
+            GlyphAtlasKind::SubpixelLcd
+        } else {
+            GlyphAtlasKind::Mono
+        };
+
+        let key = GlyphKey {
+            font_id,
+            glyph_id,
+            size_q4,
+            subpixel_bin,
+            kind: expected_kind,
+        };
+        if let Some(hit) = self.atlas.get(&key) {
+            return Some(hit);
+        }
+
+        let raster = self.rasterizer.rasterize(
+            loaded,
+            rasterizer::RasterRequest {
+                font_id,
+                glyph_id,
+                font_size_px,
+                subpixel_x,
+                subpixel_lcd,
+                foreground,
+            },
+        )?;
+
+        self.atlas.insert(key, &raster)
+    }
+
+    /// Envia todos os patches de atlas pendentes para o [`SurfaceBackend`].
+    pub fn flush_atlas(
+        &mut self,
+        backend: &mut dyn SurfaceBackend,
+    ) -> Result<usize, RenderError> {
+        self.atlas.flush_to_backend(backend)
+    }
+}

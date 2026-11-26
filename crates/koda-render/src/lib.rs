@@ -1,14 +1,31 @@
-//! `koda-render` — Motor de renderização GPU minimalista do `koda-edit`.
+//! `koda-render` — Motor de renderização GPU minimalista e pilha tipográfica do `koda-edit`.
 //!
-//! Isola a renderização em exatamente 2 draw calls instanciados
-//! (`QuadInstance` de 32 B com cantos arredondados via SDF + `GlyphInstance`
-//! de 32 B) atrás da trait `SurfaceBackend`, sem texturas MSAA intermediárias,
-//! combinado à pilha tipográfica sob demanda (`fontique` + `harfrust` +
-//! `skrifa` + `zeno` + `etagere`).
+//! Isola a renderização em exatamente **2 draw calls instanciados por frame**
+//! (`QuadInstance` de 32 B com cantos arredondados e bordas via SDF + `GlyphInstance`
+//! de 32 B) atrás da trait [`SurfaceBackend`], sem texturas MSAA intermediárias,
+//! combinado à pilha tipográfica sob demanda Fontations/Linebender
+//! (`fontique` + `harfrust` + `skrifa` + `zeno` + `etagere`) e ao [`SceneBuilder`]
+//! zero-alocação sobre [`koda_core::RenderFrame`].
 //!
 //! Consulte `AGENTS.md` e `docs/architecture/ADR-002-core-and-gpu-render.md`
 //! para os invariantes arquiteturais obrigatórios da Fase 2.
 
+#![forbid(unsafe_code)]
+
 pub mod backend;
+pub mod clipboard;
 pub mod primitives;
+pub mod scene;
 pub mod text;
+
+pub use backend::{
+    AtlasPatch, AtlasTarget, NullBackend, RecordedAtlasPatch, RenderError, SurfaceBackend,
+    WgpuBackend,
+};
+pub use clipboard::{ClipboardError, SystemClipboard};
+pub use primitives::{GlyphAtlasKind, GlyphInstance, QuadInstance};
+pub use scene::SceneBuilder;
+pub use text::{
+    CachedGlyph, FontConfig, FontId, FontManager, FontMetrics, FontStyleKey, FontTextMeasurer,
+    GlyphAtlas, GlyphKey, GlyphRasterizer, RasterizedGlyph, ShapedGlyph, TextShaper, TextSystem,
+};

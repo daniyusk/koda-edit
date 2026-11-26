@@ -51,8 +51,8 @@ O grafo de dependências do workspace é estritamente acíclico (DAG em diamante
 ### Fronteiras Obrigatórias
 
 - **`koda-core` proibido de depender de:** `winit`, `wgpu`, `skrifa`, `crossterm`, `tokio`, `async-std` ou qualquer crate gráfico/async.
-- **`koda-render`:** isola detalhes de GPU e fontes atrás de `SurfaceBackend` e implementa `koda_text::TextMeasurer` quando necessário, sem acoplar ao estado de sessão ou watchers de `koda-core`.
-- **`koda-app`:** concentra exclusivamente o loop de eventos do SO (`winit`), tradução de eventos em comandos do `koda-core`, construção de instâncias visuais para o viewport ativo e submissão ao `koda-render`.
+- **`koda-render`:** isola detalhes de GPU e fontes atrás de `SurfaceBackend`, implementa `koda_text::TextMeasurer` e traduz `koda_core::RenderFrame` em instâncias GPU (`SceneBuilder`), sem acoplar ao loop de eventos nem mutar estado de sessão de `koda-core`.
+- **`koda-app`:** concentra exclusivamente o loop de eventos do SO (`winit`), tradução de eventos em comandos do `koda-core` e submissão de quadros ao `koda-render`.
 
 ---
 

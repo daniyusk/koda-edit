@@ -14,7 +14,7 @@ Este arquivo define as regras obrigatórias para qualquer engenheiro humano ou a
 - **Separação estrita de camadas (sem acoplamento reverso):**
   - `crates/koda-text` é uma *Text Engine* puramente headless. Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional ou LSP dentro de `koda-text`.
   - `crates/koda-core` é um orquestrador puramente headless construído exclusivamente sobre `koda-text`. Nunca introduza dependências de janela, renderização, tipografia, TUI ou runtimes async dentro de `koda-core`.
-  - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, sem conhecer o ciclo de vida de janelas (`winit`) nem o orquestrador de sessão (`koda-core`).
+  - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, traduzindo `koda_core::RenderFrame` em instâncias GPU sem conhecer o loop de eventos (`ApplicationHandler`) nem mutar o estado de sessão de `koda-core`.
   - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core` e ao `koda-render`.
 
 ---

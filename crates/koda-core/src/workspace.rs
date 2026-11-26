@@ -511,17 +511,17 @@ impl Workspace {
         let PaneNode::Split { first, second, .. } = node else {
             return false;
         };
-        if first == old_child {
-            if let Some(PaneNode::Split { first: f, .. }) = self.panes.get_mut(current) {
-                *f = new_child;
-                return true;
-            }
+        if first == old_child
+            && let Some(PaneNode::Split { first: f, .. }) = self.panes.get_mut(current)
+        {
+            *f = new_child;
+            return true;
         }
-        if second == old_child {
-            if let Some(PaneNode::Split { second: s, .. }) = self.panes.get_mut(current) {
-                *s = new_child;
-                return true;
-            }
+        if second == old_child
+            && let Some(PaneNode::Split { second: s, .. }) = self.panes.get_mut(current)
+        {
+            *s = new_child;
+            return true;
         }
         self.replace_child_ref(first, old_child, new_child)
             || self.replace_child_ref(second, old_child, new_child)

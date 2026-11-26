@@ -1,0 +1,188 @@
+//! Testes integrados do pipeline `koda-core -> koda-render (SceneBuilder + TextSystem + NullBackend)`.
+
+use koda_core::{Action, ImeEvent, InputEvent, SplitAxis};
+use koda_render::{
+    FontConfig, FontManager, FontStyleKey, FontTextMeasurer, NullBackend, SceneBuilder,
+    SurfaceBackend, TextSystem,
+};
+
+#[test]
+fn editor_core_render_frame_translates_into_two_flat_gpu_slices_without_hot_reallocs() {
+    let config = FontConfig::default();
+    let measurer = FontTextMeasurer::new(config.clone());
+    let mut text_system = TextSystem::new(config);
+
+    let mut editor = koda_core::EditorCore::new();
+    editor.config_mut().line_height_px = measurer.metrics().line_height;
+    editor.config_mut().status_bar_height_px = 24.0;
+
+    // Edita texto ASCII + acentuação + emoji + seleção + split BSP + IME preedit.
+    editor.dispatch(
+        InputEvent::Action(Action::InsertText(
+            "fn main() {\n    let msg = \"Olá 🚀\";\n}\n".into(),
+        )),
+        &measurer,
+    );
+    editor.dispatch(
+        InputEvent::Action(Action::DocStart {
+            extend_selection: true,
+        }),
+        &measurer,
+    );
+    editor.dispatch(
+        InputEvent::Action(Action::SplitPane(SplitAxis::Vertical)),
+        &measurer,
+    );
+    editor.dispatch(
+        InputEvent::Ime(ImeEvent::Preedit {
+            text: "ção".into(),
+            cursor: Some((0, 4)),
+        }),
+        &measurer,
+    );
+
+    let frame = editor.build_render_frame((1024.0, 768.0), &measurer);
+
+    let mut scene = SceneBuilder::new();
+    let mut backend = NullBackend::new(1024, 768, 1.0);
+    backend.dual_source_supported = true;
+
+    // Frame 1: aquece o atlas e buffers internos.
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend)
+        .expect("render frame 1 succeeds");
+
+    assert_eq!(backend.frame_count, 1);
+    // Deve conter quads para fundos dos 2 painéis, gutters, divisores BSP, linha ativa,
+    // seleções, cursores, preedit e barra de status.
+    assert!(
+        backend.last_quads.len() >= 10,
+        "expected rich quad scene, got {}",
+        backend.last_quads.len()
+    );
+    // Caso o host possua fontes do sistema (Windows/macOS/Linux desktop), deve emitir glifos
+    // e ter enviado patches para o atlas GPU.
+    if text_system.fonts().loaded_face_count() > 0 {
+        assert!(
+            !backend.last_glyphs.is_empty(),
+            "expected shaped glyphs when system fonts are available"
+        );
+        assert!(
+            !backend.uploaded_patches.is_empty(),
+            "expected atlas patches on cold frame"
+        );
+    }
+
+    // Frame 2 (cache quente): zero novos patches de atlas e zero realocação dos Vecs de cena.
+    let caps_after_warmup = scene.buffer_capacities();
+    let patches_after_warmup = backend.uploaded_patches.len();
+
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend)
+        .expect("render frame 2 succeeds");
+
+    assert_eq!(backend.frame_count, 2);
+    assert_eq!(
+        scene.buffer_capacities(),
+        caps_after_warmup,
+        "SceneBuilder Vec capacities must stay stable on steady-state frames"
+    );
+    assert_eq!(
+        backend.uploaded_patches.len(),
+        patches_after_warmup,
+        "GlyphAtlas must hit cache on steady-state frames without re-uploading"
+    );
+}
+
+#[test]
+fn font_manager_loads_lazily_and_handles_variation_selectors() {
+    let mut fm = FontManager::new(FontConfig::default());
+    // Apenas a fonte primária (no máximo 1 face) foi carregada para calcular métricas.
+    assert!(
+        fm.loaded_face_count() <= 1,
+        "FontManager must not eagerly load all system fonts at startup (loaded {})",
+        fm.loaded_face_count()
+    );
+
+    // Resolve caractere ASCII na fonte primária sem carregar fontes extras.
+    let ascii = fm.resolve_font('A', None, FontStyleKey::default());
+    if fm.loaded_face_count() > 0 {
+        assert!(ascii.is_some());
+        // Variation selectors U+FE0F (emoji) e U+FE0E (text) não devem entrar em pânico
+        // e devem resolver fallback apropriado quando disponível no sistema.
+        let _emoji_vs = fm.resolve_font('\u{2764}', Some('\u{FE0F}'), FontStyleKey::default());
+        let _text_vs = fm.resolve_font('\u{2764}', Some('\u{FE0E}'), FontStyleKey::default());
+    }
+}
+
+#[test]
+fn surface_backend_subpixel_lcd_depends_on_scale_factor_1x() {
+    let mut backend = NullBackend::new(1280, 720, 1.0);
+    backend.dual_source_supported = true;
+    assert!(backend.supports_subpixel_lcd());
+
+    backend.resize(2560, 1440, 2.0).expect("resize succeeds");
+    assert!(!backend.supports_subpixel_lcd());
+    assert_eq!(backend.scale_factor(), 2.0);
+}
+
+#[test]
+fn wgsl_shaders_validate_against_wgpu_30_when_adapter_is_available() {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::PRIMARY;
+    desc.memory_budget_thresholds = wgpu::MemoryBudgetThresholds {
+        for_resource_creation: Some(90),
+        for_device_loss: Some(95),
+    };
+    let instance = wgpu::Instance::new(desc);
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    })) else {
+        // Ambiente CI sem GPU física: pula sem falhar.
+        return;
+    };
+
+    let has_dual_source = adapter
+        .features()
+        .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+    let required_features = if has_dual_source {
+        wgpu::Features::DUAL_SOURCE_BLENDING
+    } else {
+        wgpu::Features::empty()
+    };
+
+    let Ok((device, _queue)) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("koda-shader-validation-device"),
+            required_features,
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+            },
+            trace: wgpu::Trace::Off,
+        }))
+    else {
+        return;
+    };
+
+    let _quad = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("validate-quad-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(koda_render::backend::wgpu_backend::QUAD_SHADER_WGSL.into()),
+    });
+    let _glyph = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("validate-glyph-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(koda_render::backend::wgpu_backend::GLYPH_SHADER_WGSL.into()),
+    });
+    if has_dual_source {
+        let _glyph_sub = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("validate-glyph-subpixel-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                koda_render::backend::wgpu_backend::GLYPH_SUBPIXEL_SHADER_WGSL.into(),
+            ),
+        });
+    }
+}

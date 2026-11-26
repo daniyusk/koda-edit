@@ -11,4 +11,12 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+crossbeam-channel = "0.5"
 koda-text = { path = "../koda-text" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+url = { version = "2", features = ["serde"] }
+
+[[test]]
+name = "lsp_integration"
+harness = false

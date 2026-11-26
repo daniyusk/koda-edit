@@ -9,12 +9,16 @@ use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use koda_text::{
-    BufferSnapshot, BulkApplyResult, ChangeSet, EditError, History, IndexingProgress, RevisionId,
-    SelectionSet, TextBuffer, Transaction, TransactionResult, UndoRedoOutcome,
+    BufferSnapshot, BulkApplyResult, ChangeSet, EditError, History, IndexingProgress, MarkTree,
+    RevisionId, SelectionSet, TextBuffer, Transaction, TransactionResult, UndoRedoOutcome,
     apply_bulk_changeset,
 };
 
 use crate::arena::DocumentId;
+use crate::lsp::{
+    DiagnosticPayload, DiagnosticStore, LspDiagnosticInput, LspPositionEncoding, LspRevisionEntry,
+    LspRevisionRing, LspSyncStatus,
+};
 use crate::syntax::SyntaxMode;
 
 /// Limite rígido em bytes para detecção inicial de terminação de linha,
@@ -104,9 +108,14 @@ pub struct Document {
     id: DocumentId,
     buffer: TextBuffer,
     history: History,
+    marks: MarkTree,
+    diagnostics: DiagnosticStore,
     path: Option<PathBuf>,
     line_ending: LineEnding,
     revision: u64,
+    lsp_version: i32,
+    lsp_status: LspSyncStatus,
+    lsp_revisions: LspRevisionRing,
     modified: bool,
     saved_history_rev: Option<RevisionId>,
     indexing_state: Tier2IndexingState,
@@ -132,9 +141,14 @@ impl Document {
             id,
             buffer,
             history: History::default(),
+            marks: MarkTree::new(),
+            diagnostics: DiagnosticStore::new(),
             path,
             line_ending,
             revision: 0,
+            lsp_version: 1,
+            lsp_status: LspSyncStatus::NotApplicable,
+            lsp_revisions: LspRevisionRing::new(),
             modified: false,
             saved_history_rev: Some(RevisionId::ROOT),
             indexing_state,
@@ -158,6 +172,123 @@ impl Document {
     #[inline]
     pub const fn history(&self) -> &History {
         &self.history
+    }
+
+    /// Referência somente-leitura à [`MarkTree`] de anotações persistentes (diagnósticos/inlays).
+    #[inline]
+    pub const fn marks(&self) -> &MarkTree {
+        &self.marks
+    }
+
+    /// Referência somente-leitura à arena externa de diagnósticos indexada por `MarkId`.
+    #[inline]
+    pub const fn diagnostics(&self) -> &DiagnosticStore {
+        &self.diagnostics
+    }
+
+    /// Versão monotônica LSP (`i32`) incrementada a cada mutação confirmada do documento.
+    #[inline]
+    pub const fn lsp_version(&self) -> i32 {
+        self.lsp_version
+    }
+
+    /// Estado atual de elegibilidade/sincronização LSP deste documento.
+    #[inline]
+    pub const fn lsp_status(&self) -> LspSyncStatus {
+        self.lsp_status
+    }
+
+    /// Atualiza o estado LSP do documento, limpando diagnósticos e anel de revisões
+    /// caso deixe de estar aberto no servidor.
+    pub fn set_lsp_status(&mut self, status: LspSyncStatus) {
+        self.lsp_status = status;
+        if status != LspSyncStatus::Open {
+            self.lsp_revisions.clear();
+            self.diagnostics.clear_all(&mut self.marks);
+        }
+    }
+
+    /// Portão $O(1)$ via [`koda_text::TextSummary`] verificando se o documento excede
+    /// os limites de tamanho total ou maior linha lógica para sincronização LSP.
+    #[inline]
+    pub fn exceeds_lsp_limits(&self, max_lsp_bytes: usize, max_lsp_line_bytes: usize) -> bool {
+        let summary = self.buffer.summary();
+        summary.bytes > max_lsp_bytes || (summary.longest_row_bytes as usize) > max_lsp_line_bytes
+    }
+
+    /// Aplica um lote de diagnósticos publicado por `server_id`, projetando intervalos
+    /// que cheguem referenciando uma `lsp_version` ligeiramente anterior através das
+    /// revisões recentes antes de inseri-los nas 4 camadas da [`MarkTree`].
+    ///
+    /// Retorna `true` se o lote foi aplicado, ou `false` se `version` era obsoleta/futura
+    /// fora da janela de projeção.
+    pub fn apply_lsp_diagnostics(
+        &mut self,
+        server_id: &str,
+        version: Option<i32>,
+        encoding: LspPositionEncoding,
+        inputs: Vec<LspDiagnosticInput>,
+    ) -> bool {
+        // Verifica primeiro se `version` é resolvível antes de limpar os diagnósticos anteriores.
+        if let Some(v) = version
+            && v != self.lsp_version
+            && self
+                .lsp_revisions
+                .project_byte_range(
+                    Some(v),
+                    self.lsp_version,
+                    &self.buffer,
+                    crate::lsp::LspRange::default(),
+                    encoding,
+                )
+                .is_none()
+        {
+            return false;
+        }
+
+        let server_compact = CompactString::new(server_id);
+        let mut resolved = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let Some(byte_range) = self.lsp_revisions.project_byte_range(
+                version,
+                self.lsp_version,
+                &self.buffer,
+                input.range,
+                encoding,
+            ) else {
+                return false;
+            };
+            resolved.push((
+                byte_range,
+                DiagnosticPayload {
+                    server_id: server_compact.clone(),
+                    severity: input.severity,
+                    code: input.code,
+                    source: input.source,
+                    message: input.message,
+                    related_information: input.related_information,
+                    raw_data: input.raw_data,
+                },
+            ));
+        }
+
+        self.diagnostics
+            .replace_for_server(&mut self.marks, server_id, resolved);
+
+        if let Some(ack_ver) = version {
+            self.lsp_revisions.prune_before(ack_ver);
+        }
+        true
+    }
+
+    /// Remove todos os diagnósticos publicados por `server_id` (ex.: ao encerrar servidor).
+    pub fn clear_diagnostics_for_server(&mut self, server_id: &str) {
+        self.diagnostics.clear_for_server(&mut self.marks, server_id);
+    }
+
+    /// Remove todos os diagnósticos de todos os servidores neste documento.
+    pub fn clear_all_diagnostics(&mut self) {
+        self.diagnostics.clear_all(&mut self.marks);
     }
 
     /// Caminho opcional em disco associado ao documento.
@@ -228,38 +359,104 @@ impl Document {
     }
 
     /// Aplica atomicamente uma [`Transaction`] sobre o buffer, registrando o
-    /// [`koda_text::ChangeSet`] invertível no [`History`] e atualizando `revision` e `modified`.
+    /// [`koda_text::ChangeSet`] invertível no [`History`], atualizando a [`MarkTree`]
+    /// em `O(log M)` e incrementando `revision`, `lsp_version` e `modified`.
     pub fn apply_transaction(
         &mut self,
         tx: Transaction,
         selection: &mut SelectionSet,
     ) -> Result<TransactionResult, EditError> {
         let is_noop = tx.changes().is_identity();
+        let track_cs = (!is_noop).then(|| tx.changes().clone());
+        let before_snapshot =
+            (!is_noop && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
+
         let result = tx.apply(&mut self.buffer, selection, Some(&mut self.history))?;
         if !is_noop {
-            self.revision = self.revision.saturating_add(1);
+            if let Some(cs) = track_cs {
+                self.marks.apply_changeset(&cs);
+                let prev_lsp_ver = self.lsp_version;
+                self.revision = self.revision.saturating_add(1);
+                self.lsp_version = self.lsp_version.saturating_add(1);
+                if let Some(before) = before_snapshot {
+                    self.lsp_revisions.push(LspRevisionEntry {
+                        from_version: prev_lsp_ver,
+                        to_version: self.lsp_version,
+                        before_snapshot: before,
+                        changeset: cs,
+                    });
+                }
+            } else {
+                self.revision = self.revision.saturating_add(1);
+                self.lsp_version = self.lsp_version.saturating_add(1);
+            }
             self.refresh_modified_from_history();
         }
         Ok(result)
     }
 
-    /// Desfaz a última revisão no [`History`], atualizando `selection`, `revision` e `modified`.
+    /// Desfaz a última revisão no [`History`], atualizando `selection`, [`MarkTree`],
+    /// `revision`, `lsp_version` e `modified`.
     pub fn undo(&mut self, selection: &mut SelectionSet) -> Result<Option<UndoRedoOutcome>, EditError> {
+        let inv_cs = self
+            .history
+            .revision(self.history.current_revision())
+            .filter(|r| r.parent.is_some())
+            .map(|r| r.inverse.clone());
+        let before_snapshot =
+            (inv_cs.is_some() && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
+
         let outcome = self.history.undo(&mut self.buffer)?;
         if let Some(ref out) = outcome {
             *selection = out.selection.clone();
+            let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
+            self.lsp_version = self.lsp_version.saturating_add(1);
+            if let Some(cs) = inv_cs {
+                self.marks.apply_changeset(&cs);
+                if let Some(before) = before_snapshot {
+                    self.lsp_revisions.push(LspRevisionEntry {
+                        from_version: prev_lsp_ver,
+                        to_version: self.lsp_version,
+                        before_snapshot: before,
+                        changeset: cs,
+                    });
+                }
+            }
             self.refresh_modified_from_history();
         }
         Ok(outcome)
     }
 
-    /// Refaz a revisão mais recente no [`History`], atualizando `selection`, `revision` e `modified`.
+    /// Refaz a revisão mais recente no [`History`], atualizando `selection`, [`MarkTree`],
+    /// `revision`, `lsp_version` e `modified`.
     pub fn redo(&mut self, selection: &mut SelectionSet) -> Result<Option<UndoRedoOutcome>, EditError> {
+        let fwd_cs = self
+            .history
+            .revision(self.history.current_revision())
+            .and_then(|r| r.last_child)
+            .and_then(|child| self.history.revision(child))
+            .map(|r| r.changes.clone());
+        let before_snapshot =
+            (fwd_cs.is_some() && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
+
         let outcome = self.history.redo(&mut self.buffer)?;
         if let Some(ref out) = outcome {
             *selection = out.selection.clone();
+            let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
+            self.lsp_version = self.lsp_version.saturating_add(1);
+            if let Some(cs) = fwd_cs {
+                self.marks.apply_changeset(&cs);
+                if let Some(before) = before_snapshot {
+                    self.lsp_revisions.push(LspRevisionEntry {
+                        from_version: prev_lsp_ver,
+                        to_version: self.lsp_version,
+                        before_snapshot: before,
+                        changeset: cs,
+                    });
+                }
+            }
             self.refresh_modified_from_history();
         }
         Ok(outcome)
@@ -279,33 +476,49 @@ impl Document {
     }
 
     /// Substitui o conteúdo do documento a partir de um novo [`TextBuffer`]
-    /// recarregado do disco, reiniciando o histórico e incrementando `revision`.
+    /// recarregado do disco, reiniciando o histórico e incrementando `revision` e `lsp_version`.
     pub fn reload_from_buffer(&mut self, buffer: TextBuffer) {
         self.line_ending = detect_line_ending(&buffer);
         self.indexing_state = Tier2IndexingState::from_buffer(&buffer);
         self.buffer = buffer;
         self.history = History::default();
+        self.diagnostics.clear_all(&mut self.marks);
+        self.lsp_revisions.clear();
         self.revision = self.revision.saturating_add(1);
+        self.lsp_version = self.lsp_version.saturating_add(1);
         self.saved_history_rev = Some(RevisionId::ROOT);
         self.modified = false;
     }
 
     /// Aplica um [`ChangeSet`] em lote (`Replace All`) em passagem única atômica
-    /// registrando um único nó no [`History`] (Undo em 1 passo).
+    /// registrando um único nó no [`History`] (Undo em 1 passo) e projetando a [`MarkTree`].
     pub fn apply_bulk_changeset(
         &mut self,
         changeset: &ChangeSet,
         selection: &mut SelectionSet,
     ) -> Result<BulkApplyResult, EditError> {
+        let before_snapshot =
+            (!changeset.is_identity() && self.lsp_status == LspSyncStatus::Open)
+                .then(|| self.snapshot());
         let result = apply_bulk_changeset(
             &mut self.buffer,
             changeset,
             Some(selection),
             Some(&mut self.history),
-            None,
+            Some(&mut self.marks),
         )?;
         if result.hunks_applied > 0 {
+            let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
+            self.lsp_version = self.lsp_version.saturating_add(1);
+            if let Some(before) = before_snapshot {
+                self.lsp_revisions.push(LspRevisionEntry {
+                    from_version: prev_lsp_ver,
+                    to_version: self.lsp_version,
+                    before_snapshot: before,
+                    changeset: changeset.clone(),
+                });
+            }
             self.refresh_modified_from_history();
         }
         Ok(result)
@@ -319,7 +532,10 @@ impl Document {
         self.indexing_state = Tier2IndexingState::from_buffer(&buffer);
         self.buffer = buffer;
         self.history = History::default();
+        self.diagnostics.clear_all(&mut self.marks);
+        self.lsp_revisions.clear();
         self.revision = self.revision.saturating_add(1);
+        self.lsp_version = self.lsp_version.saturating_add(1);
         self.saved_history_rev = None;
         self.modified = true;
     }

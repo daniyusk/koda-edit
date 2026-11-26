@@ -13,6 +13,7 @@ use koda_text::{ByteOffset, VisualSpanKind};
 use crate::arena::{DocumentId, PaneId, ViewId};
 use crate::document::{LineEnding, Tier2IndexingState};
 use crate::hit_test::OverlayButtonId;
+use crate::lsp::{DiagnosticCounts, DiagnosticSeverity};
 use crate::overlay::PickerKind;
 use crate::theme::{Rgba8, Style};
 
@@ -128,6 +129,17 @@ pub struct SearchHighlightRect {
     pub border: Option<Rgba8>,
     /// Indica se corresponde à ocorrência atualmente focada.
     pub is_current: bool,
+}
+
+/// Segmento horizontal de *undercurl* de diagnóstico LSP projetado sobre uma linha visível.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiagnosticUndercurlRect {
+    /// Geometria horizontal da faixa na linha visual (`rect.y` e `rect.height` correspondem à linha).
+    pub rect: Rect,
+    /// Cor semântica resolvida pelo tema conforme [`Self::severity`].
+    pub color: Rgba8,
+    /// Severidade canônica do diagnóstico (`Error`, `Warning`, `Information`, `Hint`).
+    pub severity: DiagnosticSeverity,
 }
 
 /// Representação geométrica de um cursor visível no painel.
@@ -389,6 +401,8 @@ pub struct PaneRenderFrame {
     pub rows: Vec<RenderRow>,
     /// Destaques de ocorrências de busca visíveis no painel.
     pub search_matches: Vec<SearchHighlightRect>,
+    /// Segmentos de *undercurl* de diagnósticos LSP visíveis no painel (ordenados por prioridade).
+    pub diagnostic_undercurls: Vec<DiagnosticUndercurlRect>,
     /// Retângulos de seleção visíveis no painel.
     pub selections: Vec<SelectionRect>,
     /// Cursores visíveis no painel.
@@ -428,6 +442,10 @@ pub struct StatusBarFrame {
     pub config_error: Option<CompactString>,
     /// Cor de destaque para mensagens de erro na barra de status.
     pub error_fg: Rgba8,
+    /// Contadores agregados de diagnósticos LSP no documento ativo.
+    pub diagnostic_counts: DiagnosticCounts,
+    /// Status/progresso LSP compacto (ex.: `"rust-analyzer: Indexing"`, `"LSP: Offline"`).
+    pub lsp_status: Option<CompactString>,
 }
 
 /// Quadro completo e independente de GPU produzido por [`crate::EditorCore::build_render_frame`].

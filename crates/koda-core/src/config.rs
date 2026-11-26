@@ -105,6 +105,12 @@ pub struct EditorConfig {
     pub max_search_matches: usize,
     /// Orçamento máximo de materialização em RAM antes de `Replace All` fazer streaming em disco.
     pub replace_all_ram_budget_bytes: usize,
+
+    // --- Tetos de segurança da Fase 4 (ADR-004) ---
+    /// Limite máximo de bytes do documento para habilitar sincronização LSP (`didOpen`/`didChange`).
+    pub max_lsp_bytes: usize,
+    /// Limite máximo de bytes na maior linha lógica para habilitar sincronização LSP.
+    pub max_lsp_line_bytes: usize,
 }
 
 impl Default for EditorConfig {
@@ -129,6 +135,8 @@ impl Default for EditorConfig {
             max_syntax_line_bytes: 20 * 1024,
             max_search_matches: 10_000,
             replace_all_ram_budget_bytes: 32 * 1024 * 1024,
+            max_lsp_bytes: 2 * 1024 * 1024,
+            max_lsp_line_bytes: 20 * 1024,
         }
     }
 }
@@ -150,6 +158,9 @@ pub const fn default_config_toml_template() -> &'static str {
         "max_matches = 10000\n",
         "replace_all_ram_budget_mb = 32\n\n",
         "[syntax]\n",
+        "max_bytes = 2097152     # 2 MiB\n",
+        "max_line_bytes = 20480  # 20 KiB\n\n",
+        "[lsp]\n",
         "max_bytes = 2097152     # 2 MiB\n",
         "max_line_bytes = 20480  # 20 KiB\n",
     )
@@ -212,6 +223,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [syntax]",
+                    &mut diagnostics,
+                ),
+            },
+            "lsp" => match item.as_table() {
+                Some(table) => parse_lsp_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [lsp]",
                     &mut diagnostics,
                 ),
             },
@@ -455,6 +475,58 @@ fn parse_syntax_section(
                 source,
                 key.span,
                 &format!("unknown key 'syntax.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
+fn parse_lsp_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "max_bytes" => match item.as_i64() {
+                Some(v) if (64 * 1024..=64 * 1024 * 1024).contains(&v) => {
+                    cfg.max_lsp_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "lsp.max_bytes must be between 65536 and 67108864",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "lsp.max_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            "max_line_bytes" => match item.as_i64() {
+                Some(v) if (1024..=1024 * 1024).contains(&v) => {
+                    cfg.max_lsp_line_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "lsp.max_line_bytes must be between 1024 and 1048576",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "lsp.max_line_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                &format!("unknown key 'lsp.{other}'"),
                 diagnostics,
             ),
         }

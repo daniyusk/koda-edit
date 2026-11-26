@@ -402,6 +402,16 @@ pub enum Action {
     /// Abre (ou cria) `config.toml` em uma aba do editor para edição ao vivo.
     OpenConfig,
 
+    // --- Inteligência LSP (Fase 4) ---
+    /// Solicita documentação sob o cursor (`textDocument/hover`).
+    LspHover,
+    /// Solicita sugestões de autocompletar (`textDocument/completion`).
+    LspCompletion,
+    /// Solicita navegação para definição (`textDocument/definition`).
+    LspGotoDefinition,
+    /// Solicita ações de código / *quick fixes* (`textDocument/codeAction`).
+    LspCodeAction,
+
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).
     Dynamic(CompactString),

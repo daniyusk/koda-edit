@@ -17,6 +17,11 @@ const BORDER_WIDTH_MASK: u32 = 0x0000_FFFF;
 /// Deslocamento de bits para flags auxiliares em `border_width_and_flags`.
 const QUAD_FLAGS_SHIFT: u32 = 16;
 
+/// Flag de [`QuadInstance::border_width_and_flags`] (bit 16) que seleciona o modo
+/// analítico de *undercurl* SDF senoidal no fragment shader (`quad.wgsl`), sem
+/// alterar o tamanho de 32 bytes nem adicionar draw calls ou texturas.
+pub const QUAD_FLAG_UNDERCURL: u16 = 1 << 0;
+
 /// Máscara de bits para o tipo de atlas em `GlyphInstance::atlas_page_and_flags`.
 const ATLAS_KIND_MASK: u32 = 0x0000_0003;
 
@@ -143,6 +148,64 @@ impl QuadInstance {
             border_width_and_flags: Self::pack_border_width_and_flags(border_width_px, 0),
         }
     }
+
+    /// Constrói um *undercurl* senoidal analítico (Pass 1, 32 bytes) ativando
+    /// [`QUAD_FLAG_UNDERCURL`] nos bits superiores de `border_width_and_flags`.
+    ///
+    /// - `wavelength_px`: comprimento de onda em pixels físicos escalado por DPI
+    ///   (ex.: `8.0` em 1x, `16.0` em 2x), armazenado em `corner_radius`.
+    /// - `stroke_width_px`: espessura visual uniforme do traço em pixels (ponto fixo
+    ///   `1/16 px` nos 16 bits baixos de `border_width_and_flags`), preservada nas
+    ///   inclinações pela correção de gradiente $\sqrt{1 + (dy/dx)^2}$ em `quad.wgsl`.
+    /// - `phase_offset_px`: deslocamento horizontal de fase em pixels (ex.: recorte
+    ///   esquerdo contra `text_rect`), empacotado via `f32::to_bits` em `border_color`.
+    #[inline]
+    pub fn undercurl(
+        bounds: [f32; 4],
+        color: Rgba8,
+        wavelength_px: f32,
+        stroke_width_px: f32,
+        phase_offset_px: f32,
+    ) -> Self {
+        let wave = if wavelength_px.is_finite() {
+            wavelength_px.max(2.0)
+        } else {
+            8.0
+        };
+        let phase = if phase_offset_px.is_finite() {
+            phase_offset_px
+        } else {
+            0.0
+        };
+        Self {
+            bounds,
+            color: color.to_packed_u32(),
+            border_color: phase.to_bits(),
+            corner_radius: wave,
+            border_width_and_flags: Self::pack_border_width_and_flags(
+                stroke_width_px.max(0.75),
+                QUAD_FLAG_UNDERCURL,
+            ),
+        }
+    }
+
+    /// Indica se esta instância utiliza o modo SDF senoidal de *undercurl*.
+    #[inline]
+    pub const fn is_undercurl(self) -> bool {
+        (self.flags() & QUAD_FLAG_UNDERCURL) != 0
+    }
+
+    /// Retorna o comprimento de onda (em pixels físicos) quando [`Self::is_undercurl`] é `true`.
+    #[inline]
+    pub const fn undercurl_wavelength_px(self) -> f32 {
+        self.corner_radius
+    }
+
+    /// Retorna o deslocamento de fase horizontal (em pixels) quando [`Self::is_undercurl`] é `true`.
+    #[inline]
+    pub const fn undercurl_phase_offset_px(self) -> f32 {
+        f32::from_bits(self.border_color)
+    }
 }
 
 /// Instância de glifo de 32 bytes submetida no **Draw Call 2** (Pass 2).
@@ -233,5 +296,19 @@ mod tests {
         assert_eq!(glyph.atlas_kind(), GlyphAtlasKind::SubpixelLcd);
         assert_eq!(glyph.page(), 0);
         assert_eq!(bytemuck::bytes_of(&glyph).len(), 32);
+
+        let curl_1x = QuadInstance::undercurl(
+            [10.0, 32.0, 64.0, 5.0],
+            Rgba8::from_hex_rgb(0xF87171),
+            8.0,
+            1.25,
+            3.5,
+        );
+        assert!(curl_1x.is_undercurl());
+        assert_eq!(curl_1x.flags(), QUAD_FLAG_UNDERCURL);
+        assert!((curl_1x.undercurl_wavelength_px() - 8.0).abs() < 1e-4);
+        assert!((curl_1x.border_width_px() - 1.25).abs() < 1e-4);
+        assert!((curl_1x.undercurl_phase_offset_px() - 3.5).abs() < 1e-4);
+        assert_eq!(bytemuck::bytes_of(&curl_1x).len(), 32);
     }
 }

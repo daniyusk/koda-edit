@@ -13,6 +13,7 @@ use koda_text::{ChangeSet, MatchSpan, TextBuffer};
 use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::DocumentId;
 use crate::config::{ConfigDiagnostic, EditorConfig};
+use crate::lsp::{LspDiagnosticInput, LspPositionEncoding, LspRequestKind};
 use crate::overlay::{PickerItem, PickerKind};
 use crate::syntax::SyntaxMode;
 
@@ -190,6 +191,59 @@ pub enum InputEvent {
         rev: u64,
         /// Modo sintático ativo (`Active(lang)`, `Plain` ou `PlainLargeFile`).
         mode: SyntaxMode,
+    },
+    /// Disparo do timer curto de coalescência para descarregar `didChange` LSP pendentes.
+    LspFlushTick,
+    /// Notificação de que um servidor LSP concluiu `initialize` → `initialized` e negociou encoding.
+    LspServerReady {
+        /// Identificador lógico do servidor (ex.: `"rust-analyzer"`).
+        server_id: CompactString,
+        /// Linguagens atendidas por este servidor.
+        language_ids: Vec<CompactString>,
+        /// Codificação de coluna efetivamente negociada (`Utf8` ou `Utf16`).
+        encoding: LspPositionEncoding,
+    },
+    /// Lote de diagnósticos publicados por um servidor LSP (`textDocument/publishDiagnostics`).
+    LspDiagnostics {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Identificador do servidor emissor (ex.: `"rust-analyzer"`).
+        server_id: CompactString,
+        /// Versão `lsp_version` referenciada pelo servidor (ou `None` se omitida).
+        version: Option<i32>,
+        /// Codificação de coluna usada nas posições deste lote.
+        encoding: LspPositionEncoding,
+        /// Conjunto completo de diagnósticos ativos deste servidor para `doc_id`.
+        diagnostics: Vec<LspDiagnosticInput>,
+    },
+    /// Atualização agregada de progresso (`$/progress`) para exibição na barra de status.
+    LspProgress {
+        /// Servidor emissor.
+        server_id: CompactString,
+        /// Texto compacto de progresso (`None` quando ocioso).
+        status_text: Option<CompactString>,
+    },
+    /// Notificação de encerramento/falha de um servidor LSP (limpa diagnósticos daquele servidor).
+    LspServerStopped {
+        /// Servidor encerrado.
+        server_id: CompactString,
+        /// Motivo legível do encerramento.
+        reason: CompactString,
+    },
+    /// Resposta assíncrona a uma requisição interativa, validada pela tripla `(doc_id, lsp_version, generation)`.
+    LspResponse {
+        /// Documento original da requisição.
+        doc_id: DocumentId,
+        /// Versão `lsp_version` no instante do envio.
+        lsp_version: i32,
+        /// Geração monotônica da requisição.
+        generation: u64,
+        /// Categoria da requisição.
+        kind: LspRequestKind,
+        /// Resumo/payload textual retornado pelo servidor, se houver.
+        payload: Option<String>,
+        /// Erro JSON-RPC reportado, se houver.
+        error: Option<CompactString>,
     },
     /// Redimensionamento do viewport da janela em pixels.
     Resize {

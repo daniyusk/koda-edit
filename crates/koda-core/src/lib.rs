@@ -23,6 +23,7 @@ pub mod effect;
 pub mod hit_test;
 pub mod input;
 pub mod keymap;
+pub mod lsp;
 pub mod overlay;
 pub mod render_frame;
 pub mod syntax;
@@ -37,7 +38,7 @@ pub use config::{
     parse_editor_config_toml, span_to_line_col,
 };
 pub use document::{Document, LineEnding, Tier2IndexingState};
-pub use editor::EditorCore;
+pub use editor::{AcceptedLspResponse, EditorCore};
 pub use effect::CoreEffect;
 pub use hit_test::{
     ClickTracker, DIVIDER_HIT_SLOP_PX, DragState, HitLayout, HitPaneRows, HitRow, HitSpan,
@@ -49,15 +50,23 @@ pub use keymap::{
     BindingTarget, ContextFlags, ContextMatcher, EditorMode, FocusTarget, KeyContext,
     KeyResolution, KeyResolver, KeyTrie, KeyTrieEntry,
 };
+pub use lsp::{
+    DiagnosticCode, DiagnosticCounts, DiagnosticPayload, DiagnosticRelatedInfo, DiagnosticSeverity,
+    DiagnosticStore, LSP_FLUSH_DEBOUNCE_MS, LspContentChange, LspDiagnosticInput, LspPosition,
+    LspPositionEncoding, LspRange, LspRequestKind, LspRevisionEntry, LspRevisionRing,
+    LspSyncStatus, MAX_INCREMENTAL_LSP_HUNKS, MAX_RECENT_LSP_REVISIONS, detect_lsp_language_id,
+    extract_pre_edit_lsp_events, lsp_position_from_offset, lsp_position_to_byte,
+    lsp_range_to_byte_range, snapshot_to_full_lsp_change, text_edits_to_lsp_changes,
+};
 pub use overlay::{
     ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FindField, FindReplaceState,
     MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem, PickerKind, PickerState,
 };
 pub use render_frame::{
-    CursorVisual, FindReplaceOverlayFrame, ImePreeditVisual, MiniInputVisual, OverlayButtonVisual,
-    OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenderFrame,
-    RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect, StatusBarFrame,
-    TabBarFrame, TabItemVisual,
+    CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame, ImePreeditVisual,
+    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
+    PickerOverlayFrame, Rect, RenderFrame, RenderRow, RenderSpan, ScrollbarVisual,
+    SearchHighlightRect, SelectionRect, StatusBarFrame, TabBarFrame, TabItemVisual,
 };
 pub use syntax::{
     HighlightSpan, SyntaxHighlighter, SyntaxMode, ViewportHighlightCache, shift_highlight_spans,

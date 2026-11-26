@@ -263,6 +263,7 @@ pub struct KodaApp {
     scroller: SmoothScroller,
     auto_scroll_next: Option<Instant>,
     auto_scroll_interval: Duration,
+    lsp_flush_due: Option<Instant>,
 
     modifiers: Modifiers,
     cursor_pos_px: (f32, f32),
@@ -378,6 +379,7 @@ impl KodaApp {
             scroller: SmoothScroller::default(),
             auto_scroll_next: None,
             auto_scroll_interval: Duration::from_millis(16),
+            lsp_flush_due: None,
             modifiers: Modifiers::empty(),
             cursor_pos_px: (0.0, 0.0),
             left_button_down: false,
@@ -595,6 +597,76 @@ impl KodaApp {
                         self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
                     }
                     self.workers.submit(WorkerJob::CloseSyntax { doc_id });
+                }
+                CoreEffect::LspOpen {
+                    doc_id,
+                    path,
+                    language_id,
+                    lsp_version,
+                    snapshot,
+                } => {
+                    self.workers.submit(WorkerJob::LspOpen {
+                        doc_id,
+                        path,
+                        language_id,
+                        lsp_version,
+                        snapshot,
+                    });
+                }
+                CoreEffect::LspDidChange {
+                    doc_id,
+                    lsp_version,
+                    changes,
+                    snapshot,
+                    ..
+                } => {
+                    self.workers.submit(WorkerJob::LspDidChange {
+                        doc_id,
+                        lsp_version,
+                        changes,
+                        snapshot,
+                    });
+                }
+                CoreEffect::LspDidSave { doc_id, .. } => {
+                    self.workers.submit(WorkerJob::LspDidSave { doc_id });
+                }
+                CoreEffect::LspClose { doc_id, .. } => {
+                    self.workers.submit(WorkerJob::LspClose { doc_id });
+                }
+                CoreEffect::LspRequest {
+                    doc_id,
+                    lsp_version,
+                    generation,
+                    kind,
+                    position,
+                    ..
+                } => {
+                    self.workers.submit(WorkerJob::LspRequest {
+                        doc_id,
+                        lsp_version,
+                        generation,
+                        kind,
+                        position,
+                    });
+                }
+                CoreEffect::LspCancel {
+                    doc_id,
+                    kind,
+                    generation,
+                } => {
+                    self.workers.submit(WorkerJob::LspCancel {
+                        doc_id,
+                        kind,
+                        generation,
+                    });
+                }
+                CoreEffect::ScheduleLspFlush { active, delay_ms } => {
+                    if active {
+                        let delay = Duration::from_millis(u64::from(delay_ms.clamp(5, 500)));
+                        self.lsp_flush_due = Some(now + delay);
+                    } else {
+                        self.lsp_flush_due = None;
+                    }
                 }
             }
         }
@@ -834,6 +906,76 @@ impl KodaApp {
 
                     self.dispatch_core_event(
                         InputEvent::SyntaxUpdated { doc_id, rev, mode },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::LspServerReady {
+                    server_id,
+                    language_ids,
+                    encoding,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::LspServerReady {
+                            server_id,
+                            language_ids,
+                            encoding,
+                        },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::LspDiagnostics {
+                    doc_id,
+                    server_id,
+                    version,
+                    encoding,
+                    diagnostics,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::LspDiagnostics {
+                            doc_id,
+                            server_id,
+                            version,
+                            encoding,
+                            diagnostics,
+                        },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::LspProgress {
+                    server_id,
+                    status_text,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::LspProgress {
+                            server_id,
+                            status_text,
+                        },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::LspServerStopped { server_id, reason } => {
+                    self.dispatch_core_event(
+                        InputEvent::LspServerStopped { server_id, reason },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::LspResponse {
+                    doc_id,
+                    lsp_version,
+                    generation,
+                    kind,
+                    payload,
+                    error,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::LspResponse {
+                            doc_id,
+                            lsp_version,
+                            generation,
+                            kind,
+                            payload,
+                            error,
+                        },
                         DirtyFlags::CONTENT,
                     );
                 }
@@ -1208,6 +1350,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
 
         let now = Instant::now();
 
+        // 0. Descarga coalescida de `didChange` LSP pendentes (zero CPU após envio).
+        if let Some(due) = self.lsp_flush_due
+            && now >= due
+        {
+            self.lsp_flush_due = None;
+            self.dispatch_core_event(InputEvent::LspFlushTick, DirtyFlags::empty());
+        }
+
         // 1. Passo periódico de auto-scroll durante drag fora da viewport.
         if let Some(due) = self.auto_scroll_next
             && now >= due
@@ -1269,8 +1419,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             .then(|| self.blink.next_deadline())
             .flatten();
         let auto_due = self.auto_scroll_next;
+        let lsp_due = self.lsp_flush_due;
 
-        let next_due = [scroll_due, blink_due, auto_due]
+        let next_due = [scroll_due, blink_due, auto_due, lsp_due]
             .into_iter()
             .flatten()
             .min();

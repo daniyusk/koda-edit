@@ -29,8 +29,11 @@ crossbeam-channel = "0.5"
 frizbee = { version = "0.13", default-features = false, features = ["std"] }
 ignore = "0.4"
 koda-core = { path = "../koda-core" }
+koda-lsp = { path = "../koda-lsp" }
 koda-render = { path = "../koda-render" }
 koda-syntax = { path = "../koda-syntax" }
 koda-text = { path = "../koda-text" }
 notify = "9"
+serde_json = { version = "1", features = ["raw_value"] }
+url = "2"
 winit = "0.30.13"

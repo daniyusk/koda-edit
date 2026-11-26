@@ -46,6 +46,26 @@ pub const MARK_MAX_ID: u32 = (1 << 24) - 1;
 /// Máscara de camadas que seleciona todas as 32 camadas (`0..32`).
 pub const MARK_ALL_LAYERS: u32 = u32::MAX;
 
+/// Camada reservada na [`MarkTree`] para diagnósticos LSP de severidade `Error`
+/// (prioridade visual máxima).
+pub const MARK_LAYER_DIAG_ERROR: u8 = 0;
+
+/// Camada reservada na [`MarkTree`] para diagnósticos LSP de severidade `Warning`.
+pub const MARK_LAYER_DIAG_WARNING: u8 = 1;
+
+/// Camada reservada na [`MarkTree`] para diagnósticos LSP de severidade `Information`.
+pub const MARK_LAYER_DIAG_INFO: u8 = 2;
+
+/// Camada reservada na [`MarkTree`] para diagnósticos LSP de severidade `Hint`.
+pub const MARK_LAYER_DIAG_HINT: u8 = 3;
+
+/// Máscara de bits combinada das 4 camadas reservadas para diagnósticos LSP
+/// (`Error | Warning | Information | Hint`).
+pub const MARK_DIAG_LAYERS_MASK: u32 = (1 << MARK_LAYER_DIAG_ERROR)
+    | (1 << MARK_LAYER_DIAG_WARNING)
+    | (1 << MARK_LAYER_DIAG_INFO)
+    | (1 << MARK_LAYER_DIAG_HINT);
+
 const ID_MASK: u32 = MARK_MAX_ID;
 const START_BIAS_BIT: u32 = 1 << 24;
 const END_BIAS_BIT: u32 = 1 << 25;

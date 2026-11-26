@@ -1249,10 +1249,13 @@ dependencies = [
  "frizbee",
  "ignore",
  "koda-core",
+ "koda-lsp",
  "koda-render",
  "koda-syntax",
  "koda-text",
  "notify",
+ "serde_json",
+ "url",
  "winit",
 ]
 

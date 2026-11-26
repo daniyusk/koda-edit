@@ -8,15 +8,16 @@
 //!   scrollbars, destaques de busca e overlays em `O(log N + W_viewport)`.
 
 use core::ops::Range;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_text::{
-    ByteOffset, DisplayPoint, MatchSpan, Point, SelectionRange, SelectionSet, TextBuffer,
-    TextEditEvent, TextMeasurer, Transaction, VisualRow, VisualSpan, VisualSpanKind, WrapMode,
-    try_next_grapheme_boundary, try_next_word_boundary, try_prev_grapheme_boundary,
-    try_prev_word_boundary, try_word_range_at,
+    BufferSnapshot, ByteOffset, ChangeSet, DisplayPoint, MARK_DIAG_LAYERS_MASK, MatchSpan, Point,
+    ResolvedSpan, SelectionRange, SelectionSet, TextBuffer, TextEditEvent, TextMeasurer,
+    Transaction, VisualRow, VisualSpan, VisualSpanKind, WrapMode, try_next_grapheme_boundary,
+    try_next_word_boundary, try_prev_grapheme_boundary, try_prev_word_boundary, try_word_range_at,
 };
 
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
@@ -29,12 +30,17 @@ use crate::hit_test::{
 };
 use crate::input::{ImeEvent, InputEvent};
 use crate::keymap::{ContextFlags, EditorMode, FocusTarget, KeyContext, KeyResolution, KeyResolver};
+use crate::lsp::{
+    DiagnosticCounts, DiagnosticSeverity, LSP_FLUSH_DEBOUNCE_MS, LspPositionEncoding,
+    LspRequestKind, LspSyncStatus, detect_lsp_language_id, extract_pre_edit_lsp_events,
+    lsp_position_from_offset, snapshot_to_full_lsp_change, text_edits_to_lsp_changes,
+};
 use crate::overlay::{ActiveOverlay, FindField, FindReplaceState, MiniInput, PickerKind, PickerState};
 use crate::render_frame::{
-    CursorVisual, FindReplaceOverlayFrame, ImePreeditVisual, MiniInputVisual, OverlayButtonVisual,
-    OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenderFrame,
-    RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect, StatusBarFrame,
-    TabBarFrame, TabItemVisual,
+    CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame, ImePreeditVisual,
+    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
+    PickerOverlayFrame, Rect, RenderFrame, RenderRow, RenderSpan, ScrollbarVisual,
+    SearchHighlightRect, SelectionRect, StatusBarFrame, TabBarFrame, TabItemVisual,
 };
 use crate::syntax::{HighlightSpan, SyntaxHighlighter, SyntaxMode};
 use crate::theme::{Rgba8, Style, Theme, ThemeRole};
@@ -52,6 +58,43 @@ const MIN_SCROLLBAR_THUMB_PX: f32 = 24.0;
 
 /// Quantidade máxima de itens visíveis retornados com `MatchIndices` pelo Picker.
 const MAX_PICKER_VISIBLE_INDICES: usize = 50;
+
+#[derive(Debug, Clone)]
+enum PendingLspPayload {
+    /// Eventos em coordenadas pré-edição com `Point` e `PointUtf16`, convertidos no flush.
+    Incremental(Vec<TextEditEvent>),
+    /// Fallback integral (`range: None`) quando a transação excede `MAX_INCREMENTAL_LSP_HUNKS`
+    /// ou substitui o buffer inteiro (reload/streamed).
+    FullSync,
+}
+
+#[derive(Debug, Clone)]
+struct PendingLspBatch {
+    lsp_version: i32,
+    payload: PendingLspPayload,
+    snapshot: BufferSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveLspRequest {
+    lsp_version: i32,
+    generation: u64,
+}
+
+/// Resposta LSP interativa aceita após validação estrita de `(doc_id, lsp_version, generation)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedLspResponse {
+    /// Documento de origem.
+    pub doc_id: DocumentId,
+    /// Versão LSP validada.
+    pub lsp_version: i32,
+    /// Geração validada.
+    pub generation: u64,
+    /// Categoria da requisição.
+    pub kind: LspRequestKind,
+    /// Carga textual retornada, se houver.
+    pub payload: Option<String>,
+}
 
 /// Orquestrador síncrono e headless do editor `koda-edit`.
 #[derive(Debug)]
@@ -74,6 +117,14 @@ pub struct EditorCore {
     active_overlay: Option<ActiveOverlay>,
     picker_generation: u64,
     config_diagnostics: Vec<ConfigDiagnostic>,
+
+    lsp_encodings: HashMap<CompactString, LspPositionEncoding>,
+    lsp_pending_changes: HashMap<DocumentId, Vec<PendingLspBatch>>,
+    lsp_flush_scheduled: bool,
+    lsp_request_gen: u64,
+    lsp_active_requests: HashMap<(DocumentId, LspRequestKind), ActiveLspRequest>,
+    lsp_progress: HashMap<CompactString, CompactString>,
+    last_lsp_response: Option<AcceptedLspResponse>,
 }
 
 impl Default for EditorCore {
@@ -113,6 +164,13 @@ impl EditorCore {
             active_overlay: None,
             picker_generation: 0,
             config_diagnostics: Vec::new(),
+            lsp_encodings: HashMap::new(),
+            lsp_pending_changes: HashMap::new(),
+            lsp_flush_scheduled: false,
+            lsp_request_gen: 0,
+            lsp_active_requests: HashMap::new(),
+            lsp_progress: HashMap::new(),
+            last_lsp_response: None,
         }
     }
 
@@ -218,6 +276,31 @@ impl EditorCore {
     #[inline]
     pub fn last_dynamic_action(&self) -> Option<&str> {
         self.last_dynamic_action.as_deref()
+    }
+
+    /// Última resposta LSP interativa aceita após validação da tripla
+    /// `(doc_id, lsp_version, generation)`, se houver.
+    #[inline]
+    pub fn last_lsp_response(&self) -> Option<&AcceptedLspResponse> {
+        self.last_lsp_response.as_ref()
+    }
+
+    /// Retorna o encoding de posição LSP atualmente negociado para `language_id`
+    /// (padrão [`LspPositionEncoding::Utf16`] conforme LSP 3.17).
+    #[inline]
+    pub fn lsp_encoding_for_language(&self, language_id: &str) -> LspPositionEncoding {
+        self.lsp_encodings
+            .get(language_id)
+            .copied()
+            .unwrap_or(LspPositionEncoding::Utf16)
+    }
+
+    /// Indica se há `didChange` LSP pendentes aguardando flush para `doc_id`.
+    #[inline]
+    pub fn has_pending_lsp_changes(&self, doc_id: DocumentId) -> bool {
+        self.lsp_pending_changes
+            .get(&doc_id)
+            .is_some_and(|batches| !batches.is_empty())
     }
 
     /// Calcula o [`KeyContext`] instantâneo a partir do estado atual da sessão.
@@ -329,6 +412,22 @@ impl EditorCore {
                 if let Some(doc) = self.workspace.document_mut(doc_id) {
                     doc.mark_saved(rev);
                 }
+                if self
+                    .workspace
+                    .document(doc_id)
+                    .is_some_and(|doc| doc.lsp_status() == LspSyncStatus::Open)
+                {
+                    // Barreira causal antes de `didSave`: garante que o servidor receba
+                    // todos os `didChange` pendentes antes de disparar `cargo check`/flycheck.
+                    self.flush_pending_lsp_changes(doc_id, &mut effects);
+                    if let Some(path) = self
+                        .workspace
+                        .document(doc_id)
+                        .and_then(|d| d.path().map(Path::to_path_buf))
+                    {
+                        effects.push(CoreEffect::LspDidSave { doc_id, path });
+                    }
+                }
             }
             InputEvent::FileLoaded { path, buffer } => {
                 let (doc_id, view_id, _pane_id) =
@@ -344,6 +443,7 @@ impl EditorCore {
                     effects.push(effect);
                 }
                 self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                self.maybe_open_document_lsp(doc_id, &mut effects);
                 if self.find_state.open {
                     self.trigger_find_search(&mut effects);
                 }
@@ -359,6 +459,7 @@ impl EditorCore {
                     doc.reload_from_buffer(buffer);
                     self.workspace.reset_views_for_document(doc_id);
                     self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                    self.on_document_full_replaced_lsp(doc_id, &mut effects);
                     if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
                         self.trigger_find_search(&mut effects);
                     }
@@ -415,6 +516,10 @@ impl EditorCore {
                         .view(view_id)
                         .is_some_and(|v| v.doc_id() == doc_id)
                 {
+                    let before_buf = self
+                        .workspace
+                        .document(doc_id)
+                        .map(|d| d.buffer().clone());
                     let applied = if let Some((doc, view)) = self.workspace.active_doc_and_view_mut()
                     {
                         doc.apply_bulk_changeset(&changeset, &mut view.selections)
@@ -425,6 +530,15 @@ impl EditorCore {
                     if applied {
                         self.workspace.reset_views_for_document(doc_id);
                         self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                        if let Some(before) = before_buf {
+                            self.on_document_edited_lsp(
+                                doc_id,
+                                &before,
+                                &changeset,
+                                None,
+                                &mut effects,
+                            );
+                        }
                         self.find_state.all_matches.clear();
                         self.find_state.total_matches = 0;
                         self.find_state.current_match_idx = None;
@@ -452,6 +566,7 @@ impl EditorCore {
                     doc.replace_buffer_as_modified(buffer);
                     self.workspace.reset_views_for_document(doc_id);
                     self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                    self.on_document_full_replaced_lsp(doc_id, &mut effects);
                     self.find_state.all_matches.clear();
                     self.find_state.total_matches = 0;
                     self.find_state.current_match_idx = None;
@@ -478,9 +593,11 @@ impl EditorCore {
             InputEvent::ConfigReloaded { config } => {
                 let syntax_limits_changed = self.config.max_syntax_bytes != config.max_syntax_bytes
                     || self.config.max_syntax_line_bytes != config.max_syntax_line_bytes;
+                let lsp_limits_changed = self.config.max_lsp_bytes != config.max_lsp_bytes
+                    || self.config.max_lsp_line_bytes != config.max_lsp_line_bytes;
                 self.apply_config(Arc::clone(&config));
                 effects.push(CoreEffect::ConfigApplied(config));
-                if syntax_limits_changed {
+                if syntax_limits_changed || lsp_limits_changed {
                     let doc_ids: Vec<DocumentId> = self
                         .workspace
                         .documents()
@@ -488,7 +605,12 @@ impl EditorCore {
                         .map(|(id, _)| id)
                         .collect();
                     for doc_id in doc_ids {
-                        self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                        if syntax_limits_changed {
+                            self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                        }
+                        if lsp_limits_changed {
+                            self.reevaluate_document_lsp_gate(doc_id, &mut effects);
+                        }
                     }
                 }
             }
@@ -504,6 +626,104 @@ impl EditorCore {
                     doc.set_syntax_mode(mode);
                     if clear_cache {
                         self.clear_syntax_caches_for_document(doc_id);
+                    }
+                }
+            }
+            InputEvent::LspFlushTick => {
+                self.lsp_flush_scheduled = false;
+                self.flush_all_pending_lsp_changes(&mut effects);
+            }
+            InputEvent::LspServerReady {
+                language_ids,
+                encoding,
+                ..
+            } => {
+                for lang in &language_ids {
+                    self.lsp_encodings.insert(lang.clone(), encoding);
+                }
+                let doc_ids: Vec<DocumentId> = self
+                    .workspace
+                    .documents()
+                    .iter()
+                    .filter(|(_, d)| {
+                        d.lsp_status() == LspSyncStatus::Open
+                            && d.path()
+                                .and_then(detect_lsp_language_id)
+                                .is_some_and(|l| language_ids.iter().any(|id| id.as_str() == l))
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+                for doc_id in doc_ids {
+                    self.flush_pending_lsp_changes(doc_id, &mut effects);
+                }
+            }
+            InputEvent::LspDiagnostics {
+                doc_id,
+                server_id,
+                version,
+                encoding,
+                diagnostics,
+            } => {
+                if let Some(doc) = self.workspace.document_mut(doc_id)
+                    && doc.lsp_status() == LspSyncStatus::Open
+                {
+                    let _ = doc.apply_lsp_diagnostics(&server_id, version, encoding, diagnostics);
+                }
+            }
+            InputEvent::LspProgress {
+                server_id,
+                status_text,
+            } => match status_text {
+                Some(text) if !text.is_empty() => {
+                    self.lsp_progress.insert(server_id, text);
+                }
+                _ => {
+                    self.lsp_progress.remove(&server_id);
+                }
+            },
+            InputEvent::LspServerStopped { server_id, .. } => {
+                self.lsp_progress.remove(&server_id);
+                let doc_ids: Vec<DocumentId> = self
+                    .workspace
+                    .documents()
+                    .iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                for doc_id in doc_ids {
+                    if let Some(doc) = self.workspace.document_mut(doc_id) {
+                        doc.clear_diagnostics_for_server(&server_id);
+                    }
+                }
+            }
+            InputEvent::LspResponse {
+                doc_id,
+                lsp_version,
+                generation,
+                kind,
+                payload,
+                error,
+            } => {
+                // Validação rigorosa da tripla `(doc_id, lsp_version, generation)`.
+                let matches_active = self
+                    .lsp_active_requests
+                    .get(&(doc_id, kind))
+                    .is_some_and(|req| {
+                        req.generation == generation && req.lsp_version == lsp_version
+                    });
+                let matches_doc = self
+                    .workspace
+                    .document(doc_id)
+                    .is_some_and(|doc| doc.lsp_version() == lsp_version);
+                if matches_active && matches_doc {
+                    self.lsp_active_requests.remove(&(doc_id, kind));
+                    if error.is_none() {
+                        self.last_lsp_response = Some(AcceptedLspResponse {
+                            doc_id,
+                            lsp_version,
+                            generation,
+                            kind,
+                            payload,
+                        });
                     }
                 }
             }
@@ -654,33 +874,43 @@ impl EditorCore {
             }
             Action::MoveLeft { extend_selection } => {
                 self.move_horizontal(MoveHorizKind::GraphemeLeft, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::MoveRight { extend_selection } => {
                 self.move_horizontal(MoveHorizKind::GraphemeRight, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::WordLeft { extend_selection } => {
                 self.move_horizontal(MoveHorizKind::WordLeft, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::WordRight { extend_selection } => {
                 self.move_horizontal(MoveHorizKind::WordRight, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::LineStart { extend_selection } => {
                 self.move_horizontal(MoveHorizKind::LineStart, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::LineEnd { extend_selection } => {
                 self.move_horizontal(MoveHorizKind::LineEnd, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::DocStart { extend_selection } => {
                 self.move_horizontal(MoveHorizKind::DocStart, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::DocEnd { extend_selection } => {
                 self.move_horizontal(MoveHorizKind::DocEnd, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::MoveUp { extend_selection } => {
                 self.move_vertical(-1, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::MoveDown { extend_selection } => {
                 self.move_vertical(1, extend_selection, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::SelectAll => {
                 if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
@@ -690,6 +920,7 @@ impl EditorCore {
                         SelectionSet::single(SelectionRange::new(ByteOffset::ZERO, end));
                     view.preferred_x = None;
                 }
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::CollapseCursors => {
                 if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
@@ -698,12 +929,15 @@ impl EditorCore {
                     view.selections = SelectionSet::point(head);
                     view.preferred_x = None;
                 }
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::AddCursorAbove => {
                 self.add_cursor_vertical(-1, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::AddCursorBelow => {
                 self.add_cursor_vertical(1, measurer);
+                self.cancel_active_doc_lsp_requests(effects);
             }
             Action::ScrollLines(delta) => {
                 let lh = self.config.line_height_px;
@@ -745,9 +979,9 @@ impl EditorCore {
             }
             Action::CloseView => {
                 if let Some(pane_id) = self.workspace.active_pane() {
-                    let candidates = self.pane_document_ids(pane_id);
+                    let candidates = self.pane_document_close_meta(pane_id);
                     let _ = self.workspace.close_pane(pane_id);
-                    self.emit_closed_docs_syntax(&candidates, effects);
+                    self.emit_closed_docs_cleanup(&candidates, effects);
                 }
             }
             Action::NewTab => {
@@ -757,22 +991,27 @@ impl EditorCore {
                 }
             }
             Action::CloseTab => {
-                let candidate = self.workspace.active_document_id();
+                let candidate = self
+                    .workspace
+                    .active_document_id()
+                    .map(|id| self.doc_close_meta(id));
                 let _ = self.workspace.close_active_tab();
-                if let Some(doc_id) = candidate {
-                    self.emit_closed_docs_syntax(&[doc_id], effects);
+                if let Some(meta) = candidate {
+                    self.emit_closed_docs_cleanup(&[meta], effects);
                 }
                 if self.find_state.open {
                     self.trigger_find_search(effects);
                 }
             }
             Action::NextTab => {
+                self.cancel_active_doc_lsp_requests(effects);
                 let _ = self.workspace.next_tab();
                 if self.find_state.open {
                     self.trigger_find_search(effects);
                 }
             }
             Action::PrevTab => {
+                self.cancel_active_doc_lsp_requests(effects);
                 let _ = self.workspace.prev_tab();
                 if self.find_state.open {
                     self.trigger_find_search(effects);
@@ -867,6 +1106,18 @@ impl EditorCore {
             }
             Action::OpenConfig => {
                 effects.push(CoreEffect::OpenConfigFile);
+            }
+            Action::LspHover => {
+                self.request_lsp_interactive(LspRequestKind::Hover, effects);
+            }
+            Action::LspCompletion => {
+                self.request_lsp_interactive(LspRequestKind::Completion, effects);
+            }
+            Action::LspGotoDefinition => {
+                self.request_lsp_interactive(LspRequestKind::Definition, effects);
+            }
+            Action::LspCodeAction => {
+                self.request_lsp_interactive(LspRequestKind::CodeAction, effects);
             }
             Action::Dynamic(name) => {
                 self.last_dynamic_action = Some(name);
@@ -1481,10 +1732,11 @@ impl EditorCore {
                     .workspace
                     .pane(pane_id)
                     .and_then(|p| p.tabs.get(tab_index).copied())
-                    .and_then(|vid| self.workspace.view(vid).map(crate::View::doc_id));
+                    .and_then(|vid| self.workspace.view(vid).map(crate::View::doc_id))
+                    .map(|id| self.doc_close_meta(id));
                 let _ = self.workspace.close_tab(pane_id, tab_index);
-                if let Some(doc_id) = candidate {
-                    self.emit_closed_docs_syntax(&[doc_id], effects);
+                if let Some(meta) = candidate {
+                    self.emit_closed_docs_cleanup(&[meta], effects);
                 }
                 if self.find_state.open {
                     self.trigger_find_search(effects);
@@ -2153,11 +2405,9 @@ impl EditorCore {
         let Ok(tx) = build_tx(doc.buffer(), &view.selections) else {
             return;
         };
-        let shared_changes = if shared_views {
-            Some(tx.changes().clone())
-        } else {
-            None
-        };
+        let is_lsp_open = doc.lsp_status() == LspSyncStatus::Open;
+        let before_buf = is_lsp_open.then(|| doc.buffer().clone());
+        let changes_for_sync = (shared_views || is_lsp_open).then(|| tx.changes().clone());
 
         let Ok(result) = doc.apply_transaction(tx, &mut view.selections) else {
             return;
@@ -2167,7 +2417,7 @@ impl EditorCore {
         self.workspace.sync_views_for_document(
             doc_id,
             Some(view_id),
-            shared_changes.as_ref(),
+            shared_views.then_some(()).and(changes_for_sync.as_ref()),
             &result.events,
         );
 
@@ -2177,6 +2427,11 @@ impl EditorCore {
         }
 
         if !result.events.is_empty() {
+            if let (Some(before), Some(cs)) = (before_buf.as_ref(), changes_for_sync.as_ref()) {
+                self.on_document_edited_lsp(doc_id, before, cs, Some(&result.events), effects);
+            } else {
+                self.cancel_lsp_requests_for_doc(doc_id, effects);
+            }
             self.emit_update_syntax(doc_id, result.events, false, effects);
         }
 
@@ -2203,7 +2458,9 @@ impl EditorCore {
             return;
         };
 
-        let shared_changes = if shared_views {
+        let is_lsp_open = doc.lsp_status() == LspSyncStatus::Open;
+        let before_buf = is_lsp_open.then(|| doc.buffer().clone());
+        let applied_changes = if shared_views || is_lsp_open {
             if is_undo {
                 doc.history()
                     .revision(doc.history().current_revision())
@@ -2234,7 +2491,7 @@ impl EditorCore {
         self.workspace.sync_views_for_document(
             doc_id,
             Some(view_id),
-            shared_changes.as_ref(),
+            shared_views.then_some(()).and(applied_changes.as_ref()),
             &out.events,
         );
 
@@ -2244,6 +2501,11 @@ impl EditorCore {
         }
 
         if !out.events.is_empty() {
+            if let (Some(before), Some(cs)) = (before_buf.as_ref(), applied_changes.as_ref()) {
+                self.on_document_edited_lsp(doc_id, before, cs, Some(&out.events), effects);
+            } else {
+                self.cancel_lsp_requests_for_doc(doc_id, effects);
+            }
             self.emit_update_syntax(doc_id, out.events, false, effects);
         }
 
@@ -2658,12 +2920,37 @@ impl EditorCore {
                 view.syntax_cache_mut().spans_mut(),
             )
         {
-            view.syntax_cache_mut().mark_fresh(doc_rev, vp_usize_range);
+            view.syntax_cache_mut()
+                .mark_fresh(doc_rev, vp_usize_range.clone());
         }
 
         let (visible_matches, current_match_span) =
             collect_visible_search_matches(&self.find_state, doc_id, &snapshot_buf, vp_byte_range);
 
+        let mut visible_diag_spans: Vec<ResolvedSpan> = Vec::new();
+        if let Some(doc) = self.workspace.document(doc_id)
+            && !doc.marks().is_empty()
+            && vp_usize_range.start < vp_usize_range.end
+        {
+            doc.marks().query_overlapping(
+                vp_usize_range.clone(),
+                MARK_DIAG_LAYERS_MASK,
+                &mut visible_diag_spans,
+            );
+            // Ordena por prioridade crescente (Hint -> Info -> Warning -> Error) para que
+            // severidades mais altas pintem por cima quando houver sobreposição.
+            visible_diag_spans.sort_by_key(|s| {
+                let order = DiagnosticSeverity::from_layer_id(s.layer_id)
+                    .map_or(0, DiagnosticSeverity::draw_order);
+                (order, s.start, s.end)
+            });
+        }
+        let diag_error_color = self.theme.style(ThemeRole::DiagnosticError).fg;
+        let diag_warning_color = self.theme.style(ThemeRole::DiagnosticWarning).fg;
+        let diag_info_color = self.theme.style(ThemeRole::DiagnosticInfo).fg;
+        let diag_hint_color = self.theme.style(ThemeRole::DiagnosticHint).fg;
+
+        let view = self.workspace.view(layout.view_id)?;
         let viewport = view.viewport();
         let syntax_spans = view.syntax_cache().spans();
         let theme = &self.theme;
@@ -2673,6 +2960,7 @@ impl EditorCore {
         let mut hit_rows = Vec::with_capacity(viewport.rows.len());
         let mut selections = Vec::new();
         let mut search_matches = Vec::new();
+        let mut diagnostic_undercurls = Vec::new();
         let cell_w = measurer.nominal_cell_width().max(1.0);
 
         for (row_idx, vrow) in viewport.rows.iter().enumerate() {
@@ -2738,6 +3026,39 @@ impl EditorCore {
                 }
             }
 
+            // Diagnósticos LSP (MarkTree camadas 0..=3) recortados à linha visível em O(W_viewport).
+            for d in &visible_diag_spans {
+                if d.end < line_range.start.0 || d.start > line_range.end.0 {
+                    continue;
+                }
+                let Some(severity) = DiagnosticSeverity::from_layer_id(d.layer_id) else {
+                    continue;
+                };
+                if let Some(d_rect) = compute_row_diagnostic_rect(
+                    vrow,
+                    line_range.clone(),
+                    ByteOffset(d.start)..ByteOffset(d.end),
+                    text_rect,
+                    row_y,
+                    lh,
+                    scroll_x,
+                    cell_w,
+                    measurer,
+                ) {
+                    let color = match severity {
+                        DiagnosticSeverity::Error => diag_error_color,
+                        DiagnosticSeverity::Warning => diag_warning_color,
+                        DiagnosticSeverity::Information => diag_info_color,
+                        DiagnosticSeverity::Hint => diag_hint_color,
+                    };
+                    diagnostic_undercurls.push(DiagnosticUndercurlRect {
+                        rect: d_rect,
+                        color,
+                        severity,
+                    });
+                }
+            }
+
             // Seleções recortadas ao viewport.
             for sel in &ranges_snapshot {
                 if sel.is_empty() {
@@ -2780,6 +3101,9 @@ impl EditorCore {
                 spans,
             });
         }
+
+        // Garante ordem global de pintura por severidade (Hint -> Info -> Warning -> Error).
+        diagnostic_undercurls.sort_by_key(|c| c.severity.draw_order());
 
         // Scrollbar vertical (usa `byte_offset / total_bytes` enquanto Tier 2 indexa!).
         let scrollbar_v = scrollbar_track.map(|track| {
@@ -2892,6 +3216,7 @@ impl EditorCore {
             total_logical_lines,
             rows,
             search_matches,
+            diagnostic_undercurls,
             selections,
             cursors,
             ime_preedit,
@@ -3279,12 +3604,19 @@ impl EditorCore {
             .first()
             .map(|d| CompactString::new(format!("config.toml {}", d.format_short())));
 
+        let active_lsp_progress = self.lsp_progress.values().next().cloned();
+
         if let Some(view_id) = self.workspace.active_view_id()
             && let Some(view) = self.workspace.view(view_id)
             && let Some(doc) = self.workspace.document(view.doc_id())
         {
             let head = view.selections.primary().head;
             let pt = doc.buffer().try_byte_to_point(head).unwrap_or_default();
+            let lsp_status = if doc.lsp_status() == LspSyncStatus::OfflineLargeFile {
+                Some(CompactString::const_new("LSP: Offline (Large)"))
+            } else {
+                active_lsp_progress
+            };
             return StatusBarFrame {
                 rect,
                 style,
@@ -3299,6 +3631,8 @@ impl EditorCore {
                 indexing_state: doc.indexing_state().clone(),
                 config_error,
                 error_fg,
+                diagnostic_counts: doc.diagnostics().counts(),
+                lsp_status,
             };
         }
 
@@ -3316,6 +3650,8 @@ impl EditorCore {
             indexing_state: crate::document::Tier2IndexingState::NotApplicable,
             config_error,
             error_fg,
+            diagnostic_counts: DiagnosticCounts::default(),
+            lsp_status: active_lsp_progress,
         }
     }
 
@@ -3418,23 +3754,398 @@ impl EditorCore {
         });
     }
 
-    fn pane_document_ids(&self, pane_id: PaneId) -> Vec<DocumentId> {
+    fn doc_close_meta(&self, doc_id: DocumentId) -> (DocumentId, Option<PathBuf>, bool) {
+        match self.workspace.document(doc_id) {
+            Some(doc) => (
+                doc_id,
+                doc.path().map(Path::to_path_buf),
+                doc.lsp_status() == LspSyncStatus::Open,
+            ),
+            None => (doc_id, None, false),
+        }
+    }
+
+    fn pane_document_close_meta(&self, pane_id: PaneId) -> Vec<(DocumentId, Option<PathBuf>, bool)> {
         let Some(pane) = self.workspace.pane(pane_id) else {
             return Vec::new();
         };
         pane.tabs
             .iter()
             .filter_map(|&vid| self.workspace.view(vid).map(crate::View::doc_id))
+            .map(|id| self.doc_close_meta(id))
             .collect()
     }
 
-    fn emit_closed_docs_syntax(&self, candidates: &[DocumentId], effects: &mut Vec<CoreEffect>) {
+    fn emit_closed_docs_cleanup(
+        &mut self,
+        candidates: &[(DocumentId, Option<PathBuf>, bool)],
+        effects: &mut Vec<CoreEffect>,
+    ) {
         let mut emitted: Vec<DocumentId> = Vec::new();
-        for &doc_id in candidates {
-            if self.workspace.document(doc_id).is_none() && !emitted.contains(&doc_id) {
-                emitted.push(doc_id);
-                effects.push(CoreEffect::CloseSyntax { doc_id });
+        for (doc_id, path, was_lsp_open) in candidates {
+            if self.workspace.document(*doc_id).is_none() && !emitted.contains(doc_id) {
+                emitted.push(*doc_id);
+                self.cancel_lsp_requests_for_doc(*doc_id, effects);
+                self.lsp_pending_changes.remove(doc_id);
+                if self.lsp_pending_changes.is_empty() && self.lsp_flush_scheduled {
+                    self.lsp_flush_scheduled = false;
+                    effects.push(CoreEffect::ScheduleLspFlush {
+                        active: false,
+                        delay_ms: 0,
+                    });
+                }
+                if *was_lsp_open
+                    && let Some(p) = path
+                {
+                    effects.push(CoreEffect::LspClose {
+                        doc_id: *doc_id,
+                        path: p.clone(),
+                    });
+                }
+                effects.push(CoreEffect::CloseSyntax { doc_id: *doc_id });
             }
+        }
+    }
+
+    // ========================================================================
+    // Sincronização Causal LSP, Portão O(1) e Barreira Flush-Before-Request
+    // ========================================================================
+
+    fn maybe_open_document_lsp(&mut self, doc_id: DocumentId, effects: &mut Vec<CoreEffect>) {
+        let max_bytes = self.config.max_lsp_bytes;
+        let max_line_bytes = self.config.max_lsp_line_bytes;
+
+        let Some(doc) = self.workspace.document_mut(doc_id) else {
+            return;
+        };
+        let Some(path) = doc.path().map(Path::to_path_buf) else {
+            doc.set_lsp_status(LspSyncStatus::NotApplicable);
+            return;
+        };
+        let Some(lang) = detect_lsp_language_id(&path) else {
+            doc.set_lsp_status(LspSyncStatus::NotApplicable);
+            return;
+        };
+
+        // Portão O(1) via TextSummary: bloqueia arquivos Tier 2 / linhas minificadas.
+        if doc.exceeds_lsp_limits(max_bytes, max_line_bytes) {
+            doc.set_lsp_status(LspSyncStatus::OfflineLargeFile);
+            return;
+        }
+
+        if doc.lsp_status() == LspSyncStatus::Open {
+            return;
+        }
+
+        doc.set_lsp_status(LspSyncStatus::Open);
+        let lsp_version = doc.lsp_version();
+        let snapshot = doc.snapshot();
+        effects.push(CoreEffect::LspOpen {
+            doc_id,
+            path,
+            language_id: CompactString::const_new(lang),
+            lsp_version,
+            snapshot,
+        });
+    }
+
+    fn on_document_edited_lsp(
+        &mut self,
+        doc_id: DocumentId,
+        before_buf: &TextBuffer,
+        changeset: &ChangeSet,
+        single_or_seq_events: Option<&[TextEditEvent]>,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        self.cancel_lsp_requests_for_doc(doc_id, effects);
+
+        let max_bytes = self.config.max_lsp_bytes;
+        let max_line_bytes = self.config.max_lsp_line_bytes;
+
+        let (was_open, exceeds, lsp_version, path, snapshot) = {
+            let Some(doc) = self.workspace.document(doc_id) else {
+                return;
+            };
+            (
+                doc.lsp_status() == LspSyncStatus::Open,
+                doc.exceeds_lsp_limits(max_bytes, max_line_bytes),
+                doc.lsp_version(),
+                doc.path().map(Path::to_path_buf),
+                doc.snapshot(),
+            )
+        };
+
+        if !was_open {
+            return;
+        }
+
+        // Se a edição cruzou os limiares `max_lsp_bytes` ou `max_lsp_line_bytes`,
+        // fecha imediatamente no servidor (`CoreEffect::LspClose`) em O(1).
+        if exceeds {
+            self.lsp_pending_changes.remove(&doc_id);
+            if self.lsp_pending_changes.is_empty() && self.lsp_flush_scheduled {
+                self.lsp_flush_scheduled = false;
+                effects.push(CoreEffect::ScheduleLspFlush {
+                    active: false,
+                    delay_ms: 0,
+                });
+            }
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.set_lsp_status(LspSyncStatus::OfflineLargeFile);
+            }
+            if let Some(p) = path {
+                effects.push(CoreEffect::LspClose { doc_id, path: p });
+            }
+            return;
+        }
+
+        // Caminho rápido O(1) para transações de 1 hunk (99.9% da digitação normal):
+        // `events[0]` já está em coordenadas pré-edição exatas com `Point` e `PointUtf16`.
+        // Para transações multi-hunk / Replace All, extrai hunks pré-edição de `(before_buf, changeset)`
+        // em ordem estritamente decrescente de offset (ou FullSync acima de 1024 hunks).
+        let payload = match single_or_seq_events {
+            Some([single]) => PendingLspPayload::Incremental(vec![single.clone()]),
+            _ => match extract_pre_edit_lsp_events(before_buf, changeset) {
+                Some(pre_events) => PendingLspPayload::Incremental(pre_events),
+                None => PendingLspPayload::FullSync,
+            },
+        };
+
+        self.lsp_pending_changes
+            .entry(doc_id)
+            .or_default()
+            .push(PendingLspBatch {
+                lsp_version,
+                payload,
+                snapshot,
+            });
+
+        if !self.lsp_flush_scheduled {
+            self.lsp_flush_scheduled = true;
+            effects.push(CoreEffect::ScheduleLspFlush {
+                active: true,
+                delay_ms: LSP_FLUSH_DEBOUNCE_MS,
+            });
+        }
+    }
+
+    fn on_document_full_replaced_lsp(&mut self, doc_id: DocumentId, effects: &mut Vec<CoreEffect>) {
+        self.cancel_lsp_requests_for_doc(doc_id, effects);
+        self.lsp_pending_changes.remove(&doc_id);
+
+        let max_bytes = self.config.max_lsp_bytes;
+        let max_line_bytes = self.config.max_lsp_line_bytes;
+
+        let (prev_status, exceeds, lsp_version, path, snapshot) = {
+            let Some(doc) = self.workspace.document(doc_id) else {
+                return;
+            };
+            (
+                doc.lsp_status(),
+                doc.exceeds_lsp_limits(max_bytes, max_line_bytes),
+                doc.lsp_version(),
+                doc.path().map(Path::to_path_buf),
+                doc.snapshot(),
+            )
+        };
+
+        if prev_status == LspSyncStatus::Open {
+            if exceeds {
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.set_lsp_status(LspSyncStatus::OfflineLargeFile);
+                }
+                if let Some(p) = path {
+                    effects.push(CoreEffect::LspClose { doc_id, path: p });
+                }
+            } else if let Some(p) = path {
+                let change = snapshot_to_full_lsp_change(&snapshot);
+                effects.push(CoreEffect::LspDidChange {
+                    doc_id,
+                    path: p,
+                    lsp_version,
+                    changes: vec![change],
+                    snapshot,
+                });
+            }
+        } else if prev_status == LspSyncStatus::OfflineLargeFile && !exceeds {
+            self.maybe_open_document_lsp(doc_id, effects);
+        }
+    }
+
+    fn reevaluate_document_lsp_gate(&mut self, doc_id: DocumentId, effects: &mut Vec<CoreEffect>) {
+        let max_bytes = self.config.max_lsp_bytes;
+        let max_line_bytes = self.config.max_lsp_line_bytes;
+
+        let Some((status, exceeds, path)) = self.workspace.document(doc_id).map(|d| {
+            (
+                d.lsp_status(),
+                d.exceeds_lsp_limits(max_bytes, max_line_bytes),
+                d.path().map(Path::to_path_buf),
+            )
+        }) else {
+            return;
+        };
+
+        if status == LspSyncStatus::Open && exceeds {
+            self.cancel_lsp_requests_for_doc(doc_id, effects);
+            self.lsp_pending_changes.remove(&doc_id);
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.set_lsp_status(LspSyncStatus::OfflineLargeFile);
+            }
+            if let Some(p) = path {
+                effects.push(CoreEffect::LspClose { doc_id, path: p });
+            }
+        } else if status == LspSyncStatus::OfflineLargeFile && !exceeds {
+            self.maybe_open_document_lsp(doc_id, effects);
+        }
+    }
+
+    /// Barreira causal: converte e emite imediatamente todos os `didChange` pendentes
+    /// de `doc_id` usando o encoding efetivamente negociado com o servidor.
+    pub fn flush_pending_lsp_changes(&mut self, doc_id: DocumentId, effects: &mut Vec<CoreEffect>) {
+        let Some(batches) = self.lsp_pending_changes.remove(&doc_id) else {
+            return;
+        };
+        if batches.is_empty() {
+            return;
+        }
+        let Some((path, encoding, is_open)) = self.workspace.document(doc_id).map(|doc| {
+            let path = doc.path().map(Path::to_path_buf);
+            let enc = path
+                .as_deref()
+                .and_then(detect_lsp_language_id)
+                .map_or(LspPositionEncoding::Utf16, |lang| {
+                    self.lsp_encoding_for_language(lang)
+                });
+            (path, enc, doc.lsp_status() == LspSyncStatus::Open)
+        }) else {
+            return;
+        };
+
+        if is_open && let Some(path) = path {
+            for batch in batches {
+                let changes = match batch.payload {
+                    PendingLspPayload::Incremental(events) => {
+                        text_edits_to_lsp_changes(&events, encoding)
+                    }
+                    PendingLspPayload::FullSync => {
+                        vec![snapshot_to_full_lsp_change(&batch.snapshot)]
+                    }
+                };
+                if !changes.is_empty() {
+                    effects.push(CoreEffect::LspDidChange {
+                        doc_id,
+                        path: path.clone(),
+                        lsp_version: batch.lsp_version,
+                        changes,
+                        snapshot: batch.snapshot,
+                    });
+                }
+            }
+        }
+
+        if self.lsp_pending_changes.is_empty() && self.lsp_flush_scheduled {
+            self.lsp_flush_scheduled = false;
+            effects.push(CoreEffect::ScheduleLspFlush {
+                active: false,
+                delay_ms: 0,
+            });
+        }
+    }
+
+    fn flush_all_pending_lsp_changes(&mut self, effects: &mut Vec<CoreEffect>) {
+        let doc_ids: Vec<DocumentId> = self.lsp_pending_changes.keys().copied().collect();
+        for doc_id in doc_ids {
+            self.flush_pending_lsp_changes(doc_id, effects);
+        }
+    }
+
+    /// Dispara uma requisição interativa (`Hover`, `Completion`, `Definition`, `CodeAction`)
+    /// impondo a **barreira causal (*flush-before-request*)** obrigatória:
+    /// 1. Descarrega todos os `CoreEffect::LspDidChange` pendentes do documento.
+    /// 2. Cancela qualquer requisição anterior da mesma `(doc_id, kind)` via `CoreEffect::LspCancel`.
+    /// 3. Atribui nova `generation: u64` monotônica e emite `CoreEffect::LspRequest`.
+    fn request_lsp_interactive(&mut self, kind: LspRequestKind, effects: &mut Vec<CoreEffect>) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some((doc_id, head)) = self
+            .workspace
+            .view(view_id)
+            .map(|v| (v.doc_id(), v.selections.primary().head))
+        else {
+            return;
+        };
+
+        let is_open = self
+            .workspace
+            .document(doc_id)
+            .is_some_and(|d| d.lsp_status() == LspSyncStatus::Open);
+        if !is_open {
+            return;
+        }
+
+        // 1. Barreira causal: descarrega `didChange` pendentes ANTES da requisição.
+        self.flush_pending_lsp_changes(doc_id, effects);
+
+        // 2. Cancela requisição anterior pendente da mesma categoria neste documento.
+        if let Some(prev) = self.lsp_active_requests.remove(&(doc_id, kind)) {
+            effects.push(CoreEffect::LspCancel {
+                doc_id,
+                kind,
+                generation: prev.generation,
+            });
+        }
+
+        let Some((path, lsp_version, position)) = self.workspace.document(doc_id).and_then(|doc| {
+            let path = doc.path()?.to_path_buf();
+            let lang = detect_lsp_language_id(&path)?;
+            let enc = self.lsp_encoding_for_language(lang);
+            let pos = lsp_position_from_offset(doc.buffer(), head, enc);
+            Some((path, doc.lsp_version(), pos))
+        }) else {
+            return;
+        };
+
+        // 3. Atribui geração monotônica e registra para validação `(doc_id, lsp_version, generation)`.
+        self.lsp_request_gen = self.lsp_request_gen.saturating_add(1);
+        let generation = self.lsp_request_gen;
+        self.lsp_active_requests.insert(
+            (doc_id, kind),
+            ActiveLspRequest {
+                lsp_version,
+                generation,
+            },
+        );
+        effects.push(CoreEffect::LspRequest {
+            doc_id,
+            path,
+            lsp_version,
+            generation,
+            kind,
+            position,
+        });
+    }
+
+    fn cancel_active_doc_lsp_requests(&mut self, effects: &mut Vec<CoreEffect>) {
+        if let Some(doc_id) = self.workspace.active_document_id() {
+            self.cancel_lsp_requests_for_doc(doc_id, effects);
+        }
+    }
+
+    fn cancel_lsp_requests_for_doc(&mut self, doc_id: DocumentId, effects: &mut Vec<CoreEffect>) {
+        let to_cancel: Vec<(LspRequestKind, u64)> = self
+            .lsp_active_requests
+            .iter()
+            .filter_map(|(&(d, kind), req)| (d == doc_id).then_some((kind, req.generation)))
+            .collect();
+        for (kind, generation) in to_cancel {
+            self.lsp_active_requests.remove(&(doc_id, kind));
+            effects.push(CoreEffect::LspCancel {
+                doc_id,
+                kind,
+                generation,
+            });
         }
     }
 
@@ -3905,6 +4616,52 @@ fn compute_row_selection_rect(
         return None;
     }
 
+    Some(Rect::new(text_rect.x + left, row_y, right - left, row_h))
+}
+
+/// Projeta um intervalo de diagnóstico (`start..end`) sobre a linha visual `vrow`
+/// em `O(W_viewport)`. Para diagnósticos pontuais (`start == end`, ex.: `;` ausente
+/// no fim da linha), garante largura mínima visível de 1 célula (`cell_w`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordenadas explícitas de recorte horizontal da linha visível no viewport"
+)]
+fn compute_row_diagnostic_rect(
+    vrow: &VisualRow,
+    line_range: Range<ByteOffset>,
+    span: Range<ByteOffset>,
+    text_rect: Rect,
+    row_y: f32,
+    row_h: f32,
+    scroll_x: f32,
+    cell_w: f32,
+    measurer: &dyn TextMeasurer,
+) -> Option<Rect> {
+    if span.start < span.end {
+        return compute_row_selection_rect(
+            vrow,
+            line_range,
+            SelectionRange::new(span.start, span.end),
+            text_rect,
+            row_y,
+            row_h,
+            scroll_x,
+            cell_w,
+            measurer,
+        );
+    }
+
+    // Diagnóstico pontual (`start == end`): desenha 1 célula na posição exata.
+    let pos = span.start;
+    if pos < vrow.byte_range.start || pos > vrow.byte_range.end {
+        return None;
+    }
+    let x_doc = offset_to_x_in_visible_row(vrow, pos, measurer);
+    let left = (x_doc - scroll_x).clamp(0.0, text_rect.width);
+    let right = (x_doc + cell_w - scroll_x).clamp(0.0, text_rect.width);
+    if right <= left {
+        return None;
+    }
     Some(Rect::new(text_rect.x + left, row_y, right - left, row_h))
 }
 

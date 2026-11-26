@@ -254,3 +254,77 @@ fn scene_builder_projects_tabs_scrollbars_search_matches_and_overlays_in_two_dra
         .expect("render with Command Palette overlay");
     assert_eq!(backend.frame_count, 2);
 }
+
+#[test]
+fn diagnostic_undercurls_render_in_pass1_with_dpi_scaled_wavelength() {
+    use std::path::PathBuf;
+    use koda_core::{
+        DiagnosticSeverity, LspDiagnosticInput, LspPosition, LspPositionEncoding, LspRange,
+    };
+    use koda_render::QUAD_FLAG_UNDERCURL;
+    use koda_text::TextBuffer;
+
+    let config = FontConfig::default();
+    let measurer = FontTextMeasurer::new(config.clone());
+    let mut text_system = TextSystem::new(config);
+
+    let mut editor = koda_core::EditorCore::new();
+    editor.config_mut().line_height_px = measurer.metrics().line_height;
+    editor.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("src/demo.rs"),
+            buffer: TextBuffer::from_str("fn main() {\n    let x = nope;\n}\n"),
+        },
+        &measurer,
+    );
+    let doc_id = editor.workspace().active_document_id().expect("doc");
+    editor.dispatch(
+        InputEvent::LspDiagnostics {
+            doc_id,
+            server_id: "rust-analyzer".into(),
+            version: Some(1),
+            encoding: LspPositionEncoding::Utf16,
+            diagnostics: vec![LspDiagnosticInput {
+                range: LspRange::new(LspPosition::new(1, 12), LspPosition::new(1, 16)),
+                severity: DiagnosticSeverity::Error,
+                code: None,
+                source: Some("rustc".into()),
+                message: "cannot find value `nope`".to_owned(),
+                related_information: Vec::new(),
+                raw_data: None,
+            }],
+        },
+        &measurer,
+    );
+
+    let frame = editor.build_render_frame((1024.0, 768.0), &measurer);
+    assert_eq!(frame.panes[0].diagnostic_undercurls.len(), 1);
+
+    // 1x DPI -> wavelength == 8.0 px
+    let mut scene = SceneBuilder::new();
+    let mut backend_1x = NullBackend::new(1024, 768, 1.0);
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend_1x)
+        .expect("render 1x");
+    let curls_1x: Vec<_> = backend_1x
+        .last_quads
+        .iter()
+        .filter(|q| q.is_undercurl())
+        .collect();
+    assert_eq!(curls_1x.len(), 1);
+    assert_eq!(curls_1x[0].flags(), QUAD_FLAG_UNDERCURL);
+    assert!((curls_1x[0].undercurl_wavelength_px() - 8.0).abs() < 1e-3);
+
+    // 2x DPI -> wavelength == 16.0 px
+    let mut backend_2x = NullBackend::new(2048, 1536, 2.0);
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend_2x)
+        .expect("render 2x");
+    let curls_2x: Vec<_> = backend_2x
+        .last_quads
+        .iter()
+        .filter(|q| q.is_undercurl())
+        .collect();
+    assert_eq!(curls_2x.len(), 1);
+    assert!((curls_2x[0].undercurl_wavelength_px() - 16.0).abs() < 1e-3);
+}

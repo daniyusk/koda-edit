@@ -30,8 +30,9 @@ pub use layout::{
     try_word_range_at,
 };
 pub use marks::{
-    Bias, MARK_ALL_LAYERS, MARK_LAYER_COUNT, MARK_MAX_CHILDREN, MARK_MAX_ENTRIES, MARK_MAX_ID,
-    MarkError, MarkId, MarkTree, ResolvedSpan, SpanEntry,
+    Bias, MARK_ALL_LAYERS, MARK_DIAG_LAYERS_MASK, MARK_LAYER_COUNT, MARK_LAYER_DIAG_ERROR,
+    MARK_LAYER_DIAG_HINT, MARK_LAYER_DIAG_INFO, MARK_LAYER_DIAG_WARNING, MARK_MAX_CHILDREN,
+    MARK_MAX_ENTRIES, MARK_MAX_ID, MarkError, MarkId, MarkTree, ResolvedSpan, SpanEntry,
 };
 pub use search::{
     KodaSearchCursor, MatchSpan, ReplaceAllBuild, ReplacementTemplate, SEARCH_RING_SLOT_BYTES,

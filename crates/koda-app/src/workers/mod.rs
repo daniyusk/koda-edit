@@ -9,6 +9,7 @@
 //!   **diretório pai**: documentos com debounce de 400 ms e `config.toml` com
 //!   debounce de 200 ms + parsing recuperável via `toml-spanner` fora da thread principal.
 
+mod lsp_worker;
 mod picker;
 mod search_worker;
 mod syntax_worker;
@@ -23,7 +24,8 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use koda_core::{
-    ConfigDiagnostic, DocumentId, EditorConfig, PickerItem, PickerKind, SyntaxMode,
+    ConfigDiagnostic, DocumentId, EditorConfig, LspContentChange, LspDiagnosticInput, LspPosition,
+    LspPositionEncoding, LspRequestKind, PickerItem, PickerKind, SyntaxMode,
     parse_editor_config_toml,
 };
 use koda_syntax::ParsedTree;
@@ -31,6 +33,7 @@ use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, TextBuffer, TextEditEvent}
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::dirty::WakeHandle;
+use lsp_worker::{LspJob, run_lsp_bridge};
 use picker::{PickerJob, run_picker_worker};
 use search_worker::{SearchJob, run_search_worker};
 use syntax_worker::{SyntaxJob, run_syntax_worker};
@@ -185,6 +188,62 @@ pub enum WorkerJob {
     },
     /// **Camada 6:** envia uma [`ParsedTree`] substituída pela UI para `drop` na thread worker.
     DropSyntaxTree(ParsedTree),
+    /// Abre (iniciando o servidor sob demanda) um documento no supervisor LSP.
+    LspOpen {
+        /// Documento aberto.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
+        /// Identificador canônico de linguagem LSP.
+        language_id: CompactString,
+        /// Versão inicial `lsp_version`.
+        lsp_version: i32,
+        /// Snapshot CoW $O(1)$ (`Arc`).
+        snapshot: BufferSnapshot,
+    },
+    /// Envia alterações incrementais/integrais (`didChange`) ao servidor LSP.
+    LspDidChange {
+        /// Documento editado.
+        doc_id: DocumentId,
+        /// Nova versão `lsp_version`.
+        lsp_version: i32,
+        /// Alterações em ordem decrescente de offset.
+        changes: Vec<LspContentChange>,
+        /// Snapshot CoW $O(1)$ pós-edição.
+        snapshot: BufferSnapshot,
+    },
+    /// Notifica o servidor LSP sobre salvamento em disco (`didSave`).
+    LspDidSave {
+        /// Documento salvo.
+        doc_id: DocumentId,
+    },
+    /// Fecha o documento no servidor LSP (`didClose`).
+    LspClose {
+        /// Documento fechado ou bloqueado pelo portão Tier 2.
+        doc_id: DocumentId,
+    },
+    /// Dispara uma requisição interativa LSP após a barreira causal.
+    LspRequest {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Versão causal sincronizada.
+        lsp_version: i32,
+        /// Geração monotônica.
+        generation: u64,
+        /// Categoria da requisição.
+        kind: LspRequestKind,
+        /// Posição do cursor na codificação negociada.
+        position: LspPosition,
+    },
+    /// Cancela uma requisição interativa em voo (`$/cancelRequest`).
+    LspCancel {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Categoria cancelada.
+        kind: LspRequestKind,
+        /// Geração a cancelar.
+        generation: u64,
+    },
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -305,6 +364,57 @@ pub enum WorkerEvent {
         /// Duração do parsing em microssegundos (para métricas locais `--metrics`).
         parse_us: u64,
     },
+    /// Servidor LSP concluiu `initialize` → `initialized` e negociou encoding.
+    LspServerReady {
+        /// Identificador lógico do servidor.
+        server_id: CompactString,
+        /// Linguagens atendidas.
+        language_ids: Vec<CompactString>,
+        /// Codificação de coluna negociada (`Utf8` ou `Utf16`).
+        encoding: LspPositionEncoding,
+    },
+    /// Diagnósticos publicados por um servidor LSP (`publishDiagnostics`).
+    LspDiagnostics {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Servidor emissor.
+        server_id: CompactString,
+        /// Versão referenciada pelo servidor, se informada.
+        version: Option<i32>,
+        /// Codificação de coluna usada nas posições.
+        encoding: LspPositionEncoding,
+        /// Diagnósticos recebidos.
+        diagnostics: Vec<LspDiagnosticInput>,
+    },
+    /// Atualização agregada de progresso (`$/progress`) para a barra de status.
+    LspProgress {
+        /// Servidor emissor.
+        server_id: CompactString,
+        /// Texto compacto de status (`None` quando ocioso).
+        status_text: Option<CompactString>,
+    },
+    /// Encerramento ou falha de um servidor LSP.
+    LspServerStopped {
+        /// Servidor encerrado.
+        server_id: CompactString,
+        /// Motivo legível.
+        reason: CompactString,
+    },
+    /// Resposta assíncrona a uma requisição interativa LSP.
+    LspResponse {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Versão da requisição.
+        lsp_version: i32,
+        /// Geração da requisição.
+        generation: u64,
+        /// Categoria da requisição.
+        kind: LspRequestKind,
+        /// Payload JSON bruto opcional.
+        payload: Option<String>,
+        /// Erro JSON-RPC opcional.
+        error: Option<CompactString>,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -340,6 +450,7 @@ pub struct WorkerPool {
     search_tx: Option<Sender<SearchJob>>,
     picker_tx: Option<Sender<PickerJob>>,
     syntax_tx: Option<Sender<SyntaxJob>>,
+    lsp_tx: Option<Sender<LspJob>>,
     active_search_gen: Arc<AtomicU64>,
     active_picker_gen: Arc<AtomicU64>,
     syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
@@ -349,6 +460,7 @@ pub struct WorkerPool {
     search_thread: Option<JoinHandle<()>>,
     picker_thread: Option<JoinHandle<()>>,
     syntax_thread: Option<JoinHandle<()>>,
+    lsp_thread: Option<JoinHandle<()>>,
     self_saves: SelfSaveMap,
 }
 
@@ -360,6 +472,7 @@ impl WorkerPool {
         let (search_tx, search_rx) = unbounded::<SearchJob>();
         let (picker_tx, picker_rx) = unbounded::<PickerJob>();
         let (syntax_tx, syntax_rx) = unbounded::<SyntaxJob>();
+        let (lsp_tx, lsp_rx) = unbounded::<LspJob>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
@@ -402,6 +515,13 @@ impl WorkerPool {
             .spawn(move || run_syntax_worker(syntax_rx, syntax_event_tx, syntax_wake))
             .ok();
 
+        let lsp_event_tx = event_tx.clone();
+        let lsp_wake = wake.clone();
+        let lsp_thread = thread::Builder::new()
+            .name("koda-lsp-bridge".to_owned())
+            .spawn(move || run_lsp_bridge(lsp_rx, lsp_event_tx, lsp_wake))
+            .ok();
+
         let picker_self_tx = picker_tx.clone();
         let picker_event_tx = event_tx;
         let picker_wake = wake;
@@ -425,6 +545,7 @@ impl WorkerPool {
             search_tx: Some(search_tx),
             picker_tx: Some(picker_tx),
             syntax_tx: Some(syntax_tx),
+            lsp_tx: Some(lsp_tx),
             active_search_gen,
             active_picker_gen,
             syntax_cancels: Mutex::new(HashMap::new()),
@@ -434,6 +555,7 @@ impl WorkerPool {
             search_thread,
             picker_thread,
             syntax_thread,
+            lsp_thread,
             self_saves,
         }
     }
@@ -517,6 +639,9 @@ impl WorkerPool {
                 }
             }
             WorkerJob::SetWorkspaceRoot { root } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::SetWorkspaceRoot(root.clone()));
+                }
                 if let Some(ref tx) = self.picker_tx {
                     let _ = tx.send(PickerJob::SetWorkspaceRoot(root));
                 }
@@ -583,6 +708,78 @@ impl WorkerPool {
                     let _ = tx.send(SyntaxJob::DropTree(tree));
                 }
             }
+            WorkerJob::LspOpen {
+                doc_id,
+                path,
+                language_id,
+                lsp_version,
+                snapshot,
+            } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::Open {
+                        doc_id,
+                        path,
+                        language_id,
+                        lsp_version,
+                        snapshot,
+                    });
+                }
+            }
+            WorkerJob::LspDidChange {
+                doc_id,
+                lsp_version,
+                changes,
+                snapshot,
+            } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::DidChange {
+                        doc_id,
+                        lsp_version,
+                        changes,
+                        snapshot,
+                    });
+                }
+            }
+            WorkerJob::LspDidSave { doc_id } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::DidSave { doc_id });
+                }
+            }
+            WorkerJob::LspClose { doc_id } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::Close { doc_id });
+                }
+            }
+            WorkerJob::LspRequest {
+                doc_id,
+                lsp_version,
+                generation,
+                kind,
+                position,
+            } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::Request {
+                        doc_id,
+                        lsp_version,
+                        generation,
+                        kind,
+                        position,
+                    });
+                }
+            }
+            WorkerJob::LspCancel {
+                doc_id,
+                kind,
+                generation,
+            } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::Cancel {
+                        doc_id,
+                        kind,
+                        generation,
+                    });
+                }
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -618,6 +815,9 @@ impl WorkerPool {
         if let Some(tx) = self.watch_tx.take() {
             let _ = tx.send(WatcherCmd::Shutdown);
         }
+        if let Some(tx) = self.lsp_tx.take() {
+            let _ = tx.send(LspJob::Shutdown);
+        }
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
         }
@@ -631,6 +831,9 @@ impl WorkerPool {
             let _ = handle.join();
         }
         if let Some(handle) = self.picker_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.lsp_thread.take() {
             let _ = handle.join();
         }
         if let Ok(mut map) = self.self_saves.lock() {

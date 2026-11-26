@@ -12,6 +12,7 @@ use koda_text::{BufferSnapshot, TextEditEvent};
 
 use crate::arena::DocumentId;
 use crate::config::EditorConfig;
+use crate::lsp::{LspContentChange, LspPosition, LspRequestKind};
 use crate::overlay::PickerKind;
 use crate::render_frame::Rect;
 
@@ -151,5 +152,77 @@ pub enum CoreEffect {
     CloseSyntax {
         /// Documento removido da sessão.
         doc_id: DocumentId,
+    },
+    /// Solicita ao subsistema LSP iniciar (sob demanda) e abrir `doc_id` com `textDocument/didOpen`.
+    LspOpen {
+        /// Documento aberto.
+        doc_id: DocumentId,
+        /// Caminho absoluto/local do arquivo em disco.
+        path: PathBuf,
+        /// Identificador canônico de linguagem LSP (ex.: `"rust"`).
+        language_id: CompactString,
+        /// Versão inicial `lsp_version` do documento.
+        lsp_version: i32,
+        /// Snapshot CoW $O(1)$ (`Arc`) do conteúdo inicial.
+        snapshot: BufferSnapshot,
+    },
+    /// Envia alterações incrementais (em ordem decrescente de offset) ou integrais via `textDocument/didChange`.
+    LspDidChange {
+        /// Documento alterado.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
+        /// Nova versão monotônica `lsp_version` após a mutação.
+        lsp_version: i32,
+        /// Alterações ordenadas em ordem decrescente de offset (ou `range: None` em fallback integral).
+        changes: Vec<LspContentChange>,
+        /// Snapshot CoW $O(1)$ (`Arc`) pós-edição (permite fallback `Full` se o servidor exigir).
+        snapshot: BufferSnapshot,
+    },
+    /// Notifica o servidor LSP que `doc_id` foi salvo em disco (`textDocument/didSave`).
+    LspDidSave {
+        /// Documento salvo.
+        doc_id: DocumentId,
+        /// Caminho do arquivo salvo.
+        path: PathBuf,
+    },
+    /// Fecha o documento no servidor LSP (`textDocument/didClose`) — emitido ao fechar aba
+    /// ou imediatamente quando uma edição ultrapassa `max_lsp_bytes` / `max_lsp_line_bytes`.
+    LspClose {
+        /// Documento fechado ou bloqueado pelo portão Tier 2.
+        doc_id: DocumentId,
+        /// Caminho do arquivo.
+        path: PathBuf,
+    },
+    /// Dispara uma requisição LSP interativa após a barreira causal (*flush-before-request*).
+    LspRequest {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Caminho do arquivo.
+        path: PathBuf,
+        /// Versão `lsp_version` causalmente sincronizada com os `didChange` anteriores.
+        lsp_version: i32,
+        /// Geração monotônica para validação `(doc_id, lsp_version, generation)` e cancelamento.
+        generation: u64,
+        /// Categoria da requisição interativa (`Hover`, `Completion`, `Definition`, `CodeAction`).
+        kind: LspRequestKind,
+        /// Posição do cursor na codificação negociada (`utf-8` ou `utf-16`).
+        position: LspPosition,
+    },
+    /// Solicita cancelamento cooperativo (`$/cancelRequest`) de uma requisição interativa invalidada.
+    LspCancel {
+        /// Documento associado.
+        doc_id: DocumentId,
+        /// Categoria da requisição cancelada.
+        kind: LspRequestKind,
+        /// Geração da requisição a cancelar.
+        generation: u64,
+    },
+    /// Ativa ou desativa o timer curto de coalescência para descarga de `didChange` pendentes.
+    ScheduleLspFlush {
+        /// `true` para agendar `InputEvent::LspFlushTick`; `false` para cancelar.
+        active: bool,
+        /// Atraso alvo em milissegundos (ex.: `50`).
+        delay_ms: u32,
     },
 }

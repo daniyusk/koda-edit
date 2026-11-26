@@ -240,13 +240,21 @@ pub enum ThemeRole {
     OverlayMatchFg,
     /// Cor semântica de erro (regex inválido, erro no `config.toml`).
     ErrorFg,
+    /// Cor de *undercurl* e indicador de diagnóstico LSP `Error`.
+    DiagnosticError,
+    /// Cor de *undercurl* e indicador de diagnóstico LSP `Warning`.
+    DiagnosticWarning,
+    /// Cor de *undercurl* e indicador de diagnóstico LSP `Information`.
+    DiagnosticInfo,
+    /// Cor de *undercurl* e indicador de diagnóstico LSP `Hint`.
+    DiagnosticHint,
     /// Papel de destaque sintático indexado por `u16` (alinhado a [`syntax_role`]).
     Syntax(u16),
 }
 
 impl ThemeRole {
     /// Quantidade de papéis fixos de interface.
-    pub const UI_COUNT: usize = 33;
+    pub const UI_COUNT: usize = 37;
 
     /// Quantidade total de papéis (UI + sintaxe) suportados pelo [`Theme`].
     pub const COUNT: usize = Self::UI_COUNT + syntax_role::COUNT;
@@ -287,6 +295,10 @@ impl ThemeRole {
             Self::OverlayItemSelectedBg => 30,
             Self::OverlayMatchFg => 31,
             Self::ErrorFg => 32,
+            Self::DiagnosticError => 33,
+            Self::DiagnosticWarning => 34,
+            Self::DiagnosticInfo => 35,
+            Self::DiagnosticHint => 36,
             Self::Syntax(_) => return None,
         })
     }
@@ -344,6 +356,10 @@ impl Theme {
         let overlay_item_sel = Rgba8::from_hex_rgb(0x283347);
         let overlay_match_fg = Rgba8::from_hex_rgb(0x60A5FA);
         let error_fg = Rgba8::from_hex_rgb(0xF87171);
+        let diag_error = Rgba8::from_hex_rgb(0xF87171);
+        let diag_warning = Rgba8::from_hex_rgb(0xFBBF24);
+        let diag_info = Rgba8::from_hex_rgb(0x60A5FA);
+        let diag_hint = Rgba8::from_hex_rgb(0x94A3B8);
 
         // Paleta sintática escura (inspirada em One Dark / Tokyo Night, alto contraste em #16181D).
         let syn_comment = Rgba8::from_hex_rgb(0x6E7B8F);
@@ -406,6 +422,10 @@ impl Theme {
                 Style::fg_bg(tab_active_fg, overlay_item_sel),                            // OverlayItemSelectedBg
                 Style::fg(overlay_match_fg).with_attrs(StyleAttrs::BOLD),                 // OverlayMatchFg
                 Style::fg(error_fg),                                                      // ErrorFg
+                Style::fg(diag_error),                                                    // DiagnosticError
+                Style::fg(diag_warning),                                                  // DiagnosticWarning
+                Style::fg(diag_info),                                                     // DiagnosticInfo
+                Style::fg(diag_hint),                                                     // DiagnosticHint
             ],
             syntax_styles: [
                 Style::fg(editor_fg),                                                     // 0: Plain
@@ -475,6 +495,10 @@ impl Theme {
         let overlay_item_sel = Rgba8::from_hex_rgb(0xDBEAFE);
         let overlay_match_fg = Rgba8::from_hex_rgb(0x1D4ED8);
         let error_fg = Rgba8::from_hex_rgb(0xDC2626);
+        let diag_error = Rgba8::from_hex_rgb(0xDC2626);
+        let diag_warning = Rgba8::from_hex_rgb(0xD97706);
+        let diag_info = Rgba8::from_hex_rgb(0x2563EB);
+        let diag_hint = Rgba8::from_hex_rgb(0x64748B);
 
         // Paleta sintática clara de alto contraste em #FAFBFD.
         let syn_comment = Rgba8::from_hex_rgb(0x64748B);
@@ -537,6 +561,10 @@ impl Theme {
                 Style::fg_bg(tab_active_fg, overlay_item_sel),
                 Style::fg(overlay_match_fg).with_attrs(StyleAttrs::BOLD),
                 Style::fg(error_fg),
+                Style::fg(diag_error),
+                Style::fg(diag_warning),
+                Style::fg(diag_info),
+                Style::fg(diag_hint),
             ],
             syntax_styles: [
                 Style::fg(editor_fg),

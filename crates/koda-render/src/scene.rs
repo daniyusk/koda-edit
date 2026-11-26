@@ -38,6 +38,15 @@ const OVERLAY_CORNER_RADIUS_PX: f32 = 6.0;
 /// Raio das caixas de entrada e botões dentro de overlays (pixels).
 const CONTROL_CORNER_RADIUS_PX: f32 = 4.0;
 
+/// Comprimento de onda lógico base do *undercurl* SDF (em 1x = `8.0 px`, em 2x = `16.0 px`).
+const BASE_UNDERCURL_WAVELENGTH_PX: f32 = 8.0;
+
+/// Altura lógica base da faixa de *undercurl* SDF (escalada por DPI).
+const BASE_UNDERCURL_HEIGHT_PX: f32 = 4.5;
+
+/// Espessura lógica base do traço do *undercurl* SDF (escalada por DPI).
+const BASE_UNDERCURL_STROKE_PX: f32 = 1.25;
+
 /// Construtor de instâncias GPU reutilizável entre frames.
 #[derive(Debug)]
 pub struct SceneBuilder {
@@ -48,6 +57,7 @@ pub struct SceneBuilder {
     scratch_right: String,
     shaped_scratch: Vec<ShapedGlyph>,
     cursor_visible: bool,
+    scale_factor: f32,
 }
 
 impl Default for SceneBuilder {
@@ -67,7 +77,23 @@ impl SceneBuilder {
             scratch_right: String::with_capacity(64),
             shaped_scratch: Vec::with_capacity(256),
             cursor_visible: true,
+            scale_factor: 1.0,
         }
+    }
+
+    /// Configura o fator de escala DPI usado no dimensionamento do *undercurl* SDF
+    /// (sincronizado automaticamente por [`Self::render_to_backend`]).
+    #[inline]
+    pub fn set_scale_factor(&mut self, scale_factor: f32) {
+        if scale_factor.is_finite() && scale_factor > 0.0 {
+            self.scale_factor = scale_factor;
+        }
+    }
+
+    /// Retorna o fator de escala DPI atual do construtor de cena.
+    #[inline]
+    pub const fn scale_factor(&self) -> f32 {
+        self.scale_factor
     }
 
     /// Controla a visibilidade do cursor no painel focado (ex.: ciclo de piscar).
@@ -162,6 +188,7 @@ impl SceneBuilder {
         text: &mut TextSystem,
         backend: &mut dyn SurfaceBackend,
     ) -> Result<(), RenderError> {
+        self.set_scale_factor(backend.scale_factor());
         let subpixel_lcd = backend.supports_subpixel_lcd();
         let (quads, glyphs) = self.build(frame, text, subpixel_lcd);
         text.flush_atlas(backend)?;
@@ -403,6 +430,36 @@ impl SceneBuilder {
                     sel.color,
                     SELECTION_CORNER_RADIUS_PX,
                 ));
+            }
+        }
+
+        // 4b. Undercurls SDF de diagnósticos LSP (Pass 1, QuadInstance 32 B, zero texturas extras).
+        if !pane.diagnostic_undercurls.is_empty() {
+            let sf = self.scale_factor.max(1.0);
+            let wavelength_px = BASE_UNDERCURL_WAVELENGTH_PX * sf;
+            let stroke_px = (BASE_UNDERCURL_STROKE_PX * sf).max(1.0);
+            let curl_h = (BASE_UNDERCURL_HEIGHT_PX * sf).ceil().max(4.0);
+
+            for diag in &pane.diagnostic_undercurls {
+                let baseline_y = compute_baseline_y(
+                    diag.rect.y,
+                    diag.rect.height,
+                    metrics.ascent,
+                    metrics.descent,
+                );
+                let max_y = (diag.rect.bottom() - curl_h).max(diag.rect.y);
+                let curl_y = (baseline_y + metrics.underline_offset - 0.5 * sf).min(max_y);
+                let raw_rect = Rect::new(diag.rect.x, curl_y, diag.rect.width, curl_h);
+                if let Some(clipped) = clip_rect(raw_rect, pane.text_rect) {
+                    let phase_offset_px = (clipped.x - raw_rect.x).max(0.0);
+                    self.quads.push(QuadInstance::undercurl(
+                        [clipped.x, clipped.y, clipped.width, clipped.height],
+                        diag.color,
+                        wavelength_px,
+                        stroke_px,
+                        phase_offset_px,
+                    ));
+                }
             }
         }
 
@@ -949,6 +1006,18 @@ impl SceneBuilder {
             Tier2IndexingState::Failed(msg) => {
                 let _ = write!(self.scratch_left, "  Index error: {msg}");
             }
+        }
+        if !status.diagnostic_counts.is_empty() {
+            let _ = write!(
+                self.scratch_left,
+                "  E:{} W:{}",
+                status.diagnostic_counts.errors, status.diagnostic_counts.warnings
+            );
+        }
+        if let Some(ref lsp) = status.lsp_status
+            && !lsp.is_empty()
+        {
+            let _ = write!(self.scratch_left, "  [{lsp}]");
         }
 
         // Segmento direito: posição do cursor + multi-cursor + fim de linha.

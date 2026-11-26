@@ -998,13 +998,29 @@ pub struct TextDocumentSyncOptions {
 }
 
 /// Capacidade `textDocumentSync` do servidor (inteiro legado ou objeto de opções).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum TextDocumentSyncCapability {
     /// Modo numérico direto (`0`, `1`, `2`).
     Kind(TextDocumentSyncKind),
     /// Objeto detalhado [`TextDocumentSyncOptions`].
     Options(TextDocumentSyncOptions),
+}
+
+impl<'de> Deserialize<'de> for TextDocumentSyncCapability {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let trimmed = raw.get().trim_start();
+        if trimmed.starts_with('{') {
+            serde_json::from_str::<TextDocumentSyncOptions>(trimmed)
+                .map(Self::Options)
+                .map_err(serde::de::Error::custom)
+        } else {
+            serde_json::from_str::<TextDocumentSyncKind>(trimmed)
+                .map(Self::Kind)
+                .map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 impl TextDocumentSyncCapability {
@@ -1019,13 +1035,24 @@ impl TextDocumentSyncCapability {
 }
 
 /// Capacidade booleana ou objeto de opções genérico mantido em `Box<RawValue>`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum CapabilityToggle {
     /// Habilitação booleana simples (`true`/`false`).
     Bool(bool),
     /// Objeto de opções específico mantido bruto.
     Options(Box<RawValue>),
+}
+
+impl<'de> Deserialize<'de> for CapabilityToggle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        match raw.get().trim() {
+            "true" => Ok(Self::Bool(true)),
+            "false" => Ok(Self::Bool(false)),
+            _ => Ok(Self::Options(raw)),
+        }
+    }
 }
 
 impl CapabilityToggle {
@@ -1608,13 +1635,29 @@ pub struct CompletionList {
 }
 
 /// Resposta de `textDocument/completion` (array direto ou [`CompletionList`]).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum CompletionResponse {
     /// Lista simples de itens (sempre considerada completa).
     Array(Vec<CompletionItem>),
     /// Lista estruturada com `is_incomplete` e `item_defaults`.
     List(CompletionList),
+}
+
+impl<'de> Deserialize<'de> for CompletionResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let trimmed = raw.get().trim_start();
+        if trimmed.starts_with('[') {
+            serde_json::from_str::<Vec<CompletionItem>>(trimmed)
+                .map(Self::Array)
+                .map_err(serde::de::Error::custom)
+        } else {
+            serde_json::from_str::<CompletionList>(trimmed)
+                .map(Self::List)
+                .map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1752,13 +1795,24 @@ pub struct TextDocumentEdit {
 }
 
 /// Operação individual em [`WorkspaceEdit::document_changes`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum DocumentChangeOperation {
     /// Conjunto de edições textuais em um documento.
     Edit(TextDocumentEdit),
     /// Operação de recurso (`create`/`rename`/`delete` de arquivo) preservada em JSON bruto.
     ResourceOp(Box<RawValue>),
+}
+
+impl<'de> Deserialize<'de> for DocumentChangeOperation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        if let Ok(edit) = serde_json::from_str::<TextDocumentEdit>(raw.get()) {
+            Ok(Self::Edit(edit))
+        } else {
+            Ok(Self::ResourceOp(raw))
+        }
+    }
 }
 
 /// Conjunto de edições em múltiplos arquivos retornado por `rename` ou `codeAction`.
@@ -1822,13 +1876,25 @@ pub struct CodeAction {
 }
 
 /// Elemento da resposta de `textDocument/codeAction`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum CodeActionOrCommand {
     /// Ação de código completa.
     CodeAction(CodeAction),
     /// Comando direto legado.
     Command(Command),
+}
+
+impl<'de> Deserialize<'de> for CodeActionOrCommand {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        if let Ok(action) = serde_json::from_str::<CodeAction>(raw.get()) {
+            return Ok(Self::CodeAction(action));
+        }
+        serde_json::from_str::<Command>(raw.get())
+            .map(Self::Command)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// Parâmetros da requisição `textDocument/rename`.
@@ -1905,13 +1971,33 @@ pub struct InlayHintLabelPart {
 }
 
 /// Rótulo de um [`InlayHint`] (string simples ou lista de partes ricas).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum InlayHintLabel {
     /// Rótulo textual simples.
     String(String),
     /// Rótulo composto por múltiplas partes clicáveis.
     Parts(Vec<InlayHintLabelPart>),
+}
+
+impl<'de> Deserialize<'de> for InlayHintLabel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let trimmed = raw.get().trim_start();
+        if trimmed.starts_with('"') {
+            serde_json::from_str::<String>(trimmed)
+                .map(Self::String)
+                .map_err(serde::de::Error::custom)
+        } else if trimmed.starts_with('[') {
+            serde_json::from_str::<Vec<InlayHintLabelPart>>(trimmed)
+                .map(Self::Parts)
+                .map_err(serde::de::Error::custom)
+        } else {
+            Err(serde::de::Error::custom(
+                "expected string or array for InlayHintLabel",
+            ))
+        }
+    }
 }
 
 impl InlayHintLabel {
@@ -2086,6 +2172,57 @@ mod tests {
         )
         .expect("workspace edit");
         assert_eq!(edit.changes.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn initialize_result_handles_real_rust_analyzer_capabilities_with_raw_value() {
+        let raw = r#"{
+            "capabilities": {
+                "positionEncoding": "utf-8",
+                "textDocumentSync": {"openClose": true, "change": 2, "save": {}},
+                "hoverProvider": true,
+                "completionProvider": {"triggerCharacters": [":", ".", "'"], "resolveProvider": true},
+                "definitionProvider": true,
+                "referencesProvider": true,
+                "codeActionProvider": {"codeActionKinds": ["", "quickfix", "refactor"], "resolveProvider": true},
+                "renameProvider": {"prepareProvider": true},
+                "inlayHintProvider": {"resolveProvider": false}
+            },
+            "serverInfo": {"name": "rust-analyzer", "version": "1.97.1"}
+        }"#;
+        let res: InitializeResult = serde_json::from_str(raw).expect("rust-analyzer init result");
+        assert_eq!(res.negotiated_encoding(), PositionEncodingKind::Utf8);
+        assert_eq!(
+            res.capabilities.text_document_sync.unwrap().sync_kind(),
+            TextDocumentSyncKind::Incremental
+        );
+        assert!(res.capabilities.hover_provider.unwrap().is_enabled());
+        assert!(res.capabilities.code_action_provider.unwrap().is_enabled());
+        assert!(res.capabilities.rename_provider.unwrap().is_enabled());
+        assert!(res.capabilities.inlay_hint_provider.unwrap().is_enabled());
+
+        // Untagged enums containing `Box<RawValue>` (directly or nested) must deserialize cleanly.
+        let comp: CompletionResponse = serde_json::from_str(
+            r#"{"isIncomplete":false,"items":[{"label":"foo","data":{"id":1},"command":{"title":"c","command":"x","arguments":[1]}}]}"#,
+        )
+        .expect("completion response with raw data");
+        assert!(matches!(comp, CompletionResponse::List(_)));
+
+        let actions: Vec<CodeActionOrCommand> = serde_json::from_str(
+            r#"[
+                {"title":"Fix","kind":"quickfix","data":{"k":1},"edit":{"documentChanges":[{"kind":"create","uri":"file:///a.rs"}]}},
+                {"title":"Run","command":"ra.run","arguments":[{"arg":42}]}
+            ]"#,
+        )
+        .expect("code actions with raw value");
+        assert!(matches!(actions[0], CodeActionOrCommand::CodeAction(_)));
+        assert!(matches!(actions[1], CodeActionOrCommand::Command(_)));
+
+        let hint: InlayHint = serde_json::from_str(
+            r#"{"position":{"line":0,"character":1},"label":[{"value":"i32","command":{"title":"go","command":"ra.go","arguments":[1]}}],"data":{"resolve":true}}"#,
+        )
+        .expect("inlay hint with command raw args");
+        assert_eq!(hint.label.to_plain_text(), "i32");
     }
 
     #[test]

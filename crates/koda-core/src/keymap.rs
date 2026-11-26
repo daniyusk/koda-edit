@@ -529,6 +529,15 @@ impl KeyResolver {
             Action::CloseView,
         );
 
+        // Inteligência LSP (Fase 4)
+        r.bind(KeyStroke::named(NamedKey::Space, ctrl), Action::LspCompletion);
+        r.bind(KeyStroke::named(NamedKey::F(12), none), Action::LspGotoDefinition);
+        r.bind(KeyStroke::char('.', ctrl), Action::LspCodeAction);
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('i', ctrl)],
+            Action::LspHover,
+        );
+
         r
     }
 

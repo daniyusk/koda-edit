@@ -905,3 +905,342 @@ fn syntax_highlighting_splits_spans_and_shifts_optimistically_on_fast_typing() {
         "Layer 5 optimistic shift must preserve UTF-8 string color while worker parses: {row1_spans:?}"
     );
 }
+
+#[test]
+fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
+    use koda_core::{LspRequestKind, LspSyncStatus};
+    use koda_text::{ByteOffset, ChangeSet};
+
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+    core.config_mut().max_lsp_bytes = 256;
+    core.config_mut().max_lsp_line_bytes = 128;
+
+    // 1. Abrir arquivo `.rs` elegível emite `CoreEffect::LspOpen` com `lsp_version == 1`.
+    let open_effs = core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("src/lib.rs"),
+            buffer: TextBuffer::from_str("fn foo() {}\nfn bar() {}\n"),
+        },
+        &measurer,
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+    assert!(open_effs.iter().any(|e| matches!(
+        e,
+        CoreEffect::LspOpen {
+            doc_id: id,
+            lsp_version: 1,
+            language_id,
+            ..
+        } if *id == doc_id && language_id == "rust"
+    )));
+    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 1);
+    assert_eq!(
+        core.workspace().document(doc_id).expect("doc").lsp_status(),
+        LspSyncStatus::Open
+    );
+
+    // 2. Digitação, Undo, Redo e Replace All incrementam `lsp_version` estritamente.
+    let _ = core.dispatch(
+        InputEvent::Action(Action::InsertText(CompactString::const_new("// "))),
+        &measurer,
+    );
+    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 2);
+
+    let _ = core.dispatch(InputEvent::Action(Action::Undo), &measurer);
+    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 3);
+
+    let _ = core.dispatch(InputEvent::Action(Action::Redo), &measurer);
+    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 4);
+
+    // Replace All atômico também incrementa `lsp_version` para 5.
+    let doc_rev = core.workspace().document(doc_id).expect("doc").revision();
+    let doc_len = core.workspace().document(doc_id).expect("doc").buffer().len();
+    let cs = ChangeSet::from_edits(doc_len, [(ByteOffset(0)..ByteOffset(2), "/*")]).expect("cs");
+    let _ = core.dispatch(
+        InputEvent::ReplaceAllReady {
+            generation: core.find_state().generation,
+            doc_id,
+            doc_rev,
+            changeset: cs,
+            replacement_count: 1,
+        },
+        &measurer,
+    );
+    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 5);
+    assert!(core.has_pending_lsp_changes(doc_id));
+
+    // 3. Barreira causal (*flush-before-request*): disparar Hover antes do `LspFlushTick`
+    //    força envio de todos os `CoreEffect::LspDidChange` pendentes ANTES do `CoreEffect::LspRequest`.
+    let hover_effs = core.dispatch(InputEvent::Action(Action::LspHover), &measurer);
+    let last_change_idx = hover_effs
+        .iter()
+        .rposition(|e| matches!(e, CoreEffect::LspDidChange { doc_id: id, .. } if *id == doc_id))
+        .expect("causal barrier must flush pending didChange before request");
+    let req_idx = hover_effs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                CoreEffect::LspRequest {
+                    doc_id: id,
+                    lsp_version: 5,
+                    kind: LspRequestKind::Hover,
+                    ..
+                } if *id == doc_id
+            )
+        })
+        .expect("must emit LspRequest::Hover at version 5");
+    assert!(
+        last_change_idx < req_idx,
+        "LspDidChange (idx {last_change_idx}) must precede LspRequest (idx {req_idx})"
+    );
+    assert!(!core.has_pending_lsp_changes(doc_id));
+
+    let hover_gen = match &hover_effs[req_idx] {
+        CoreEffect::LspRequest { generation, .. } => *generation,
+        _ => unreachable!(),
+    };
+
+    // 4. Mover o cursor invalida contexto e emite `CoreEffect::LspCancel`.
+    let move_effs = core.dispatch(
+        InputEvent::Action(Action::MoveRight {
+            extend_selection: false,
+        }),
+        &measurer,
+    );
+    assert!(move_effs.iter().any(|e| matches!(
+        e,
+        CoreEffect::LspCancel {
+            doc_id: id,
+            kind: LspRequestKind::Hover,
+            generation,
+        } if *id == doc_id && *generation == hover_gen
+    )));
+
+    // Resposta obsoleta após cancelamento deve ser descartada.
+    core.dispatch(
+        InputEvent::LspResponse {
+            doc_id,
+            lsp_version: 5,
+            generation: hover_gen,
+            kind: LspRequestKind::Hover,
+            payload: Some("stale".to_owned()),
+            error: None,
+        },
+        &measurer,
+    );
+    assert!(core.last_lsp_response().is_none());
+
+    // Nova requisição Definition aceita resposta com tripla `(doc_id, lsp_version, generation)` exata.
+    let def_effs = core.dispatch(InputEvent::Action(Action::LspGotoDefinition), &measurer);
+    let def_gen = def_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::LspRequest {
+                kind: LspRequestKind::Definition,
+                generation,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("definition request");
+    core.dispatch(
+        InputEvent::LspResponse {
+            doc_id,
+            lsp_version: 5,
+            generation: def_gen,
+            kind: LspRequestKind::Definition,
+            payload: Some("{\"uri\":\"file:///src/lib.rs\"}".to_owned()),
+            error: None,
+        },
+        &measurer,
+    );
+    let accepted = core.last_lsp_response().expect("matching response accepted");
+    assert_eq!(accepted.generation, def_gen);
+    assert_eq!(accepted.kind, LspRequestKind::Definition);
+
+    // 5. Edição que ultrapassa `max_lsp_line_bytes` (128 B) aciona o portão O(1) e emite `CoreEffect::LspClose`.
+    let long_line = "x".repeat(200);
+    let gate_effs = core.dispatch(
+        InputEvent::Action(Action::InsertText(CompactString::new(long_line))),
+        &measurer,
+    );
+    assert!(gate_effs.iter().any(|e| matches!(
+        e,
+        CoreEffect::LspClose { doc_id: id, .. } if *id == doc_id
+    )));
+    assert_eq!(
+        core.workspace().document(doc_id).expect("doc").lsp_status(),
+        LspSyncStatus::OfflineLargeFile
+    );
+    let status_frame = core.build_render_frame((800.0, 400.0), &measurer);
+    assert_eq!(
+        status_frame
+            .status_bar
+            .as_ref()
+            .and_then(|s| s.lsp_status.as_deref()),
+        Some("LSP: Offline (Large)")
+    );
+
+    // 6. Abrir um arquivo que já excede `max_lsp_bytes` bloqueia `LspOpen` em O(1).
+    let big_content = "a\n".repeat(200); // 400 bytes > max_lsp_bytes (256)
+    let big_effs = core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("src/giant.rs"),
+            buffer: TextBuffer::from_str(&big_content),
+        },
+        &measurer,
+    );
+    assert!(
+        !big_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::LspOpen { .. })),
+        "files exceeding max_lsp_bytes must never emit LspOpen"
+    );
+    let big_id = core.workspace().active_document_id().expect("big doc");
+    assert_eq!(
+        core.workspace().document(big_id).expect("doc").lsp_status(),
+        LspSyncStatus::OfflineLargeFile
+    );
+}
+
+#[test]
+fn lsp_diagnostics_marktree_four_layers_revision_projection_and_undercurl_frame() {
+    use koda_core::{
+        DiagnosticCode, DiagnosticRelatedInfo, DiagnosticSeverity, LspDiagnosticInput, LspPosition,
+        LspPositionEncoding, LspRange,
+    };
+    use koda_text::{
+        Bias, MARK_DIAG_LAYERS_MASK, MARK_LAYER_DIAG_ERROR, MARK_LAYER_DIAG_HINT,
+        MARK_LAYER_DIAG_INFO, MARK_LAYER_DIAG_WARNING,
+    };
+
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("src/app.rs"),
+            buffer: TextBuffer::from_str("let a = \"😀\";\nlet err = bad_sym;\nlet warn = 1;\n"),
+        },
+        &measurer,
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+
+    // Digita um comentário no início (version 1 -> 2), deslocando todas as linhas abaixo.
+    core.dispatch(
+        InputEvent::Action(Action::InsertText(CompactString::const_new("// hdr\n"))),
+        &measurer,
+    );
+    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 2);
+
+    // Diagnósticos chegam referenciando a versão anterior (`Some(1)`) em UTF-16!
+    core.dispatch(
+        InputEvent::LspDiagnostics {
+            doc_id,
+            server_id: CompactString::const_new("rust-analyzer"),
+            version: Some(1),
+            encoding: LspPositionEncoding::Utf16,
+            diagnostics: vec![
+                LspDiagnosticInput {
+                    range: LspRange::new(LspPosition::new(0, 8), LspPosition::new(0, 12)),
+                    severity: DiagnosticSeverity::Information,
+                    code: None,
+                    source: Some(CompactString::const_new("ra")),
+                    message: "emoji literal".to_owned(),
+                    related_information: Vec::new(),
+                    raw_data: None,
+                },
+                LspDiagnosticInput {
+                    range: LspRange::new(LspPosition::new(1, 10), LspPosition::new(1, 17)),
+                    severity: DiagnosticSeverity::Error,
+                    code: Some(DiagnosticCode::String(CompactString::const_new("E0425"))),
+                    source: Some(CompactString::const_new("rustc")),
+                    message: "cannot find value `bad_sym`".to_owned(),
+                    related_information: vec![DiagnosticRelatedInfo {
+                        uri: CompactString::const_new("file:///src/app.rs"),
+                        range: LspRange::new(LspPosition::new(1, 10), LspPosition::new(1, 17)),
+                        message: "not found in scope".to_owned(),
+                    }],
+                    raw_data: Some("{\"quickfix\":1}".to_owned()),
+                },
+                LspDiagnosticInput {
+                    range: LspRange::new(LspPosition::new(2, 4), LspPosition::new(2, 8)),
+                    severity: DiagnosticSeverity::Warning,
+                    code: Some(DiagnosticCode::Int(42)),
+                    source: Some(CompactString::const_new("rustc")),
+                    message: "unused variable `warn`".to_owned(),
+                    related_information: Vec::new(),
+                    raw_data: None,
+                },
+                LspDiagnosticInput {
+                    range: LspRange::new(LspPosition::new(2, 11), LspPosition::new(2, 12)),
+                    severity: DiagnosticSeverity::Hint,
+                    code: None,
+                    source: None,
+                    message: "hint literal".to_owned(),
+                    related_information: Vec::new(),
+                    raw_data: None,
+                },
+            ],
+        },
+        &measurer,
+    );
+
+    let doc = core.workspace().document(doc_id).expect("doc");
+    assert_eq!(doc.diagnostics().counts().errors, 1);
+    assert_eq!(doc.diagnostics().counts().warnings, 1);
+    assert_eq!(doc.diagnostics().counts().information, 1);
+    assert_eq!(doc.diagnostics().counts().hints, 1);
+
+    let text_v2 = doc.buffer().to_string();
+    let mut spans = Vec::new();
+    doc.marks()
+        .query_overlapping(0..text_v2.len(), MARK_DIAG_LAYERS_MASK, &mut spans);
+    assert_eq!(spans.len(), 4);
+    for s in &spans {
+        assert_eq!(s.start_bias, Bias::Right);
+        assert_eq!(s.end_bias, Bias::Left);
+    }
+
+    let err_span = spans
+        .iter()
+        .find(|s| s.layer_id == MARK_LAYER_DIAG_ERROR)
+        .expect("error layer");
+    assert_eq!(&text_v2[err_span.byte_range()], "bad_sym");
+    let payload = doc.diagnostics().get(err_span.id).expect("payload");
+    assert_eq!(payload.server_id, "rust-analyzer");
+    assert_eq!(payload.source.as_deref(), Some("rustc"));
+    assert_eq!(payload.related_information.len(), 1);
+    assert_eq!(payload.raw_data.as_deref(), Some("{\"quickfix\":1}"));
+
+    assert!(spans.iter().any(|s| s.layer_id == MARK_LAYER_DIAG_WARNING));
+    assert!(spans.iter().any(|s| s.layer_id == MARK_LAYER_DIAG_INFO));
+    assert!(spans.iter().any(|s| s.layer_id == MARK_LAYER_DIAG_HINT));
+
+    // RenderFrame deve projetar todos os 4 undercurls ordenados por prioridade (Error por último).
+    let frame = core.build_render_frame((900.0, 500.0), &measurer);
+    let curls = &frame.panes[0].diagnostic_undercurls;
+    assert_eq!(curls.len(), 4);
+    assert_eq!(curls[0].severity, DiagnosticSeverity::Hint);
+    assert_eq!(curls[3].severity, DiagnosticSeverity::Error);
+    assert_eq!(frame.status_bar.as_ref().expect("sb").diagnostic_counts.errors, 1);
+
+    // Nova digitação antes do erro desloca o span em O(log M) sem flicker.
+    let prev_err_y = curls[3].rect.y;
+    core.dispatch(
+        InputEvent::Action(Action::InsertText(CompactString::const_new("// line2\n"))),
+        &measurer,
+    );
+    let frame_after = core.build_render_frame((900.0, 500.0), &measurer);
+    let err_after = frame_after.panes[0]
+        .diagnostic_undercurls
+        .iter()
+        .find(|c| c.severity == DiagnosticSeverity::Error)
+        .expect("error undercurl still present after typing");
+    assert!(
+        err_after.rect.y > prev_err_y,
+        "error undercurl must shift down in O(log M) as lines are inserted above"
+    );
+}

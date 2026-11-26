@@ -201,10 +201,12 @@ impl WrapMap {
         }
     }
 
-    /// Calcula ou recupera do cache as quebras exatas de uma linha `<= 32 KiB`.
+    /// Calcula ou recupera do cache as quebras exatas de uma linha `<= 32 KiB`,
+    /// preenchendo `out_subrows` sem alocar em caso de cache hit.
     ///
-    /// Retorna `(subrows, cache_hit, bytes_extracted)`.
-    pub(crate) fn exact_subrows<M: TextMeasurer>(
+    /// Retorna `(cache_hit, bytes_extracted)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exact_subrows_into<M: TextMeasurer>(
         &mut self,
         buffer: &TextBuffer,
         row: u32,
@@ -212,24 +214,23 @@ impl WrapMap {
         wrap_width: f32,
         measurer: &M,
         scratch: &mut String,
-    ) -> io::Result<(Vec<WrappedSubrow>, bool, usize)> {
+        out_subrows: &mut Vec<WrappedSubrow>,
+    ) -> io::Result<(bool, usize)> {
         let line_len = line_range.end.0 - line_range.start.0;
         debug_assert!(line_len <= EXACT_WRAP_MAX_LINE_BYTES);
 
         if let Some(cached) = self.exact_cache.get(&row)
             && cached.line_len as usize == line_len
         {
-            return Ok((
-                materialize_subrows_from_breaks(
-                    line_range.start,
-                    line_range.end,
-                    &cached.breaks,
-                    0,
-                    WrapRegime::Exact,
-                ),
-                true,
+            materialize_subrows_from_breaks_into(
+                line_range.start,
+                line_range.end,
+                &cached.breaks,
                 0,
-            ));
+                WrapRegime::Exact,
+                out_subrows,
+            );
+            return Ok((true, 0));
         }
 
         scratch.clear();
@@ -252,12 +253,13 @@ impl WrapMap {
             }
         }
 
-        let subrows = materialize_subrows_from_breaks(
+        materialize_subrows_from_breaks_into(
             line_range.start,
             line_range.end,
             &breaks,
             0,
             WrapRegime::Exact,
+            out_subrows,
         );
         self.exact_cache.insert(
             row,
@@ -267,15 +269,16 @@ impl WrapMap {
             },
         );
 
-        Ok((subrows, false, extracted))
+        Ok((false, extracted))
     }
 
     /// Calcula ou recupera do cache um único segmento independente de **4 KiB**
-    /// de uma linha gigante (`> 32 KiB`), nunca lendo além daquele segmento.
+    /// de uma linha gigante (`> 32 KiB`), nunca lendo além daquele segmento,
+    /// preenchendo `out_subrows` sem alocar em caso de cache hit.
     ///
-    /// Retorna `(subrows_do_segmento, seg_computed, bytes_extracted)`.
+    /// Retorna `(seg_computed, bytes_extracted)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fast_segment_subrows<M: TextMeasurer>(
+    pub(crate) fn fast_segment_subrows_into<M: TextMeasurer>(
         &mut self,
         buffer: &TextBuffer,
         row: u32,
@@ -285,30 +288,31 @@ impl WrapMap {
         wrap_width: f32,
         measurer: &M,
         scratch: &mut String,
-    ) -> io::Result<(Vec<WrappedSubrow>, bool, usize)> {
+        out_subrows: &mut Vec<WrappedSubrow>,
+    ) -> io::Result<(bool, usize)> {
         let line_len = line_range.end.0 - line_range.start.0;
         let num_segments = line_len.div_ceil(FAST_WRAP_SEGMENT_BYTES);
         if seg_idx >= num_segments {
-            return Ok((Vec::new(), false, 0));
+            out_subrows.clear();
+            return Ok((false, 0));
         }
 
         if let Some(cached) = self.fast_cache.get(&(row, seg_idx)) {
-            return Ok((
-                materialize_subrows_from_breaks(
-                    cached.seg_start,
-                    cached.seg_end,
-                    &cached.breaks,
-                    subrow_base,
-                    WrapRegime::FastVirtualized,
-                ),
-                false,
-                0,
-            ));
+            materialize_subrows_from_breaks_into(
+                cached.seg_start,
+                cached.seg_end,
+                &cached.breaks,
+                subrow_base,
+                WrapRegime::FastVirtualized,
+                out_subrows,
+            );
+            return Ok((false, 0));
         }
 
         let (seg_start, seg_end) = fast_segment_byte_bounds(buffer, line_range, seg_idx)?;
         if seg_start >= seg_end {
-            return Ok((Vec::new(), false, 0));
+            out_subrows.clear();
+            return Ok((false, 0));
         }
 
         scratch.clear();
@@ -320,12 +324,13 @@ impl WrapMap {
             self.fast_cache.pop_first();
         }
 
-        let subrows = materialize_subrows_from_breaks(
+        materialize_subrows_from_breaks_into(
             seg_start,
             seg_end,
             &breaks,
             subrow_base,
             WrapRegime::FastVirtualized,
+            out_subrows,
         );
         self.fast_cache.insert(
             (row, seg_idx),
@@ -336,7 +341,7 @@ impl WrapMap {
             },
         );
 
-        Ok((subrows, true, extracted))
+        Ok((true, extracted))
     }
 
     /// Retorna o índice estimado de segmento de 4 KiB para um `subrow_offset`
@@ -453,14 +458,16 @@ fn floor_grapheme_boundary_in_str(s: &str, limit: usize) -> usize {
     }
 }
 
-fn materialize_subrows_from_breaks(
+fn materialize_subrows_from_breaks_into(
     base_start: ByteOffset,
     base_end: ByteOffset,
     breaks: &[u32],
     subrow_base: u32,
     regime: WrapRegime,
-) -> Vec<WrappedSubrow> {
-    let mut out = Vec::with_capacity(breaks.len());
+    out: &mut Vec<WrappedSubrow>,
+) {
+    out.clear();
+    out.reserve(breaks.len());
     for (idx, &rel_start) in breaks.iter().enumerate() {
         let start = ByteOffset(base_start.0 + rel_start as usize);
         let end = breaks
@@ -472,7 +479,6 @@ fn materialize_subrows_from_breaks(
             regime,
         });
     }
-    out
 }
 
 /// Determina os limites exatos `[seg_start, seg_end)` de um segmento independente
@@ -586,11 +592,12 @@ mod tests {
         let measurer = MonospaceMeasurer::default();
         let mut wrap = WrapMap::new(WrapMode::Width(5.0));
         let mut scratch = String::new();
+        let mut subs = Vec::new();
 
         for row in 0..3 {
             let range = buf.line_byte_range(row);
-            let (subs, hit, _) = wrap
-                .exact_subrows(&buf, row, range, 5.0, &measurer, &mut scratch)
+            let (hit, _) = wrap
+                .exact_subrows_into(&buf, row, range, 5.0, &measurer, &mut scratch, &mut subs)
                 .expect("wrap");
             assert!(!hit);
             assert_eq!(subs.len(), 2);
@@ -607,21 +614,21 @@ mod tests {
 
         // Linha 0 permanece cacheada (hit) e a antiga linha 2 (agora linha 3) também!
         let r0 = buf.line_byte_range(0);
-        let (_, hit0, _) = wrap
-            .exact_subrows(&buf, 0, r0, 5.0, &measurer, &mut scratch)
+        let (hit0, _) = wrap
+            .exact_subrows_into(&buf, 0, r0, 5.0, &measurer, &mut scratch, &mut subs)
             .expect("r0");
         assert!(hit0);
 
         let r3 = buf.line_byte_range(3);
-        let (_, hit3, _) = wrap
-            .exact_subrows(&buf, 3, r3, 5.0, &measurer, &mut scratch)
+        let (hit3, _) = wrap
+            .exact_subrows_into(&buf, 3, r3, 5.0, &measurer, &mut scratch, &mut subs)
             .expect("r3");
         assert!(hit3);
 
         // Linha 1 (editada) foi invalidada (miss).
         let r1 = buf.line_byte_range(1);
-        let (_, hit1, _) = wrap
-            .exact_subrows(&buf, 1, r1, 5.0, &measurer, &mut scratch)
+        let (hit1, _) = wrap
+            .exact_subrows_into(&buf, 1, r1, 5.0, &measurer, &mut scratch, &mut subs)
             .expect("r1");
         assert!(!hit1);
     }

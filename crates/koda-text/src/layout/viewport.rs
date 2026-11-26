@@ -12,10 +12,10 @@ use crate::edit::TextEditEvent;
 use crate::tree::{ByteOffset, Point, TextBuffer, TextSummary};
 
 use super::measurer::TextMeasurer;
-use super::tab_map::{TabMap, VisualSpan};
+use super::tab_map::{TabMap, VisualSpan, recycle_spans_into_pool};
 use super::wrap_map::{
     EXACT_WRAP_MAX_LINE_BYTES, FAST_WRAP_SEGMENT_BYTES, WrapMap, WrapMode, WrapRegime,
-    align_to_grapheme_ceil, align_to_grapheme_floor,
+    WrappedSubrow, align_to_grapheme_ceil, align_to_grapheme_floor,
 };
 
 /// Limiar de linha compacta no modo sem wrap (2 KiB).
@@ -157,7 +157,7 @@ pub struct ViewportMetrics {
 }
 
 /// Resultado da projeção estritamente 2D produzido pelo [`DisplayMap`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Viewport2D {
     /// Linhas visuais recortadas nos dois eixos.
     pub rows: Vec<VisualRow>,
@@ -185,7 +185,8 @@ struct InlayStage;
 /// `BufferSnapshot -> [FoldStage] -> [InlayStage] -> TabMap -> WrapMap -> Viewport2D`.
 ///
 /// Nenhuma operação deste pipeline materializa uma linha lógica inteira sem
-/// limite horizontal.
+/// limite horizontal. Mantém buffers internos reutilizáveis para que
+/// [`Self::viewport_into`] opere com **zero alocações na heap** em cache quente.
 #[derive(Debug, Clone)]
 pub struct DisplayMap {
     snapshot: BufferSnapshot,
@@ -193,6 +194,10 @@ pub struct DisplayMap {
     _inlay_stage: InlayStage,
     tab_map: TabMap,
     wrap_map: WrapMap,
+    scratch: String,
+    subrow_scratch: Vec<WrappedSubrow>,
+    row_pool: Vec<VisualRow>,
+    span_pool: Vec<VisualSpan>,
 }
 
 impl DisplayMap {
@@ -211,6 +216,10 @@ impl DisplayMap {
             _inlay_stage: InlayStage,
             tab_map: TabMap::new(tab_size),
             wrap_map: WrapMap::new(wrap_mode),
+            scratch: String::new(),
+            subrow_scratch: Vec::new(),
+            row_pool: Vec::new(),
+            span_pool: Vec::new(),
         }
     }
 
@@ -272,31 +281,51 @@ impl DisplayMap {
     }
 
     /// Calcula a projeção 2D estritamente limitada para `spec` em
-    /// `O(log N + W_viewport)`.
+    /// `O(log N + W_viewport)`, alocando um novo [`Viewport2D`].
+    ///
+    /// Para loops de renderização com **zero alocações na heap** em cache quente,
+    /// reutilize um [`Viewport2D`] via [`Self::viewport_into`].
     pub fn viewport<M: TextMeasurer>(
         &mut self,
         spec: ViewportSpec,
         measurer: &M,
     ) -> io::Result<Viewport2D> {
+        let mut out = Viewport2D::default();
+        self.viewport_into(spec, measurer, &mut out)?;
+        Ok(out)
+    }
+
+    /// Calcula a projeção 2D estritamente limitada para `spec` em
+    /// `O(log N + W_viewport)` reutilizando `out` e os buffers internos do
+    /// [`DisplayMap`] para evitar qualquer alocação de heap em cache quente.
+    pub fn viewport_into<M: TextMeasurer>(
+        &mut self,
+        spec: ViewportSpec,
+        measurer: &M,
+        out: &mut Viewport2D,
+    ) -> io::Result<()> {
         let summary = self.snapshot.summary();
         let total_logical_lines = self.snapshot.buffer().line_count();
         let longest_row_bytes = summary.longest_row_bytes;
 
-        let mut metrics = ViewportMetrics::default();
-        let mut rows = Vec::with_capacity(spec.visible_rows as usize);
-
-        if spec.visible_rows == 0 || spec.first_row >= total_logical_lines {
-            return Ok(Viewport2D {
-                rows,
-                scroll_x: spec.scroll_x,
-                viewport_width: spec.viewport_width,
-                total_logical_lines,
-                longest_row_bytes,
-                metrics,
-            });
+        // Devolve linhas anteriores ao pool em ordem reversa para preservar a
+        // associação de capacidades (Vec<VisualSpan> e CompactString) por linha.
+        while let Some(row) = out.rows.pop() {
+            self.row_pool.push(row);
         }
 
-        let mut scratch = String::new();
+        out.scroll_x = spec.scroll_x;
+        out.viewport_width = spec.viewport_width;
+        out.total_logical_lines = total_logical_lines;
+        out.longest_row_bytes = longest_row_bytes;
+        out.metrics = ViewportMetrics::default();
+
+        if spec.visible_rows == 0 || spec.first_row >= total_logical_lines {
+            return Ok(());
+        }
+
+        out.rows
+            .reserve((spec.visible_rows as usize).saturating_sub(out.rows.len()));
 
         match self.wrap_map.mode() {
             WrapMode::None => {
@@ -305,9 +334,8 @@ impl DisplayMap {
                     total_logical_lines,
                     longest_row_bytes,
                     measurer,
-                    &mut scratch,
-                    &mut rows,
-                    &mut metrics,
+                    &mut out.rows,
+                    &mut out.metrics,
                 )?;
             }
             WrapMode::Width(wrap_width) if wrap_width.is_finite() && wrap_width > 0.0 => {
@@ -316,9 +344,8 @@ impl DisplayMap {
                     total_logical_lines,
                     wrap_width,
                     measurer,
-                    &mut scratch,
-                    &mut rows,
-                    &mut metrics,
+                    &mut out.rows,
+                    &mut out.metrics,
                 )?;
             }
             WrapMode::Width(_) => {
@@ -327,37 +354,47 @@ impl DisplayMap {
                     total_logical_lines,
                     longest_row_bytes,
                     measurer,
-                    &mut scratch,
-                    &mut rows,
-                    &mut metrics,
+                    &mut out.rows,
+                    &mut out.metrics,
                 )?;
             }
         }
 
-        Ok(Viewport2D {
-            rows,
-            scroll_x: spec.scroll_x,
-            viewport_width: spec.viewport_width,
-            total_logical_lines,
-            longest_row_bytes,
-            metrics,
+        Ok(())
+    }
+
+    #[inline]
+    fn take_recycled_row(row_pool: &mut Vec<VisualRow>) -> VisualRow {
+        row_pool.pop().unwrap_or_else(|| VisualRow {
+            logical_row: 0,
+            wrap_subrow: 0,
+            byte_range: ByteOffset::ZERO..ByteOffset::ZERO,
+            x_start: 0.0,
+            x_end: 0.0,
+            spans: Vec::new(),
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build_nowrap_viewport<M: TextMeasurer>(
-        &self,
+        &mut self,
         spec: ViewportSpec,
         total_logical_lines: u32,
         longest_row_bytes: u32,
         measurer: &M,
-        scratch: &mut String,
         rows: &mut Vec<VisualRow>,
         metrics: &mut ViewportMetrics,
     ) -> io::Result<()> {
         let buf = self.snapshot.buffer();
+        let tab_map = self.tab_map;
+        let scratch = &mut self.scratch;
+        let row_pool = &mut self.row_pool;
+        let span_pool = &mut self.span_pool;
+
         let clip_start_x = (spec.scroll_x - spec.horizontal_overscan).max(0.0);
-        let clip_end_x = spec.scroll_x.max(0.0) + spec.viewport_width.max(0.0) + spec.horizontal_overscan.max(0.0);
+        let clip_end_x = spec.scroll_x.max(0.0)
+            + spec.viewport_width.max(0.0)
+            + spec.horizontal_overscan.max(0.0);
         let all_lines_compact =
             buf.is_fully_indexed() && (longest_row_bytes as usize) <= COMPACT_LINE_THRESHOLD_BYTES;
 
@@ -375,34 +412,40 @@ impl DisplayMap {
                 buf.try_extract_bounded_str(line_range.clone(), scratch)?;
                 metrics.bytes_extracted += scratch.len();
 
-                let clipped = self.tab_map.clip_bounded_slice(
+                let mut visual_row = Self::take_recycled_row(row_pool);
+                let clipped = tab_map.clip_bounded_slice_into(
                     scratch,
                     line_range.start,
                     0.0,
                     clip_start_x,
                     clip_end_x,
                     measurer,
+                    &mut visual_row.spans,
+                    span_pool,
                 );
                 metrics.graphemes_measured += clipped.graphemes_measured;
-                rows.push(VisualRow {
-                    logical_row: row,
-                    wrap_subrow: 0,
-                    byte_range: clipped.visible_byte_range,
-                    x_start: clipped.x_start,
-                    x_end: clipped.x_end,
-                    spans: clipped.spans,
-                });
+                visual_row.logical_row = row;
+                visual_row.wrap_subrow = 0;
+                visual_row.byte_range = clipped.visible_byte_range;
+                visual_row.x_start = clipped.x_start;
+                visual_row.x_end = clipped.x_end;
+                rows.push(visual_row);
             } else {
                 // Linha gigante (> 2 KiB): salto direto O(log N) na B+ Tree sem
                 // ler nem medir o prefixo anterior a `scroll_x`.
                 metrics.giant_rows_virtualized += 1;
-                let visual_row = self.project_giant_nowrap_row(
+                let mut visual_row = Self::take_recycled_row(row_pool);
+                project_giant_nowrap_row_into(
+                    buf,
+                    tab_map,
                     row,
                     line_range,
                     clip_start_x,
                     clip_end_x,
                     measurer,
                     scratch,
+                    span_pool,
+                    &mut visual_row,
                     metrics,
                 )?;
                 rows.push(visual_row);
@@ -413,147 +456,42 @@ impl DisplayMap {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn project_giant_nowrap_row<M: TextMeasurer>(
-        &self,
-        row: u32,
-        line_range: Range<ByteOffset>,
-        clip_start_x: f32,
-        clip_end_x: f32,
-        measurer: &M,
-        scratch: &mut String,
-        metrics: &mut ViewportMetrics,
-    ) -> io::Result<VisualRow> {
-        let buf = self.snapshot.buffer();
-        let cell_w = measurer.nominal_cell_width().max(1e-3);
-        let needed_width = (clip_end_x - clip_start_x).max(cell_w);
-        let est_visible_cells = (needed_width / cell_w).ceil().max(1.0) as usize;
-
-        // Converte `clip_start_x` diretamente para um `ByteOffset` alvo via O(log N).
-        let est_col_bytes = (clip_start_x / cell_w).floor().max(0.0) as usize;
-        let raw_start = line_range
-            .start
-            .0
-            .saturating_add(est_col_bytes)
-            .min(line_range.end.0);
-
-        let window_start = align_to_grapheme_floor(
-            buf,
-            ByteOffset(raw_start),
-            line_range.start,
-            line_range.end,
-        )?;
-        let anchor_x = ((window_start.0 - line_range.start.0) as f32) * cell_w;
-
-        if window_start >= line_range.end {
-            return Ok(VisualRow {
-                logical_row: row,
-                wrap_subrow: 0,
-                byte_range: line_range.end..line_range.end,
-                x_start: anchor_x,
-                x_end: anchor_x,
-                spans: Vec::new(),
-            });
-        }
-
-        // Extrai primeiro uma fatia justa para ASCII (`est_visible_cells + 32`),
-        // expandindo apenas até `est_visible_cells * 4 + 64` se caracteres multibyte
-        // ou marcas combinantes consumirem mais bytes por célula.
-        let initial_bytes = est_visible_cells.saturating_add(32);
-        let max_window_bytes = est_visible_cells
-            .saturating_mul(4)
-            .saturating_add(64)
-            .max(initial_bytes);
-
-        let initial_end = align_to_grapheme_ceil(
-            buf,
-            ByteOffset(
-                window_start
-                    .0
-                    .saturating_add(initial_bytes)
-                    .min(line_range.end.0),
-            ),
-            line_range.start,
-            line_range.end,
-        )?;
-
-        scratch.clear();
-        buf.try_extract_bounded_str(window_start..initial_end, scratch)?;
-        let (mut measured_w, _) = self
-            .tab_map
-            .measure_bounded_width(scratch, anchor_x, measurer);
-
-        if measured_w < needed_width && initial_end < line_range.end {
-            let expanded_end = align_to_grapheme_ceil(
-                buf,
-                ByteOffset(
-                    window_start
-                        .0
-                        .saturating_add(max_window_bytes)
-                        .min(line_range.end.0),
-                ),
-                line_range.start,
-                line_range.end,
-            )?;
-            if expanded_end > initial_end {
-                buf.try_extract_bounded_str(initial_end..expanded_end, scratch)?;
-                let (w2, _) = self
-                    .tab_map
-                    .measure_bounded_width(scratch, anchor_x, measurer);
-                measured_w = w2;
-            }
-        }
-        let _ = measured_w;
-        metrics.bytes_extracted += scratch.len();
-
-        let clipped = self.tab_map.clip_bounded_slice(
-            scratch,
-            window_start,
-            anchor_x,
-            clip_start_x,
-            clip_end_x,
-            measurer,
-        );
-        metrics.graphemes_measured += clipped.graphemes_measured;
-
-        Ok(VisualRow {
-            logical_row: row,
-            wrap_subrow: 0,
-            byte_range: clipped.visible_byte_range,
-            x_start: clipped.x_start,
-            x_end: clipped.x_end,
-            spans: clipped.spans,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn build_wrapped_viewport<M: TextMeasurer>(
         &mut self,
         spec: ViewportSpec,
         total_logical_lines: u32,
         wrap_width: f32,
         measurer: &M,
-        scratch: &mut String,
         rows: &mut Vec<VisualRow>,
         metrics: &mut ViewportMetrics,
     ) -> io::Result<()> {
+        let buf = self.snapshot.buffer();
+        let tab_map = self.tab_map;
+        let wrap_map = &mut self.wrap_map;
+        let scratch = &mut self.scratch;
+        let subrow_scratch = &mut self.subrow_scratch;
+        let row_pool = &mut self.row_pool;
+        let span_pool = &mut self.span_pool;
+
         let mut row = spec.first_row;
         let mut skip_subrows = spec.first_subrow;
         let max_rows = spec.visible_rows as usize;
         let clip_end_x = wrap_width + spec.horizontal_overscan.max(0.0);
 
         while row < total_logical_lines && rows.len() < max_rows {
-            let line_range = self.snapshot.buffer().try_line_byte_range(row)?;
+            let line_range = buf.try_line_byte_range(row)?;
             let line_len = line_range.end.0 - line_range.start.0;
 
             match WrapMap::regime_for_line_bytes(line_len) {
                 WrapRegime::Exact => {
-                    let (subrows, cache_hit, extracted) = self.wrap_map.exact_subrows(
-                        self.snapshot.buffer(),
+                    let (cache_hit, extracted) = wrap_map.exact_subrows_into(
+                        buf,
                         row,
                         line_range,
                         wrap_width,
                         measurer,
                         scratch,
+                        subrow_scratch,
                     )?;
                     if cache_hit {
                         metrics.exact_wrap_cache_hits += 1;
@@ -562,33 +500,32 @@ impl DisplayMap {
                     }
                     metrics.bytes_extracted += extracted;
 
-                    for sub in subrows.into_iter().skip(skip_subrows as usize) {
+                    for sub in subrow_scratch.iter().skip(skip_subrows as usize) {
                         if rows.len() >= max_rows {
                             break;
                         }
                         scratch.clear();
-                        self.snapshot
-                            .buffer()
-                            .try_extract_bounded_str(sub.byte_range.clone(), scratch)?;
+                        buf.try_extract_bounded_str(sub.byte_range.clone(), scratch)?;
                         metrics.bytes_extracted += scratch.len();
 
-                        let clipped = self.tab_map.clip_bounded_slice(
+                        let mut visual_row = Self::take_recycled_row(row_pool);
+                        let clipped = tab_map.clip_bounded_slice_into(
                             scratch,
                             sub.byte_range.start,
                             0.0,
                             0.0,
                             clip_end_x,
                             measurer,
+                            &mut visual_row.spans,
+                            span_pool,
                         );
                         metrics.graphemes_measured += clipped.graphemes_measured;
-                        rows.push(VisualRow {
-                            logical_row: row,
-                            wrap_subrow: sub.subrow_index,
-                            byte_range: sub.byte_range,
-                            x_start: clipped.x_start,
-                            x_end: clipped.x_end,
-                            spans: clipped.spans,
-                        });
+                        visual_row.logical_row = row;
+                        visual_row.wrap_subrow = sub.subrow_index;
+                        visual_row.byte_range = sub.byte_range.clone();
+                        visual_row.x_start = clipped.x_start;
+                        visual_row.x_end = clipped.x_end;
+                        rows.push(visual_row);
                     }
                     skip_subrows = 0;
                 }
@@ -605,8 +542,8 @@ impl DisplayMap {
                     let mut subrow_cursor = skip_subrows.saturating_sub(local_skip);
 
                     while seg_idx < num_segments && rows.len() < max_rows {
-                        let (subrows, computed, extracted) = self.wrap_map.fast_segment_subrows(
-                            self.snapshot.buffer(),
+                        let (computed, extracted) = wrap_map.fast_segment_subrows_into(
+                            buf,
                             row,
                             line_range.clone(),
                             seg_idx,
@@ -614,40 +551,40 @@ impl DisplayMap {
                             wrap_width,
                             measurer,
                             scratch,
+                            subrow_scratch,
                         )?;
                         if computed {
                             metrics.fast_wrap_segments_computed += 1;
                         }
                         metrics.bytes_extracted += extracted;
 
-                        let seg_subrow_count = subrows.len() as u32;
-                        for sub in subrows.into_iter().skip(local_skip as usize) {
+                        let seg_subrow_count = subrow_scratch.len() as u32;
+                        for sub in subrow_scratch.iter().skip(local_skip as usize) {
                             if rows.len() >= max_rows {
                                 break;
                             }
                             scratch.clear();
-                            self.snapshot
-                                .buffer()
-                                .try_extract_bounded_str(sub.byte_range.clone(), scratch)?;
+                            buf.try_extract_bounded_str(sub.byte_range.clone(), scratch)?;
                             metrics.bytes_extracted += scratch.len();
 
-                            let clipped = self.tab_map.clip_bounded_slice(
+                            let mut visual_row = Self::take_recycled_row(row_pool);
+                            let clipped = tab_map.clip_bounded_slice_into(
                                 scratch,
                                 sub.byte_range.start,
                                 0.0,
                                 0.0,
                                 clip_end_x,
                                 measurer,
+                                &mut visual_row.spans,
+                                span_pool,
                             );
                             metrics.graphemes_measured += clipped.graphemes_measured;
-                            rows.push(VisualRow {
-                                logical_row: row,
-                                wrap_subrow: sub.subrow_index,
-                                byte_range: sub.byte_range,
-                                x_start: clipped.x_start,
-                                x_end: clipped.x_end,
-                                spans: clipped.spans,
-                            });
+                            visual_row.logical_row = row;
+                            visual_row.wrap_subrow = sub.subrow_index;
+                            visual_row.byte_range = sub.byte_range.clone();
+                            visual_row.x_start = clipped.x_start;
+                            visual_row.x_end = clipped.x_end;
+                            rows.push(visual_row);
                         }
 
                         subrow_cursor = subrow_cursor.saturating_add(seg_subrow_count);
@@ -681,9 +618,11 @@ impl DisplayMap {
         match self.wrap_map.mode() {
             WrapMode::None => {
                 if col_bytes <= COMPACT_LINE_THRESHOLD_BYTES {
-                    let mut scratch = String::new();
-                    buf.try_extract_bounded_str(line_range.start..aligned, &mut scratch)?;
-                    let (w, _) = self.tab_map.measure_bounded_width(&scratch, 0.0, measurer);
+                    self.scratch.clear();
+                    buf.try_extract_bounded_str(line_range.start..aligned, &mut self.scratch)?;
+                    let (w, _) = self
+                        .tab_map
+                        .measure_bounded_width(&self.scratch, 0.0, measurer);
                     Ok(DisplayPoint::new(point.row, 0, w))
                 } else {
                     // Linha gigante sem wrap: estimativa O(1) consistente com salto virtualizado.
@@ -693,32 +632,21 @@ impl DisplayMap {
             }
             WrapMode::Width(wrap_width) if wrap_width.is_finite() && wrap_width > 0.0 => {
                 let line_len = line_range.end.0 - line_range.start.0;
-                let mut scratch = String::new();
+                let scratch = &mut self.scratch;
+                let subrow_scratch = &mut self.subrow_scratch;
                 if line_len <= EXACT_WRAP_MAX_LINE_BYTES {
-                    let (subrows, _, _) = self.wrap_map.exact_subrows(
+                    let _ = self.wrap_map.exact_subrows_into(
                         buf,
                         point.row,
                         line_range,
                         wrap_width,
                         measurer,
-                        &mut scratch,
+                        scratch,
+                        subrow_scratch,
                     )?;
-                    for sub in subrows {
-                        if aligned >= sub.byte_range.start && aligned <= sub.byte_range.end {
-                            scratch.clear();
-                            buf.try_extract_bounded_str(
-                                sub.byte_range.start..aligned,
-                                &mut scratch,
-                            )?;
-                            let (w, _) =
-                                self.tab_map.measure_bounded_width(&scratch, 0.0, measurer);
-                            return Ok(DisplayPoint::new(point.row, sub.subrow_index, w));
-                        }
-                    }
-                    Ok(DisplayPoint::new(point.row, 0, 0.0))
                 } else {
                     let seg_idx = col_bytes / FAST_WRAP_SEGMENT_BYTES;
-                    let (subrows, _, _) = self.wrap_map.fast_segment_subrows(
+                    let _ = self.wrap_map.fast_segment_subrows_into(
                         buf,
                         point.row,
                         line_range,
@@ -726,22 +654,19 @@ impl DisplayMap {
                         0,
                         wrap_width,
                         measurer,
-                        &mut scratch,
+                        scratch,
+                        subrow_scratch,
                     )?;
-                    for sub in subrows {
-                        if aligned >= sub.byte_range.start && aligned <= sub.byte_range.end {
-                            scratch.clear();
-                            buf.try_extract_bounded_str(
-                                sub.byte_range.start..aligned,
-                                &mut scratch,
-                            )?;
-                            let (w, _) =
-                                self.tab_map.measure_bounded_width(&scratch, 0.0, measurer);
-                            return Ok(DisplayPoint::new(point.row, sub.subrow_index, w));
-                        }
-                    }
-                    Ok(DisplayPoint::new(point.row, 0, 0.0))
                 }
+                for sub in subrow_scratch.iter() {
+                    if aligned >= sub.byte_range.start && aligned <= sub.byte_range.end {
+                        scratch.clear();
+                        buf.try_extract_bounded_str(sub.byte_range.start..aligned, scratch)?;
+                        let (w, _) = self.tab_map.measure_bounded_width(scratch, 0.0, measurer);
+                        return Ok(DisplayPoint::new(point.row, sub.subrow_index, w));
+                    }
+                }
+                Ok(DisplayPoint::new(point.row, 0, 0.0))
             }
             WrapMode::Width(_) => {
                 let x = (col_bytes as f32) * measurer.nominal_cell_width().max(1e-3);
@@ -770,9 +695,9 @@ impl DisplayMap {
             WrapMode::None => {
                 let line_len = line_range.end.0 - line_range.start.0;
                 if line_len <= COMPACT_LINE_THRESHOLD_BYTES {
-                    let mut scratch = String::new();
-                    buf.try_extract_bounded_str(line_range.clone(), &mut scratch)?;
-                    let (consumed, _) = measurer.fit_prefix(&scratch, 0.0, target_x);
+                    self.scratch.clear();
+                    buf.try_extract_bounded_str(line_range.clone(), &mut self.scratch)?;
+                    let (consumed, _) = measurer.fit_prefix(&self.scratch, 0.0, target_x);
                     Ok(ByteOffset(line_range.start.0 + consumed))
                 } else {
                     let cell_w = measurer.nominal_cell_width().max(1e-3);
@@ -787,19 +712,21 @@ impl DisplayMap {
             }
             WrapMode::Width(wrap_width) if wrap_width.is_finite() && wrap_width > 0.0 => {
                 let line_len = line_range.end.0 - line_range.start.0;
-                let mut scratch = String::new();
+                let scratch = &mut self.scratch;
+                let subrow_scratch = &mut self.subrow_scratch;
                 let subrow_range = if line_len <= EXACT_WRAP_MAX_LINE_BYTES {
-                    let (subrows, _, _) = self.wrap_map.exact_subrows(
+                    let _ = self.wrap_map.exact_subrows_into(
                         buf,
                         row,
                         line_range.clone(),
                         wrap_width,
                         measurer,
-                        &mut scratch,
+                        scratch,
+                        subrow_scratch,
                     )?;
-                    subrows
+                    subrow_scratch
                         .get(point.wrap_subrow as usize)
-                        .or_else(|| subrows.last())
+                        .or_else(|| subrow_scratch.last())
                         .map_or(line_range.clone(), |s| s.byte_range.clone())
                 } else {
                     let (seg_idx, local_sub) = WrapMap::estimate_fast_segment_for_subrow(
@@ -808,7 +735,7 @@ impl DisplayMap {
                         wrap_width,
                         measurer,
                     );
-                    let (subrows, _, _) = self.wrap_map.fast_segment_subrows(
+                    let _ = self.wrap_map.fast_segment_subrows_into(
                         buf,
                         row,
                         line_range.clone(),
@@ -816,22 +743,133 @@ impl DisplayMap {
                         0,
                         wrap_width,
                         measurer,
-                        &mut scratch,
+                        scratch,
+                        subrow_scratch,
                     )?;
-                    subrows
+                    subrow_scratch
                         .get(local_sub as usize)
-                        .or_else(|| subrows.last())
+                        .or_else(|| subrow_scratch.last())
                         .map_or(line_range.clone(), |s| s.byte_range.clone())
                 };
 
                 scratch.clear();
-                buf.try_extract_bounded_str(subrow_range.clone(), &mut scratch)?;
-                let (consumed, _) = measurer.fit_prefix(&scratch, 0.0, target_x);
+                buf.try_extract_bounded_str(subrow_range.clone(), scratch)?;
+                let (consumed, _) = measurer.fit_prefix(scratch, 0.0, target_x);
                 Ok(ByteOffset(subrow_range.start.0 + consumed))
             }
             WrapMode::Width(_) => Ok(buf.try_point_to_byte(Point::new(row, 0))?),
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_giant_nowrap_row_into<M: TextMeasurer>(
+    buf: &TextBuffer,
+    tab_map: TabMap,
+    row: u32,
+    line_range: Range<ByteOffset>,
+    clip_start_x: f32,
+    clip_end_x: f32,
+    measurer: &M,
+    scratch: &mut String,
+    span_pool: &mut Vec<VisualSpan>,
+    out_row: &mut VisualRow,
+    metrics: &mut ViewportMetrics,
+) -> io::Result<()> {
+    let cell_w = measurer.nominal_cell_width().max(1e-3);
+    let needed_width = (clip_end_x - clip_start_x).max(cell_w);
+    let est_visible_cells = (needed_width / cell_w).ceil().max(1.0) as usize;
+
+    // Converte `clip_start_x` diretamente para um `ByteOffset` alvo via O(log N).
+    let est_col_bytes = (clip_start_x / cell_w).floor().max(0.0) as usize;
+    let raw_start = line_range
+        .start
+        .0
+        .saturating_add(est_col_bytes)
+        .min(line_range.end.0);
+
+    let window_start = align_to_grapheme_floor(
+        buf,
+        ByteOffset(raw_start),
+        line_range.start,
+        line_range.end,
+    )?;
+    let anchor_x = ((window_start.0 - line_range.start.0) as f32) * cell_w;
+
+    if window_start >= line_range.end {
+        recycle_spans_into_pool(&mut out_row.spans, span_pool);
+        out_row.logical_row = row;
+        out_row.wrap_subrow = 0;
+        out_row.byte_range = line_range.end..line_range.end;
+        out_row.x_start = anchor_x;
+        out_row.x_end = anchor_x;
+        return Ok(());
+    }
+
+    // Extrai primeiro uma fatia justa para ASCII (`est_visible_cells + 32`),
+    // expandindo apenas até `est_visible_cells * 4 + 64` se caracteres multibyte
+    // ou marcas combinantes consumirem mais bytes por célula.
+    let initial_bytes = est_visible_cells.saturating_add(32);
+    let max_window_bytes = est_visible_cells
+        .saturating_mul(4)
+        .saturating_add(64)
+        .max(initial_bytes);
+
+    let initial_end = align_to_grapheme_ceil(
+        buf,
+        ByteOffset(
+            window_start
+                .0
+                .saturating_add(initial_bytes)
+                .min(line_range.end.0),
+        ),
+        line_range.start,
+        line_range.end,
+    )?;
+
+    scratch.clear();
+    buf.try_extract_bounded_str(window_start..initial_end, scratch)?;
+    let (mut measured_w, _) = tab_map.measure_bounded_width(scratch, anchor_x, measurer);
+
+    if measured_w < needed_width && initial_end < line_range.end {
+        let expanded_end = align_to_grapheme_ceil(
+            buf,
+            ByteOffset(
+                window_start
+                    .0
+                    .saturating_add(max_window_bytes)
+                    .min(line_range.end.0),
+            ),
+            line_range.start,
+            line_range.end,
+        )?;
+        if expanded_end > initial_end {
+            buf.try_extract_bounded_str(initial_end..expanded_end, scratch)?;
+            let (w2, _) = tab_map.measure_bounded_width(scratch, anchor_x, measurer);
+            measured_w = w2;
+        }
+    }
+    let _ = measured_w;
+    metrics.bytes_extracted += scratch.len();
+
+    let clipped = tab_map.clip_bounded_slice_into(
+        scratch,
+        window_start,
+        anchor_x,
+        clip_start_x,
+        clip_end_x,
+        measurer,
+        &mut out_row.spans,
+        span_pool,
+    );
+    metrics.graphemes_measured += clipped.graphemes_measured;
+
+    out_row.logical_row = row;
+    out_row.wrap_subrow = 0;
+    out_row.byte_range = clipped.visible_byte_range;
+    out_row.x_start = clipped.x_start;
+    out_row.x_end = clipped.x_end;
+    Ok(())
 }
 
 // ============================================================================

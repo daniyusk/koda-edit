@@ -39,10 +39,9 @@ pub struct VisualSpan {
     pub x_end: f32,
 }
 
-/// Resultado da projeção horizontal de uma fatia limitada através do [`TabMap`].
+/// Metadados da projeção horizontal de uma fatia limitada através do [`TabMap`].
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ClippedRowSpans {
-    pub spans: Vec<VisualSpan>,
+pub(crate) struct ClippedRowMeta {
     pub visible_byte_range: Range<ByteOffset>,
     pub x_start: f32,
     pub x_end: f32,
@@ -86,8 +85,11 @@ impl TabMap {
 
     /// Mede e recorta uma fatia **já limitada** `slice` (iniciando em
     /// `slice_byte_start` e coordenada horizontal `slice_start_x`) para a janela
-    /// visível `[clip_start_x, clip_end_x]`.
-    pub(crate) fn clip_bounded_slice<M: TextMeasurer>(
+    /// visível `[clip_start_x, clip_end_x]`, gravando os spans diretamente em
+    /// `out_spans` e reciclando buffers via `span_pool` para zero alocações em
+    /// cache quente.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clip_bounded_slice_into<M: TextMeasurer>(
         &self,
         slice: &str,
         slice_byte_start: ByteOffset,
@@ -95,10 +97,13 @@ impl TabMap {
         clip_start_x: f32,
         clip_end_x: f32,
         measurer: &M,
-    ) -> ClippedRowSpans {
+        out_spans: &mut Vec<VisualSpan>,
+        span_pool: &mut Vec<VisualSpan>,
+    ) -> ClippedRowMeta {
+        recycle_spans_into_pool(out_spans, span_pool);
+
         if slice.is_empty() || clip_end_x <= clip_start_x {
-            return ClippedRowSpans {
-                spans: Vec::new(),
+            return ClippedRowMeta {
                 visible_byte_range: slice_byte_start..slice_byte_start,
                 x_start: slice_start_x,
                 x_end: slice_start_x,
@@ -117,8 +122,7 @@ impl TabMap {
 
         if start_local >= slice.len() {
             let end_off = ByteOffset(slice_byte_start.0 + slice.len());
-            return ClippedRowSpans {
-                spans: Vec::new(),
+            return ClippedRowMeta {
                 visible_byte_range: end_off..end_off,
                 x_start: cur_x,
                 x_end: cur_x,
@@ -146,8 +150,8 @@ impl TabMap {
         let vis_byte_start = ByteOffset(slice_byte_start.0 + start_local);
         let vis_byte_end = ByteOffset(vis_byte_start.0 + visible.len());
 
-        // 3. Constrói os `VisualSpan`s separando texto literal e `\t`.
-        let mut spans = Vec::new();
+        // 3. Constrói os `VisualSpan`s separando texto literal e `\t`, reciclando
+        //    entradas do `span_pool` para preservar capacidade de `CompactString`.
         let mut graphemes_measured = 0usize;
         let mut pos = 0usize;
 
@@ -158,13 +162,15 @@ impl TabMap {
                     let adv = measurer.tab_advance(cur_x);
                     let byte_start = ByteOffset(vis_byte_start.0 + pos);
                     let byte_end = ByteOffset(byte_start.0 + 1);
-                    spans.push(VisualSpan {
-                        kind: VisualSpanKind::Tab,
-                        byte_range: byte_start..byte_end,
-                        text: CompactString::const_new("\t"),
-                        x_start: cur_x,
-                        x_end: cur_x + adv,
-                    });
+                    push_recycled_span(
+                        out_spans,
+                        span_pool,
+                        VisualSpanKind::Tab,
+                        byte_start..byte_end,
+                        "\t",
+                        cur_x,
+                        cur_x + adv,
+                    );
                     cur_x += adv;
                     pos += 1;
                     graphemes_measured += 1;
@@ -174,13 +180,15 @@ impl TabMap {
                     let (w, g_count) = measure_text_segment(seg, cur_x, measurer);
                     let byte_start = ByteOffset(vis_byte_start.0 + pos);
                     let byte_end = ByteOffset(byte_start.0 + seg.len());
-                    spans.push(VisualSpan {
-                        kind: VisualSpanKind::Text,
-                        byte_range: byte_start..byte_end,
-                        text: CompactString::new(seg),
-                        x_start: cur_x,
-                        x_end: cur_x + w,
-                    });
+                    push_recycled_span(
+                        out_spans,
+                        span_pool,
+                        VisualSpanKind::Text,
+                        byte_start..byte_end,
+                        seg,
+                        cur_x,
+                        cur_x + w,
+                    );
                     cur_x += w;
                     pos += tab_rel;
                     graphemes_measured += g_count;
@@ -189,13 +197,15 @@ impl TabMap {
                     let (w, g_count) = measure_text_segment(rest, cur_x, measurer);
                     let byte_start = ByteOffset(vis_byte_start.0 + pos);
                     let byte_end = ByteOffset(byte_start.0 + rest.len());
-                    spans.push(VisualSpan {
-                        kind: VisualSpanKind::Text,
-                        byte_range: byte_start..byte_end,
-                        text: CompactString::new(rest),
-                        x_start: cur_x,
-                        x_end: cur_x + w,
-                    });
+                    push_recycled_span(
+                        out_spans,
+                        span_pool,
+                        VisualSpanKind::Text,
+                        byte_start..byte_end,
+                        rest,
+                        cur_x,
+                        cur_x + w,
+                    );
                     cur_x += w;
                     pos = visible.len();
                     graphemes_measured += g_count;
@@ -203,8 +213,7 @@ impl TabMap {
             }
         }
 
-        ClippedRowSpans {
-            spans,
+        ClippedRowMeta {
             visible_byte_range: vis_byte_start..vis_byte_end,
             x_start: row_x_start,
             x_end: cur_x,
@@ -253,6 +262,48 @@ impl TabMap {
             }
         }
         (x - start_x, graphemes)
+    }
+}
+
+/// Move os spans de `out_spans` para `span_pool` em ordem reversa para que o
+/// próximo `pop()` devolva os mesmos slots na mesma ordem, preservando a
+/// capacidade já alocada dos `CompactString`.
+#[inline]
+pub(crate) fn recycle_spans_into_pool(
+    out_spans: &mut Vec<VisualSpan>,
+    span_pool: &mut Vec<VisualSpan>,
+) {
+    while let Some(span) = out_spans.pop() {
+        span_pool.push(span);
+    }
+}
+
+#[inline]
+fn push_recycled_span(
+    out_spans: &mut Vec<VisualSpan>,
+    span_pool: &mut Vec<VisualSpan>,
+    kind: VisualSpanKind,
+    byte_range: Range<ByteOffset>,
+    text: &str,
+    x_start: f32,
+    x_end: f32,
+) {
+    if let Some(mut span) = span_pool.pop() {
+        span.kind = kind;
+        span.byte_range = byte_range;
+        span.text.clear();
+        span.text.push_str(text);
+        span.x_start = x_start;
+        span.x_end = x_end;
+        out_spans.push(span);
+    } else {
+        out_spans.push(VisualSpan {
+            kind,
+            byte_range,
+            text: CompactString::new(text),
+            x_start,
+            x_end,
+        });
     }
 }
 

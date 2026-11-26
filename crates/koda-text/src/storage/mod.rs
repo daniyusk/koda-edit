@@ -1,6 +1,478 @@
-//! Camada de armazenamento Dual-Tier e cache de páginas.
+//! Camada de armazenamento Dual-Tier, I/O posicional e LRU Page Cache.
 //!
-//! - **Tier 1:** buffers em RAM para documentos pequenos/médios e edições novas.
-//! - **Tier 2:** I/O posicional (`read_at`/`seek_read`) referenciado via
-//!   `FilePiece` (56 bytes) e servido por um LRU Page Cache, sem uso de `mmap`
-//!   exposto como `&[u8]`.
+//! - **Tier 1:** buffers em RAM ([`LeafNode::Inline`]) para documentos
+//!   pequenos/médios e edições novas.
+//! - **Tier 2:** I/O posicional (`read_at`/`seek_read`) via [`PositionalReader`],
+//!   servido por [`LruPageCache`] de páginas alinhadas de 64 KiB e indexado de
+//!   forma incremental em background ou sob demanda — **zero `mmap`**.
+
+pub mod cache;
+pub mod loader;
+pub mod reader;
+
+use core::fmt;
+use core::ops::{Deref, Range};
+use std::io;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use crate::tree::node::FilePiece;
+use crate::tree::summary::TextSummary;
+
+pub use cache::{CacheStats, DEFAULT_CACHE_BUDGET_BYTES, LruPageCache, PAGE_SIZE_BYTES, PageKey};
+pub use loader::{
+    DEFAULT_SYNC_PREFIX_BYTES, DEFAULT_WORKER_BATCH_BYTES, IndexingProgress, OpenConfig,
+};
+pub use reader::{FileId, MemoryReader, OsFileReader, PositionalReader};
+
+/// Fatia de texto UTF-8 válida produzida por leituras Dual-Tier (`try_chunks`,
+/// cursores internos e streaming de gravação).
+///
+/// Encapsula de forma transparente empréstimos diretos do Tier 1, páginas
+/// residentes no [`LruPageCache`] (zero cópia) ou blocos que cruzam fronteiras
+/// de 64 KiB no Tier 2.
+#[derive(Clone)]
+pub struct TextChunk<'a> {
+    repr: TextChunkRepr<'a>,
+}
+
+#[derive(Clone)]
+enum TextChunkRepr<'a> {
+    /// Empréstimo direto de uma folha Tier 1 (`LeafNode::Inline`), zero cópia.
+    Borrowed(&'a str),
+    /// Fatia zero-cópia dentro de uma página `Arc<[u8]>` do LRU Page Cache.
+    /// Invariante: `&page[start..start + len]` foi validado como UTF-8 antes da construção.
+    Cached {
+        page: Arc<[u8]>,
+        start: usize,
+        len: usize,
+    },
+    /// Fatia UTF-8 que cruza uma fronteira de página de 64 KiB no Tier 2.
+    Owned(Box<str>),
+}
+
+impl<'a> TextChunk<'a> {
+    /// Constrói um [`TextChunk`] emprestado diretamente de uma folha Tier 1.
+    #[inline]
+    pub(crate) const fn borrowed(s: &'a str) -> Self {
+        Self {
+            repr: TextChunkRepr::Borrowed(s),
+        }
+    }
+
+    /// Constrói um [`TextChunk`] a partir de uma subfatia já verificada dentro
+    /// de uma página imutável `Arc<[u8]>` do LRU Page Cache.
+    pub(crate) fn from_cached_page(
+        page: Arc<[u8]>,
+        start: usize,
+        len: usize,
+    ) -> io::Result<Self> {
+        let end = start.checked_add(len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "overflow de intervalo em página")
+        })?;
+        let slice = page.get(start..end).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "arquivo de suporte truncado externamente durante leitura de página",
+            )
+        })?;
+        core::str::from_utf8(slice).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("arquivo de suporte contém UTF-8 inválido: {e}"),
+            )
+        })?;
+        Ok(Self {
+            repr: TextChunkRepr::Cached { page, start, len },
+        })
+    }
+
+    /// Constrói um [`TextChunk`] próprio validando UTF-8 sobre um buffer montado.
+    pub(crate) fn from_owned_bytes(bytes: Vec<u8>) -> io::Result<Self> {
+        let s = String::from_utf8(bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("arquivo de suporte contém UTF-8 inválido: {e}"),
+            )
+        })?;
+        Ok(Self {
+            repr: TextChunkRepr::Owned(s.into_boxed_str()),
+        })
+    }
+
+    /// Retorna a fatia `&str` UTF-8 subjacente em $O(1)$.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.repr {
+            TextChunkRepr::Borrowed(s) => s,
+            TextChunkRepr::Cached { page, start, len } => {
+                let bytes = &page[*start..*start + *len];
+                // SAFETY: `from_cached_page` validou `core::str::from_utf8(&page[start..start+len])`
+                // e `slice_local` exige fronteiras UTF-8 válidas; `Arc<[u8]>` é estritamente imutável.
+                unsafe { core::str::from_utf8_unchecked(bytes) }
+            }
+            TextChunkRepr::Owned(s) => s,
+        }
+    }
+
+    /// Retorna os bytes UTF-8 subjacentes em $O(1)$.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.as_str().as_bytes()
+    }
+
+    /// Comprimento da fatia em bytes.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_str().len()
+    }
+
+    /// Indica se a fatia está vazia.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Recorta `self` para o sub-intervalo `range` (que deve respeitar fronteiras UTF-8),
+    /// preservando zero-cópia para variantes `Borrowed` e `Cached`.
+    pub(crate) fn slice_local(self, range: Range<usize>) -> Self {
+        debug_assert!(range.start <= range.end && range.end <= self.len());
+        debug_assert!(self.as_str().is_char_boundary(range.start));
+        debug_assert!(self.as_str().is_char_boundary(range.end));
+
+        match self.repr {
+            TextChunkRepr::Borrowed(s) => Self {
+                repr: TextChunkRepr::Borrowed(&s[range]),
+            },
+            TextChunkRepr::Cached { page, start, .. } => Self {
+                repr: TextChunkRepr::Cached {
+                    page,
+                    start: start + range.start,
+                    len: range.len(),
+                },
+            },
+            TextChunkRepr::Owned(s) => Self {
+                repr: TextChunkRepr::Owned(s[range].into()),
+            },
+        }
+    }
+}
+
+impl Deref for TextChunk<'_> {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for TextChunk<'_> {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<[u8]> for TextChunk<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl fmt::Debug for TextChunk<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for TextChunk<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for TextChunk<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for TextChunk<'_> {}
+
+impl PartialEq<str> for TextChunk<'_> {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for TextChunk<'_> {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+/// Tabela lock-free de sumários já computados para as peças iniciais de um
+/// arquivo Tier 2, compartilhada entre o worker em background e consultas sob demanda.
+#[derive(Debug)]
+pub(crate) struct FileIndexState {
+    offsets: Box<[u64]>,
+    lens: Box<[u32]>,
+    summaries: Box<[OnceLock<TextSummary>]>,
+}
+
+impl FileIndexState {
+    /// Cria o estado de indexação para a partição inicial `(file_offset, byte_len)`.
+    pub(crate) fn new(piece_specs: &[(u64, u32)]) -> Self {
+        let offsets: Vec<u64> = piece_specs.iter().map(|&(off, _)| off).collect();
+        let lens: Vec<u32> = piece_specs.iter().map(|&(_, len)| len).collect();
+        let mut summaries = Vec::with_capacity(piece_specs.len());
+        summaries.resize_with(piece_specs.len(), OnceLock::new);
+        Self {
+            offsets: offsets.into_boxed_slice(),
+            lens: lens.into_boxed_slice(),
+            summaries: summaries.into_boxed_slice(),
+        }
+    }
+
+    /// Consulta lock-free pelo índice canônico da peça na partição inicial.
+    #[inline]
+    pub(crate) fn get_by_index(&self, idx: usize) -> Option<TextSummary> {
+        self.summaries.get(idx).and_then(|cell| cell.get().copied())
+    }
+
+    /// Registra o sumário exato da peça `idx` (idempotente sob corrida entre threads).
+    #[inline]
+    pub(crate) fn set_by_index(&self, idx: usize, summary: TextSummary) {
+        if let Some(cell) = self.summaries.get(idx) {
+            let _ = cell.set(summary);
+        }
+    }
+
+    /// Consulta lock-free por `(file_offset, byte_len)`, retornando `Some` apenas
+    /// se ambos coincidirem exatamente com uma peça da partição inicial.
+    pub(crate) fn get_by_span(&self, file_offset: u64, byte_len: u32) -> Option<TextSummary> {
+        let idx = self.offsets.binary_search(&file_offset).ok()?;
+        if self.lens[idx] != byte_len {
+            return None;
+        }
+        self.summaries[idx].get().copied()
+    }
+
+    /// Armazena o sumário para `(file_offset, byte_len)` caso corresponda a uma peça inicial.
+    pub(crate) fn set_by_span(&self, file_offset: u64, byte_len: u32, summary: TextSummary) {
+        if let Ok(idx) = self.offsets.binary_search(&file_offset)
+            && self.lens[idx] == byte_len
+        {
+            let _ = self.summaries[idx].set(summary);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RegisteredFile {
+    reader: Arc<dyn PositionalReader>,
+    index_state: Option<Arc<FileIndexState>>,
+}
+
+/// Hub de armazenamento Tier 2: combina registro de leitores posicionais,
+/// [`LruPageCache`] limitado em bytes e tabela compartilhada de indexação.
+#[derive(Debug)]
+pub struct Tier2Storage {
+    cache: LruPageCache,
+    files: RwLock<Vec<RegisteredFile>>,
+}
+
+impl Default for Tier2Storage {
+    fn default() -> Self {
+        Self::new(DEFAULT_CACHE_BUDGET_BYTES)
+    }
+}
+
+impl Tier2Storage {
+    /// Cria um [`Tier2Storage`] com o orçamento especificado para o [`LruPageCache`].
+    pub fn new(cache_budget_bytes: usize) -> Self {
+        Self {
+            cache: LruPageCache::new(cache_budget_bytes),
+            files: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Registra um [`PositionalReader`] e retorna seu [`FileId`] estável.
+    pub(crate) fn register_reader(
+        &self,
+        reader: Arc<dyn PositionalReader>,
+        index_state: Option<Arc<FileIndexState>>,
+    ) -> FileId {
+        let mut guard = self.files.write().unwrap_or_else(|e| e.into_inner());
+        let id = FileId(guard.len() as u32);
+        guard.push(RegisteredFile {
+            reader,
+            index_state,
+        });
+        id
+    }
+
+    /// Obtém o leitor posicional registrado para `file_id`.
+    fn get_reader(&self, file_id: FileId) -> io::Result<Arc<dyn PositionalReader>> {
+        let guard = self.files.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(file_id.0 as usize)
+            .map(|entry| Arc::clone(&entry.reader))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("FileId({}) não registrado em Tier2Storage", file_id.0),
+                )
+            })
+    }
+
+    /// Obtém a tabela compartilhada de indexação de `file_id`, se existir.
+    fn get_index_state(&self, file_id: FileId) -> Option<Arc<FileIndexState>> {
+        let guard = self.files.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(file_id.0 as usize)
+            .and_then(|entry| entry.index_state.as_ref().map(Arc::clone))
+    }
+
+    /// Lê uma página alinhada de até [`PAGE_SIZE_BYTES`] bytes usando o [`LruPageCache`].
+    ///
+    /// Nunca mantém o lock do cache durante chamadas de I/O posicional.
+    /// Se a página em cache tiver menos bytes que `min_required_len`, tenta reler
+    /// do disco antes de reportar `UnexpectedEof`.
+    fn read_aligned_page(
+        &self,
+        file_id: FileId,
+        block_offset: u64,
+        min_required_len: usize,
+    ) -> io::Result<Arc<[u8]>> {
+        debug_assert_eq!(block_offset % (PAGE_SIZE_BYTES as u64), 0);
+        let key = PageKey {
+            file_id,
+            block_offset,
+        };
+
+        if let Some(page) = self.cache.get(key)
+            && page.len() >= min_required_len
+        {
+            return Ok(page);
+        }
+
+        // Cache miss: I/O posicional executado estritamente FORA do lock do cache.
+        let reader = self.get_reader(file_id)?;
+        let mut buf = vec![0u8; PAGE_SIZE_BYTES];
+        let read = reader.read_at_all(block_offset, &mut buf)?;
+        if read < min_required_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "arquivo de suporte truncado externamente no offset {block_offset}: \
+                     necessários pelo menos {min_required_len} bytes, lidos {read}"
+                ),
+            ));
+        }
+
+        buf.truncate(read);
+        let page: Arc<[u8]> = Arc::from(buf.into_boxed_slice());
+        self.cache.insert(key, Arc::clone(&page));
+        Ok(page)
+    }
+
+    /// Lê o texto UTF-8 completo de uma [`FilePiece`] através do [`LruPageCache`].
+    ///
+    /// - Fast-path intra-página: zero cópia via `TextChunk::Cached`.
+    /// - Cruzamento de fronteira de 64 KiB (até 2 páginas): monta em `Box<str>`.
+    /// - Falhas de disco, truncamento externo ou UTF-8 corrompido retornam `Err(io::Error)`.
+    pub fn read_piece_text(&self, piece: &FilePiece) -> io::Result<TextChunk<'static>> {
+        if piece.byte_len == 0 {
+            return Ok(TextChunk::borrowed(""));
+        }
+
+        let file_id = FileId(piece.file_id);
+        let start = piece.file_offset;
+        let len = piece.byte_len as usize;
+        let end = start.checked_add(len as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "overflow de offset em FilePiece")
+        })?;
+
+        let first_block = PageKey::aligned(file_id, start).block_offset;
+        let last_block = PageKey::aligned(file_id, end - 1).block_offset;
+
+        if first_block == last_block {
+            let rel_start = (start - first_block) as usize;
+            let page = self.read_aligned_page(file_id, first_block, rel_start + len)?;
+            return TextChunk::from_cached_page(page, rel_start, len);
+        }
+
+        // Peça cruza fronteira de 64 KiB (devido ao ajuste de borda UTF-8/CRLF de até 4 B).
+        let mut combined = Vec::with_capacity(len);
+        let mut cursor = start;
+        let mut remaining = len;
+
+        while remaining > 0 {
+            let block_offset = PageKey::aligned(file_id, cursor).block_offset;
+            let rel_start = (cursor - block_offset) as usize;
+            let take = remaining.min(PAGE_SIZE_BYTES - rel_start);
+            let page = self.read_aligned_page(file_id, block_offset, rel_start + take)?;
+            combined.extend_from_slice(&page[rel_start..rel_start + take]);
+            cursor += take as u64;
+            remaining -= take;
+        }
+
+        TextChunk::from_owned_bytes(combined)
+    }
+
+    /// Lê um único byte em `(file_id, file_offset)` utilizando o [`LruPageCache`].
+    ///
+    /// Utilizado em $O(1)$ para inspecionar fronteiras `\r | \n` entre peças adjacentes.
+    pub(crate) fn read_single_byte(&self, file_id: FileId, file_offset: u64) -> io::Result<u8> {
+        let block_offset = PageKey::aligned(file_id, file_offset).block_offset;
+        let rel = (file_offset - block_offset) as usize;
+        let page = self.read_aligned_page(file_id, block_offset, rel + 1)?;
+        Ok(page[rel])
+    }
+
+    /// Consulta na tabela compartilhada se o sumário exato desta peça já foi calculado
+    /// (pelo worker em background ou por uma consulta sob demanda anterior).
+    pub(crate) fn lookup_cached_piece_summary(&self, piece: &FilePiece) -> Option<TextSummary> {
+        let state = self.get_index_state(FileId(piece.file_id))?;
+        state.get_by_span(piece.file_offset, piece.byte_len)
+    }
+
+    /// Obtém o [`TextSummary`] exato de `piece`, consultando primeiro o `FileIndexState`
+    /// lock-free e, em caso de ausência, lendo via LRU Cache + SWAR e publicando no `OnceLock`.
+    pub(crate) fn resolve_piece_summary(&self, piece: &FilePiece) -> io::Result<TextSummary> {
+        let file_id = FileId(piece.file_id);
+        let state = self.get_index_state(file_id);
+        if let Some(ref st) = state
+            && let Some(cached) = st.get_by_span(piece.file_offset, piece.byte_len)
+        {
+            return Ok(cached);
+        }
+
+        let chunk = self.read_piece_text(piece)?;
+        let summary = TextSummary::from_str_slice(chunk.as_str());
+        if let Some(ref st) = state {
+            st.set_by_span(piece.file_offset, piece.byte_len, summary);
+        }
+        Ok(summary)
+    }
+
+    /// Remove todas as páginas em cache associadas a `file_id`.
+    pub fn invalidate_file_cache(&self, file_id: FileId) {
+        self.cache.invalidate_file(file_id);
+    }
+
+    /// Retorna estatísticas atuais do [`LruPageCache`].
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    /// Retorna o orçamento configurado do [`LruPageCache`] em bytes.
+    pub fn cache_budget_bytes(&self) -> usize {
+        self.cache.max_bytes()
+    }
+}

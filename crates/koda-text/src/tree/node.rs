@@ -1,8 +1,14 @@
-//! Nós internos e folhas estritamente separados da B+ Tree persistente (Tier 1).
+//! Nós internos e folhas estritamente separados da B+ Tree persistente (Dual-Tier).
 //!
 //! Mantém [`InternalNode`] e [`LeafNode`] como tipos independentes encapsulados em
 //! [`Arc`], eliminando *enum bloat* e preservando alta densidade de cache L1/L2
 //! graças ao layout *Structure-of-Arrays* (`child_summaries`) nos nós internos.
+//!
+//! - **Tier 1 (`LeafNode::Inline`):** armazena até [`MAX_INLINE_BYTES`] (1.024 B)
+//!   de texto UTF-8 diretamente em RAM.
+//! - **Tier 2 (`LeafNode::FilePieces`):** armazena até [`MAX_CHILDREN`] (16)
+//!   descritores [`FilePiece`] de **56 bytes** cada (~1 MiB lógico por folha),
+//!   com `indexed_mask: u16` rastreando peças já indexadas vs. pendentes.
 
 use std::sync::Arc;
 
@@ -22,6 +28,16 @@ pub const MAX_INLINE_BYTES: usize = 1024;
 /// Ocupação mínima alvo em bytes UTF-8 de uma folha *inline* não-raiz.
 pub const MIN_INLINE_BYTES: usize = 512;
 
+/// Tamanho alvo em bytes de cada descritor [`FilePiece`] no Tier 2 (64 KiB).
+pub const FILE_PIECE_BYTES: u32 = 64 * 1024;
+
+/// Limiar padrão em bytes acima do qual arquivos são abertos no Tier 2 (64 MiB).
+pub const TIER2_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Meia-janela de materialização Tier 2 -> Tier 1 ao editar uma [`FilePiece`]
+/// (~2 KiB a ~4 KiB materializados ao redor do ponto de edição).
+pub(crate) const MATERIALIZE_HALF_WINDOW: usize = 1024;
+
 /// Profundidade máxima suportada por cursores alocados na pilha.
 ///
 /// Com `MIN_CHILDREN = 8` e `MIN_INLINE_BYTES = 512`, uma árvore de altura 24
@@ -34,6 +50,82 @@ pub(crate) const MAX_TREE_DEPTH: usize = 24;
 /// possui ao menos uma fronteira válida em `[len - 1024, 1024]` porque um único
 /// escalar UTF-8 bloqueia no máximo 3 índices internos consecutivos.
 pub(crate) const MAX_TWO_LEAF_SPLIT_BYTES: usize = 2 * MAX_INLINE_BYTES - 3;
+
+/// Descritor compacto de uma fatia imutável de arquivo no Tier 2.
+///
+/// Mantém layout exato de **56 bytes** (alinhamento de 8 bytes, zero padding)
+/// em plataformas 64-bit, validado por asserção estática em tempo de compilação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FilePiece {
+    /// Deslocamento em bytes no arquivo de suporte (suporta arquivos > 4 GiB).
+    pub file_offset: u64,
+    /// Sumário monoidal pré-computado (ou provisório com `bytes == byte_len` antes da indexação).
+    pub summary: TextSummary,
+    /// Identificador do arquivo de suporte em `Tier2Storage`.
+    pub file_id: u32,
+    /// Comprimento em bytes UTF-8 desta fatia.
+    pub byte_len: u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<FilePiece>() == 56);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::align_of::<FilePiece>() == 8);
+
+impl FilePiece {
+    /// Cria um descritor [`FilePiece`] ainda não indexado, com `summary.bytes == byte_len`.
+    #[inline]
+    pub const fn unindexed(file_id: u32, file_offset: u64, byte_len: u32) -> Self {
+        Self {
+            file_offset,
+            summary: TextSummary::unindexed_bytes(byte_len as usize),
+            file_id,
+            byte_len,
+        }
+    }
+
+    /// Cria um descritor [`FilePiece`] já indexado com [`TextSummary`] exato.
+    #[inline]
+    pub const fn indexed(
+        file_id: u32,
+        file_offset: u64,
+        byte_len: u32,
+        summary: TextSummary,
+    ) -> Self {
+        debug_assert!(summary.bytes == byte_len as usize);
+        Self {
+            file_offset,
+            summary,
+            file_id,
+            byte_len,
+        }
+    }
+
+    /// Retorna o comprimento desta peça em bytes UTF-8.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.byte_len as usize
+    }
+
+    /// Retorna `true` se a peça possui comprimento zero.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.byte_len == 0
+    }
+}
+
+/// Retorna a máscara com os `len` bits menos significativos ligados (`len <= MAX_CHILDREN`).
+#[inline]
+pub(crate) const fn full_mask(len: usize) -> u16 {
+    debug_assert!(len <= MAX_CHILDREN);
+    if len == 0 {
+        0
+    } else if len >= MAX_CHILDREN {
+        u16::MAX
+    } else {
+        (1u16 << len) - 1
+    }
+}
 
 /// Arranjo homogêneo de filhos de um [`InternalNode`].
 ///
@@ -63,6 +155,14 @@ impl ChildArray {
             Self::Leaf(v) => v[idx].summary(),
         }
     }
+
+    #[inline]
+    pub(crate) fn child_is_fully_indexed(&self, idx: usize) -> bool {
+        match self {
+            Self::Internal(v) => v[idx].is_fully_indexed(),
+            Self::Leaf(v) => v[idx].is_fully_indexed(),
+        }
+    }
 }
 
 /// Nó interno da B+ Tree com layout SoA (`child_summaries` contíguos) para
@@ -71,6 +171,10 @@ impl ChildArray {
 pub(crate) struct InternalNode {
     /// Altura da subárvore (`1` implica filhos [`LeafNode`]; `>= 2` implica [`InternalNode`]).
     pub(crate) height: u8,
+    /// Bitmask de subárvores filhas 100% indexadas: bit `i == 1` garante que
+    /// `child_summaries[i]` contém todas as métricas exatas (zero peças pendentes).
+    /// Encaixa-se no padding existente após `height`, mantendo `size_of::<InternalNode>()` inalterado.
+    pub(crate) indexed_mask: u16,
     /// Sumário monoidal agregado de todos os filhos.
     pub(crate) summary: TextSummary,
     /// Sumários individuais dos filhos em arranjo contíguo (SoA).
@@ -85,13 +189,18 @@ impl InternalNode {
         debug_assert!(!leaves.is_empty());
         let mut child_summaries = ArrayVec::new();
         let mut summary = TextSummary::ZERO;
-        for leaf in &leaves {
+        let mut indexed_mask = 0u16;
+        for (i, leaf) in leaves.iter().enumerate() {
             let s = leaf.summary();
             child_summaries.push(s);
             summary += s;
+            if leaf.is_fully_indexed() {
+                indexed_mask |= 1u16 << i;
+            }
         }
         Self {
             height: 1,
+            indexed_mask,
             summary,
             child_summaries,
             children: ChildArray::Leaf(leaves),
@@ -107,14 +216,19 @@ impl InternalNode {
         debug_assert!(!nodes.is_empty());
         let mut child_summaries = ArrayVec::new();
         let mut summary = TextSummary::ZERO;
-        for node in &nodes {
+        let mut indexed_mask = 0u16;
+        for (i, node) in nodes.iter().enumerate() {
             debug_assert_eq!(node.height, height - 1);
             let s = node.summary;
             child_summaries.push(s);
             summary += s;
+            if node.is_fully_indexed() {
+                indexed_mask |= 1u16 << i;
+            }
         }
         Self {
             height,
+            indexed_mask,
             summary,
             child_summaries,
             children: ChildArray::Internal(nodes),
@@ -126,16 +240,45 @@ impl InternalNode {
         self.children.len()
     }
 
+    /// Indica se toda a subárvore enraizada neste nó está 100% indexada.
+    #[inline]
+    pub(crate) fn is_fully_indexed(&self) -> bool {
+        self.indexed_mask == full_mask(self.len())
+    }
+
+    /// Indica se o filho `idx` está 100% indexado.
+    #[inline]
+    pub(crate) const fn child_is_fully_indexed(&self, idx: usize) -> bool {
+        (self.indexed_mask & (1u16 << idx)) != 0
+    }
+
     /// Recalcula `self.summary` a partir de `self.child_summaries`.
     #[inline]
     pub(crate) fn recompute_summary(&mut self) {
         self.summary = self.child_summaries.iter().copied().sum();
     }
 
-    /// Atualiza o sumário do filho `idx` e recompõe `self.summary`.
+    /// Recalcula `self.indexed_mask` a partir do estado de indexação de cada filho.
+    #[inline]
+    pub(crate) fn recompute_indexed_mask(&mut self) {
+        let mut mask = 0u16;
+        for i in 0..self.children.len() {
+            if self.children.child_is_fully_indexed(i) {
+                mask |= 1u16 << i;
+            }
+        }
+        self.indexed_mask = mask;
+    }
+
+    /// Atualiza o sumário e o bit de indexação do filho `idx`, recompondo `self.summary`.
     #[inline]
     pub(crate) fn refresh_child_summary(&mut self, idx: usize) {
         self.child_summaries[idx] = self.children.child_summary(idx);
+        if self.children.child_is_fully_indexed(idx) {
+            self.indexed_mask |= 1u16 << idx;
+        } else {
+            self.indexed_mask &= !(1u16 << idx);
+        }
         self.recompute_summary();
     }
 
@@ -162,11 +305,11 @@ impl InternalNode {
     }
 }
 
-/// Nó folha da B+ Tree.
+/// Nó folha da B+ Tree Dual-Tier.
 ///
-/// Na Etapa 2 opera no Tier 1 (*in-memory*) via variante [`LeafNode::Inline`],
-/// com layout dimensionado para acomodar a variante `FilePieces` na Etapa 3
-/// sem ultrapassar o orçamento de 1.088 bytes.
+/// Suporta armazenamento Tier 1 (*in-memory*) via [`LeafNode::Inline`] e Tier 2
+/// (descritores de arquivo posicional) via [`LeafNode::FilePieces`] mantendo
+/// `size_of::<LeafNode>() <= 1088` bytes em plataformas 64-bit.
 #[derive(Debug, Clone)]
 pub(crate) enum LeafNode {
     /// Armazenamento Tier 1 *inline* de até [`MAX_INLINE_BYTES`] bytes UTF-8 válidos.
@@ -177,6 +320,16 @@ pub(crate) enum LeafNode {
         len: u16,
         /// Buffer contíguo de bytes UTF-8 válidos em `[..len as usize]`.
         data: [u8; MAX_INLINE_BYTES],
+    },
+    /// Armazenamento Tier 2 baseado em descritores [`FilePiece`] imutáveis.
+    FilePieces {
+        /// Sumário monoidal agregado das peças contidas nesta folha.
+        summary: TextSummary,
+        /// Bitmask de peças já indexadas: bit `i == 1` indica que `pieces[i].summary`
+        /// contém métricas completas; bit `0` indica peça ainda não indexada.
+        indexed_mask: u16,
+        /// Sequência ordenada de descritores [`FilePiece`] (até 16 × ~64 KiB ≈ 1 MiB).
+        pieces: ArrayVec<FilePiece, MAX_CHILDREN>,
     },
 }
 
@@ -196,7 +349,7 @@ impl LeafNode {
         }
     }
 
-    /// Cria uma folha a partir de uma fatia UTF-8 com `text.len() <= MAX_INLINE_BYTES`.
+    /// Cria uma folha Tier 1 a partir de uma fatia UTF-8 com `text.len() <= MAX_INLINE_BYTES`.
     pub(crate) fn from_str(text: &str) -> Self {
         assert!(
             text.len() <= MAX_INLINE_BYTES,
@@ -213,19 +366,62 @@ impl LeafNode {
         }
     }
 
+    /// Cria uma folha Tier 2 a partir de descritores [`FilePiece`] não vazios e
+    /// sua `indexed_mask` correspondente.
+    pub(crate) fn from_file_pieces(
+        pieces: ArrayVec<FilePiece, MAX_CHILDREN>,
+        indexed_mask: u16,
+    ) -> Self {
+        debug_assert!(!pieces.is_empty());
+        let clean_mask = indexed_mask & full_mask(pieces.len());
+        let summary: TextSummary = pieces.iter().map(|p| p.summary).sum();
+        Self::FilePieces {
+            summary,
+            indexed_mask: clean_mask,
+            pieces,
+        }
+    }
+
+    /// Retorna `true` se a folha está no Tier 1 ([`LeafNode::Inline`]).
+    #[inline]
+    pub(crate) const fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+
+    /// Retorna `true` se a folha está no Tier 2 ([`LeafNode::FilePieces`]).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn is_file_pieces(&self) -> bool {
+        matches!(self, Self::FilePieces { .. })
+    }
+
+    /// Indica se todas as métricas desta folha estão completamente indexadas.
+    #[inline]
+    pub(crate) fn is_fully_indexed(&self) -> bool {
+        match self {
+            Self::Inline { .. } => true,
+            Self::FilePieces {
+                indexed_mask,
+                pieces,
+                ..
+            } => *indexed_mask == full_mask(pieces.len()),
+        }
+    }
+
     /// Retorna o [`TextSummary`] pré-computado desta folha.
     #[inline]
     pub(crate) const fn summary(&self) -> TextSummary {
         match self {
-            Self::Inline { summary, .. } => *summary,
+            Self::Inline { summary, .. } | Self::FilePieces { summary, .. } => *summary,
         }
     }
 
-    /// Comprimento em bytes UTF-8 desta folha.
+    /// Comprimento total em bytes UTF-8 desta folha (sempre exato mesmo antes da indexação).
     #[inline]
     pub(crate) const fn len(&self) -> usize {
         match self {
             Self::Inline { len, .. } => *len as usize,
+            Self::FilePieces { summary, .. } => summary.bytes,
         }
     }
 
@@ -236,44 +432,41 @@ impl LeafNode {
         self.len() == 0
     }
 
-    /// Fatia bruta dos bytes válidos desta folha.
+    /// Fatia bruta dos bytes se a folha for [`LeafNode::Inline`].
     #[inline]
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_inline_bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::Inline { len, data, .. } => &data[..usize::from(*len)],
+            Self::Inline { len, data, .. } => Some(&data[..usize::from(*len)]),
+            Self::FilePieces { .. } => None,
         }
     }
 
-    /// Fatia `&str` UTF-8 válida desta folha em $O(1)$.
+    /// Fatia `&str` UTF-8 válida se a folha for [`LeafNode::Inline`].
     #[inline]
-    pub(crate) fn as_str(&self) -> &str {
-        let bytes = self.as_bytes();
+    pub(crate) fn as_inline_str(&self) -> Option<&str> {
+        let bytes = self.as_inline_bytes()?;
         // SAFETY: Todos os construtores (`empty`, `from_str`) e mutadores
         // (`insert_str_in_place`, `remove_range_in_place`, `pop_last_ascii`,
         // `pop_first_ascii`) de `LeafNode::Inline` escrevem exclusivamente
         // fatias `&str` válidas em fronteiras UTF-8 válidas dentro de `data[..len]`.
-        unsafe { core::str::from_utf8_unchecked(bytes) }
+        Some(unsafe { core::str::from_utf8_unchecked(bytes) })
     }
 
-    /// Retorna `true` se o último byte da folha for `'\r'`.
+    /// Fatia `&str` assumindo folha Tier 1 (`Inline`).
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn ends_with_cr(&self) -> bool {
-        self.as_bytes().last() == Some(&b'\r')
+    pub(crate) fn as_str(&self) -> &str {
+        self.as_inline_str()
+            .expect("as_str só é válido para LeafNode::Inline")
     }
 
-    /// Retorna `true` se o primeiro byte da folha for `'\n'`.
-    #[inline]
-    pub(crate) fn starts_with_lf(&self) -> bool {
-        self.as_bytes().first() == Some(&b'\n')
-    }
-
-    /// Insere `text` *in-place* em `offset`, exigindo que o resultado caiba em
-    /// [`MAX_INLINE_BYTES`] e que `offset` seja fronteira UTF-8 válida.
+    /// Insere `text` *in-place* em `offset` dentro de [`LeafNode::Inline`], exigindo
+    /// que o resultado caiba em [`MAX_INLINE_BYTES`] e que `offset` seja fronteira UTF-8 válida.
     pub(crate) fn insert_str_in_place(&mut self, offset: usize, text: &str) {
         let cur_len = self.len();
         let new_len = cur_len + text.len();
         debug_assert!(offset <= cur_len);
-        debug_assert!(self.as_str().is_char_boundary(offset));
+        debug_assert!(self.as_inline_str().is_some_and(|s| s.is_char_boundary(offset)));
         debug_assert!(new_len <= MAX_INLINE_BYTES);
 
         match self {
@@ -286,15 +479,21 @@ impl LeafNode {
                 let updated = unsafe { core::str::from_utf8_unchecked(&data[..new_len]) };
                 *summary = TextSummary::from_str_slice(updated);
             }
+            Self::FilePieces { .. } => {
+                unreachable!("insert_str_in_place requer LeafNode::Inline")
+            }
         }
     }
 
-    /// Remove o intervalo `start..end` *in-place*, exigindo fronteiras UTF-8 válidas.
+    /// Remove o intervalo `start..end` *in-place* de [`LeafNode::Inline`], exigindo
+    /// fronteiras UTF-8 válidas.
     pub(crate) fn remove_range_in_place(&mut self, start: usize, end: usize) {
         let cur_len = self.len();
         debug_assert!(start <= end && end <= cur_len);
-        debug_assert!(self.as_str().is_char_boundary(start));
-        debug_assert!(self.as_str().is_char_boundary(end));
+        debug_assert!(
+            self.as_inline_str()
+                .is_some_and(|s| s.is_char_boundary(start) && s.is_char_boundary(end))
+        );
 
         let removed = end - start;
         let new_len = cur_len - removed;
@@ -307,44 +506,8 @@ impl LeafNode {
                 let updated = unsafe { core::str::from_utf8_unchecked(&data[..new_len]) };
                 *summary = TextSummary::from_str_slice(updated);
             }
-        }
-    }
-
-    /// Remove e retorna o último byte ASCII da folha (ex.: `'\r'` na cura de `\r | \n`).
-    pub(crate) fn pop_last_ascii(&mut self) -> u8 {
-        let cur_len = self.len();
-        debug_assert!(cur_len > 0);
-        match self {
-            Self::Inline { summary, len, data } => {
-                let byte = data[cur_len - 1];
-                debug_assert!(byte < 0x80, "pop_last_ascii requer byte ASCII");
-                let new_len = cur_len - 1;
-                *len = new_len as u16;
-                // SAFETY: Remover um byte ASCII final (`< 0x80`) de uma fatia UTF-8 válida
-                // preserva sempre fronteira UTF-8 válida em `data[..new_len]`.
-                let updated = unsafe { core::str::from_utf8_unchecked(&data[..new_len]) };
-                *summary = TextSummary::from_str_slice(updated);
-                byte
-            }
-        }
-    }
-
-    /// Remove e retorna o primeiro byte ASCII da folha (ex.: `'\n'` na cura de `\r | \n`).
-    pub(crate) fn pop_first_ascii(&mut self) -> u8 {
-        let cur_len = self.len();
-        debug_assert!(cur_len > 0);
-        match self {
-            Self::Inline { summary, len, data } => {
-                let byte = data[0];
-                debug_assert!(byte < 0x80, "pop_first_ascii requer byte ASCII");
-                let new_len = cur_len - 1;
-                data.copy_within(1..cur_len, 0);
-                *len = new_len as u16;
-                // SAFETY: Remover um byte ASCII inicial (`< 0x80`) de uma fatia UTF-8 válida
-                // preserva sempre fronteira UTF-8 válida em `data[..new_len]`.
-                let updated = unsafe { core::str::from_utf8_unchecked(&data[..new_len]) };
-                *summary = TextSummary::from_str_slice(updated);
-                byte
+            Self::FilePieces { .. } => {
+                unreachable!("remove_range_in_place requer LeafNode::Inline")
             }
         }
     }
@@ -364,10 +527,13 @@ impl LeafNode {
         split_buffer_into_leaves(combined)
     }
 
-    /// Insere `text` em `offset` dentro de `self` quando `self.len() + text.len() <= 2 * MAX_INLINE_BYTES`,
-    /// retornando 1, 2 ou 3 folhas válidas sem alocação temporária na heap.
+    /// Insere `text` em `offset` dentro de uma folha `Inline` quando
+    /// `self.len() + text.len() <= 2 * MAX_INLINE_BYTES`, retornando 1, 2 ou 3
+    /// folhas válidas sem alocação temporária na heap.
     pub(crate) fn split_insert(&self, offset: usize, text: &str) -> ArrayVec<Arc<LeafNode>, 3> {
-        let cur = self.as_str();
+        let cur = self
+            .as_inline_str()
+            .expect("split_insert requer LeafNode::Inline");
         debug_assert!(offset <= cur.len() && cur.is_char_boundary(offset));
         let total = cur.len() + text.len();
         debug_assert!(total <= 2 * MAX_INLINE_BYTES);
@@ -493,9 +659,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn node_sizes_stay_within_cache_budget() {
+    fn node_and_file_piece_sizes_stay_within_cache_budget() {
+        assert_eq!(std::mem::size_of::<FilePiece>(), 56);
+        assert_eq!(std::mem::align_of::<FilePiece>(), 8);
         assert!(core::mem::size_of::<InternalNode>() <= 1024);
         assert!(core::mem::size_of::<LeafNode>() <= 1088);
+    }
+
+    #[test]
+    fn file_pieces_leaf_tracks_summary_and_indexed_mask() {
+        let mut pieces = ArrayVec::new();
+        let s0 = TextSummary::from_str_slice("olá\n");
+        pieces.push(FilePiece::indexed(1, 0, s0.bytes as u32, s0));
+        pieces.push(FilePiece::unindexed(1, s0.bytes as u64, 1024));
+
+        let leaf = LeafNode::from_file_pieces(pieces, 0b01);
+        assert!(leaf.is_file_pieces());
+        assert!(!leaf.is_fully_indexed());
+        assert_eq!(leaf.len(), s0.bytes + 1024);
+        assert_eq!(leaf.summary().lines, 1);
+
+        let all_indexed = LeafNode::from_file_pieces(
+            {
+                let mut v = ArrayVec::new();
+                v.push(FilePiece::indexed(1, 0, s0.bytes as u32, s0));
+                v
+            },
+            0b01,
+        );
+        assert!(all_indexed.is_fully_indexed());
     }
 
     #[test]
@@ -508,12 +700,8 @@ mod tests {
         assert!(split <= MAX_INLINE_BYTES && s1025.len() - split <= MAX_INLINE_BYTES);
         assert!(split.min(s1025.len() - split) >= MIN_INLINE_BYTES - 1);
 
-        // Caso extremo 2048 B: 1022 'a' + '😀' (4B em 1022..1026) + 1022 'b'
-        // Nenhum corte em 2 folhas cabe em <= 1024 B; split_concat deve produzir 3 folhas válidas!
-        let left = format!("{}{}", "a".repeat(1022), "😀"); // 1026? não, dividir em 1022 e 1026 não cabe em 1024.
-        let _ = left;
         let part_a = "a".repeat(1022);
-        let part_b = format!("😀{}", "b".repeat(1020)); // 1024 B -> total 2046 B, emoji em 1022..1026
+        let part_b = format!("😀{}", "b".repeat(1020));
         let leaves = LeafNode::split_concat(&part_a, &part_b);
         assert!(leaves.len() == 2 || leaves.len() == 3);
         let reconstructed: String = leaves.iter().map(|l| l.as_str()).collect();
@@ -524,7 +712,7 @@ mod tests {
 
         // Caso 2048 B com emoji em 1022..1026 usando split_insert
         let base_leaf = LeafNode::from_str(&"a".repeat(1024));
-        let inserted = format!("😀{}", "b".repeat(1020)); // 1024 B
+        let inserted = format!("😀{}", "b".repeat(1020));
         let leaves_2048 = base_leaf.split_insert(1022, &inserted);
         assert_eq!(leaves_2048.len(), 3);
         let reconstructed_2048: String = leaves_2048.iter().map(|l| l.as_str()).collect();

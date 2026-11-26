@@ -1,28 +1,44 @@
-//! Buffer de texto persistente (*Copy-on-Write*) baseado em B+ Tree (Tier 1).
+//! Buffer de texto persistente (*Copy-on-Write*) baseado em B+ Tree Dual-Tier.
 //!
-//! Fornece [`TextBuffer`] com `Clone` em $O(1)$ via [`Arc`], construção
-//! bottom-up $O(N)$, edições locais CoW via [`Arc::make_mut`], conversões de
-//! coordenadas em $O(\log N)$ combinando `child_summaries` com kernels SWAR
-//! intra-folha e iteração zero-alocação sobre fatias (`Chunks`).
+//! Combina transparentemente:
+//! - **Tier 1 (`LeafNode::Inline`):** folhas em RAM (até 1.024 B) para documentos
+//!   pequenos/médios e edições novas com fast-path local CoW via [`Arc::make_mut`].
+//! - **Tier 2 (`LeafNode::FilePieces`):** descritores [`FilePiece`] (56 B) com
+//!   abertura quase instantânea, I/O posicional + [`LruPageCache`], indexação
+//!   incremental em background, indexação sob demanda para consultas de linha/UTF-16,
+//!   materialização localizada (1–4 KiB) ao editar e gravação atômica em streaming.
 
 use core::convert::Infallible;
 use core::fmt;
 use core::ops::Range;
 use core::str::FromStr;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arrayvec::ArrayVec;
 
+use crate::storage::loader::{
+    BackgroundIndexer, IndexingProgress, OpenConfig, open_file_with_config,
+    open_reader_with_config,
+};
+use crate::storage::reader::{FileId, PositionalReader};
+use crate::storage::{CacheStats, TextChunk, Tier2Storage};
 use crate::unicode::swar::{
     byte_prefix_lines_and_last_cols, find_nth_newline_start, line_content_end, utf16_offset_to_byte,
 };
 
 use super::node::{
-    ChildArray, InternalNode, LeafNode, MAX_CHILDREN, MAX_INLINE_BYTES, MAX_TREE_DEPTH,
-    MAX_TWO_LEAF_SPLIT_BYTES, MIN_CHILDREN, MIN_INLINE_BYTES, balanced_valid_split,
-    floor_char_boundary, floor_valid_boundary,
+    ChildArray, FilePiece, InternalNode, LeafNode, MATERIALIZE_HALF_WINDOW, MAX_CHILDREN,
+    MAX_INLINE_BYTES, MAX_TREE_DEPTH, MAX_TWO_LEAF_SPLIT_BYTES, MIN_CHILDREN, MIN_INLINE_BYTES,
+    balanced_valid_split, ceil_valid_boundary, floor_char_boundary, floor_valid_boundary,
 };
 use super::summary::{ByteOffset, Point, PointUtf16, TextSummary};
+
+/// Contador monotônico para nomes únicos de arquivos temporários em `save_to_file`.
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Retorna uma folha vazia compartilhada para evitar alocação em `TextBuffer::new()`.
 #[inline]
@@ -37,32 +53,80 @@ fn empty_leaf() -> &'static Arc<LeafNode> {
 /// Como ambos os variantes contêm exatamente um ponteiro `Arc` (8 bytes),
 /// `size_of::<Root>() == 16` sem nenhum *enum bloat* nos nós da árvore.
 #[derive(Debug, Clone)]
-enum Root {
+pub(crate) enum Root {
     Leaf(Arc<LeafNode>),
     Internal(Arc<InternalNode>),
 }
 
 impl Root {
     #[inline]
-    fn summary(&self) -> TextSummary {
+    pub(crate) fn summary(&self) -> TextSummary {
         match self {
             Self::Leaf(leaf) => leaf.summary(),
             Self::Internal(node) => node.summary,
         }
     }
+
+    #[inline]
+    pub(crate) fn is_fully_indexed(&self) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.is_fully_indexed(),
+            Self::Internal(node) => node.is_fully_indexed(),
+        }
+    }
+
+    #[inline]
+    fn leftmost_leaf(&self) -> &LeafNode {
+        match self {
+            Self::Leaf(leaf) => leaf.as_ref(),
+            Self::Internal(node) => node.leftmost_leaf(),
+        }
+    }
+
+    #[inline]
+    fn rightmost_leaf(&self) -> &LeafNode {
+        match self {
+            Self::Leaf(leaf) => leaf.as_ref(),
+            Self::Internal(node) => node.rightmost_leaf(),
+        }
+    }
 }
 
-/// Buffer de texto persistente (*Copy-on-Write*) respaldado por uma B+ Tree
-/// operando no Tier 1 (*in-memory*).
+/// Referência emprestada ou snapshot recente do [`Root`] (usada apenas durante
+/// uma consulta pontual sem exigir `&mut self`).
+enum RootRef<'a> {
+    Borrowed(&'a Root),
+    Owned(Root),
+}
+
+impl RootRef<'_> {
+    #[inline]
+    fn as_root(&self) -> &Root {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Owned(r) => r,
+        }
+    }
+}
+
+/// Buffer de texto persistente (*Copy-on-Write*) respaldado por uma B+ Tree Dual-Tier.
 ///
-/// - **Snapshots em $O(1)$:** [`Clone`] apenas incrementa a contagem atômica de
-///   referências do nó raiz (`Arc`), permitindo leituras concorrentes efêmeras
-///   sem bloqueio enquanto a thread principal edita o documento.
-/// - **Invariantes preservados:** toda folha contém UTF-8 válido e nenhum par
-///   `\r\n` é dividido entre folhas adjacentes.
+/// - **Snapshots em $O(1)$:** [`Clone`] incrementa apenas contagens atômicas de
+///   referências (`Arc`), permitindo leituras concorrentes efêmeras sem bloqueio
+///   enquanto a thread principal edita o documento.
+/// - **Dual-Tier transparente:** documentos pequenos e edições residem no Tier 1
+///   (`LeafNode::Inline`); arquivos gigantes acima de `TIER2_THRESHOLD_BYTES`
+///   abrem instantaneamente no Tier 2 (`LeafNode::FilePieces`) via I/O posicional
+///   e LRU Page Cache, sem `mmap`.
+/// - **Invariantes preservados:** toda folha/peça contém UTF-8 válido e nenhum par
+///   `\r\n` é dividido entre fronteiras adjacentes.
 #[derive(Debug, Clone)]
 pub struct TextBuffer {
     root: Root,
+    storage: Option<Arc<Tier2Storage>>,
+    indexer: Option<Arc<BackgroundIndexer>>,
+    edited: bool,
+    applied_version: u64,
 }
 
 impl Default for TextBuffer {
@@ -90,33 +154,54 @@ impl FromStr for TextBuffer {
 
 impl PartialEq for TextBuffer {
     fn eq(&self, other: &Self) -> bool {
-        if self.summary() != other.summary() {
+        if self.len() != other.len() {
             return false;
         }
-        let mut left = self.chunks();
-        let mut right = other.chunks();
-        let mut a: &[u8] = &[];
-        let mut b: &[u8] = &[];
+        if self.is_fully_indexed()
+            && other.is_fully_indexed()
+            && self.summary() != other.summary()
+        {
+            return false;
+        }
+        let mut left = self.try_chunks();
+        let mut right = other.try_chunks();
+        let mut a_chunk: Option<TextChunk<'_>> = None;
+        let mut b_chunk: Option<TextChunk<'_>> = None;
+        let mut a_pos = 0usize;
+        let mut b_pos = 0usize;
 
         loop {
-            if a.is_empty() {
+            if a_chunk.as_ref().is_none_or(|c| a_pos >= c.len()) {
                 match left.next() {
-                    Some(chunk) => a = chunk.as_bytes(),
-                    None => return b.is_empty() && right.next().is_none(),
+                    Some(Ok(chunk)) => {
+                        a_chunk = Some(chunk);
+                        a_pos = 0;
+                    }
+                    Some(Err(_)) => return false,
+                    None => {
+                        let b_done = b_chunk.as_ref().is_none_or(|c| b_pos >= c.len());
+                        return b_done && right.next().is_none();
+                    }
                 }
             }
-            if b.is_empty() {
+            if b_chunk.as_ref().is_none_or(|c| b_pos >= c.len()) {
                 match right.next() {
-                    Some(chunk) => b = chunk.as_bytes(),
-                    None => return false,
+                    Some(Ok(chunk)) => {
+                        b_chunk = Some(chunk);
+                        b_pos = 0;
+                    }
+                    Some(Err(_)) | None => return false,
                 }
             }
-            let n = a.len().min(b.len());
-            if a[..n] != b[..n] {
+
+            let a_slice = &a_chunk.as_ref().expect("a_chunk presente").as_bytes()[a_pos..];
+            let b_slice = &b_chunk.as_ref().expect("b_chunk presente").as_bytes()[b_pos..];
+            let n = a_slice.len().min(b_slice.len());
+            if a_slice[..n] != b_slice[..n] {
                 return false;
             }
-            a = &a[n..];
-            b = &b[n..];
+            a_pos += n;
+            b_pos += n;
         }
     }
 }
@@ -125,28 +210,64 @@ impl Eq for TextBuffer {}
 
 impl fmt::Display for TextBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for chunk in self.chunks() {
-            f.write_str(chunk)?;
+        for chunk in self.try_chunks() {
+            let chunk = chunk.map_err(|_| fmt::Error)?;
+            f.write_str(chunk.as_str())?;
         }
         Ok(())
     }
 }
 
 impl TextBuffer {
-    /// Cria um [`TextBuffer`] vazio sem alocar novos nós na heap.
+    /// Cria um [`TextBuffer`] vazio (Tier 1) sem alocar novos nós na heap.
     #[inline]
     pub fn new() -> Self {
         Self {
             root: Root::Leaf(Arc::clone(empty_leaf())),
+            storage: None,
+            indexer: None,
+            edited: false,
+            applied_version: 0,
         }
     }
 
-    /// Constrói um [`TextBuffer`] em tempo linear $O(N)$ (*bottom-up*) a partir
-    /// de uma fatia UTF-8, sem *splits* intermediários.
-    ///
-    /// Fatiamento respeita estritamente fronteiras de caracteres UTF-8, nunca
-    /// divide pares `\r\n` entre folhas adjacentes e mantém ocupação balanceada
-    /// em todos os níveis.
+    /// Constrói um [`TextBuffer`] Tier 2 a partir de seus componentes internos.
+    pub(crate) fn from_tier2_parts(
+        root: Root,
+        storage: Arc<Tier2Storage>,
+        indexer: Option<Arc<BackgroundIndexer>>,
+    ) -> Self {
+        Self {
+            root,
+            storage: Some(storage),
+            indexer,
+            edited: false,
+            applied_version: 0,
+        }
+    }
+
+    /// Abre um arquivo do disco de forma transparente no Tier 1 ou Tier 2
+    /// usando a configuração padrão (`TIER2_THRESHOLD_BYTES = 64 MiB`).
+    pub fn open_file(path: impl AsRef<Path>) -> io::Result<Self> {
+        open_file_with_config(path, OpenConfig::default())
+    }
+
+    /// Abre um arquivo do disco com [`OpenConfig`] customizada.
+    pub fn open_file_with_config(path: impl AsRef<Path>, config: OpenConfig) -> io::Result<Self> {
+        open_file_with_config(path, config)
+    }
+
+    /// Abre qualquer [`PositionalReader`] (arquivo em disco, `MemoryReader` ou mock)
+    /// com [`OpenConfig`] customizada.
+    pub fn open_reader(
+        reader: Arc<dyn PositionalReader>,
+        config: OpenConfig,
+    ) -> io::Result<Self> {
+        open_reader_with_config(reader, config)
+    }
+
+    /// Constrói um [`TextBuffer`] Tier 1 em tempo linear $O(N)$ (*bottom-up*) a
+    /// partir de uma fatia UTF-8, sem *splits* intermediários.
     #[expect(
         clippy::should_implement_trait,
         reason = "construtor bottom-up infalível especificado na API pública; From<&str> e FromStr também estão implementados"
@@ -158,43 +279,53 @@ impl TextBuffer {
         if text.len() <= MAX_INLINE_BYTES {
             return Self {
                 root: Root::Leaf(Arc::new(LeafNode::from_str(text))),
+                storage: None,
+                indexer: None,
+                edited: false,
+                applied_version: 0,
             };
         }
 
-        // Passo 1: fatiamento linear em folhas respeitando UTF-8, CRLF e ocupação mínima.
-        let mut leaves: Vec<Arc<LeafNode>> =
-            Vec::with_capacity(text.len().div_ceil(MAX_INLINE_BYTES) + 1);
-        let mut remaining = text;
-
-        while remaining.len() > MAX_TWO_LEAF_SPLIT_BYTES {
-            let split = floor_valid_boundary(remaining, MAX_INLINE_BYTES);
-            leaves.push(Arc::new(LeafNode::from_str(&remaining[..split])));
-            remaining = &remaining[split..];
-        }
-
-        if remaining.len() <= MAX_INLINE_BYTES {
-            leaves.push(Arc::new(LeafNode::from_str(remaining)));
-        } else {
-            let split = balanced_valid_split(remaining)
-                .expect("remaining <= MAX_TWO_LEAF_SPLIT_BYTES sempre admite corte em 2 folhas");
-            leaves.push(Arc::new(LeafNode::from_str(&remaining[..split])));
-            leaves.push(Arc::new(LeafNode::from_str(&remaining[split..])));
-        }
-
-        // Passo 2: empilhamento bottom-up nível por nível até convergir em uma única raiz.
-        let mut level = pack_leaves_into_internals(leaves);
-        let mut height: u8 = 2;
-        while level.len() > 1 {
-            level = pack_internals_into_parent_level(level, height);
-            height += 1;
-        }
-
+        let leaves = split_str_into_inline_leaves(text);
         Self {
-            root: Root::Internal(level.pop().expect("nível raiz não pode ser vazio")),
+            root: build_root_from_leaves(leaves),
+            storage: None,
+            indexer: None,
+            edited: false,
+            applied_version: 0,
         }
     }
 
-    /// Retorna o comprimento total do documento em bytes UTF-8.
+    /// Retorna o [`Root`] mais recente para consultas de leitura em $O(1)$.
+    #[inline]
+    fn active_root(&self) -> RootRef<'_> {
+        if !self.edited
+            && let Some(ref indexer) = self.indexer
+        {
+            let (latest, version) = indexer.latest_snapshot();
+            if version > self.applied_version {
+                return RootRef::Owned(latest);
+            }
+        }
+        RootRef::Borrowed(&self.root)
+    }
+
+    /// Incorpora o último snapshot publicado pelo indexador antes de uma mutação
+    /// e marca este buffer como editado para isolar futuros snapshots CoW.
+    fn pull_latest_for_mutation(&mut self) {
+        if !self.edited
+            && let Some(ref indexer) = self.indexer
+        {
+            let (latest, version) = indexer.latest_snapshot();
+            if version > self.applied_version {
+                self.root = latest;
+                self.applied_version = version;
+            }
+        }
+        self.edited = true;
+    }
+
+    /// Retorna o comprimento total do documento em bytes UTF-8 (sempre exato em $O(1)$).
     #[inline]
     pub fn len(&self) -> usize {
         self.root.summary().bytes
@@ -206,58 +337,174 @@ impl TextBuffer {
         self.len() == 0
     }
 
-    /// Retorna o [`TextSummary`] monoidal agregado de todo o documento em $O(1)$.
+    /// Retorna o [`TextSummary`] monoidal agregado atualmente conhecido em $O(1)$.
+    ///
+    /// Em documentos Tier 2 não editados, reflete automaticamente o último
+    /// snapshot publicado pelo indexador em background sem bloquear leitores.
     #[inline]
     pub fn summary(&self) -> TextSummary {
+        if !self.edited
+            && let Some(ref indexer) = self.indexer
+        {
+            return indexer.latest_summary();
+        }
         self.root.summary()
+    }
+
+    /// Indica se todas as peças do documento já possuem [`TextSummary`] completo.
+    #[inline]
+    pub fn is_fully_indexed(&self) -> bool {
+        self.active_root().as_root().is_fully_indexed()
+    }
+
+    /// Retorna o progresso do indexador em background, ou `None` para buffers Tier 1
+    /// (ou Tier 2 já indexados integralmente na abertura).
+    #[inline]
+    pub fn indexing_progress(&self) -> Option<IndexingProgress> {
+        self.indexer.as_ref().map(|idx| idx.progress())
+    }
+
+    /// Retorna estatísticas do [`LruPageCache`] se o buffer possuir armazenamento Tier 2.
+    #[inline]
+    pub fn cache_stats(&self) -> Option<CacheStats> {
+        self.storage.as_ref().map(|s| s.cache_stats())
+    }
+
+    /// Sincroniza na raiz local o progresso mais recente publicado pelo indexador
+    /// em background, retornando `Ok(true)` caso a árvore tenha sido atualizada.
+    ///
+    /// - Em buffers não editados: troca atômica de `Arc` em $O(1)$.
+    /// - Em buffers já editados: aplica os sumários já computados apenas nas
+    ///   subárvores com `indexed_mask` incompleto, preservando todas as edições.
+    pub fn sync_indexing(&mut self) -> io::Result<bool> {
+        if let Some(ref indexer) = self.indexer
+            && let Some(err) = indexer.take_error_clone()
+        {
+            return Err(err);
+        }
+
+        if !self.edited {
+            if let Some(ref indexer) = self.indexer {
+                let (latest, version) = indexer.latest_snapshot();
+                if version > self.applied_version {
+                    self.root = latest;
+                    self.applied_version = version;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+
+        if self.root.is_fully_indexed() {
+            return Ok(false);
+        }
+        let Some(ref storage) = self.storage else {
+            return Ok(false);
+        };
+        Ok(apply_cached_summaries_to_root(&mut self.root, storage))
+    }
+
+    /// Aguarda a conclusão do indexador em background e sincroniza os sumários na árvore.
+    ///
+    /// Retorna erro de I/O caso o arquivo de suporte tenha sido truncado ou
+    /// corrompido externamente durante a indexação.
+    pub fn wait_for_indexing(&mut self) -> io::Result<()> {
+        if let Some(indexer) = self.indexer.clone() {
+            indexer.wait()?;
+            let _ = self.sync_indexing()?;
+        }
+        if !self.root.is_fully_indexed()
+            && let Some(storage) = self.storage.clone()
+        {
+            resolve_all_unindexed_in_root(&mut self.root, &storage)?;
+        }
+        Ok(())
+    }
+
+    /// Conta quantas folhas `Inline` (Tier 1) e quantas `FilePiece` (Tier 2)
+    /// compõem a árvore atualmente — útil para diagnósticos e testes de
+    /// materialização sob demanda.
+    pub fn tier_counts(&self) -> (usize, usize) {
+        let mut inline_leaves = 0usize;
+        let mut file_pieces = 0usize;
+        count_tiers_in_root(&self.root, &mut inline_leaves, &mut file_pieces);
+        (inline_leaves, file_pieces)
+    }
+
+    /// Verifica em $O(\log N)$ se `offset` é uma fronteira válida de caractere
+    /// UTF-8 dentro de `0..=self.len()`, tratando erros de I/O no Tier 2 via [`io::Result`].
+    pub fn try_is_char_boundary(&self, offset: ByteOffset) -> io::Result<bool> {
+        let target = offset.0;
+        let total = self.len();
+        if target > total {
+            return Ok(false);
+        }
+        if target == 0 || target == total {
+            return Ok(true);
+        }
+
+        let (leaf, local) = find_leaf_at(&self.root, target);
+        match leaf {
+            LeafNode::Inline { .. } => Ok(leaf
+                .as_inline_str()
+                .expect("variante Inline")
+                .is_char_boundary(local)),
+            LeafNode::FilePieces { pieces, .. } => {
+                let (piece, piece_local) = find_piece_in_slice(pieces, local);
+                if piece_local == 0 || piece_local == piece.len() {
+                    return Ok(true);
+                }
+                let storage = self.require_storage()?;
+                let chunk = storage.read_piece_text(piece)?;
+                Ok(chunk.as_str().is_char_boundary(piece_local))
+            }
+        }
     }
 
     /// Verifica em $O(\log N)$ se `offset` é uma fronteira válida de caractere
     /// UTF-8 dentro de `0..=self.len()`.
+    ///
+    /// Para tratamento explícito de erros de I/O no Tier 2, prefira [`Self::try_is_char_boundary`].
     pub fn is_char_boundary(&self, offset: ByteOffset) -> bool {
-        let target = offset.0;
-        let total = self.len();
-        if target > total {
-            return false;
-        }
-        if target == 0 || target == total {
-            return true;
-        }
-
-        let (leaf, local) = self.find_leaf_at(target);
-        leaf.as_str().is_char_boundary(local)
+        self.try_is_char_boundary(offset)
+            .expect("erro de I/O em is_char_boundary; use try_is_char_boundary para Tier 2")
     }
 
     /// Insere `text` na posição canônica `offset` utilizando *Copy-on-Write*
-    /// (`Arc::make_mut`), preservando snapshots anteriores imutáveis.
-    ///
-    /// # Panics
-    ///
-    /// Entra em pânico se `offset.0 > self.len()` ou se `offset` não estiver em
-    /// uma fronteira válida de caractere UTF-8.
-    pub fn insert(&mut self, offset: ByteOffset, text: &str) {
-        assert!(
-            offset.0 <= self.len(),
-            "offset de inserção fora dos limites: {} > {}",
-            offset.0,
-            self.len()
-        );
-        assert!(
-            self.is_char_boundary(offset),
-            "offset de inserção {} não é uma fronteira UTF-8 válida",
-            offset.0
-        );
-
-        if text.is_empty() {
-            return;
+    /// (`Arc::make_mut`), materializando apenas a vizinhança (1–4 KiB) em
+    /// `LeafNode::Inline` caso `offset` caia dentro de uma [`FilePiece`] Tier 2.
+    pub fn try_insert(&mut self, offset: ByteOffset, text: &str) -> io::Result<()> {
+        if offset.0 > self.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "offset de inserção fora dos limites: {} > {}",
+                    offset.0,
+                    self.len()
+                ),
+            ));
+        }
+        if !self.try_is_char_boundary(offset)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("offset de inserção {} não é uma fronteira UTF-8 válida", offset.0),
+            ));
         }
 
-        // Fast-path para documento de altura 0 (folha única).
-        if let Root::Leaf(leaf) = &mut self.root {
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        self.pull_latest_for_mutation();
+
+        // Fast-path Tier 1 para documento de altura 0 (folha única Inline).
+        if let Root::Leaf(leaf) = &mut self.root
+            && leaf.is_inline()
+        {
             let new_len = leaf.len() + text.len();
             if new_len <= MAX_INLINE_BYTES {
                 Arc::make_mut(leaf).insert_str_in_place(offset.0, text);
-                return;
+                return Ok(());
             }
             if new_len <= 2 * MAX_INLINE_BYTES {
                 let split_leaves = leaf.split_insert(offset.0, text);
@@ -266,14 +513,14 @@ impl TextBuffer {
                     children.push(l);
                 }
                 self.root = Root::Internal(Arc::new(InternalNode::from_leaves(children)));
-                return;
+                return Ok(());
             }
         }
 
-        // Fast-path local CoW para inserções curtas (<= MAX_INLINE_BYTES) sem risco de
-        // criar costura `\r | \n` com folhas adjacentes.
+        // Fast-path local CoW Tier 1 para inserções curtas (<= MAX_INLINE_BYTES) em folha Inline
+        // sem risco de criar costura `\r | \n` com folhas adjacentes.
         if text.len() <= MAX_INLINE_BYTES
-            && self.can_insert_locally_without_crlf_seam(offset.0, text)
+            && self.can_insert_locally_in_inline(offset.0, text)
             && let Root::Internal(root) = &mut self.root
         {
             if let Some(right_sibling) = insert_local_internal(root, offset.0, text) {
@@ -284,14 +531,122 @@ impl TextBuffer {
                 pair.push(right_sibling);
                 *root = Arc::new(InternalNode::from_internals(new_height, pair));
             }
-            return;
+            return Ok(());
         }
 
-        // Caminho geral O(log N + M): split_at + bottom-up from_str + concat (cura CRLF e rebalanceia).
-        let owned = core::mem::take(self);
-        let (left, right) = owned.split_at(offset);
-        let middle = Self::from_str(text);
-        *self = left.concat(middle).concat(right);
+        // Caminho geral Dual-Tier O(log N + M): split com materialização localizada + concat.
+        let storage = self.storage.clone();
+        let indexer = self.indexer.clone();
+        let old_root = core::mem::replace(&mut self.root, Root::Leaf(Arc::clone(empty_leaf())));
+        let (left, right) = match try_split_root_for_edit(old_root, offset.0, storage.as_deref()) {
+            Ok(pair) => pair,
+            Err((restored, err)) => {
+                self.root = restored;
+                return Err(err);
+            }
+        };
+        let middle = build_root_from_str(text);
+        let left_mid = concat_roots(left, middle, storage.as_deref())?;
+        self.root = concat_roots(left_mid, right, storage.as_deref())?;
+        self.storage = storage;
+        self.indexer = indexer;
+        Ok(())
+    }
+
+    /// Insere `text` na posição canônica `offset` utilizando *Copy-on-Write*
+    /// (`Arc::make_mut`), preservando snapshots anteriores imutáveis.
+    ///
+    /// # Panics
+    ///
+    /// Entra em pânico se `offset.0 > self.len()`, se `offset` não estiver em
+    /// uma fronteira válida de caractere UTF-8 ou em erro de I/O Tier 2 (para
+    /// falhas de I/O tratáveis, use [`Self::try_insert`]).
+    pub fn insert(&mut self, offset: ByteOffset, text: &str) {
+        self.try_insert(offset, text)
+            .expect("falha em insert; use try_insert para tratamento de erro");
+    }
+
+    /// Remove o intervalo de bytes `range` utilizando *Copy-on-Write* (`Arc::make_mut`),
+    /// descartando peças Tier 2 internas em $O(\log N)$ sem lê-las do disco e
+    /// materializando apenas a vizinhança (1–4 KiB) nas bordas afetadas.
+    pub fn try_remove(&mut self, range: Range<ByteOffset>) -> io::Result<()> {
+        if range.start > range.end || range.end.0 > self.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "intervalo de remoção inválido: {:?} (len = {})",
+                    range,
+                    self.len()
+                ),
+            ));
+        }
+        if !self.try_is_char_boundary(range.start)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "início do intervalo {} não é uma fronteira UTF-8 válida",
+                    range.start.0
+                ),
+            ));
+        }
+        if !self.try_is_char_boundary(range.end)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fim do intervalo {} não é uma fronteira UTF-8 válida",
+                    range.end.0
+                ),
+            ));
+        }
+
+        if range.start == range.end {
+            return Ok(());
+        }
+
+        self.pull_latest_for_mutation();
+
+        if range.start.0 == 0 && range.end.0 == self.len() {
+            self.root = Root::Leaf(Arc::clone(empty_leaf()));
+            return Ok(());
+        }
+
+        // Fast-path Tier 1 para árvore de altura 0 (folha Inline).
+        if let Root::Leaf(leaf) = &mut self.root
+            && leaf.is_inline()
+        {
+            Arc::make_mut(leaf).remove_range_in_place(range.start.0, range.end.0);
+            return Ok(());
+        }
+
+        // Fast-path local CoW Tier 1 para remoção estritamente intra-folha Inline.
+        if self.can_remove_locally_in_inline(range.start.0, range.end.0)
+            && let Root::Internal(root) = &mut self.root
+        {
+            remove_local_internal(root, range.start.0, range.end.0);
+            return Ok(());
+        }
+
+        // Caminho geral Dual-Tier O(log N): split nas extremidades + concat (cura CRLF).
+        let storage = self.storage.clone();
+        let indexer = self.indexer.clone();
+        let old_root = core::mem::replace(&mut self.root, Root::Leaf(Arc::clone(empty_leaf())));
+        let (left, rest) =
+            match try_split_root_for_edit(old_root, range.start.0, storage.as_deref()) {
+                Ok(pair) => pair,
+                Err((restored, err)) => {
+                    self.root = restored;
+                    return Err(err);
+                }
+            };
+        let remove_len = range.end.0 - range.start.0;
+        let (_, right) = match try_split_root_for_edit(rest, remove_len, storage.as_deref()) {
+            Ok(pair) => pair,
+            Err((_, err)) => return Err(err),
+        };
+        self.root = concat_roots(left, right, storage.as_deref())?;
+        self.storage = storage;
+        self.indexer = indexer;
+        Ok(())
     }
 
     /// Remove o intervalo de bytes `range` utilizando *Copy-on-Write*
@@ -299,287 +654,187 @@ impl TextBuffer {
     ///
     /// # Panics
     ///
-    /// Entra em pânico se `range.start > range.end`, `range.end.0 > self.len()`,
-    /// ou se alguma extremidade não estiver em fronteira válida de caractere UTF-8.
+    /// Entra em pânico se o intervalo for inválido ou em erro de I/O Tier 2
+    /// (para falhas de I/O tratáveis, use [`Self::try_remove`]).
     pub fn remove(&mut self, range: Range<ByteOffset>) {
-        assert!(
-            range.start <= range.end && range.end.0 <= self.len(),
-            "intervalo de remoção inválido: {:?} (len = {})",
-            range,
-            self.len()
-        );
-        assert!(
-            self.is_char_boundary(range.start),
-            "início do intervalo {} não é uma fronteira UTF-8 válida",
-            range.start.0
-        );
-        assert!(
-            self.is_char_boundary(range.end),
-            "fim do intervalo {} não é uma fronteira UTF-8 válida",
-            range.end.0
-        );
-
-        if range.start == range.end {
-            return;
-        }
-        if range.start.0 == 0 && range.end.0 == self.len() {
-            *self = Self::new();
-            return;
-        }
-
-        // Fast-path para árvore de altura 0.
-        if let Root::Leaf(leaf) = &mut self.root {
-            Arc::make_mut(leaf).remove_range_in_place(range.start.0, range.end.0);
-            return;
-        }
-
-        // Fast-path local CoW para remoção estritamente intra-folha sem underflow nem costura `\r | \n`.
-        if self.can_remove_locally(range.start.0, range.end.0)
-            && let Root::Internal(root) = &mut self.root
-        {
-            remove_local_internal(root, range.start.0, range.end.0);
-            return;
-        }
-
-        // Caminho geral O(log N): split nas extremidades + concat (rebalanceamento e cura de CRLF).
-        let owned = core::mem::take(self);
-        let (left, rest) = owned.split_at(range.start);
-        let (_, right) = rest.split_at(ByteOffset(range.end.0 - range.start.0));
-        *self = left.concat(right);
+        self.try_remove(range)
+            .expect("falha em remove; use try_remove para tratamento de erro");
     }
 
     /// Converte um [`ByteOffset`] em [`Point`] (`row`, `col_byte`) em $O(\log N)$
-    /// usando `child_summaries` na descida e varredura SWAR intra-folha.
-    ///
-    /// # Panics
-    ///
-    /// Entra em pânico se `offset.0 > self.len()` ou se `offset` não estiver em
-    /// fronteira válida de caractere UTF-8.
-    pub fn byte_to_point(&self, offset: ByteOffset) -> Point {
-        assert!(
-            offset.0 <= self.len(),
-            "offset fora dos limites: {} > {}",
-            offset.0,
-            self.len()
-        );
+    /// (indexando peças Tier 2 pendentes sob demanda caso a consulta alcance uma
+    /// região ainda não alcançada pelo worker em background).
+    pub fn try_byte_to_point(&self, offset: ByteOffset) -> io::Result<Point> {
+        let root_ref = self.active_root();
+        let root = root_ref.as_root();
+        let total = root.summary().bytes;
+        if offset.0 > total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("offset fora dos limites: {} > {total}", offset.0),
+            ));
+        }
 
         let mut remaining = offset.0;
         let mut row = 0u32;
         let mut col_byte = 0u32;
 
-        let leaf = match &self.root {
+        let leaf = match root {
             Root::Leaf(leaf) => leaf.as_ref(),
-            Root::Internal(root) => {
-                let mut cur = root.as_ref();
+            Root::Internal(internal) => {
+                let mut cur = internal.as_ref();
                 loop {
-                    let idx = find_child_for_byte_with_point(
-                        &cur.child_summaries,
-                        &mut remaining,
-                        &mut row,
-                        &mut col_byte,
-                    );
+                    let mut chosen = cur.len() - 1;
+                    for (idx, s) in cur.child_summaries.iter().enumerate() {
+                        if remaining < s.bytes || idx + 1 == cur.len() {
+                            chosen = idx;
+                            break;
+                        }
+                        remaining -= s.bytes;
+                        let exact = if cur.child_is_fully_indexed(idx) {
+                            *s
+                        } else {
+                            let storage = self.require_storage()?;
+                            resolve_child_summary(&cur.children, idx, storage)?
+                        };
+                        advance_point_by_summary(&mut row, &mut col_byte, exact);
+                    }
                     match &cur.children {
-                        ChildArray::Internal(nodes) => cur = nodes[idx].as_ref(),
-                        ChildArray::Leaf(leaves) => break leaves[idx].as_ref(),
+                        ChildArray::Internal(nodes) => cur = nodes[chosen].as_ref(),
+                        ChildArray::Leaf(leaves) => break leaves[chosen].as_ref(),
                     }
                 }
             }
         };
 
-        assert!(
-            leaf.as_str().is_char_boundary(remaining),
-            "offset {} não é uma fronteira UTF-8 válida",
-            offset.0
-        );
-
-        let (leaf_lines, leaf_last_bytes, _) =
-            byte_prefix_lines_and_last_cols(&leaf.as_bytes()[..remaining]);
-        if leaf_lines == 0 {
-            Point::new(row, col_byte.saturating_add(leaf_last_bytes))
-        } else {
-            Point::new(row.saturating_add(leaf_lines), leaf_last_bytes)
+        match leaf {
+            LeafNode::Inline { .. } => {
+                let text = leaf.as_inline_str().expect("variante Inline");
+                if !text.is_char_boundary(remaining) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("offset {} não é uma fronteira UTF-8 válida", offset.0),
+                    ));
+                }
+                let (leaf_lines, leaf_last_bytes, _) =
+                    byte_prefix_lines_and_last_cols(&text.as_bytes()[..remaining]);
+                Ok(combine_point(row, col_byte, leaf_lines, leaf_last_bytes))
+            }
+            LeafNode::FilePieces {
+                indexed_mask,
+                pieces,
+                ..
+            } => {
+                let storage = self.require_storage()?;
+                for (i, piece) in pieces.iter().enumerate() {
+                    if remaining < piece.len() || i + 1 == pieces.len() {
+                        let chunk = storage.read_piece_text(piece)?;
+                        let text = chunk.as_str();
+                        if !text.is_char_boundary(remaining) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("offset {} não é uma fronteira UTF-8 válida", offset.0),
+                            ));
+                        }
+                        let (p_lines, p_last_bytes, _) =
+                            byte_prefix_lines_and_last_cols(&text.as_bytes()[..remaining]);
+                        return Ok(combine_point(row, col_byte, p_lines, p_last_bytes));
+                    }
+                    remaining -= piece.len();
+                    let exact = if (indexed_mask & (1u16 << i)) != 0 {
+                        piece.summary
+                    } else {
+                        storage.resolve_piece_summary(piece)?
+                    };
+                    advance_point_by_summary(&mut row, &mut col_byte, exact);
+                }
+                Ok(Point::new(row, col_byte))
+            }
         }
     }
 
-    /// Converte um [`Point`] (`row`, `col_byte`) em [`ByteOffset`] em $O(\log N)$
-    /// usando `child_summaries` na descida e SWAR intra-folha.
+    /// Converte um [`ByteOffset`] em [`Point`] (`row`, `col_byte`) em $O(\log N)$.
     ///
-    /// Realiza *clamping* seguro caso `point.row` exceda o número de linhas ou
-    /// `point.col_byte` exceda o conteúdo da linha (parando antes de `\r\n`/`\n`),
-    /// e arredonda para baixo até uma fronteira UTF-8 válida caso a coluna caia
-    /// no meio de um caractere multibyte.
-    pub fn point_to_byte(&self, point: Point) -> ByteOffset {
-        let total_summary = self.summary();
-        if point.row > total_summary.lines {
-            return ByteOffset(total_summary.bytes);
+    /// Para tratamento de erros de I/O em Tier 2, prefira [`Self::try_byte_to_point`].
+    pub fn byte_to_point(&self, offset: ByteOffset) -> Point {
+        self.try_byte_to_point(offset)
+            .expect("falha em byte_to_point; use try_byte_to_point para Tier 2")
+    }
+
+    /// Converte um [`Point`] (`row`, `col_byte`) em [`ByteOffset`] em $O(\log N)$
+    /// com indexação sob demanda transparente caso a linha alvo esteja em peças
+    /// Tier 2 ainda não indexadas pelo worker em background.
+    pub fn try_point_to_byte(&self, point: Point) -> io::Result<ByteOffset> {
+        let root_ref = self.active_root();
+        let root = root_ref.as_root();
+        let total = root.summary();
+        if root.is_fully_indexed() && point.row > total.lines {
+            return Ok(ByteOffset(total.bytes));
         }
 
         let mut cur_bytes = 0usize;
         let mut cur_row = 0u32;
         let mut cur_col = 0u32;
+        let total_bytes = total.bytes;
 
-        let leaf = match &self.root {
-            Root::Leaf(leaf) => leaf.as_ref(),
-            Root::Internal(root) => {
-                let mut cur = root.as_ref();
-                loop {
-                    let mut chosen = cur.len() - 1;
-                    for (idx, s) in cur.child_summaries.iter().enumerate() {
-                        let (next_row, next_col) = if s.lines == 0 {
-                            (cur_row, cur_col.saturating_add(s.last_line_bytes))
-                        } else {
-                            (cur_row.saturating_add(s.lines), s.last_line_bytes)
-                        };
+        match find_point_in_root(
+            root,
+            point,
+            &mut cur_bytes,
+            &mut cur_row,
+            &mut cur_col,
+            self.storage.as_deref(),
+        )? {
+            Some(found) => Ok(found),
+            None => Ok(ByteOffset(total_bytes)),
+        }
+    }
 
-                        if next_row > point.row {
-                            chosen = idx;
-                            break;
-                        }
-                        if next_row == point.row {
-                            if point.col_byte < next_col {
-                                chosen = idx;
-                                break;
-                            }
-                            if point.col_byte == next_col {
-                                return ByteOffset(cur_bytes + s.bytes);
-                            }
-                        }
-
-                        if idx + 1 == cur.len() {
-                            return ByteOffset(cur_bytes + s.bytes);
-                        }
-
-                        cur_bytes += s.bytes;
-                        cur_row = next_row;
-                        cur_col = next_col;
-                    }
-
-                    match &cur.children {
-                        ChildArray::Internal(nodes) => cur = nodes[chosen].as_ref(),
-                        ChildArray::Leaf(leaves) => break leaves[chosen].as_ref(),
-                    }
-                }
-            }
-        };
-
-        let bytes = leaf.as_bytes();
-        let line_start = find_nth_newline_start(bytes, point.row - cur_row).unwrap_or(bytes.len());
-        let line_end = line_content_end(bytes, line_start);
-        let rem_col = if cur_row == point.row {
-            point.col_byte.saturating_sub(cur_col) as usize
-        } else {
-            point.col_byte as usize
-        };
-        let clamped_abs = line_start + rem_col.min(line_end - line_start);
-        let valid_local = floor_char_boundary(leaf.as_str(), clamped_abs);
-        ByteOffset(cur_bytes + valid_local)
+    /// Converte um [`Point`] (`row`, `col_byte`) em [`ByteOffset`] em $O(\log N)$.
+    ///
+    /// Para tratamento de erros de I/O em Tier 2, prefira [`Self::try_point_to_byte`].
+    pub fn point_to_byte(&self, point: Point) -> ByteOffset {
+        self.try_point_to_byte(point)
+            .expect("falha em point_to_byte; use try_point_to_byte para Tier 2")
     }
 
     /// Converte um [`ByteOffset`] em [`PointUtf16`] (`row`, `col_utf16`) em
-    /// $O(\log N)$ usando `child_summaries` na descida e varredura SWAR intra-folha.
-    ///
-    /// # Panics
-    ///
-    /// Entra em pânico se `offset.0 > self.len()` ou se `offset` não estiver em
-    /// fronteira válida de caractere UTF-8.
-    pub fn byte_to_point_utf16(&self, offset: ByteOffset) -> PointUtf16 {
-        assert!(
-            offset.0 <= self.len(),
-            "offset fora dos limites: {} > {}",
-            offset.0,
-            self.len()
-        );
+    /// $O(\log N)$, indexando sob demanda peças Tier 2 ainda pendentes.
+    pub fn try_byte_to_point_utf16(&self, offset: ByteOffset) -> io::Result<PointUtf16> {
+        let root_ref = self.active_root();
+        let root = root_ref.as_root();
+        let total = root.summary().bytes;
+        if offset.0 > total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("offset fora dos limites: {} > {total}", offset.0),
+            ));
+        }
 
         let mut remaining = offset.0;
         let mut row = 0u32;
         let mut col_utf16 = 0u32;
 
-        let leaf = match &self.root {
+        let leaf = match root {
             Root::Leaf(leaf) => leaf.as_ref(),
-            Root::Internal(root) => {
-                let mut cur = root.as_ref();
-                loop {
-                    let idx = find_child_for_byte_with_utf16(
-                        &cur.child_summaries,
-                        &mut remaining,
-                        &mut row,
-                        &mut col_utf16,
-                    );
-                    match &cur.children {
-                        ChildArray::Internal(nodes) => cur = nodes[idx].as_ref(),
-                        ChildArray::Leaf(leaves) => break leaves[idx].as_ref(),
-                    }
-                }
-            }
-        };
-
-        assert!(
-            leaf.as_str().is_char_boundary(remaining),
-            "offset {} não é uma fronteira UTF-8 válida",
-            offset.0
-        );
-
-        let (leaf_lines, _, leaf_last_utf16) =
-            byte_prefix_lines_and_last_cols(&leaf.as_bytes()[..remaining]);
-        if leaf_lines == 0 {
-            PointUtf16::new(row, col_utf16.saturating_add(leaf_last_utf16))
-        } else {
-            PointUtf16::new(row.saturating_add(leaf_lines), leaf_last_utf16)
-        }
-    }
-
-    /// Converte um [`PointUtf16`] (`row`, `col_utf16`) em [`ByteOffset`] em
-    /// $O(\log N)$ usando `child_summaries` na descida e SWAR intra-folha.
-    ///
-    /// Realiza *clamping* seguro além do fim do documento ou da linha (antes de
-    /// `\r\n`/`\n`), e arredonda para baixo caso a coluna UTF-16 caia no meio
-    /// de um par substituto (caractere suplementar de 4 bytes em UTF-8).
-    pub fn point_utf16_to_byte(&self, point: PointUtf16) -> ByteOffset {
-        let total_summary = self.summary();
-        if point.row > total_summary.lines {
-            return ByteOffset(total_summary.bytes);
-        }
-
-        let mut cur_bytes = 0usize;
-        let mut cur_row = 0u32;
-        let mut cur_col_utf16 = 0u32;
-
-        let leaf = match &self.root {
-            Root::Leaf(leaf) => leaf.as_ref(),
-            Root::Internal(root) => {
-                let mut cur = root.as_ref();
+            Root::Internal(internal) => {
+                let mut cur = internal.as_ref();
                 loop {
                     let mut chosen = cur.len() - 1;
                     for (idx, s) in cur.child_summaries.iter().enumerate() {
-                        let (next_row, next_col_utf16) = if s.lines == 0 {
-                            (cur_row, cur_col_utf16.saturating_add(s.last_line_utf16))
-                        } else {
-                            (cur_row.saturating_add(s.lines), s.last_line_utf16)
-                        };
-
-                        if next_row > point.row {
+                        if remaining < s.bytes || idx + 1 == cur.len() {
                             chosen = idx;
                             break;
                         }
-                        if next_row == point.row {
-                            if point.col_utf16 < next_col_utf16 {
-                                chosen = idx;
-                                break;
-                            }
-                            if point.col_utf16 == next_col_utf16 {
-                                return ByteOffset(cur_bytes + s.bytes);
-                            }
-                        }
-
-                        if idx + 1 == cur.len() {
-                            return ByteOffset(cur_bytes + s.bytes);
-                        }
-
-                        cur_bytes += s.bytes;
-                        cur_row = next_row;
-                        cur_col_utf16 = next_col_utf16;
+                        remaining -= s.bytes;
+                        let exact = if cur.child_is_fully_indexed(idx) {
+                            *s
+                        } else {
+                            let storage = self.require_storage()?;
+                            resolve_child_summary(&cur.children, idx, storage)?
+                        };
+                        advance_utf16_by_summary(&mut row, &mut col_utf16, exact);
                     }
-
                     match &cur.children {
                         ChildArray::Internal(nodes) => cur = nodes[chosen].as_ref(),
                         ChildArray::Leaf(leaves) => break leaves[chosen].as_ref(),
@@ -588,32 +843,116 @@ impl TextBuffer {
             }
         };
 
-        let bytes = leaf.as_bytes();
-        let line_start = find_nth_newline_start(bytes, point.row - cur_row).unwrap_or(bytes.len());
-        let line_end = line_content_end(bytes, line_start);
-        let rem_utf16 = if cur_row == point.row {
-            point.col_utf16.saturating_sub(cur_col_utf16)
-        } else {
-            point.col_utf16
-        };
-        let rel_byte = utf16_offset_to_byte(&bytes[line_start..line_end], rem_utf16);
-        ByteOffset(cur_bytes + line_start + rel_byte)
+        match leaf {
+            LeafNode::Inline { .. } => {
+                let text = leaf.as_inline_str().expect("variante Inline");
+                if !text.is_char_boundary(remaining) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("offset {} não é uma fronteira UTF-8 válida", offset.0),
+                    ));
+                }
+                let (leaf_lines, _, leaf_last_utf16) =
+                    byte_prefix_lines_and_last_cols(&text.as_bytes()[..remaining]);
+                Ok(combine_point_utf16(
+                    row,
+                    col_utf16,
+                    leaf_lines,
+                    leaf_last_utf16,
+                ))
+            }
+            LeafNode::FilePieces {
+                indexed_mask,
+                pieces,
+                ..
+            } => {
+                let storage = self.require_storage()?;
+                for (i, piece) in pieces.iter().enumerate() {
+                    if remaining < piece.len() || i + 1 == pieces.len() {
+                        let chunk = storage.read_piece_text(piece)?;
+                        let text = chunk.as_str();
+                        if !text.is_char_boundary(remaining) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("offset {} não é uma fronteira UTF-8 válida", offset.0),
+                            ));
+                        }
+                        let (p_lines, _, p_last_utf16) =
+                            byte_prefix_lines_and_last_cols(&text.as_bytes()[..remaining]);
+                        return Ok(combine_point_utf16(row, col_utf16, p_lines, p_last_utf16));
+                    }
+                    remaining -= piece.len();
+                    let exact = if (indexed_mask & (1u16 << i)) != 0 {
+                        piece.summary
+                    } else {
+                        storage.resolve_piece_summary(piece)?
+                    };
+                    advance_utf16_by_summary(&mut row, &mut col_utf16, exact);
+                }
+                Ok(PointUtf16::new(row, col_utf16))
+            }
+        }
+    }
+
+    /// Converte um [`ByteOffset`] em [`PointUtf16`] (`row`, `col_utf16`) em $O(\log N)$.
+    ///
+    /// Para tratamento de erros de I/O em Tier 2, prefira [`Self::try_byte_to_point_utf16`].
+    pub fn byte_to_point_utf16(&self, offset: ByteOffset) -> PointUtf16 {
+        self.try_byte_to_point_utf16(offset)
+            .expect("falha em byte_to_point_utf16; use try_byte_to_point_utf16 para Tier 2")
+    }
+
+    /// Converte um [`PointUtf16`] (`row`, `col_utf16`) em [`ByteOffset`] em
+    /// $O(\log N)$, indexando sob demanda peças Tier 2 ainda pendentes.
+    pub fn try_point_utf16_to_byte(&self, point: PointUtf16) -> io::Result<ByteOffset> {
+        let root_ref = self.active_root();
+        let root = root_ref.as_root();
+        let total = root.summary();
+        if root.is_fully_indexed() && point.row > total.lines {
+            return Ok(ByteOffset(total.bytes));
+        }
+
+        let mut cur_bytes = 0usize;
+        let mut cur_row = 0u32;
+        let mut cur_col_utf16 = 0u32;
+        let total_bytes = total.bytes;
+
+        match find_point_utf16_in_root(
+            root,
+            point,
+            &mut cur_bytes,
+            &mut cur_row,
+            &mut cur_col_utf16,
+            self.storage.as_deref(),
+        )? {
+            Some(found) => Ok(found),
+            None => Ok(ByteOffset(total_bytes)),
+        }
+    }
+
+    /// Converte um [`PointUtf16`] (`row`, `col_utf16`) em [`ByteOffset`] em $O(\log N)$.
+    ///
+    /// Para tratamento de erros de I/O em Tier 2, prefira [`Self::try_point_utf16_to_byte`].
+    pub fn point_utf16_to_byte(&self, point: PointUtf16) -> ByteOffset {
+        self.try_point_utf16_to_byte(point)
+            .expect("falha em point_utf16_to_byte; use try_point_utf16_to_byte para Tier 2")
     }
 
     /// Retorna um iterador zero-alocação sobre todas as fatias `&str` contíguas
-    /// do documento.
+    /// de um documento **Tier 1** (`LeafNode::Inline`).
+    ///
+    /// Para documentos que possam conter peças **Tier 2** (`LeafNode::FilePieces`),
+    /// utilize [`Self::try_chunks`].
     #[inline]
     pub fn chunks(&self) -> Chunks<'_> {
         self.chunks_in_range(ByteOffset::ZERO..ByteOffset(self.len()))
     }
 
     /// Retorna um iterador zero-alocação sobre as fatias `&str` que compõem o
-    /// intervalo `range`, sem nunca alocar `String`.
+    /// intervalo `range` de um documento **Tier 1**.
     ///
-    /// # Panics
-    ///
-    /// Entra em pânico se `range.start > range.end`, `range.end.0 > self.len()`,
-    /// ou se alguma extremidade não for fronteira válida de caractere UTF-8.
+    /// Para documentos Dual-Tier (Tier 1 + Tier 2) com tratamento de erros de I/O,
+    /// utilize [`Self::try_chunks_in_range`].
     pub fn chunks_in_range(&self, range: Range<ByteOffset>) -> Chunks<'_> {
         assert!(
             range.start <= range.end && range.end.0 <= self.len(),
@@ -648,8 +987,115 @@ impl TextBuffer {
         }
     }
 
-    /// Posiciona um [`LeafCursor`] alocado na pilha na folha que contém o byte
-    /// `offset` (`offset < self.len()`, ou na última folha se `offset == self.len()`).
+    /// Retorna um iterador Dual-Tier em streaming sobre todo o documento,
+    /// entregando [`io::Result<TextChunk<'_>>`] sem carregar o arquivo inteiro na RAM.
+    #[inline]
+    pub fn try_chunks(&self) -> TryChunks<'_> {
+        let total = self.len();
+        if total == 0 {
+            return TryChunks {
+                cursor: None,
+                pos: 0,
+                end: 0,
+            };
+        }
+        TryChunks {
+            cursor: Some(self.leaf_cursor_at(0)),
+            pos: 0,
+            end: total,
+        }
+    }
+
+    /// Retorna um iterador Dual-Tier em streaming sobre o intervalo `range`,
+    /// validando limites e fronteiras UTF-8 via [`io::Result`].
+    pub fn try_chunks_in_range(&self, range: Range<ByteOffset>) -> io::Result<TryChunks<'_>> {
+        if range.start > range.end || range.end.0 > self.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "intervalo de chunks inválido: {:?} (len = {})",
+                    range,
+                    self.len()
+                ),
+            ));
+        }
+        if !self.try_is_char_boundary(range.start)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "início do intervalo {} não é uma fronteira UTF-8 válida",
+                    range.start.0
+                ),
+            ));
+        }
+        if !self.try_is_char_boundary(range.end)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fim do intervalo {} não é uma fronteira UTF-8 válida",
+                    range.end.0
+                ),
+            ));
+        }
+
+        if range.start == range.end {
+            return Ok(TryChunks {
+                cursor: None,
+                pos: range.start.0,
+                end: range.end.0,
+            });
+        }
+
+        Ok(TryChunks {
+            cursor: Some(self.leaf_cursor_at(range.start.0)),
+            pos: range.start.0,
+            end: range.end.0,
+        })
+    }
+
+    /// Faz streaming integral de todas as folhas `Inline` e `FilePieces` para `writer`
+    /// sem materializar o documento inteiro na RAM.
+    pub fn save_to_writer<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        for chunk in self.try_chunks() {
+            let chunk = chunk?;
+            writer.write_all(chunk.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Grava atomicamente o documento em `path` fazendo streaming das folhas
+    /// `Inline` e `FilePieces` para um arquivo temporário no mesmo diretório,
+    /// sincronizando em disco (`sync_all`) e efetuando `rename`, sem carregar o
+    /// arquivo inteiro na RAM.
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let target_path = path.as_ref();
+        let parent_dir = target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_stem = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("koda");
+
+        let (temp_file, temp_path) = create_unique_temp_file(parent_dir, file_stem)?;
+        let mut guard = TempFileGuard::new(temp_path.clone());
+
+        {
+            let mut writer = BufWriter::with_capacity(256 * 1024, temp_file);
+            self.save_to_writer(&mut writer)?;
+            writer.flush()?;
+            let file = writer.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+        }
+
+        fs::rename(&temp_path, target_path)?;
+        guard.defuse();
+        Ok(())
+    }
+
+    /// Posiciona um [`LeafCursor`] alocado na pilha na folha e peça que contêm
+    /// `offset` (`offset < self.len()`, ou na última peça se `offset == self.len()`).
     pub(crate) fn leaf_cursor_at(&self, offset: usize) -> LeafCursor<'_> {
         let mut stack = ArrayVec::new();
         let mut remaining = offset;
@@ -678,62 +1124,61 @@ impl TextBuffer {
             }
         };
 
+        let (piece_idx, chunk_start) = match leaf {
+            LeafNode::Inline { .. } => (0usize, leaf_start),
+            LeafNode::FilePieces { pieces, .. } => {
+                let mut p_off = leaf_start;
+                let mut chosen = pieces.len() - 1;
+                for (i, p) in pieces.iter().enumerate() {
+                    if remaining < p.len() || i + 1 == pieces.len() {
+                        chosen = i;
+                        break;
+                    }
+                    remaining -= p.len();
+                    p_off += p.len();
+                }
+                (chosen, p_off)
+            }
+        };
+
         LeafCursor {
             stack,
             leaf,
-            leaf_start,
+            piece_idx,
+            chunk_start,
+            storage: self.storage.as_deref(),
         }
     }
 
-    /// Retorna a fatia da folha que termina exatamente em `end_offset`
-    /// (`0 < end_offset <= self.len()`), junto ao deslocamento inicial dessa folha.
-    ///
-    /// Utilizado por `GraphemeCursor::provide_context` em streaming retroativo.
-    pub(crate) fn chunk_ending_at(&self, end_offset: usize) -> (&str, usize) {
+    /// Retorna a fatia da folha/peça que termina exatamente em `end_offset`
+    /// (`0 < end_offset <= self.len()`), junto ao deslocamento inicial dessa fatia.
+    pub(crate) fn try_chunk_ending_at(
+        &self,
+        end_offset: usize,
+    ) -> io::Result<(TextChunk<'_>, usize)> {
         debug_assert!(end_offset > 0 && end_offset <= self.len());
         let cursor = self.leaf_cursor_at(end_offset - 1);
-        let (chunk, chunk_start) = cursor.current();
+        let (chunk, chunk_start) = cursor.current_chunk()?;
         let slice_len = end_offset - chunk_start;
-        (&chunk[..slice_len], chunk_start)
+        Ok((chunk.slice_local(0..slice_len), chunk_start))
     }
 
-    /// Localiza a folha que contém `offset` e o deslocamento local dentro dela.
-    fn find_leaf_at(&self, offset: usize) -> (&LeafNode, usize) {
-        let mut remaining = offset;
-        match &self.root {
-            Root::Leaf(leaf) => (leaf.as_ref(), remaining),
-            Root::Internal(root) => {
-                let mut cur = root.as_ref();
-                loop {
-                    let mut chosen = cur.len() - 1;
-                    for (idx, s) in cur.child_summaries.iter().enumerate() {
-                        if remaining < s.bytes || idx + 1 == cur.len() {
-                            chosen = idx;
-                            break;
-                        }
-                        remaining -= s.bytes;
-                    }
-                    match &cur.children {
-                        ChildArray::Internal(nodes) => cur = nodes[chosen].as_ref(),
-                        ChildArray::Leaf(leaves) => return (leaves[chosen].as_ref(), remaining),
-                    }
-                }
-            }
-        }
+    #[inline]
+    fn require_storage(&self) -> io::Result<&Tier2Storage> {
+        self.storage
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Tier2Storage ausente para folha LeafNode::FilePieces"))
     }
 
-    /// Verifica em leitura pura (sem `Arc::make_mut`) se a inserção curta em `offset`
-    /// não pode formar uma costura `\r | \n` com uma folha vizinha.
-    fn can_insert_locally_without_crlf_seam(&self, offset: usize, text: &str) -> bool {
+    /// Verifica em leitura pura se a inserção curta em `offset` atinge uma folha
+    /// `Inline` e não pode formar costura `\r | \n` com folhas vizinhas.
+    fn can_insert_locally_in_inline(&self, offset: usize, text: &str) -> bool {
         let bytes = text.as_bytes();
         let starts_lf = bytes[0] == b'\n';
         let ends_cr = bytes[bytes.len() - 1] == b'\r';
-        if !starts_lf && !ends_cr {
-            return true;
-        }
 
         let Root::Internal(root) = &self.root else {
-            return true;
+            return false;
         };
 
         let mut remaining = offset;
@@ -760,6 +1205,9 @@ impl TextBuffer {
                 ChildArray::Internal(nodes) => cur = nodes[chosen].as_ref(),
                 ChildArray::Leaf(leaves) => {
                     let leaf = leaves[chosen].as_ref();
+                    if !leaf.is_inline() {
+                        return false;
+                    }
                     if remaining == 0 && has_left && starts_lf {
                         return false;
                     }
@@ -773,10 +1221,10 @@ impl TextBuffer {
     }
 
     /// Verifica em leitura pura se `start..end` pode ser removido *in-place* em uma
-    /// única folha mantendo ocupação `>= MIN_INLINE_BYTES` e sem expor `\r | \n`.
-    fn can_remove_locally(&self, start: usize, end: usize) -> bool {
+    /// única folha `Inline` mantendo ocupação `>= MIN_INLINE_BYTES` e sem expor `\r | \n`.
+    fn can_remove_locally_in_inline(&self, start: usize, end: usize) -> bool {
         let Root::Internal(root) = &self.root else {
-            return true;
+            return false;
         };
 
         let mut rem_start = start;
@@ -804,19 +1252,21 @@ impl TextBuffer {
                 ChildArray::Internal(nodes) => cur = nodes[chosen].as_ref(),
                 ChildArray::Leaf(leaves) => {
                     let leaf = leaves[chosen].as_ref();
+                    let Some(bytes) = leaf.as_inline_bytes() else {
+                        return false;
+                    };
                     let local_end = rem_start + rem_len;
-                    if local_end > leaf.len() {
+                    if local_end > bytes.len() {
                         return false;
                     }
-                    let remaining_bytes = leaf.len() - rem_len;
+                    let remaining_bytes = bytes.len() - rem_len;
                     if remaining_bytes < MIN_INLINE_BYTES {
                         return false;
                     }
-                    let bytes = leaf.as_bytes();
                     if rem_start == 0 && has_left && bytes[local_end] == b'\n' {
                         return false;
                     }
-                    if local_end == leaf.len() && has_right && bytes[rem_start - 1] == b'\r' {
+                    if local_end == bytes.len() && has_right && bytes[rem_start - 1] == b'\r' {
                         return false;
                     }
                     return true;
@@ -824,134 +1274,118 @@ impl TextBuffer {
             }
         }
     }
+}
 
-    /// Divide `self` em duas árvores válidas `(left, right)` em `offset` ($O(\log N)$).
-    fn split_at(self, offset: ByteOffset) -> (Self, Self) {
-        let pos = offset.0;
-        let total = self.len();
-        if pos == 0 {
-            return (Self::new(), self);
-        }
-        if pos == total {
-            return (self, Self::new());
-        }
+/// Guarda RAII que remove o arquivo temporário caso `save_to_file` falhe antes
+/// do `rename` atômico.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
 
-        match self.root {
-            Root::Leaf(leaf) => {
-                let (l, r) = leaf.as_str().split_at(pos);
-                (Self::from_str(l), Self::from_str(r))
-            }
-            Root::Internal(root) => split_internal(&root, pos),
-        }
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
     }
 
-    /// Concatena duas árvores válidas `self` e `right` em $O(\log N)$, curando
-    /// costuras `\r | \n` e preservando todos os invariantes da B+ Tree.
-    fn concat(self, right: Self) -> Self {
-        if self.is_empty() {
-            return right;
-        }
-        if right.is_empty() {
-            return self;
-        }
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
 
-        match (self.root, right.root) {
-            (Root::Leaf(l), Root::Leaf(r)) => {
-                let mut split_leaves = LeafNode::split_concat(l.as_str(), r.as_str());
-                if split_leaves.len() == 1 {
-                    let sole = split_leaves.pop().expect("split_leaves tem 1 elemento");
-                    Self {
-                        root: Root::Leaf(sole),
-                    }
-                } else {
-                    let mut children = ArrayVec::new();
-                    for leaf in split_leaves {
-                        children.push(leaf);
-                    }
-                    Self {
-                        root: Root::Internal(Arc::new(InternalNode::from_leaves(children))),
-                    }
-                }
-            }
-            (Root::Leaf(l), Root::Internal(mut r)) => {
-                prepend_leaf(&mut r, l);
-                Self {
-                    root: Root::Internal(r),
-                }
-            }
-            (Root::Internal(mut l), Root::Leaf(r)) => {
-                append_leaf(&mut l, r);
-                Self {
-                    root: Root::Internal(l),
-                }
-            }
-            (Root::Internal(mut l), Root::Internal(mut r)) => {
-                let left_last = l.rightmost_leaf();
-                let right_first = r.leftmost_leaf();
-                let crlf_seam = left_last.ends_with_cr() && right_first.starts_with_lf();
-                let mergeable_seam = left_last.len() + right_first.len() <= MAX_INLINE_BYTES;
-
-                if mergeable_seam {
-                    let (left_rest, popped) = pop_rightmost_leaf_from_internal(l);
-                    prepend_leaf(&mut r, popped);
-                    return left_rest.concat(Self {
-                        root: Root::Internal(r),
-                    });
-                }
-
-                if crlf_seam {
-                    if left_last.len() > MIN_INLINE_BYTES {
-                        let popped = pop_rightmost_ascii_byte(&mut l);
-                        debug_assert_eq!(popped, b'\r');
-                        prepend_leaf(&mut r, Arc::new(LeafNode::from_str("\r")));
-                    } else {
-                        debug_assert!(right_first.len() > MIN_INLINE_BYTES);
-                        let popped = pop_leftmost_ascii_byte(&mut r);
-                        debug_assert_eq!(popped, b'\n');
-                        append_leaf(&mut l, Arc::new(LeafNode::from_str("\n")));
-                    }
-                }
-
-                match join_internals(l, r) {
-                    JoinOutcome::Single(node) => Self {
-                        root: Root::Internal(node),
-                    },
-                    JoinOutcome::Split(a, b) => {
-                        let new_height = a.height + 1;
-                        let mut pair = ArrayVec::new();
-                        pair.push(a);
-                        pair.push(b);
-                        Self {
-                            root: Root::Internal(Arc::new(InternalNode::from_internals(
-                                new_height, pair,
-                            ))),
-                        }
-                    }
-                }
-            }
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(p);
         }
     }
 }
 
-/// Cursor de folhas alocado inteiramente na pilha (`ArrayVec`) para navegação
-/// bidirecional em $O(1)$ amortizado sem alocações na heap.
+fn create_unique_temp_file(dir: &Path, stem: &str) -> io::Result<(fs::File, PathBuf)> {
+    let pid = std::process::id();
+    for _ in 0..128 {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{stem}.koda-tmp-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "não foi possível criar arquivo temporário único para gravação atômica",
+    ))
+}
+
+// ============================================================================
+// Cursores e iteradores (Tier 1 `Chunks` + Dual-Tier `TryChunks`)
+// ============================================================================
+
+/// Cursor de folhas e peças alocado inteiramente na pilha (`ArrayVec`) para
+/// navegação bidirecional em $O(1)$ amortizado sobre folhas `Inline` e `FilePieces`.
 #[derive(Debug, Clone)]
 pub(crate) struct LeafCursor<'a> {
     stack: ArrayVec<(&'a InternalNode, usize), MAX_TREE_DEPTH>,
     leaf: &'a LeafNode,
-    leaf_start: usize,
+    piece_idx: usize,
+    chunk_start: usize,
+    storage: Option<&'a Tier2Storage>,
 }
 
 impl<'a> LeafCursor<'a> {
-    /// Retorna `(texto_da_folha, byte_inicial_no_documento)`.
+    /// Retorna `(fatia_inline, byte_inicial)` assumindo folha Tier 1 (`Inline`).
     #[inline]
-    pub(crate) fn current(&self) -> (&'a str, usize) {
-        (self.leaf.as_str(), self.leaf_start)
+    fn current_inline(&self) -> (&'a str, usize) {
+        (
+            self.leaf
+                .as_inline_str()
+                .expect("Chunks::next requer folha Tier 1; use try_chunks para documentos Tier 2"),
+            self.chunk_start,
+        )
     }
 
-    /// Avança para a folha imediatamente à direita, se existir.
-    pub(crate) fn next_leaf(&mut self) -> Option<(&'a str, usize)> {
-        let next_start = self.leaf_start + self.leaf.len();
+    /// Comprimento em bytes do chunk/peça atualmente apontado pelo cursor.
+    #[inline]
+    fn current_chunk_len(&self) -> usize {
+        match self.leaf {
+            LeafNode::Inline { len, .. } => *len as usize,
+            LeafNode::FilePieces { pieces, .. } => pieces[self.piece_idx].len(),
+        }
+    }
+
+    /// Lê o chunk atual (`Inline` zero-cópia ou `FilePiece` via LRU Cache).
+    pub(crate) fn current_chunk(&self) -> io::Result<(TextChunk<'a>, usize)> {
+        match self.leaf {
+            LeafNode::Inline { .. } => Ok((
+                TextChunk::borrowed(self.leaf.as_inline_str().expect("variante Inline")),
+                self.chunk_start,
+            )),
+            LeafNode::FilePieces { pieces, .. } => {
+                let storage = self.storage.ok_or_else(|| {
+                    io::Error::other("Tier2Storage ausente ao ler LeafNode::FilePieces")
+                })?;
+                let chunk = storage.read_piece_text(&pieces[self.piece_idx])?;
+                Ok((chunk, self.chunk_start))
+            }
+        }
+    }
+
+    /// Avança o cursor para a próxima peça ou próxima folha, retornando `false` no fim.
+    fn step_forward(&mut self) -> bool {
+        let cur_len = self.current_chunk_len();
+        if let LeafNode::FilePieces { pieces, .. } = self.leaf
+            && self.piece_idx + 1 < pieces.len()
+        {
+            self.chunk_start += cur_len;
+            self.piece_idx += 1;
+            return true;
+        }
+
+        let next_start = self.chunk_start + cur_len;
         while let Some((node, idx)) = self.stack.pop() {
             if idx + 1 < node.len() {
                 let next_idx = idx + 1;
@@ -962,8 +1396,9 @@ impl<'a> LeafCursor<'a> {
                     match cur_child {
                         ChildArray::Leaf(leaves) => {
                             self.leaf = leaves[child_idx].as_ref();
-                            self.leaf_start = next_start;
-                            return Some(self.current());
+                            self.piece_idx = 0;
+                            self.chunk_start = next_start;
+                            return true;
                         }
                         ChildArray::Internal(nodes) => {
                             let next_node = nodes[child_idx].as_ref();
@@ -975,12 +1410,20 @@ impl<'a> LeafCursor<'a> {
                 }
             }
         }
-        None
+        false
     }
 
-    /// Recua para a folha imediatamente à esquerda, se existir.
-    pub(crate) fn prev_leaf(&mut self) -> Option<(&'a str, usize)> {
-        let prev_end = self.leaf_start;
+    /// Recua o cursor para a peça anterior ou folha anterior, retornando `false` no início.
+    fn step_backward(&mut self) -> bool {
+        if let LeafNode::FilePieces { pieces, .. } = self.leaf
+            && self.piece_idx > 0
+        {
+            self.piece_idx -= 1;
+            self.chunk_start -= pieces[self.piece_idx].len();
+            return true;
+        }
+
+        let prev_end = self.chunk_start;
         while let Some((node, idx)) = self.stack.pop() {
             if idx > 0 {
                 let prev_idx = idx - 1;
@@ -991,8 +1434,17 @@ impl<'a> LeafCursor<'a> {
                     match cur_child {
                         ChildArray::Leaf(leaves) => {
                             self.leaf = leaves[child_idx].as_ref();
-                            self.leaf_start = prev_end - self.leaf.len();
-                            return Some(self.current());
+                            match self.leaf {
+                                LeafNode::Inline { .. } => {
+                                    self.piece_idx = 0;
+                                    self.chunk_start = prev_end - self.leaf.len();
+                                }
+                                LeafNode::FilePieces { pieces, .. } => {
+                                    self.piece_idx = pieces.len() - 1;
+                                    self.chunk_start = prev_end - pieces[self.piece_idx].len();
+                                }
+                            }
+                            return true;
                         }
                         ChildArray::Internal(nodes) => {
                             let prev_node = nodes[child_idx].as_ref();
@@ -1005,12 +1457,30 @@ impl<'a> LeafCursor<'a> {
                 }
             }
         }
-        None
+        false
+    }
+
+    /// Avança para o próximo chunk (peça ou folha) em Dual-Tier.
+    pub(crate) fn next_chunk(&mut self) -> Option<io::Result<(TextChunk<'a>, usize)>> {
+        if self.step_forward() {
+            Some(self.current_chunk())
+        } else {
+            None
+        }
+    }
+
+    /// Recua para o chunk anterior (peça ou folha) em Dual-Tier.
+    pub(crate) fn prev_chunk(&mut self) -> Option<io::Result<(TextChunk<'a>, usize)>> {
+        if self.step_backward() {
+            Some(self.current_chunk())
+        } else {
+            None
+        }
     }
 }
 
 /// Iterador zero-alocação sobre as fatias `&str` contíguas de um [`TextBuffer`]
-/// dentro de um `Range<ByteOffset>`.
+/// Tier 1 dentro de um `Range<ByteOffset>`.
 #[derive(Debug, Clone)]
 pub struct Chunks<'a> {
     cursor: Option<LeafCursor<'a>>,
@@ -1028,7 +1498,7 @@ impl<'a> Iterator for Chunks<'a> {
         }
 
         let cursor = self.cursor.as_mut()?;
-        let (leaf_str, leaf_start) = cursor.current();
+        let (leaf_str, leaf_start) = cursor.current_inline();
         let leaf_end = leaf_start + leaf_str.len();
 
         let slice_start = self.pos - leaf_start;
@@ -1037,7 +1507,7 @@ impl<'a> Iterator for Chunks<'a> {
 
         self.pos = self.end.min(leaf_end);
         if self.pos < self.end {
-            if cursor.next_leaf().is_none() {
+            if !cursor.step_forward() {
                 self.cursor = None;
             }
         } else {
@@ -1048,9 +1518,155 @@ impl<'a> Iterator for Chunks<'a> {
     }
 }
 
+/// Iterador Dual-Tier em streaming que produz [`io::Result<TextChunk<'a>>`] sobre
+/// folhas `Inline` e `FilePieces` sem materializar o documento inteiro na RAM.
+#[derive(Debug, Clone)]
+pub struct TryChunks<'a> {
+    cursor: Option<LeafCursor<'a>>,
+    pos: usize,
+    end: usize,
+}
+
+impl<'a> Iterator for TryChunks<'a> {
+    type Item = io::Result<TextChunk<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.end {
+            self.cursor = None;
+            return None;
+        }
+
+        let cursor = self.cursor.as_mut()?;
+        let (chunk, chunk_start) = match cursor.current_chunk() {
+            Ok(v) => v,
+            Err(e) => {
+                self.cursor = None;
+                return Some(Err(e));
+            }
+        };
+        let chunk_end = chunk_start + chunk.len();
+
+        let slice_start = self.pos - chunk_start;
+        let slice_end = self.end.min(chunk_end) - chunk_start;
+        let out = if slice_start == 0 && slice_end == chunk.len() {
+            chunk
+        } else {
+            chunk.slice_local(slice_start..slice_end)
+        };
+
+        self.pos = self.end.min(chunk_end);
+        if self.pos < self.end {
+            if !cursor.step_forward() {
+                self.cursor = None;
+            }
+        } else {
+            self.cursor = None;
+        }
+
+        Some(Ok(out))
+    }
+}
+
 // ============================================================================
-// Helpers internos: construção bottom-up
+// Helpers internos: construção bottom-up e atualização de folhas do indexador
 // ============================================================================
+
+fn split_str_into_inline_leaves(text: &str) -> Vec<Arc<LeafNode>> {
+    let mut leaves: Vec<Arc<LeafNode>> =
+        Vec::with_capacity(text.len().div_ceil(MAX_INLINE_BYTES) + 1);
+    let mut remaining = text;
+
+    while remaining.len() > MAX_TWO_LEAF_SPLIT_BYTES {
+        let split = floor_valid_boundary(remaining, MAX_INLINE_BYTES);
+        leaves.push(Arc::new(LeafNode::from_str(&remaining[..split])));
+        remaining = &remaining[split..];
+    }
+
+    if remaining.len() <= MAX_INLINE_BYTES {
+        leaves.push(Arc::new(LeafNode::from_str(remaining)));
+    } else {
+        let split = balanced_valid_split(remaining)
+            .expect("remaining <= MAX_TWO_LEAF_SPLIT_BYTES sempre admite corte em 2 folhas");
+        leaves.push(Arc::new(LeafNode::from_str(&remaining[..split])));
+        leaves.push(Arc::new(LeafNode::from_str(&remaining[split..])));
+    }
+
+    leaves
+}
+
+fn build_root_from_str(text: &str) -> Root {
+    if text.is_empty() {
+        return Root::Leaf(Arc::clone(empty_leaf()));
+    }
+    if text.len() <= MAX_INLINE_BYTES {
+        return Root::Leaf(Arc::new(LeafNode::from_str(text)));
+    }
+    build_root_from_leaves(split_str_into_inline_leaves(text))
+}
+
+/// Empilha um vetor não-vazio de folhas em uma B+ Tree balanceada *bottom-up*.
+pub(crate) fn build_root_from_leaves(mut leaves: Vec<Arc<LeafNode>>) -> Root {
+    if leaves.is_empty() {
+        return Root::Leaf(Arc::clone(empty_leaf()));
+    }
+    if leaves.len() == 1 {
+        return Root::Leaf(leaves.pop().expect("len == 1"));
+    }
+
+    let mut level = pack_leaves_into_internals(leaves);
+    let mut height: u8 = 2;
+    while level.len() > 1 {
+        level = pack_internals_into_parent_level(level, height);
+        height += 1;
+    }
+    Root::Internal(level.pop().expect("nível raiz não pode ser vazio"))
+}
+
+/// Substitui a folha iniciada exatamente em `leaf_byte_start` usando CoW
+/// (`Arc::make_mut`), recompondo `child_summaries`, `indexed_mask` e `summary`
+/// ao longo do caminho até a raiz. Utilizada pelo indexador em background.
+pub(crate) fn replace_leaf_at_byte_offset(
+    root: &mut Root,
+    leaf_byte_start: usize,
+    new_leaf: Arc<LeafNode>,
+) {
+    match root {
+        Root::Leaf(leaf) => {
+            debug_assert_eq!(leaf_byte_start, 0);
+            *leaf = new_leaf;
+        }
+        Root::Internal(node) => {
+            replace_leaf_in_internal(node, leaf_byte_start, new_leaf);
+        }
+    }
+}
+
+fn replace_leaf_in_internal(
+    node_arc: &mut Arc<InternalNode>,
+    mut offset: usize,
+    new_leaf: Arc<LeafNode>,
+) {
+    let node = Arc::make_mut(node_arc);
+    let mut chosen = node.len() - 1;
+    for (idx, s) in node.child_summaries.iter().enumerate() {
+        if offset < s.bytes || idx + 1 == node.len() {
+            chosen = idx;
+            break;
+        }
+        offset -= s.bytes;
+    }
+
+    match &mut node.children {
+        ChildArray::Leaf(leaves) => {
+            debug_assert_eq!(offset, 0);
+            leaves[chosen] = new_leaf;
+        }
+        ChildArray::Internal(nodes) => {
+            replace_leaf_in_internal(&mut nodes[chosen], offset, new_leaf);
+        }
+    }
+    node.refresh_child_summary(chosen);
+}
 
 fn pack_leaves_into_internals(leaves: Vec<Arc<LeafNode>>) -> Vec<Arc<InternalNode>> {
     let mut iter = leaves.into_iter();
@@ -1130,7 +1746,657 @@ fn pack_internals_into_parent_level(
 }
 
 // ============================================================================
-// Helpers internos: mutações CoW locais (fast-path)
+// Helpers internos: sincronização e resolução sob demanda de peças Tier 2
+// ============================================================================
+
+fn apply_cached_summaries_to_root(root: &mut Root, storage: &Tier2Storage) -> bool {
+    if root.is_fully_indexed() {
+        return false;
+    }
+    match root {
+        Root::Leaf(leaf) => apply_cached_summaries_to_leaf(leaf, storage),
+        Root::Internal(node) => apply_cached_summaries_to_internal(node, storage),
+    }
+}
+
+fn apply_cached_summaries_to_leaf(leaf_arc: &mut Arc<LeafNode>, storage: &Tier2Storage) -> bool {
+    if leaf_arc.is_fully_indexed() {
+        return false;
+    }
+    let LeafNode::FilePieces {
+        indexed_mask,
+        pieces,
+        ..
+    } = leaf_arc.as_ref()
+    else {
+        return false;
+    };
+
+    let mut any_new = false;
+    for (i, piece) in pieces.iter().enumerate() {
+        if (*indexed_mask & (1u16 << i)) == 0
+            && storage.lookup_cached_piece_summary(piece).is_some()
+        {
+            any_new = true;
+            break;
+        }
+    }
+    if !any_new {
+        return false;
+    }
+
+    let leaf = Arc::make_mut(leaf_arc);
+    let LeafNode::FilePieces {
+        summary,
+        indexed_mask,
+        pieces,
+    } = leaf
+    else {
+        return false;
+    };
+
+    for (i, piece) in pieces.iter_mut().enumerate() {
+        if (*indexed_mask & (1u16 << i)) == 0
+            && let Some(resolved) = storage.lookup_cached_piece_summary(piece)
+        {
+            piece.summary = resolved;
+            *indexed_mask |= 1u16 << i;
+        }
+    }
+    *summary = pieces.iter().map(|p| p.summary).sum();
+    true
+}
+
+fn apply_cached_summaries_to_internal(
+    node_arc: &mut Arc<InternalNode>,
+    storage: &Tier2Storage,
+) -> bool {
+    if node_arc.is_fully_indexed() {
+        return false;
+    }
+    let mut changed = false;
+    let len = node_arc.len();
+    for idx in 0..len {
+        if node_arc.child_is_fully_indexed(idx) {
+            continue;
+        }
+        let child_changed = match &mut Arc::make_mut(node_arc).children {
+            ChildArray::Leaf(leaves) => apply_cached_summaries_to_leaf(&mut leaves[idx], storage),
+            ChildArray::Internal(nodes) => {
+                apply_cached_summaries_to_internal(&mut nodes[idx], storage)
+            }
+        };
+        if child_changed {
+            Arc::make_mut(node_arc).refresh_child_summary(idx);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn resolve_all_unindexed_in_root(root: &mut Root, storage: &Tier2Storage) -> io::Result<()> {
+    if root.is_fully_indexed() {
+        return Ok(());
+    }
+    match root {
+        Root::Leaf(leaf) => resolve_all_unindexed_in_leaf(leaf, storage),
+        Root::Internal(node) => resolve_all_unindexed_in_internal(node, storage),
+    }
+}
+
+fn resolve_all_unindexed_in_leaf(
+    leaf_arc: &mut Arc<LeafNode>,
+    storage: &Tier2Storage,
+) -> io::Result<()> {
+    if leaf_arc.is_fully_indexed() {
+        return Ok(());
+    }
+    let leaf = Arc::make_mut(leaf_arc);
+    if let LeafNode::FilePieces {
+        summary,
+        indexed_mask,
+        pieces,
+    } = leaf
+    {
+        for (i, piece) in pieces.iter_mut().enumerate() {
+            if (*indexed_mask & (1u16 << i)) == 0 {
+                piece.summary = storage.resolve_piece_summary(piece)?;
+                *indexed_mask |= 1u16 << i;
+            }
+        }
+        *summary = pieces.iter().map(|p| p.summary).sum();
+    }
+    Ok(())
+}
+
+fn resolve_all_unindexed_in_internal(
+    node_arc: &mut Arc<InternalNode>,
+    storage: &Tier2Storage,
+) -> io::Result<()> {
+    if node_arc.is_fully_indexed() {
+        return Ok(());
+    }
+    let node = Arc::make_mut(node_arc);
+    for idx in 0..node.len() {
+        if node.child_is_fully_indexed(idx) {
+            continue;
+        }
+        match &mut node.children {
+            ChildArray::Leaf(leaves) => resolve_all_unindexed_in_leaf(&mut leaves[idx], storage)?,
+            ChildArray::Internal(nodes) => {
+                resolve_all_unindexed_in_internal(&mut nodes[idx], storage)?
+            }
+        }
+        node.refresh_child_summary(idx);
+    }
+    Ok(())
+}
+
+fn resolve_child_summary(
+    children: &ChildArray,
+    idx: usize,
+    storage: &Tier2Storage,
+) -> io::Result<TextSummary> {
+    match children {
+        ChildArray::Leaf(leaves) => resolve_leaf_summary(&leaves[idx], storage),
+        ChildArray::Internal(nodes) => resolve_internal_summary(&nodes[idx], storage),
+    }
+}
+
+fn resolve_leaf_summary(leaf: &LeafNode, storage: &Tier2Storage) -> io::Result<TextSummary> {
+    if leaf.is_fully_indexed() {
+        return Ok(leaf.summary());
+    }
+    let LeafNode::FilePieces {
+        indexed_mask,
+        pieces,
+        ..
+    } = leaf
+    else {
+        return Ok(leaf.summary());
+    };
+    let mut acc = TextSummary::ZERO;
+    for (i, piece) in pieces.iter().enumerate() {
+        let s = if (*indexed_mask & (1u16 << i)) != 0 {
+            piece.summary
+        } else {
+            storage.resolve_piece_summary(piece)?
+        };
+        acc += s;
+    }
+    Ok(acc)
+}
+
+fn resolve_internal_summary(
+    node: &InternalNode,
+    storage: &Tier2Storage,
+) -> io::Result<TextSummary> {
+    if node.is_fully_indexed() {
+        return Ok(node.summary);
+    }
+    let mut acc = TextSummary::ZERO;
+    for idx in 0..node.len() {
+        let s = if node.child_is_fully_indexed(idx) {
+            node.child_summaries[idx]
+        } else {
+            resolve_child_summary(&node.children, idx, storage)?
+        };
+        acc += s;
+    }
+    Ok(acc)
+}
+
+// ============================================================================
+// Helpers internos: buscas de coordenadas Dual-Tier com indexação sob demanda
+// ============================================================================
+
+#[inline]
+fn find_leaf_at(root: &Root, offset: usize) -> (&LeafNode, usize) {
+    let mut remaining = offset;
+    match root {
+        Root::Leaf(leaf) => (leaf.as_ref(), remaining),
+        Root::Internal(internal) => {
+            let mut cur = internal.as_ref();
+            loop {
+                let mut chosen = cur.len() - 1;
+                for (idx, s) in cur.child_summaries.iter().enumerate() {
+                    if remaining < s.bytes || idx + 1 == cur.len() {
+                        chosen = idx;
+                        break;
+                    }
+                    remaining -= s.bytes;
+                }
+                match &cur.children {
+                    ChildArray::Internal(nodes) => cur = nodes[chosen].as_ref(),
+                    ChildArray::Leaf(leaves) => return (leaves[chosen].as_ref(), remaining),
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn find_piece_in_slice(pieces: &[FilePiece], mut offset: usize) -> (&FilePiece, usize) {
+    for (i, piece) in pieces.iter().enumerate() {
+        if offset < piece.len() || i + 1 == pieces.len() {
+            return (piece, offset);
+        }
+        offset -= piece.len();
+    }
+    unreachable!("LeafNode::FilePieces nunca é vazia")
+}
+
+#[inline]
+fn advance_point_by_summary(row: &mut u32, col_byte: &mut u32, s: TextSummary) {
+    if s.lines == 0 {
+        *col_byte = col_byte.saturating_add(s.last_line_bytes);
+    } else {
+        *row = row.saturating_add(s.lines);
+        *col_byte = s.last_line_bytes;
+    }
+}
+
+#[inline]
+fn advance_utf16_by_summary(row: &mut u32, col_utf16: &mut u32, s: TextSummary) {
+    if s.lines == 0 {
+        *col_utf16 = col_utf16.saturating_add(s.last_line_utf16);
+    } else {
+        *row = row.saturating_add(s.lines);
+        *col_utf16 = s.last_line_utf16;
+    }
+}
+
+#[inline]
+fn combine_point(row: u32, col_byte: u32, delta_lines: u32, last_bytes: u32) -> Point {
+    if delta_lines == 0 {
+        Point::new(row, col_byte.saturating_add(last_bytes))
+    } else {
+        Point::new(row.saturating_add(delta_lines), last_bytes)
+    }
+}
+
+#[inline]
+fn combine_point_utf16(
+    row: u32,
+    col_utf16: u32,
+    delta_lines: u32,
+    last_utf16: u32,
+) -> PointUtf16 {
+    if delta_lines == 0 {
+        PointUtf16::new(row, col_utf16.saturating_add(last_utf16))
+    } else {
+        PointUtf16::new(row.saturating_add(delta_lines), last_utf16)
+    }
+}
+
+/// Decide se `point` está contido dentro de um bloco com sumário exato `s`
+/// iniciado em `(cur_bytes, cur_row, cur_col)`:
+/// - `Some(Some(exact_end))`: `point` coincide exatamente com o fim do bloco.
+/// - `Some(None)`: `point` está estritamente dentro do bloco (é preciso descer/varrer).
+/// - `None`: `point` está além do bloco; `cur_*` é avançado por `s`.
+#[inline]
+fn test_point_against_summary(
+    point: Point,
+    s: TextSummary,
+    cur_bytes: &mut usize,
+    cur_row: &mut u32,
+    cur_col: &mut u32,
+) -> Option<Option<ByteOffset>> {
+    let (next_row, next_col) = if s.lines == 0 {
+        (*cur_row, cur_col.saturating_add(s.last_line_bytes))
+    } else {
+        (cur_row.saturating_add(s.lines), s.last_line_bytes)
+    };
+
+    if next_row > point.row {
+        return Some(None);
+    }
+    if next_row == point.row {
+        if point.col_byte < next_col {
+            return Some(None);
+        }
+        if point.col_byte == next_col {
+            return Some(Some(ByteOffset(*cur_bytes + s.bytes)));
+        }
+    }
+
+    *cur_bytes += s.bytes;
+    *cur_row = next_row;
+    *cur_col = next_col;
+    None
+}
+
+#[inline]
+fn test_point_utf16_against_summary(
+    point: PointUtf16,
+    s: TextSummary,
+    cur_bytes: &mut usize,
+    cur_row: &mut u32,
+    cur_col_utf16: &mut u32,
+) -> Option<Option<ByteOffset>> {
+    let (next_row, next_col_utf16) = if s.lines == 0 {
+        (*cur_row, cur_col_utf16.saturating_add(s.last_line_utf16))
+    } else {
+        (cur_row.saturating_add(s.lines), s.last_line_utf16)
+    };
+
+    if next_row > point.row {
+        return Some(None);
+    }
+    if next_row == point.row {
+        if point.col_utf16 < next_col_utf16 {
+            return Some(None);
+        }
+        if point.col_utf16 == next_col_utf16 {
+            return Some(Some(ByteOffset(*cur_bytes + s.bytes)));
+        }
+    }
+
+    *cur_bytes += s.bytes;
+    *cur_row = next_row;
+    *cur_col_utf16 = next_col_utf16;
+    None
+}
+
+fn scan_point_in_str(text: &str, point: Point, cur_bytes: usize, cur_row: u32, cur_col: u32) -> ByteOffset {
+    let bytes = text.as_bytes();
+    let line_start = find_nth_newline_start(bytes, point.row - cur_row).unwrap_or(bytes.len());
+    let line_end = line_content_end(bytes, line_start);
+    let rem_col = if cur_row == point.row {
+        point.col_byte.saturating_sub(cur_col) as usize
+    } else {
+        point.col_byte as usize
+    };
+    let clamped_abs = line_start + rem_col.min(line_end - line_start);
+    let valid_local = floor_char_boundary(text, clamped_abs);
+    ByteOffset(cur_bytes + valid_local)
+}
+
+fn scan_point_utf16_in_str(
+    text: &str,
+    point: PointUtf16,
+    cur_bytes: usize,
+    cur_row: u32,
+    cur_col_utf16: u32,
+) -> ByteOffset {
+    let bytes = text.as_bytes();
+    let line_start = find_nth_newline_start(bytes, point.row - cur_row).unwrap_or(bytes.len());
+    let line_end = line_content_end(bytes, line_start);
+    let rem_utf16 = if cur_row == point.row {
+        point.col_utf16.saturating_sub(cur_col_utf16)
+    } else {
+        point.col_utf16
+    };
+    let rel_byte = utf16_offset_to_byte(&bytes[line_start..line_end], rem_utf16);
+    ByteOffset(cur_bytes + line_start + rel_byte)
+}
+
+fn find_point_in_root(
+    root: &Root,
+    point: Point,
+    cur_bytes: &mut usize,
+    cur_row: &mut u32,
+    cur_col: &mut u32,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<Option<ByteOffset>> {
+    match root {
+        Root::Leaf(leaf) => find_point_in_leaf(leaf, point, cur_bytes, cur_row, cur_col, storage),
+        Root::Internal(node) => {
+            find_point_in_internal(node, point, cur_bytes, cur_row, cur_col, storage)
+        }
+    }
+}
+
+fn find_point_in_internal(
+    node: &InternalNode,
+    point: Point,
+    cur_bytes: &mut usize,
+    cur_row: &mut u32,
+    cur_col: &mut u32,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<Option<ByteOffset>> {
+    for idx in 0..node.len() {
+        if node.child_is_fully_indexed(idx) {
+            let s = node.child_summaries[idx];
+            match test_point_against_summary(point, s, cur_bytes, cur_row, cur_col) {
+                Some(Some(exact)) => return Ok(Some(exact)),
+                Some(None) => {
+                    return match &node.children {
+                        ChildArray::Internal(nodes) => find_point_in_internal(
+                            &nodes[idx],
+                            point,
+                            cur_bytes,
+                            cur_row,
+                            cur_col,
+                            storage,
+                        ),
+                        ChildArray::Leaf(leaves) => find_point_in_leaf(
+                            &leaves[idx],
+                            point,
+                            cur_bytes,
+                            cur_row,
+                            cur_col,
+                            storage,
+                        ),
+                    };
+                }
+                None => continue,
+            }
+        }
+
+        // Subárvore não totalmente indexada: desce sob demanda e para assim que encontrar!
+        let found = match &node.children {
+            ChildArray::Internal(nodes) => {
+                find_point_in_internal(&nodes[idx], point, cur_bytes, cur_row, cur_col, storage)?
+            }
+            ChildArray::Leaf(leaves) => {
+                find_point_in_leaf(&leaves[idx], point, cur_bytes, cur_row, cur_col, storage)?
+            }
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+fn find_point_in_leaf(
+    leaf: &LeafNode,
+    point: Point,
+    cur_bytes: &mut usize,
+    cur_row: &mut u32,
+    cur_col: &mut u32,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<Option<ByteOffset>> {
+    match leaf {
+        LeafNode::Inline { summary, .. } => {
+            match test_point_against_summary(point, *summary, cur_bytes, cur_row, cur_col) {
+                Some(Some(exact)) => Ok(Some(exact)),
+                Some(None) => {
+                    let text = leaf.as_inline_str().expect("variante Inline");
+                    Ok(Some(scan_point_in_str(
+                        text, point, *cur_bytes, *cur_row, *cur_col,
+                    )))
+                }
+                None => Ok(None),
+            }
+        }
+        LeafNode::FilePieces {
+            indexed_mask,
+            pieces,
+            ..
+        } => {
+            let storage = storage
+                .ok_or_else(|| io::Error::other("Tier2Storage ausente em find_point_in_leaf"))?;
+            for (i, piece) in pieces.iter().enumerate() {
+                let s = if (*indexed_mask & (1u16 << i)) != 0 {
+                    piece.summary
+                } else {
+                    storage.resolve_piece_summary(piece)?
+                };
+                match test_point_against_summary(point, s, cur_bytes, cur_row, cur_col) {
+                    Some(Some(exact)) => return Ok(Some(exact)),
+                    Some(None) => {
+                        let chunk = storage.read_piece_text(piece)?;
+                        return Ok(Some(scan_point_in_str(
+                            chunk.as_str(),
+                            point,
+                            *cur_bytes,
+                            *cur_row,
+                            *cur_col,
+                        )));
+                    }
+                    None => continue,
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn find_point_utf16_in_root(
+    root: &Root,
+    point: PointUtf16,
+    cur_bytes: &mut usize,
+    cur_row: &mut u32,
+    cur_col_utf16: &mut u32,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<Option<ByteOffset>> {
+    match root {
+        Root::Leaf(leaf) => {
+            find_point_utf16_in_leaf(leaf, point, cur_bytes, cur_row, cur_col_utf16, storage)
+        }
+        Root::Internal(node) => {
+            find_point_utf16_in_internal(node, point, cur_bytes, cur_row, cur_col_utf16, storage)
+        }
+    }
+}
+
+fn find_point_utf16_in_internal(
+    node: &InternalNode,
+    point: PointUtf16,
+    cur_bytes: &mut usize,
+    cur_row: &mut u32,
+    cur_col_utf16: &mut u32,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<Option<ByteOffset>> {
+    for idx in 0..node.len() {
+        if node.child_is_fully_indexed(idx) {
+            let s = node.child_summaries[idx];
+            match test_point_utf16_against_summary(point, s, cur_bytes, cur_row, cur_col_utf16) {
+                Some(Some(exact)) => return Ok(Some(exact)),
+                Some(None) => {
+                    return match &node.children {
+                        ChildArray::Internal(nodes) => find_point_utf16_in_internal(
+                            &nodes[idx],
+                            point,
+                            cur_bytes,
+                            cur_row,
+                            cur_col_utf16,
+                            storage,
+                        ),
+                        ChildArray::Leaf(leaves) => find_point_utf16_in_leaf(
+                            &leaves[idx],
+                            point,
+                            cur_bytes,
+                            cur_row,
+                            cur_col_utf16,
+                            storage,
+                        ),
+                    };
+                }
+                None => continue,
+            }
+        }
+
+        let found = match &node.children {
+            ChildArray::Internal(nodes) => find_point_utf16_in_internal(
+                &nodes[idx],
+                point,
+                cur_bytes,
+                cur_row,
+                cur_col_utf16,
+                storage,
+            )?,
+            ChildArray::Leaf(leaves) => find_point_utf16_in_leaf(
+                &leaves[idx],
+                point,
+                cur_bytes,
+                cur_row,
+                cur_col_utf16,
+                storage,
+            )?,
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+fn find_point_utf16_in_leaf(
+    leaf: &LeafNode,
+    point: PointUtf16,
+    cur_bytes: &mut usize,
+    cur_row: &mut u32,
+    cur_col_utf16: &mut u32,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<Option<ByteOffset>> {
+    match leaf {
+        LeafNode::Inline { summary, .. } => {
+            match test_point_utf16_against_summary(point, *summary, cur_bytes, cur_row, cur_col_utf16)
+            {
+                Some(Some(exact)) => Ok(Some(exact)),
+                Some(None) => {
+                    let text = leaf.as_inline_str().expect("variante Inline");
+                    Ok(Some(scan_point_utf16_in_str(
+                        text,
+                        point,
+                        *cur_bytes,
+                        *cur_row,
+                        *cur_col_utf16,
+                    )))
+                }
+                None => Ok(None),
+            }
+        }
+        LeafNode::FilePieces {
+            indexed_mask,
+            pieces,
+            ..
+        } => {
+            let storage = storage.ok_or_else(|| {
+                io::Error::other("Tier2Storage ausente em find_point_utf16_in_leaf")
+            })?;
+            for (i, piece) in pieces.iter().enumerate() {
+                let s = if (*indexed_mask & (1u16 << i)) != 0 {
+                    piece.summary
+                } else {
+                    storage.resolve_piece_summary(piece)?
+                };
+                match test_point_utf16_against_summary(point, s, cur_bytes, cur_row, cur_col_utf16)
+                {
+                    Some(Some(exact)) => return Ok(Some(exact)),
+                    Some(None) => {
+                        let chunk = storage.read_piece_text(piece)?;
+                        return Ok(Some(scan_point_utf16_in_str(
+                            chunk.as_str(),
+                            point,
+                            *cur_bytes,
+                            *cur_row,
+                            *cur_col_utf16,
+                        )));
+                    }
+                    None => continue,
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+// ============================================================================
+// Helpers internos: mutações CoW locais Tier 1 (fast-path)
 // ============================================================================
 
 fn insert_local_internal(
@@ -1169,6 +2435,7 @@ fn insert_local_internal(
                 }
                 Some(right_child) => {
                     node.child_summaries[chosen] = nodes[chosen].summary;
+                    node.recompute_indexed_mask();
                     insert_internal_child_after_and_maybe_split(node, chosen, right_child)
                 }
             }
@@ -1199,8 +2466,6 @@ fn remove_local_internal(node_arc: &mut Arc<InternalNode>, mut start: usize, end
     node.refresh_child_summary(chosen);
 }
 
-/// Substitui `leaves[idx]` por 1..=3 novas folhas, dividindo `node` em dois nós
-/// internos balanceados caso exceda [`MAX_CHILDREN`].
 fn replace_leaf_children_and_maybe_split(
     node: &mut InternalNode,
     idx: usize,
@@ -1214,7 +2479,6 @@ fn replace_leaf_children_and_maybe_split(
     for leaf in leaves.drain(..idx) {
         all.push(leaf);
     }
-    // Descarta a folha antiga em `idx` (agora índice 0 após drain).
     let _ = leaves.remove(0);
     for leaf in replacement {
         all.push(leaf);
@@ -1246,8 +2510,6 @@ fn replace_leaf_children_and_maybe_split(
     }
 }
 
-/// Insere `right_child` logo após `idx` em `node`, dividindo `node` em dois nós
-/// balanceados caso atinja `MAX_CHILDREN + 1`.
 fn insert_internal_child_after_and_maybe_split(
     node: &mut InternalNode,
     idx: usize,
@@ -1262,6 +2524,7 @@ fn insert_internal_child_after_and_maybe_split(
         let right_summary = right_child.summary;
         children.insert(idx + 1, right_child);
         node.child_summaries.insert(idx + 1, right_summary);
+        node.recompute_indexed_mask();
         node.recompute_summary();
         return None;
     }
@@ -1289,46 +2552,236 @@ fn insert_internal_child_after_and_maybe_split(
 }
 
 // ============================================================================
-// Helpers internos: split, concat e cura de fronteira `\r | \n`
+// Helpers internos: split com materialização Tier 2 -> Tier 1 e concat Dual-Tier
 // ============================================================================
 
-fn wrap_leaf_slice(leaves: &[Arc<LeafNode>]) -> TextBuffer {
-    match leaves.len() {
-        0 => TextBuffer::new(),
-        1 => TextBuffer {
-            root: Root::Leaf(Arc::clone(&leaves[0])),
+/// Divide `root` em `(left, right)` no byte `pos`, materializando apenas a
+/// vizinhança (~1–4 KiB) em `LeafNode::Inline` caso o corte caia no interior de
+/// uma [`FilePiece`] Tier 2. Em caso de erro de I/O, devolve o `root` original intacto.
+fn try_split_root_for_edit(
+    root: Root,
+    pos: usize,
+    storage: Option<&Tier2Storage>,
+) -> Result<(Root, Root), (Root, io::Error)> {
+    let total = root.summary().bytes;
+    if pos == 0 {
+        return Ok((Root::Leaf(Arc::clone(empty_leaf())), root));
+    }
+    if pos == total {
+        return Ok((root, Root::Leaf(Arc::clone(empty_leaf()))));
+    }
+
+    match &root {
+        Root::Leaf(leaf) => match split_leaf_for_edit(leaf, pos, storage) {
+            Ok(pair) => Ok(pair),
+            Err(err) => Err((root, err)),
         },
+        Root::Internal(internal) => match split_internal_for_edit(internal, pos, storage) {
+            Ok(pair) => Ok(pair),
+            Err(err) => Err((root, err)),
+        },
+    }
+}
+
+fn split_leaf_for_edit(
+    leaf: &LeafNode,
+    pos: usize,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<(Root, Root)> {
+    match leaf {
+        LeafNode::Inline { .. } => {
+            let text = leaf.as_inline_str().expect("variante Inline");
+            let (l, r) = text.split_at(pos);
+            Ok((build_root_from_str(l), build_root_from_str(r)))
+        }
+        LeafNode::FilePieces {
+            indexed_mask,
+            pieces,
+            ..
+        } => split_file_pieces_leaf_for_edit(pieces, *indexed_mask, pos, storage),
+    }
+}
+
+/// Divide uma folha `LeafNode::FilePieces` em `pos`, preservando todas as peças
+/// anteriores e posteriores intocadas e materializando somente a vizinhança
+/// (~2–4 KiB) ao redor de `pos` caso o corte caia no interior de uma [`FilePiece`].
+fn split_file_pieces_leaf_for_edit(
+    pieces: &ArrayVec<FilePiece, MAX_CHILDREN>,
+    indexed_mask: u16,
+    mut pos: usize,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<(Root, Root)> {
+    let mut chosen = pieces.len() - 1;
+    for (i, p) in pieces.iter().enumerate() {
+        if pos < p.len() || i + 1 == pieces.len() {
+            chosen = i;
+            break;
+        }
+        pos -= p.len();
+    }
+
+    // Peças estritamente à esquerda e estritamente à direita permanecem 100% intocadas em Tier 2.
+    let mut left_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+    let mut left_mask = 0u16;
+    for (i, &p) in pieces[..chosen].iter().enumerate() {
+        left_pieces.push(p);
+        if (indexed_mask & (1u16 << i)) != 0 {
+            left_mask |= 1u16 << i;
+        }
+    }
+
+    let mut right_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+    let mut right_mask = 0u16;
+    for (offset_i, &p) in pieces[chosen + 1..].iter().enumerate() {
+        let orig_i = chosen + 1 + offset_i;
+        right_pieces.push(p);
+        if (indexed_mask & (1u16 << orig_i)) != 0 {
+            right_mask |= 1u16 << offset_i;
+        }
+    }
+
+    let target = pieces[chosen];
+    if pos == 0 {
+        // Corte exato no início de `target`: move `target` inteiro para a direita sem I/O.
+        let mut r_all: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+        let mut r_mask = 0u16;
+        r_all.push(target);
+        if (indexed_mask & (1u16 << chosen)) != 0 {
+            r_mask |= 1u16;
+        }
+        for (i, &p) in right_pieces.iter().enumerate() {
+            r_all.push(p);
+            if (right_mask & (1u16 << i)) != 0 {
+                r_mask |= 1u16 << (i + 1);
+            }
+        }
+        let left_root = pieces_to_root(left_pieces, left_mask);
+        let right_root = pieces_to_root(r_all, r_mask);
+        return Ok((left_root, right_root));
+    }
+
+    if pos == target.len() {
+        // Corte exato no fim de `target`: move `target` inteiro para a esquerda sem I/O.
+        let l_idx = left_pieces.len();
+        left_pieces.push(target);
+        if (indexed_mask & (1u16 << chosen)) != 0 {
+            left_mask |= 1u16 << l_idx;
+        }
+        return Ok((
+            pieces_to_root(left_pieces, left_mask),
+            pieces_to_root(right_pieces, right_mask),
+        ));
+    }
+
+    // Corte no interior de `target`: lê apenas esta peça (<= 64 KiB) do LRU Cache
+    // e materializa somente a vizinhança (~2–4 KiB) em folhas `Inline` do Tier 1.
+    let storage = storage
+        .ok_or_else(|| io::Error::other("Tier2Storage ausente ao materializar FilePiece"))?;
+    let chunk = storage.read_piece_text(&target)?;
+    let text = chunk.as_str();
+    let piece_len = text.len();
+
+    let raw_win_start = pos.saturating_sub(MATERIALIZE_HALF_WINDOW);
+    let raw_win_end = (pos + MATERIALIZE_HALF_WINDOW).min(piece_len);
+
+    // Absorve prefixos/sufixos muito curtos (< MAX_INLINE_BYTES) na janela inline.
+    let win_start = if raw_win_start < MAX_INLINE_BYTES {
+        0
+    } else {
+        floor_valid_boundary(text, raw_win_start)
+    };
+    let win_end = if piece_len - raw_win_end < MAX_INLINE_BYTES {
+        piece_len
+    } else {
+        ceil_valid_boundary(text, raw_win_end)
+    };
+
+    // Prefixo imutável Tier 2 (já com TextSummary exato!).
+    if win_start > 0 {
+        let prefix_summary = TextSummary::from_str_slice(&text[..win_start]);
+        let l_idx = left_pieces.len();
+        left_pieces.push(FilePiece::indexed(
+            target.file_id,
+            target.file_offset,
+            win_start as u32,
+            prefix_summary,
+        ));
+        left_mask |= 1u16 << l_idx;
+    }
+
+    // Sufixo imutável Tier 2 (já com TextSummary exato!).
+    let mut final_right_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+    let mut final_right_mask = 0u16;
+    if win_end < piece_len {
+        let suffix_len = (piece_len - win_end) as u32;
+        let suffix_summary = TextSummary::from_str_slice(&text[win_end..]);
+        final_right_pieces.push(FilePiece::indexed(
+            target.file_id,
+            target.file_offset + win_end as u64,
+            suffix_len,
+            suffix_summary,
+        ));
+        final_right_mask |= 1u16;
+    }
+    for (i, &p) in right_pieces.iter().enumerate() {
+        let dst = final_right_pieces.len();
+        final_right_pieces.push(p);
+        if (right_mask & (1u16 << i)) != 0 {
+            final_right_mask |= 1u16 << dst;
+        }
+    }
+
+    let left_tier2 = pieces_to_root(left_pieces, left_mask);
+    let left_inline = build_root_from_str(&text[win_start..pos]);
+    let right_inline = build_root_from_str(&text[pos..win_end]);
+    let right_tier2 = pieces_to_root(final_right_pieces, final_right_mask);
+
+    let left = concat_roots(left_tier2, left_inline, Some(storage))?;
+    let right = concat_roots(right_inline, right_tier2, Some(storage))?;
+    Ok((left, right))
+}
+
+fn pieces_to_root(pieces: ArrayVec<FilePiece, MAX_CHILDREN>, indexed_mask: u16) -> Root {
+    if pieces.is_empty() {
+        Root::Leaf(Arc::clone(empty_leaf()))
+    } else {
+        Root::Leaf(Arc::new(LeafNode::from_file_pieces(pieces, indexed_mask)))
+    }
+}
+
+fn wrap_leaf_slice_root(leaves: &[Arc<LeafNode>]) -> Root {
+    match leaves.len() {
+        0 => Root::Leaf(Arc::clone(empty_leaf())),
+        1 => Root::Leaf(Arc::clone(&leaves[0])),
         _ => {
             let mut arr = ArrayVec::new();
             for leaf in leaves {
                 arr.push(Arc::clone(leaf));
             }
-            TextBuffer {
-                root: Root::Internal(Arc::new(InternalNode::from_leaves(arr))),
-            }
+            Root::Internal(Arc::new(InternalNode::from_leaves(arr)))
         }
     }
 }
 
-fn wrap_internal_slice(height: u8, nodes: &[Arc<InternalNode>]) -> TextBuffer {
+fn wrap_internal_slice_root(height: u8, nodes: &[Arc<InternalNode>]) -> Root {
     match nodes.len() {
-        0 => TextBuffer::new(),
-        1 => TextBuffer {
-            root: Root::Internal(Arc::clone(&nodes[0])),
-        },
+        0 => Root::Leaf(Arc::clone(empty_leaf())),
+        1 => Root::Internal(Arc::clone(&nodes[0])),
         _ => {
             let mut arr = ArrayVec::new();
             for node in nodes {
                 arr.push(Arc::clone(node));
             }
-            TextBuffer {
-                root: Root::Internal(Arc::new(InternalNode::from_internals(height, arr))),
-            }
+            Root::Internal(Arc::new(InternalNode::from_internals(height, arr)))
         }
     }
 }
 
-fn split_internal(node: &InternalNode, mut offset: usize) -> (TextBuffer, TextBuffer) {
+fn split_internal_for_edit(
+    node: &InternalNode,
+    mut offset: usize,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<(Root, Root)> {
     let mut chosen = node.len() - 1;
     for (idx, s) in node.child_summaries.iter().enumerate() {
         if offset < s.bytes || idx + 1 == node.len() {
@@ -1340,24 +2793,520 @@ fn split_internal(node: &InternalNode, mut offset: usize) -> (TextBuffer, TextBu
 
     match &node.children {
         ChildArray::Leaf(leaves) => {
-            let left_prefix = wrap_leaf_slice(&leaves[..chosen]);
-            let right_suffix = wrap_leaf_slice(&leaves[chosen + 1..]);
-            let (mid_l, mid_r) = leaves[chosen].as_str().split_at(offset);
-            let left = left_prefix.concat(TextBuffer::from_str(mid_l));
-            let right = TextBuffer::from_str(mid_r).concat(right_suffix);
-            (left, right)
+            let left_prefix = wrap_leaf_slice_root(&leaves[..chosen]);
+            let right_suffix = wrap_leaf_slice_root(&leaves[chosen + 1..]);
+            let (mid_l, mid_r) = split_leaf_for_edit(&leaves[chosen], offset, storage)?;
+            let left = concat_roots(left_prefix, mid_l, storage)?;
+            let right = concat_roots(mid_r, right_suffix, storage)?;
+            Ok((left, right))
         }
         ChildArray::Internal(nodes) => {
-            let left_prefix = wrap_internal_slice(node.height, &nodes[..chosen]);
-            let right_suffix = wrap_internal_slice(node.height, &nodes[chosen + 1..]);
-            let (mid_left, mid_right) = split_internal(&nodes[chosen], offset);
-            (left_prefix.concat(mid_left), mid_right.concat(right_suffix))
+            let left_prefix = wrap_internal_slice_root(node.height, &nodes[..chosen]);
+            let right_suffix = wrap_internal_slice_root(node.height, &nodes[chosen + 1..]);
+            let (mid_l, mid_r) = split_internal_for_edit(&nodes[chosen], offset, storage)?;
+            let left = concat_roots(left_prefix, mid_l, storage)?;
+            let right = concat_roots(mid_r, right_suffix, storage)?;
+            Ok((left, right))
         }
     }
 }
 
-fn prepend_leaf(root: &mut Arc<InternalNode>, leaf: Arc<LeafNode>) {
-    if let Some(right_sibling) = prepend_leaf_recursive(root, leaf) {
+/// Verifica se o último byte de `leaf` é `'\r'` (em $O(1)$, lendo apenas 1 byte
+/// via LRU Cache para `LeafNode::FilePieces`).
+fn leaf_ends_with_cr(leaf: &LeafNode, storage: Option<&Tier2Storage>) -> io::Result<bool> {
+    match leaf {
+        LeafNode::Inline { .. } => Ok(leaf
+            .as_inline_bytes()
+            .expect("variante Inline")
+            .last()
+            == Some(&b'\r')),
+        LeafNode::FilePieces { pieces, .. } => {
+            let last = pieces.last().expect("FilePieces não vazia");
+            let storage = storage
+                .ok_or_else(|| io::Error::other("Tier2Storage ausente em leaf_ends_with_cr"))?;
+            let last_off = last.file_offset + u64::from(last.byte_len) - 1;
+            Ok(storage.read_single_byte(FileId(last.file_id), last_off)? == b'\r')
+        }
+    }
+}
+
+/// Verifica se o primeiro byte de `leaf` é `'\n'` (em $O(1)$, lendo apenas 1 byte
+/// via LRU Cache para `LeafNode::FilePieces`).
+fn leaf_starts_with_lf(leaf: &LeafNode, storage: Option<&Tier2Storage>) -> io::Result<bool> {
+    match leaf {
+        LeafNode::Inline { .. } => Ok(leaf
+            .as_inline_bytes()
+            .expect("variante Inline")
+            .first()
+            == Some(&b'\n')),
+        LeafNode::FilePieces { pieces, .. } => {
+            let first = pieces.first().expect("FilePieces não vazia");
+            let storage = storage
+                .ok_or_else(|| io::Error::other("Tier2Storage ausente em leaf_starts_with_lf"))?;
+            Ok(storage.read_single_byte(FileId(first.file_id), first.file_offset)? == b'\n')
+        }
+    }
+}
+
+/// Determina se a junção entre `left_last` e `right_first` precisa de fusão,
+/// rebalanceamento de folha `Inline` sub-ocupada ou cura de costura `\r | \n`.
+fn seam_needs_repair(
+    left_last: &LeafNode,
+    right_first: &LeafNode,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<bool> {
+    match (left_last, right_first) {
+        (LeafNode::Inline { .. }, LeafNode::Inline { .. }) => {
+            if left_last.len() + right_first.len() <= MAX_INLINE_BYTES
+                || left_last.len() < MIN_INLINE_BYTES
+                || right_first.len() < MIN_INLINE_BYTES
+            {
+                return Ok(true);
+            }
+        }
+        (
+            LeafNode::FilePieces { pieces: lp, .. },
+            LeafNode::FilePieces { pieces: rp, .. },
+        ) => {
+            if lp.len() + rp.len() <= MAX_CHILDREN {
+                return Ok(true);
+            }
+        }
+        (LeafNode::Inline { .. }, LeafNode::FilePieces { .. }) => {
+            if left_last.len() < MIN_INLINE_BYTES {
+                return Ok(true);
+            }
+        }
+        (LeafNode::FilePieces { .. }, LeafNode::Inline { .. }) => {
+            if right_first.len() < MIN_INLINE_BYTES {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(leaf_ends_with_cr(left_last, storage)? && leaf_starts_with_lf(right_first, storage)?)
+}
+
+/// Funde/repara duas folhas adjacentes de costura (em qualquer combinação
+/// `Inline` / `FilePieces`), retornando 1..=4 folhas que respeitam todos os
+/// invariantes da B+ Tree (UTF-8, CRLF e ocupação mínima).
+fn join_seam_leaves(
+    left: Arc<LeafNode>,
+    right: Arc<LeafNode>,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<ArrayVec<Arc<LeafNode>, 4>> {
+    let mut out = ArrayVec::new();
+
+    match (left.as_ref(), right.as_ref()) {
+        (LeafNode::Inline { .. }, LeafNode::Inline { .. }) => {
+            let l_str = left.as_inline_str().expect("Inline");
+            let r_str = right.as_inline_str().expect("Inline");
+            for leaf in LeafNode::split_concat(l_str, r_str) {
+                out.push(leaf);
+            }
+            Ok(out)
+        }
+        (
+            LeafNode::FilePieces {
+                indexed_mask: l_mask,
+                pieces: l_pieces,
+                ..
+            },
+            LeafNode::FilePieces {
+                indexed_mask: r_mask,
+                pieces: r_pieces,
+                ..
+            },
+        ) => {
+            let crlf_seam = leaf_ends_with_cr(&left, storage)?
+                && leaf_starts_with_lf(&right, storage)?;
+            if !crlf_seam {
+                if l_pieces.len() + r_pieces.len() <= MAX_CHILDREN {
+                    let mut merged = l_pieces.clone();
+                    let mut mask = *l_mask;
+                    let base = merged.len();
+                    for (i, &p) in r_pieces.iter().enumerate() {
+                        merged.push(p);
+                        if (*r_mask & (1u16 << i)) != 0 {
+                            mask |= 1u16 << (base + i);
+                        }
+                    }
+                    out.push(Arc::new(LeafNode::from_file_pieces(merged, mask)));
+                } else {
+                    out.push(left);
+                    out.push(right);
+                }
+                return Ok(out);
+            }
+
+            // Cura costura `\r | \n` entre duas folhas Tier 2: retira `\r` da última peça
+            // de `left` e materializa o prefixo de `right` em uma folha Inline ponte.
+            let storage = storage
+                .ok_or_else(|| io::Error::other("Tier2Storage ausente na cura CRLF"))?;
+            let (l_trimmed, popped_cr) = pop_last_cr_from_file_pieces(l_pieces, *l_mask, storage)?;
+            debug_assert!(popped_cr);
+            let inline_cr = Arc::new(LeafNode::from_str("\r"));
+            let bridge = merge_inline_with_right_file_pieces(inline_cr, r_pieces, *r_mask, storage)?;
+
+            if let Some(l_leaf) = l_trimmed {
+                out.push(l_leaf);
+            }
+            for leaf in bridge {
+                out.push(leaf);
+            }
+            Ok(out)
+        }
+        (
+            LeafNode::Inline { .. },
+            LeafNode::FilePieces {
+                indexed_mask: r_mask,
+                pieces: r_pieces,
+                ..
+            },
+        ) => {
+            let storage = storage.ok_or_else(|| {
+                io::Error::other("Tier2Storage ausente ao mesclar Inline + FilePieces")
+            })?;
+            merge_inline_with_right_file_pieces(left, r_pieces, *r_mask, storage)
+        }
+        (
+            LeafNode::FilePieces {
+                indexed_mask: l_mask,
+                pieces: l_pieces,
+                ..
+            },
+            LeafNode::Inline { .. },
+        ) => {
+            let storage = storage.ok_or_else(|| {
+                io::Error::other("Tier2Storage ausente ao mesclar FilePieces + Inline")
+            })?;
+            merge_left_file_pieces_with_inline(l_pieces, *l_mask, right, storage)
+        }
+    }
+}
+
+/// Remove o último byte (`'\r'`) da última `FilePiece` de uma folha Tier 2,
+/// atualizando seu sumário caso a peça ainda tenha bytes restantes.
+fn pop_last_cr_from_file_pieces(
+    pieces: &ArrayVec<FilePiece, MAX_CHILDREN>,
+    indexed_mask: u16,
+    storage: &Tier2Storage,
+) -> io::Result<(Option<Arc<LeafNode>>, bool)> {
+    let mut new_pieces = pieces.clone();
+    let mut new_mask = indexed_mask;
+    let last_idx = new_pieces.len() - 1;
+    let last = new_pieces[last_idx];
+
+    if last.byte_len == 1 {
+        let _ = new_pieces.pop();
+        new_mask &= !(1u16 << last_idx);
+    } else {
+        let chunk = storage.read_piece_text(&last)?;
+        let text = chunk.as_str();
+        let trimmed = &text[..text.len() - 1];
+        new_pieces[last_idx] = FilePiece::indexed(
+            last.file_id,
+            last.file_offset,
+            trimmed.len() as u32,
+            TextSummary::from_str_slice(trimmed),
+        );
+        new_mask |= 1u16 << last_idx;
+    }
+
+    if new_pieces.is_empty() {
+        Ok((None, true))
+    } else {
+        Ok((
+            Some(Arc::new(LeafNode::from_file_pieces(new_pieces, new_mask))),
+            true,
+        ))
+    }
+}
+
+/// Materializa um prefixo mínimo (~1 KiB) de `right_pieces` e mescla com `left_inline`,
+/// garantindo ocupação mínima da folha `Inline` e zero costuras `\r | \n`.
+fn merge_inline_with_right_file_pieces(
+    left_inline: Arc<LeafNode>,
+    right_pieces: &ArrayVec<FilePiece, MAX_CHILDREN>,
+    right_mask: u16,
+    storage: &Tier2Storage,
+) -> io::Result<ArrayVec<Arc<LeafNode>, 4>> {
+    let mut buf = String::with_capacity(2 * MAX_INLINE_BYTES);
+    buf.push_str(left_inline.as_inline_str().expect("Inline"));
+
+    let mut rem_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+    let mut rem_mask = 0u16;
+    let mut idx = 0usize;
+
+    while idx < right_pieces.len() && buf.len() < MIN_INLINE_BYTES {
+        let piece = right_pieces[idx];
+        let chunk = storage.read_piece_text(&piece)?;
+        let text = chunk.as_str();
+        let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(buf.len());
+        let desired = MAX_INLINE_BYTES.min(max_take);
+
+        if text.len() <= max_take
+            && (text.len() <= desired || text.len() - desired < MAX_INLINE_BYTES)
+        {
+            buf.push_str(text);
+            idx += 1;
+            continue;
+        }
+
+        let cut = floor_valid_boundary(text, desired.min(text.len()));
+        if cut == 0 {
+            break;
+        }
+        buf.push_str(&text[..cut]);
+        let rest_str = &text[cut..];
+        if !rest_str.is_empty() {
+            let summary = TextSummary::from_str_slice(rest_str);
+            rem_pieces.push(FilePiece::indexed(
+                piece.file_id,
+                piece.file_offset + cut as u64,
+                rest_str.len() as u32,
+                summary,
+            ));
+            rem_mask |= 1u16;
+        }
+        idx += 1;
+        break;
+    }
+
+    // Se ainda houver costura `\r | \n` com a próxima peça restante, absorve pelo menos `\n` (até ~1 KiB).
+    if buf.ends_with('\r') && rem_pieces.is_empty() && idx < right_pieces.len() {
+        let piece = right_pieces[idx];
+        let first_b = storage.read_single_byte(FileId(piece.file_id), piece.file_offset)?;
+        if first_b == b'\n' {
+            let chunk = storage.read_piece_text(&piece)?;
+            let text = chunk.as_str();
+            let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(buf.len());
+            let desired = MAX_INLINE_BYTES.min(max_take).max(1);
+            let cut = if text.len() <= max_take && text.len() <= MAX_INLINE_BYTES {
+                text.len()
+            } else {
+                ceil_valid_boundary(text, 1).max(floor_valid_boundary(text, desired.min(text.len())))
+            };
+            let cut = cut.min(max_take);
+            // Garante que `cut` nunca parte UTF-8 ou `\r\n` e inclui ao menos o `\n` inicial.
+            let cut = floor_valid_boundary(text, cut).max(1);
+            buf.push_str(&text[..cut]);
+            let rest_str = &text[cut..];
+            if !rest_str.is_empty() {
+                rem_pieces.push(FilePiece::indexed(
+                    piece.file_id,
+                    piece.file_offset + cut as u64,
+                    rest_str.len() as u32,
+                    TextSummary::from_str_slice(rest_str),
+                ));
+                rem_mask |= 1u16;
+            }
+            idx += 1;
+        }
+    }
+
+    for (orig_i, &p) in right_pieces.iter().enumerate().skip(idx) {
+        let dst = rem_pieces.len();
+        rem_pieces.push(p);
+        if (right_mask & (1u16 << orig_i)) != 0 {
+            rem_mask |= 1u16 << dst;
+        }
+    }
+
+    let mut out = ArrayVec::new();
+    for leaf in LeafNode::split_concat(&buf, "") {
+        out.push(leaf);
+    }
+    if !rem_pieces.is_empty() {
+        out.push(Arc::new(LeafNode::from_file_pieces(rem_pieces, rem_mask)));
+    }
+    Ok(out)
+}
+
+/// Materializa um sufixo mínimo (~1 KiB) de `left_pieces` e mescla com `right_inline`,
+/// garantindo ocupação mínima da folha `Inline` e zero costuras `\r | \n`.
+fn merge_left_file_pieces_with_inline(
+    left_pieces: &ArrayVec<FilePiece, MAX_CHILDREN>,
+    left_mask: u16,
+    right_inline: Arc<LeafNode>,
+    storage: &Tier2Storage,
+) -> io::Result<ArrayVec<Arc<LeafNode>, 4>> {
+    let mut suffix_parts: Vec<String> = Vec::new();
+    let mut inline_len = right_inline.len();
+    let mut keep_count = left_pieces.len();
+    let mut trimmed_last: Option<FilePiece> = None;
+
+    while keep_count > 0 && inline_len < MIN_INLINE_BYTES {
+        let piece = left_pieces[keep_count - 1];
+        let chunk = storage.read_piece_text(&piece)?;
+        let text = chunk.as_str();
+        let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(inline_len);
+        let desired = MAX_INLINE_BYTES.min(max_take);
+
+        if text.len() <= max_take
+            && (text.len() <= desired || text.len() - desired < MAX_INLINE_BYTES)
+        {
+            suffix_parts.push(text.to_owned());
+            inline_len += text.len();
+            keep_count -= 1;
+            continue;
+        }
+
+        let raw_cut = text.len().saturating_sub(desired);
+        let cut = ceil_valid_boundary(text, raw_cut);
+        if cut >= text.len() {
+            break;
+        }
+        let prefix = &text[..cut];
+        let taken = &text[cut..];
+        suffix_parts.push(taken.to_owned());
+        inline_len += taken.len();
+        keep_count -= 1;
+        if !prefix.is_empty() {
+            trimmed_last = Some(FilePiece::indexed(
+                piece.file_id,
+                piece.file_offset,
+                prefix.len() as u32,
+                TextSummary::from_str_slice(prefix),
+            ));
+        }
+        break;
+    }
+
+    let mut combined = String::with_capacity(inline_len + 8);
+    for part in suffix_parts.into_iter().rev() {
+        combined.push_str(&part);
+    }
+    combined.push_str(right_inline.as_inline_str().expect("Inline"));
+
+    // Se ainda houver costura `\r | \n` entre a peça restante à esquerda e `combined`, puxa o `\r`.
+    if combined.starts_with('\n') && trimmed_last.is_none() && keep_count > 0 {
+        let piece = left_pieces[keep_count - 1];
+        let last_off = piece.file_offset + u64::from(piece.byte_len) - 1;
+        if storage.read_single_byte(FileId(piece.file_id), last_off)? == b'\r' {
+            let chunk = storage.read_piece_text(&piece)?;
+            let text = chunk.as_str();
+            let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(combined.len());
+            let desired = MAX_INLINE_BYTES.min(max_take).max(1);
+            let raw_cut = text.len().saturating_sub(desired);
+            let cut = ceil_valid_boundary(text, raw_cut).min(text.len() - 1);
+            let prefix = &text[..cut];
+            let taken = &text[cut..];
+            let mut next_combined = String::with_capacity(taken.len() + combined.len());
+            next_combined.push_str(taken);
+            next_combined.push_str(&combined);
+            combined = next_combined;
+            keep_count -= 1;
+            if !prefix.is_empty() {
+                trimmed_last = Some(FilePiece::indexed(
+                    piece.file_id,
+                    piece.file_offset,
+                    prefix.len() as u32,
+                    TextSummary::from_str_slice(prefix),
+                ));
+            }
+        }
+    }
+
+    let mut rem_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+    let mut rem_mask = 0u16;
+    for (i, &p) in left_pieces[..keep_count].iter().enumerate() {
+        rem_pieces.push(p);
+        if (left_mask & (1u16 << i)) != 0 {
+            rem_mask |= 1u16 << i;
+        }
+    }
+    if let Some(last_p) = trimmed_last {
+        let dst = rem_pieces.len();
+        rem_pieces.push(last_p);
+        rem_mask |= 1u16 << dst;
+    }
+
+    let mut out = ArrayVec::new();
+    if !rem_pieces.is_empty() {
+        out.push(Arc::new(LeafNode::from_file_pieces(rem_pieces, rem_mask)));
+    }
+    for leaf in LeafNode::split_concat(&combined, "") {
+        out.push(leaf);
+    }
+    Ok(out)
+}
+
+/// Concatena duas raízes válidas `left` e `right` em $O(\log N)$ preservando todos
+/// os invariantes Dual-Tier (ocupação mínima, UTF-8 e ausência de `\r | \n`).
+fn concat_roots(
+    left: Root,
+    right: Root,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<Root> {
+    if left.summary().bytes == 0 {
+        return Ok(right);
+    }
+    if right.summary().bytes == 0 {
+        return Ok(left);
+    }
+
+    if !seam_needs_repair(left.rightmost_leaf(), right.leftmost_leaf(), storage)? {
+        return Ok(join_roots_no_seam(left, right));
+    }
+
+    let (left_rest, left_last) = pop_rightmost_leaf_from_root(left);
+    let (right_first, right_rest) = pop_leftmost_leaf_from_root(right);
+    let repaired = join_seam_leaves(left_last, right_first, storage)?;
+
+    let mid_root = if repaired.len() == 1 {
+        Root::Leaf(Arc::clone(&repaired[0]))
+    } else {
+        let mut arr = ArrayVec::new();
+        for leaf in repaired {
+            arr.push(leaf);
+        }
+        Root::Internal(Arc::new(InternalNode::from_leaves(arr)))
+    };
+
+    let left_mid = match left_rest {
+        Some(lr) => concat_roots(lr, mid_root, storage)?,
+        None => mid_root,
+    };
+    match right_rest {
+        Some(rr) => concat_roots(left_mid, rr, storage),
+        None => Ok(left_mid),
+    }
+}
+
+/// Une duas raízes cuja costura entre a última folha de `left` e a primeira folha
+/// de `right` já é garantidamente válida (sem merge nem `\r | \n`).
+fn join_roots_no_seam(left: Root, right: Root) -> Root {
+    match (left, right) {
+        (Root::Leaf(l), Root::Leaf(r)) => {
+            let mut arr = ArrayVec::new();
+            arr.push(l);
+            arr.push(r);
+            Root::Internal(Arc::new(InternalNode::from_leaves(arr)))
+        }
+        (Root::Leaf(l), Root::Internal(mut r)) => {
+            prepend_raw_leaf(&mut r, l);
+            Root::Internal(r)
+        }
+        (Root::Internal(mut l), Root::Leaf(r)) => {
+            append_raw_leaf(&mut l, r);
+            Root::Internal(l)
+        }
+        (Root::Internal(l), Root::Internal(r)) => match join_internals(l, r) {
+            JoinOutcome::Single(node) => Root::Internal(node),
+            JoinOutcome::Split(a, b) => {
+                let new_height = a.height + 1;
+                let mut pair = ArrayVec::new();
+                pair.push(a);
+                pair.push(b);
+                Root::Internal(Arc::new(InternalNode::from_internals(new_height, pair)))
+            }
+        },
+    }
+}
+
+fn prepend_raw_leaf(root: &mut Arc<InternalNode>, leaf: Arc<LeafNode>) {
+    if let Some(right_sibling) = prepend_raw_leaf_recursive(root, leaf) {
         let left = Arc::clone(root);
         let new_height = left.height + 1;
         let mut pair = ArrayVec::new();
@@ -1367,31 +3316,56 @@ fn prepend_leaf(root: &mut Arc<InternalNode>, leaf: Arc<LeafNode>) {
     }
 }
 
-fn prepend_leaf_recursive(
+fn prepend_raw_leaf_recursive(
     node_arc: &mut Arc<InternalNode>,
     leaf: Arc<LeafNode>,
 ) -> Option<Arc<InternalNode>> {
     let node = Arc::make_mut(node_arc);
     match &mut node.children {
         ChildArray::Leaf(leaves) => {
-            let replacement = LeafNode::split_concat(leaf.as_str(), leaves[0].as_str());
-            replace_leaf_children_and_maybe_split(node, 0, replacement)
+            if leaves.len() < MAX_CHILDREN {
+                let s = leaf.summary();
+                leaves.insert(0, leaf);
+                node.child_summaries.insert(0, s);
+                node.recompute_indexed_mask();
+                node.recompute_summary();
+                None
+            } else {
+                let mut all: ArrayVec<Arc<LeafNode>, { MAX_CHILDREN + 1 }> = ArrayVec::new();
+                all.push(leaf);
+                for l in leaves.drain(..) {
+                    all.push(l);
+                }
+                let mid = all.len() / 2;
+                let mut left_leaves = ArrayVec::new();
+                let mut right_leaves = ArrayVec::new();
+                for (i, l) in all.into_iter().enumerate() {
+                    if i < mid {
+                        left_leaves.push(l);
+                    } else {
+                        right_leaves.push(l);
+                    }
+                }
+                *node = InternalNode::from_leaves(left_leaves);
+                Some(Arc::new(InternalNode::from_leaves(right_leaves)))
+            }
         }
-        ChildArray::Internal(nodes) => match prepend_leaf_recursive(&mut nodes[0], leaf) {
+        ChildArray::Internal(nodes) => match prepend_raw_leaf_recursive(&mut nodes[0], leaf) {
             None => {
                 node.refresh_child_summary(0);
                 None
             }
             Some(right_child) => {
                 node.child_summaries[0] = nodes[0].summary;
+                node.recompute_indexed_mask();
                 insert_internal_child_after_and_maybe_split(node, 0, right_child)
             }
         },
     }
 }
 
-fn append_leaf(root: &mut Arc<InternalNode>, leaf: Arc<LeafNode>) {
-    if let Some(right_sibling) = append_leaf_recursive(root, leaf) {
+fn append_raw_leaf(root: &mut Arc<InternalNode>, leaf: Arc<LeafNode>) {
+    if let Some(right_sibling) = append_raw_leaf_recursive(root, leaf) {
         let left = Arc::clone(root);
         let new_height = left.height + 1;
         let mut pair = ArrayVec::new();
@@ -1401,7 +3375,7 @@ fn append_leaf(root: &mut Arc<InternalNode>, leaf: Arc<LeafNode>) {
     }
 }
 
-fn append_leaf_recursive(
+fn append_raw_leaf_recursive(
     node_arc: &mut Arc<InternalNode>,
     leaf: Arc<LeafNode>,
 ) -> Option<Arc<InternalNode>> {
@@ -1409,60 +3383,63 @@ fn append_leaf_recursive(
     let last = node.len() - 1;
     match &mut node.children {
         ChildArray::Leaf(leaves) => {
-            let replacement = LeafNode::split_concat(leaves[last].as_str(), leaf.as_str());
-            replace_leaf_children_and_maybe_split(node, last, replacement)
+            if leaves.len() < MAX_CHILDREN {
+                let s = leaf.summary();
+                leaves.push(leaf);
+                node.child_summaries.push(s);
+                node.recompute_indexed_mask();
+                node.recompute_summary();
+                None
+            } else {
+                let mut all: ArrayVec<Arc<LeafNode>, { MAX_CHILDREN + 1 }> = ArrayVec::new();
+                for l in leaves.drain(..) {
+                    all.push(l);
+                }
+                all.push(leaf);
+                let mid = all.len() / 2;
+                let mut left_leaves = ArrayVec::new();
+                let mut right_leaves = ArrayVec::new();
+                for (i, l) in all.into_iter().enumerate() {
+                    if i < mid {
+                        left_leaves.push(l);
+                    } else {
+                        right_leaves.push(l);
+                    }
+                }
+                *node = InternalNode::from_leaves(left_leaves);
+                Some(Arc::new(InternalNode::from_leaves(right_leaves)))
+            }
         }
-        ChildArray::Internal(nodes) => match append_leaf_recursive(&mut nodes[last], leaf) {
+        ChildArray::Internal(nodes) => match append_raw_leaf_recursive(&mut nodes[last], leaf) {
             None => {
                 node.refresh_child_summary(last);
                 None
             }
             Some(right_child) => {
                 node.child_summaries[last] = nodes[last].summary;
+                node.recompute_indexed_mask();
                 insert_internal_child_after_and_maybe_split(node, last, right_child)
             }
         },
     }
 }
 
-fn pop_rightmost_ascii_byte(node_arc: &mut Arc<InternalNode>) -> u8 {
-    let node = Arc::make_mut(node_arc);
-    let last = node.len() - 1;
-    let byte = match &mut node.children {
-        ChildArray::Leaf(leaves) => Arc::make_mut(&mut leaves[last]).pop_last_ascii(),
-        ChildArray::Internal(nodes) => pop_rightmost_ascii_byte(&mut nodes[last]),
-    };
-    node.refresh_child_summary(last);
-    byte
-}
-
-fn pop_leftmost_ascii_byte(node_arc: &mut Arc<InternalNode>) -> u8 {
-    let node = Arc::make_mut(node_arc);
-    let byte = match &mut node.children {
-        ChildArray::Leaf(leaves) => Arc::make_mut(&mut leaves[0]).pop_first_ascii(),
-        ChildArray::Internal(nodes) => pop_leftmost_ascii_byte(&mut nodes[0]),
-    };
-    node.refresh_child_summary(0);
-    byte
-}
-
-fn pop_rightmost_leaf_from_internal(mut root: Arc<InternalNode>) -> (TextBuffer, Arc<LeafNode>) {
-    let (popped, _) = pop_rightmost_leaf_recursive(&mut root);
-    let remaining = if root.len() == 1 {
-        match &root.children {
-            ChildArray::Leaf(leaves) => TextBuffer {
-                root: Root::Leaf(Arc::clone(&leaves[0])),
-            },
-            ChildArray::Internal(nodes) => TextBuffer {
-                root: Root::Internal(Arc::clone(&nodes[0])),
-            },
+fn pop_rightmost_leaf_from_root(root: Root) -> (Option<Root>, Arc<LeafNode>) {
+    match root {
+        Root::Leaf(leaf) => (None, leaf),
+        Root::Internal(mut internal) => {
+            let (popped, _) = pop_rightmost_leaf_recursive(&mut internal);
+            let remaining = if internal.len() == 1 {
+                match &internal.children {
+                    ChildArray::Leaf(leaves) => Root::Leaf(Arc::clone(&leaves[0])),
+                    ChildArray::Internal(nodes) => Root::Internal(Arc::clone(&nodes[0])),
+                }
+            } else {
+                Root::Internal(internal)
+            };
+            (Some(remaining), popped)
         }
-    } else {
-        TextBuffer {
-            root: Root::Internal(root),
-        }
-    };
-    (remaining, popped)
+    }
 }
 
 fn pop_rightmost_leaf_recursive(node_arc: &mut Arc<InternalNode>) -> (Arc<LeafNode>, bool) {
@@ -1472,6 +3449,7 @@ fn pop_rightmost_leaf_recursive(node_arc: &mut Arc<InternalNode>) -> (Arc<LeafNo
             let popped = leaves.pop().expect("nó interno não pode estar vazio");
             let underfull = leaves.len() < MIN_CHILDREN;
             let _ = node.child_summaries.pop();
+            node.recompute_indexed_mask();
             node.recompute_summary();
             (popped, underfull)
         }
@@ -1488,8 +3466,47 @@ fn pop_rightmost_leaf_recursive(node_arc: &mut Arc<InternalNode>) -> (Arc<LeafNo
     }
 }
 
-/// Rebalanceia (empresta ou funde) os dois últimos filhos de `parent` quando o
-/// último filho ficou com `MIN_CHILDREN - 1` elementos.
+fn pop_leftmost_leaf_from_root(root: Root) -> (Arc<LeafNode>, Option<Root>) {
+    match root {
+        Root::Leaf(leaf) => (leaf, None),
+        Root::Internal(mut internal) => {
+            let (popped, _) = pop_leftmost_leaf_recursive(&mut internal);
+            let remaining = if internal.len() == 1 {
+                match &internal.children {
+                    ChildArray::Leaf(leaves) => Root::Leaf(Arc::clone(&leaves[0])),
+                    ChildArray::Internal(nodes) => Root::Internal(Arc::clone(&nodes[0])),
+                }
+            } else {
+                Root::Internal(internal)
+            };
+            (popped, Some(remaining))
+        }
+    }
+}
+
+fn pop_leftmost_leaf_recursive(node_arc: &mut Arc<InternalNode>) -> (Arc<LeafNode>, bool) {
+    let node = Arc::make_mut(node_arc);
+    match &mut node.children {
+        ChildArray::Leaf(leaves) => {
+            let popped = leaves.remove(0);
+            let underfull = leaves.len() < MIN_CHILDREN;
+            let _ = node.child_summaries.remove(0);
+            node.recompute_indexed_mask();
+            node.recompute_summary();
+            (popped, underfull)
+        }
+        ChildArray::Internal(nodes) => {
+            let (popped, underfull) = pop_leftmost_leaf_recursive(&mut nodes[0]);
+            if underfull && nodes.len() >= 2 {
+                rebalance_first_two_internal_children(node);
+            } else {
+                node.refresh_child_summary(0);
+            }
+            (popped, node.len() < MIN_CHILDREN)
+        }
+    }
+}
+
 fn rebalance_last_two_internal_children(parent: &mut InternalNode) {
     let ChildArray::Internal(nodes) = &mut parent.children else {
         unreachable!("rebalance_last_two requer height >= 2");
@@ -1498,7 +3515,6 @@ fn rebalance_last_two_internal_children(parent: &mut InternalNode) {
     let prev_idx = last_idx - 1;
 
     if nodes[prev_idx].len() > MIN_CHILDREN {
-        // Empresta o último filho de `prev` e insere na frente de `last`.
         let (prev_slice, last_slice) = nodes.split_at_mut(last_idx);
         let prev_node = Arc::make_mut(&mut prev_slice[prev_idx]);
         let last_node = Arc::make_mut(&mut last_slice[0]);
@@ -1516,19 +3532,65 @@ fn rebalance_last_two_internal_children(parent: &mut InternalNode) {
             _ => unreachable!("irmãos sempre têm mesma altura"),
         }
         last_node.child_summaries.insert(0, moved_summary);
+        prev_node.recompute_indexed_mask();
         prev_node.recompute_summary();
+        last_node.recompute_indexed_mask();
         last_node.recompute_summary();
 
         parent.child_summaries[prev_idx] = nodes[prev_idx].summary;
         parent.child_summaries[last_idx] = nodes[last_idx].summary;
+        parent.recompute_indexed_mask();
         parent.recompute_summary();
     } else {
-        // Funde `prev` (MIN_CHILDREN = 8) + `last` (7) = 15 <= MAX_CHILDREN (16).
         let last_arc = nodes.pop().expect("len >= 2");
         let _ = parent.child_summaries.pop();
         let prev_node = Arc::make_mut(&mut nodes[prev_idx]);
         append_internal_children(prev_node, &last_arc);
         parent.child_summaries[prev_idx] = prev_node.summary;
+        parent.recompute_indexed_mask();
+        parent.recompute_summary();
+    }
+}
+
+fn rebalance_first_two_internal_children(parent: &mut InternalNode) {
+    let ChildArray::Internal(nodes) = &mut parent.children else {
+        unreachable!("rebalance_first_two requer height >= 2");
+    };
+
+    if nodes[1].len() > MIN_CHILDREN {
+        let (first_slice, second_slice) = nodes.split_at_mut(1);
+        let first_node = Arc::make_mut(&mut first_slice[0]);
+        let second_node = Arc::make_mut(&mut second_slice[0]);
+
+        let moved_summary = second_node.child_summaries.remove(0);
+        match (&mut first_node.children, &mut second_node.children) {
+            (ChildArray::Leaf(fl), ChildArray::Leaf(sl)) => {
+                let moved = sl.remove(0);
+                fl.push(moved);
+            }
+            (ChildArray::Internal(fi), ChildArray::Internal(si)) => {
+                let moved = si.remove(0);
+                fi.push(moved);
+            }
+            _ => unreachable!("irmãos sempre têm mesma altura"),
+        }
+        first_node.child_summaries.push(moved_summary);
+        first_node.recompute_indexed_mask();
+        first_node.recompute_summary();
+        second_node.recompute_indexed_mask();
+        second_node.recompute_summary();
+
+        parent.child_summaries[0] = nodes[0].summary;
+        parent.child_summaries[1] = nodes[1].summary;
+        parent.recompute_indexed_mask();
+        parent.recompute_summary();
+    } else {
+        let second_arc = nodes.remove(1);
+        let _ = parent.child_summaries.remove(1);
+        let first_node = Arc::make_mut(&mut nodes[0]);
+        append_internal_children(first_node, &second_arc);
+        parent.child_summaries[0] = first_node.summary;
+        parent.recompute_indexed_mask();
         parent.recompute_summary();
     }
 }
@@ -1552,6 +3614,7 @@ fn append_internal_children(dst: &mut InternalNode, src: &InternalNode) {
     for &s in &src.child_summaries {
         dst.child_summaries.push(s);
     }
+    dst.recompute_indexed_mask();
     dst.recompute_summary();
 }
 
@@ -1572,7 +3635,6 @@ fn join_internals(left: Arc<InternalNode>, right: Arc<InternalNode>) -> JoinOutc
         if left.len() >= MIN_CHILDREN && right.len() >= MIN_CHILDREN {
             return JoinOutcome::Split(left, right);
         }
-        // Redistribui quando um dos nós era raiz com `< MIN_CHILDREN` filhos.
         let (a, b) = redistribute_same_height(&left, &right);
         return JoinOutcome::Split(a, b);
     }
@@ -1592,6 +3654,7 @@ fn join_internals(left: Arc<InternalNode>, right: Arc<InternalNode>) -> JoinOutc
                 let s = merged.summary;
                 children.push(merged);
                 left_node.child_summaries.push(s);
+                left_node.recompute_indexed_mask();
                 left_node.recompute_summary();
                 JoinOutcome::Single(left_arc)
             }
@@ -1603,6 +3666,7 @@ fn join_internals(left: Arc<InternalNode>, right: Arc<InternalNode>) -> JoinOutc
                     children.push(b);
                     left_node.child_summaries.push(sa);
                     left_node.child_summaries.push(sb);
+                    left_node.recompute_indexed_mask();
                     left_node.recompute_summary();
                     JoinOutcome::Single(left_arc)
                 } else {
@@ -1644,6 +3708,7 @@ fn join_internals(left: Arc<InternalNode>, right: Arc<InternalNode>) -> JoinOutc
                 let s = merged.summary;
                 children.insert(0, merged);
                 right_node.child_summaries.insert(0, s);
+                right_node.recompute_indexed_mask();
                 right_node.recompute_summary();
                 JoinOutcome::Single(right_arc)
             }
@@ -1655,6 +3720,7 @@ fn join_internals(left: Arc<InternalNode>, right: Arc<InternalNode>) -> JoinOutc
                     children.insert(0, a);
                     right_node.child_summaries.insert(0, sb);
                     right_node.child_summaries.insert(0, sa);
+                    right_node.recompute_indexed_mask();
                     right_node.recompute_summary();
                     JoinOutcome::Single(right_arc)
                 } else {
@@ -1728,84 +3794,57 @@ fn redistribute_same_height(
     }
 }
 
-// ============================================================================
-// Helpers internos: descida de busca por `child_summaries`
-// ============================================================================
-
-#[inline]
-fn find_child_for_byte_with_point(
-    summaries: &[TextSummary],
-    remaining: &mut usize,
-    row: &mut u32,
-    col_byte: &mut u32,
-) -> usize {
-    for (idx, s) in summaries.iter().enumerate() {
-        if *remaining < s.bytes || idx + 1 == summaries.len() {
-            return idx;
-        }
-        *remaining -= s.bytes;
-        if s.lines == 0 {
-            *col_byte = col_byte.saturating_add(s.last_line_bytes);
-        } else {
-            *row = row.saturating_add(s.lines);
-            *col_byte = s.last_line_bytes;
-        }
+fn count_tiers_in_root(root: &Root, inline_leaves: &mut usize, file_pieces: &mut usize) {
+    match root {
+        Root::Leaf(leaf) => count_tiers_in_leaf(leaf, inline_leaves, file_pieces),
+        Root::Internal(node) => count_tiers_in_internal(node, inline_leaves, file_pieces),
     }
-    summaries.len() - 1
 }
 
-#[inline]
-fn find_child_for_byte_with_utf16(
-    summaries: &[TextSummary],
-    remaining: &mut usize,
-    row: &mut u32,
-    col_utf16: &mut u32,
-) -> usize {
-    for (idx, s) in summaries.iter().enumerate() {
-        if *remaining < s.bytes || idx + 1 == summaries.len() {
-            return idx;
+fn count_tiers_in_leaf(leaf: &LeafNode, inline_leaves: &mut usize, file_pieces: &mut usize) {
+    match leaf {
+        LeafNode::Inline { .. } => *inline_leaves += 1,
+        LeafNode::FilePieces { pieces, .. } => *file_pieces += pieces.len(),
+    }
+}
+
+fn count_tiers_in_internal(
+    node: &InternalNode,
+    inline_leaves: &mut usize,
+    file_pieces: &mut usize,
+) {
+    match &node.children {
+        ChildArray::Leaf(leaves) => {
+            for leaf in leaves {
+                count_tiers_in_leaf(leaf, inline_leaves, file_pieces);
+            }
         }
-        *remaining -= s.bytes;
-        if s.lines == 0 {
-            *col_utf16 = col_utf16.saturating_add(s.last_line_utf16);
-        } else {
-            *row = row.saturating_add(s.lines);
-            *col_utf16 = s.last_line_utf16;
+        ChildArray::Internal(nodes) => {
+            for child in nodes {
+                count_tiers_in_internal(child, inline_leaves, file_pieces);
+            }
         }
     }
-    summaries.len() - 1
 }
 
 // ============================================================================
-// Verificador de invariantes e testes diferenciais (`proptest`)
+// Verificador de invariantes Dual-Tier e testes diferenciais (`proptest`)
 // ============================================================================
 
 #[cfg(test)]
 impl TextBuffer {
     /// Verifica exaustivamente todos os invariantes estruturais e semânticos da
-    /// B+ Tree:
-    /// 1. Profundidade uniforme e consistência de `height` com `ChildArray`.
-    /// 2. Ocupação mínima/máxima dos nós internos e das folhas.
+    /// B+ Tree Dual-Tier:
+    /// 1. Profundidade uniforme, `height` consistente com `ChildArray` e `indexed_mask` exata.
+    /// 2. Ocupação mínima/máxima dos nós internos e das folhas `Inline`.
     /// 3. Soma exata de [`TextSummary`] em cada folha e em cada nó interno.
-    /// 4. UTF-8 válido em cada folha.
-    /// 5. Zero pares `\r\n` divididos entre folhas adjacentes.
+    /// 4. UTF-8 válido em cada folha/peça.
+    /// 5. Zero pares `\r\n` divididos entre folhas ou peças adjacentes.
     pub(crate) fn assert_invariants(&self) {
         let mut leaves: Vec<&LeafNode> = Vec::new();
         match &self.root {
             Root::Leaf(leaf) => {
-                assert!(
-                    leaf.len() <= MAX_INLINE_BYTES,
-                    "folha raiz excede MAX_INLINE_BYTES: {}",
-                    leaf.len()
-                );
-                let text = core::str::from_utf8(leaf.as_bytes())
-                    .expect("folha raiz contém UTF-8 inválido");
-                assert_eq!(
-                    leaf.summary(),
-                    TextSummary::from_str_slice(text),
-                    "TextSummary inconsistente na folha raiz"
-                );
-                assert_eq!(leaf.summary().bytes, leaf.len());
+                assert_leaf_invariants(leaf, true, self.storage.as_deref());
             }
             Root::Internal(root) => {
                 assert!(
@@ -1816,58 +3855,98 @@ impl TextBuffer {
                 );
                 assert_internal_invariants(root, root.height, true, &mut leaves);
 
-                // Valida ocupação das folhas não-raiz e ausência de `\r\n` dividido entre folhas.
                 let mut prev_ended_with_cr = false;
                 for (i, leaf) in leaves.iter().enumerate() {
-                    let text = core::str::from_utf8(leaf.as_bytes())
-                        .expect("folha contém UTF-8 inválido");
-                    assert_eq!(
-                        leaf.summary(),
-                        TextSummary::from_str_slice(text),
-                        "TextSummary inconsistente na folha {i}"
-                    );
-                    assert_eq!(leaf.summary().bytes, leaf.len());
-                    assert!(
-                        !leaf.is_empty() && leaf.len() <= MAX_INLINE_BYTES,
-                        "folha {i} com comprimento inválido: {}",
-                        leaf.len()
-                    );
-                    if leaf.len() < MIN_INLINE_BYTES {
-                        // O único caso matematicamente inevitável sob MAX=1024 / MIN=512 é
-                        // 511 bytes quando um escalar UTF-8 de 4B impede divisão >= 512.
+                    assert_leaf_invariants(leaf, false, self.storage.as_deref());
+                    if leaf.is_inline() && leaf.len() < MIN_INLINE_BYTES {
                         assert_eq!(
                             leaf.len(),
                             MIN_INLINE_BYTES - 1,
-                            "folha não-raiz {i} abaixo da ocupação mínima: {}",
+                            "folha Inline não-raiz {i} abaixo da ocupação mínima: {}",
                             leaf.len()
                         );
-                        if i > 0 {
+                        if i > 0 && leaves[i - 1].is_inline() {
                             assert!(
                                 leaves[i - 1].len() + leaf.len() > MAX_INLINE_BYTES,
-                                "folha {i} ({} B) poderia ter sido fundida com folha {} ({} B)",
-                                leaf.len(),
-                                i - 1,
-                                leaves[i - 1].len()
+                                "folha {i} poderia ter sido fundida com folha {}",
+                                i - 1
                             );
                         }
-                        if i + 1 < leaves.len() {
+                        if i + 1 < leaves.len() && leaves[i + 1].is_inline() {
                             assert!(
                                 leaf.len() + leaves[i + 1].len() > MAX_INLINE_BYTES,
-                                "folha {i} ({} B) poderia ter sido fundida com folha {} ({} B)",
-                                leaf.len(),
-                                i + 1,
-                                leaves[i + 1].len()
+                                "folha {i} poderia ter sido fundida com folha {}",
+                                i + 1
                             );
                         }
                     }
 
+                    let starts_lf = leaf_starts_with_lf(leaf, self.storage.as_deref())
+                        .expect("leitura de fronteira na verificação de invariantes");
                     assert!(
-                        !(prev_ended_with_cr && leaf.starts_with_lf()),
+                        !(prev_ended_with_cr && starts_lf),
                         "par \\r\\n dividido entre folha {} e folha {i}",
                         i - 1
                     );
-                    prev_ended_with_cr = leaf.ends_with_cr();
+                    prev_ended_with_cr = leaf_ends_with_cr(leaf, self.storage.as_deref())
+                        .expect("leitura de fronteira na verificação de invariantes");
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn assert_leaf_invariants(leaf: &LeafNode, is_root: bool, storage: Option<&Tier2Storage>) {
+    match leaf {
+        LeafNode::Inline { .. } => {
+            let bytes = leaf.as_inline_bytes().expect("Inline");
+            let text = core::str::from_utf8(bytes).expect("folha Inline contém UTF-8 inválido");
+            assert_eq!(
+                leaf.summary(),
+                TextSummary::from_str_slice(text),
+                "TextSummary inconsistente na folha Inline"
+            );
+            assert_eq!(leaf.summary().bytes, leaf.len());
+            assert!(leaf.len() <= MAX_INLINE_BYTES);
+            if !is_root {
+                assert!(!leaf.is_empty(), "folha não-raiz vazia");
+            }
+        }
+        LeafNode::FilePieces {
+            summary,
+            indexed_mask,
+            pieces,
+        } => {
+            assert!(!pieces.is_empty(), "LeafNode::FilePieces nunca pode ser vazia");
+            assert_eq!(
+                *indexed_mask & !super::node::full_mask(pieces.len()),
+                0,
+                "bits fora de alcance em indexed_mask"
+            );
+            let expected_sum: TextSummary = pieces.iter().map(|p| p.summary).sum();
+            assert_eq!(*summary, expected_sum);
+
+            let storage = storage.expect("Tier2Storage deve existir para LeafNode::FilePieces");
+            let mut prev_cr = false;
+            for (i, piece) in pieces.iter().enumerate() {
+                assert!(piece.byte_len > 0);
+                assert_eq!(piece.summary.bytes, piece.len());
+                let chunk = storage
+                    .read_piece_text(piece)
+                    .expect("leitura válida em assert_leaf_invariants");
+                assert!(
+                    !(prev_cr && chunk.as_bytes().first() == Some(&b'\n')),
+                    "par \\r\\n dividido entre peças internas {i}"
+                );
+                if (*indexed_mask & (1u16 << i)) != 0 {
+                    assert_eq!(
+                        piece.summary,
+                        TextSummary::from_str_slice(chunk.as_str()),
+                        "sumário da peça indexada {i} diverge do conteúdo real"
+                    );
+                }
+                prev_cr = chunk.as_bytes().last() == Some(&b'\r');
             }
         }
     }
@@ -1899,6 +3978,7 @@ fn assert_internal_invariants<'a>(
         );
     }
 
+    let mut expected_mask = 0u16;
     match &node.children {
         ChildArray::Leaf(leaves) => {
             assert_eq!(node.height, 1, "ChildArray::Leaf exige height == 1");
@@ -1908,6 +3988,9 @@ fn assert_internal_invariants<'a>(
                     leaf.summary(),
                     "child_summaries[{i}] diverge da folha"
                 );
+                if leaf.is_fully_indexed() {
+                    expected_mask |= 1u16 << i;
+                }
                 leaves_out.push(leaf.as_ref());
             }
         }
@@ -1918,11 +4001,18 @@ fn assert_internal_invariants<'a>(
                     node.child_summaries[i], child.summary,
                     "child_summaries[{i}] diverge do filho interno"
                 );
+                if child.is_fully_indexed() {
+                    expected_mask |= 1u16 << i;
+                }
                 assert_internal_invariants(child, expected_height - 1, false, leaves_out);
             }
         }
     }
 
+    assert_eq!(
+        node.indexed_mask, expected_mask,
+        "indexed_mask do nó interno dessincronizada com filhos"
+    );
     let recomputed: TextSummary = node.child_summaries.iter().copied().sum();
     assert_eq!(
         node.summary, recomputed,
@@ -2066,7 +4156,6 @@ mod tests {
             5 => (any::<u16>(), rich_string(40)).prop_map(|(pos_frac, text)| EditOp::Insert { pos_frac, text }),
             2 => rich_string(24).prop_map(EditOp::InsertAtStart),
             2 => rich_string(24).prop_map(EditOp::InsertAtEnd),
-            // Inserção grande (> 2 KiB) para forçar múltiplos splits / bottom-up + concat
             1 => (any::<u16>(), rich_string(600)).prop_map(|(pos_frac, text)| EditOp::Insert { pos_frac, text }),
             4 => (any::<u16>(), any::<u16>()).prop_map(|(a_frac, b_frac)| EditOp::Remove { a_frac, b_frac }),
             4 => (any::<u16>(), 1u16..128).prop_map(|(pos_frac, max_bytes)| EditOp::RemoveSmall { pos_frac, max_bytes }),
@@ -2096,7 +4185,7 @@ mod tests {
         assert_eq!(collect_text(&buf), "olá 🦀\r\nmundo");
 
         let snap = buf.clone();
-        buf.remove(ByteOffset(5)..ByteOffset(9)); // remove '🦀'
+        buf.remove(ByteOffset(5)..ByteOffset(9));
         buf.assert_invariants();
         assert_eq!(collect_text(&buf), "olá \r\nmundo");
         assert_eq!(collect_text(&snap), "olá 🦀\r\nmundo");
@@ -2104,14 +4193,12 @@ mod tests {
 
     #[test]
     fn multi_level_bottom_up_and_height_collapse() {
-        // ~20 KiB força height == 2 (> 16 folhas)
         let big = "linha 🦀 café\r\n".repeat(1200);
         let mut buf = TextBuffer::from_str(&big);
         buf.assert_invariants();
         assert_eq!(collect_text(&buf), big);
         assert_eq!(buf.summary(), TextSummary::from_str_slice(&big));
 
-        // Remove quase tudo, forçando colapso de altura 2 -> 1 -> 0
         let keep_end = floor_char_boundary(&big, 32);
         buf.remove(ByteOffset(keep_end)..ByteOffset(big.len()));
         buf.assert_invariants();
@@ -2120,12 +4207,10 @@ mod tests {
 
     #[test]
     fn crlf_seam_preserved_on_insert_and_remove_at_leaf_boundaries() {
-        // Constrói buffer com 2 folhas onde a 1ª termina próximo de 1024 B.
         let base = format!("{}\rXYZ\n{}", "a".repeat(1020), "b".repeat(1020));
         let mut buf = TextBuffer::from_str(&base);
         buf.assert_invariants();
 
-        // Remove "XYZ", aproximando '\r' e '\n' exatamente através da fronteira de folhas!
         let xyz_start = base.find("XYZ").unwrap();
         buf.remove(ByteOffset(xyz_start)..ByteOffset(xyz_start + 3));
         buf.assert_invariants();
@@ -2134,11 +4219,10 @@ mod tests {
         assert_eq!(collect_text(&buf), expected);
         assert_eq!(buf.summary(), TextSummary::from_str_slice(&expected));
 
-        // Insere '\r' imediatamente antes de '\n' na fronteira e '\n' logo após '\r'
         let lf_pos = expected.find('\n').unwrap();
-        buf.remove(ByteOffset(lf_pos - 1)..ByteOffset(lf_pos)); // remove '\r'
+        buf.remove(ByteOffset(lf_pos - 1)..ByteOffset(lf_pos));
         buf.assert_invariants();
-        buf.insert(ByteOffset(lf_pos - 1), "\r"); // reinsere '\r' antes de '\n'
+        buf.insert(ByteOffset(lf_pos - 1), "\r");
         buf.assert_invariants();
         assert_eq!(collect_text(&buf), expected);
     }
@@ -2166,7 +4250,6 @@ mod tests {
             naive_byte_to_point(text, text.len())
         );
 
-        // Clamping no fim da linha CRLF: nunca pousa entre `\r` e `\n` (offset 4).
         assert_eq!(buf.point_to_byte(Point::new(0, u32::MAX)), ByteOffset(3));
         assert_eq!(buf.point_to_byte(Point::new(0, 4)), ByteOffset(3));
         assert_eq!(
@@ -2174,15 +4257,10 @@ mod tests {
             ByteOffset(3)
         );
 
-        // Linha 1: "é😀中" -> 'é' (2B, 1 u16), '😀' (4B, 2 u16), '中' (3B, 1 u16)
-        // Meio de 'é' (col_byte 1) -> floor para início da linha 1 (offset 5)
         assert_eq!(buf.point_to_byte(Point::new(1, 1)), ByteOffset(5));
-        // Meio do surrogate pair '😀' (col_utf16 2 = 1 de 'é' + 1 dentro de '😀') -> floor para início de '😀' (offset 7)
         assert_eq!(buf.point_utf16_to_byte(PointUtf16::new(1, 2)), ByteOffset(7));
-        // Após '😀' (col_utf16 3) -> início de '中' (offset 11)
         assert_eq!(buf.point_utf16_to_byte(PointUtf16::new(1, 3)), ByteOffset(11));
 
-        // Linha além do EOF -> clamp para fim do documento
         assert_eq!(buf.point_to_byte(Point::new(99, 0)), ByteOffset(text.len()));
         assert_eq!(
             buf.point_utf16_to_byte(PointUtf16::new(99, 0)),
@@ -2192,7 +4270,6 @@ mod tests {
 
     #[test]
     fn minified_single_line_across_multiple_leaves_coordinates_and_chunks() {
-        // Linha lógica única de ~10 KiB sem quebras de linha (cruzando > 9 folhas).
         let line = "key:\"val😀é\", ".repeat(650);
         let buf = TextBuffer::from_str(&line);
         buf.assert_invariants();
@@ -2209,13 +4286,60 @@ mod tests {
             assert_eq!(buf.point_utf16_to_byte(pt16), ByteOffset(off));
         }
 
-        // Recorte local no meio da linha gigante via chunks_in_range sem materializar a linha inteira.
         let win_start = snap_char_boundary(&line, 4096);
         let win_end = snap_char_boundary(&line, 4224);
         let window: String = buf
             .chunks_in_range(ByteOffset(win_start)..ByteOffset(win_end))
             .collect();
         assert_eq!(window, &line[win_start..win_end]);
+    }
+
+    #[test]
+    fn tier2_mixed_tree_invariants_and_crlf_seam_healing_across_file_pieces() {
+        use crate::storage::reader::MemoryReader;
+
+        // Constrói ~200 KiB colocando `'\r' + "XYZ" + '\n'` cruzando uma fronteira de 64 KiB
+        // para exercitar a cura de costura `\r | \n` entre peças Tier 2 e `assert_invariants()`.
+        let left_part = format!("{}\r", "a".repeat(65_530));
+        let middle_del = "XYZ";
+        let right_part = format!("\n{}", "linha 🦀 café\r\n".repeat(9_000));
+        let full = format!("{left_part}{middle_del}{right_part}");
+
+        let reader = Arc::new(MemoryReader::from_str(&full));
+        let config = OpenConfig::default()
+            .with_tier2_threshold(64 * 1024)
+            .with_sync_prefix_bytes(64 * 1024);
+
+        let mut buf = TextBuffer::open_reader(reader, config).unwrap();
+        buf.assert_invariants();
+        buf.wait_for_indexing().unwrap();
+        buf.assert_invariants();
+
+        let mut oracle = full.clone();
+
+        // Remove "XYZ", unindo '\r' e '\n' exatamente através da fronteira!
+        let xyz_pos = left_part.len();
+        buf.try_remove(ByteOffset(xyz_pos)..ByteOffset(xyz_pos + 3))
+            .unwrap();
+        oracle.drain(xyz_pos..xyz_pos + 3);
+        buf.assert_invariants();
+
+        // Edições adicionais no início, meio e fim preservando invariantes Dual-Tier.
+        buf.try_insert(ByteOffset::ZERO, "inicio\r").unwrap();
+        oracle.insert_str(0, "inicio\r");
+        buf.assert_invariants();
+
+        let end = oracle.len();
+        buf.try_insert(ByteOffset(end), "\nfim").unwrap();
+        oracle.push_str("\nfim");
+        buf.assert_invariants();
+
+        assert_eq!(buf.summary(), TextSummary::from_str_slice(&oracle));
+        let mut streamed = String::with_capacity(buf.len());
+        for chunk in buf.try_chunks() {
+            streamed.push_str(chunk.unwrap().as_str());
+        }
+        assert_eq!(streamed, oracle);
     }
 
     proptest! {
@@ -2323,7 +4447,6 @@ mod tests {
                 );
             }
 
-            // Testa pontos arbitrários incluindo colunas no meio de multibyte, além do EOL e além do EOF
             for (&r, &c) in extra_rows.iter().zip(extra_cols.iter()) {
                 let p = Point::new(r, c);
                 let p16 = PointUtf16::new(r, c);
@@ -2331,7 +4454,6 @@ mod tests {
                 prop_assert_eq!(buf.point_utf16_to_byte(p16), naive_point_utf16_to_byte(&s, p16));
             }
 
-            // Testa chunks_in_range para pares de offsets
             for pair in sample_fracs.chunks_exact(2) {
                 let p1 = frac_to_offset(&s, pair[0]);
                 let p2 = frac_to_offset(&s, pair[1]);

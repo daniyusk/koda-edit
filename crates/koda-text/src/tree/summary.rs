@@ -139,6 +139,23 @@ impl TextSummary {
         longest_row_bytes: 0,
     };
 
+    /// Cria um sumário provisório para uma peça Tier 2 ainda não indexada,
+    /// preservando o comprimento exato em `bytes` e mantendo as demais métricas
+    /// zeradas até a indexação (em background ou sob demanda).
+    #[inline]
+    pub const fn unindexed_bytes(bytes: usize) -> Self {
+        Self {
+            bytes,
+            utf16_units: 0,
+            lines: 0,
+            first_line_bytes: 0,
+            last_line_bytes: 0,
+            last_line_utf16: 0,
+            longest_row: 0,
+            longest_row_bytes: 0,
+        }
+    }
+
     /// Calcula o [`TextSummary`] de uma fatia UTF-8 utilizando os kernels SWAR
     /// de 64 bits em passo único.
     #[inline]

@@ -426,7 +426,6 @@ impl LeafNode {
     }
 
     /// Indica se a folha está vazia.
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn is_empty(&self) -> bool {
         self.len() == 0

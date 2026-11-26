@@ -10,14 +10,17 @@
 
 pub mod edit;
 pub mod layout;
+pub mod marks;
+pub mod search;
 pub mod storage;
 pub mod tree;
 pub mod unicode;
 
 pub use edit::{
-    Assoc, ChangeSet, ChangeSetBuilder, DEFAULT_COALESCE_WINDOW, Direction, EditError, EditKind,
-    History, Operation, Range as SelectionRange, Revision, RevisionId, SelectionSet, TextEditEvent,
-    Transaction, TransactionResult, UndoRedoOutcome,
+    Assoc, BulkApplyResult, BulkEditSpan, ChangeSet, ChangeSetBuilder, DEFAULT_COALESCE_WINDOW,
+    Direction, EditError, EditKind, History, Operation, Range as SelectionRange, Revision,
+    RevisionId, SelectionSet, TextEditEvent, Transaction, TransactionResult, UndoRedoOutcome,
+    apply_bulk_changeset, apply_bulk_changeset_at,
 };
 pub use layout::{
     BufferSnapshot, COMPACT_LINE_THRESHOLD_BYTES, DisplayMap, DisplayPoint,
@@ -25,6 +28,15 @@ pub use layout::{
     TabMap, TextMeasurer, Viewport2D, ViewportMetrics, ViewportSpec, VisualRow, VisualSpan,
     VisualSpanKind, WrapMap, WrapMode, WrapRegime, try_next_word_boundary, try_prev_word_boundary,
     try_word_range_at,
+};
+pub use marks::{
+    Bias, MARK_ALL_LAYERS, MARK_LAYER_COUNT, MARK_MAX_CHILDREN, MARK_MAX_ENTRIES, MARK_MAX_ID,
+    MarkError, MarkId, MarkTree, ResolvedSpan, SpanEntry,
+};
+pub use search::{
+    KodaSearchCursor, MatchSpan, ReplaceAllBuild, ReplacementTemplate, SEARCH_RING_SLOT_BYTES,
+    SEARCH_RING_SLOTS, SearchCancel, SearchError, SearchOptions, SearchOutcome, SearchQuery,
+    build_replace_all_changeset,
 };
 pub use storage::{
     CacheStats, FileId, IndexingProgress, LruPageCache, MemoryReader, OpenConfig, OsFileReader,

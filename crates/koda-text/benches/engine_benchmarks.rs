@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 
 use divan::{Bencher, black_box};
 use koda_text::{
-    ByteOffset, DisplayMap, History, MonospaceMeasurer, OpenConfig, Point, SelectionSet,
-    TextBuffer, Transaction, Viewport2D, ViewportSpec, WrapMode, next_grapheme_boundary,
-    prev_grapheme_boundary,
+    Bias, BufferSnapshot, ByteOffset, DisplayMap, History, MARK_ALL_LAYERS, MarkTree,
+    MonospaceMeasurer, OpenConfig, Point, SearchCancel, SearchOptions, SearchQuery, SelectionSet,
+    TextBuffer, Transaction, Viewport2D, ViewportSpec, WrapMode, apply_bulk_changeset,
+    build_replace_all_changeset, next_grapheme_boundary, prev_grapheme_boundary,
 };
 
 use fixtures::{
@@ -439,6 +440,90 @@ mod undo_redo {
                 }
                 debug_assert_eq!(total_ops, 100_000);
                 black_box((total_ops, buf.len()))
+            });
+    }
+}
+
+// ============================================================================
+// 6. Etapa 3.1: MarkTree, Busca Dual-Tier e Replace All em Passagem Única
+// ============================================================================
+
+#[divan::bench_group]
+mod marks_search_and_bulk_replace {
+    use super::*;
+
+    #[divan::bench]
+    fn mark_tree_10k_insert_splice_and_query(bencher: Bencher) {
+        let mut base = MarkTree::new();
+        for i in 0..10_000usize {
+            base.insert(
+                i * 32..i * 32 + 16,
+                (i % 8) as u8,
+                Bias::Left,
+                Bias::Right,
+            )
+            .expect("insert");
+        }
+        let mut out = Vec::with_capacity(64);
+        bencher
+            .with_inputs(|| base.clone())
+            .bench_local_values(|mut tree| {
+                tree.splice(160_000, 12, 24);
+                out.clear();
+                tree.query_overlapping(159_500..162_500, MARK_ALL_LAYERS, &mut out);
+                black_box(out.len())
+            });
+    }
+
+    #[divan::bench]
+    fn search_literal_tier1_100k_lines(bencher: Bencher) {
+        let buf = doc_100k_lf();
+        let snap = BufferSnapshot::from_buffer(buf, 1);
+        let query = SearchQuery::literal("koda");
+        bencher.bench_local(|| {
+            let res = query
+                .search_snapshot(&snap, SearchOptions::default(), SearchCancel::None)
+                .expect("literal search");
+            black_box(res.matches.len())
+        });
+    }
+
+    #[divan::bench]
+    fn search_regex_tier1_100k_lines(bencher: Bencher) {
+        let buf = doc_100k_lf();
+        let snap = BufferSnapshot::from_buffer(buf, 1);
+        let query = SearchQuery::regex(r"line_\d{6}", true).expect("regex");
+        bencher.bench_local(|| {
+            let res = query
+                .search_snapshot(&snap, SearchOptions::default(), SearchCancel::None)
+                .expect("regex search");
+            black_box(res.matches.len())
+        });
+    }
+
+    #[divan::bench(sample_count = 3, sample_size = 1)]
+    fn bulk_replace_all_50k_matches(bencher: Bencher) {
+        let mut raw = String::with_capacity(50_000 * 24);
+        for i in 0..50_000usize {
+            raw.push_str(&format!("item_{i:05}:val={}\n", i % 100));
+        }
+        let base_buf = TextBuffer::from_str(&raw);
+        let query = SearchQuery::literal("item_");
+        let built = build_replace_all_changeset(&base_buf, &query, "node_", SearchCancel::None)
+            .expect("build");
+
+        bencher
+            .with_inputs(|| (base_buf.clone(), History::default(), MarkTree::new()))
+            .bench_local_values(|(mut buf, mut hist, mut marks)| {
+                let res = apply_bulk_changeset(
+                    &mut buf,
+                    &built.changeset,
+                    None,
+                    Some(&mut hist),
+                    Some(&mut marks),
+                )
+                .expect("bulk replace");
+                black_box((buf.len(), res.hunks_applied))
             });
     }
 }

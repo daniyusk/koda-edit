@@ -2,12 +2,16 @@
 //! única e emissão determinística de [`TextEditEvent`].
 
 use core::ops::Range as ByteRange;
+use std::time::Instant;
 
 use compact_str::CompactString;
 
+use crate::marks::MarkTree;
 use crate::tree::{ByteOffset, Point, PointUtf16, TextBuffer};
 
 use super::EditError;
+use super::history::{EditKind, History, RevisionId};
+use super::selection::SelectionSet;
 
 /// Operação elementar de um [`ChangeSet`] canônico.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -375,7 +379,8 @@ impl ChangeSet {
 
     /// Calcula o [`ChangeSet`] inverso exato de `self` em relação ao documento
     /// `before` (estado anterior à aplicação), copiando apenas os trechos
-    /// deletados para [`CompactString`] sem reter snapshots da B+ Tree.
+    /// deletados para [`CompactString`] em passagem linear única sem reter
+    /// snapshots da B+ Tree.
     pub fn invert(&self, before: &TextBuffer) -> Result<Self, EditError> {
         if self.len_before != before.len() {
             return Err(EditError::LengthMismatch {
@@ -383,32 +388,84 @@ impl ChangeSet {
                 actual: before.len(),
             });
         }
+        if self.is_identity() {
+            return Ok(Self::identity(self.len_before));
+        }
 
         let mut builder = ChangeSetBuilder::with_capacity(self.ops.len());
+        let mut cursor = if before.is_empty() {
+            None
+        } else {
+            Some(before.leaf_cursor_at(0))
+        };
         let mut pos = 0usize;
 
         for op in &self.ops {
             match op {
                 Operation::Retain(n) => {
                     builder.retain(*n);
-                    pos += *n;
+                    let mut rem = *n;
+                    while rem > 0 {
+                        let cur = cursor.as_mut().ok_or(EditError::LengthMismatch {
+                            expected: self.len_before,
+                            actual: pos,
+                        })?;
+                        let (leaf, piece_idx, chunk_start) = cur.current_leaf();
+                        if piece_idx == 0 && pos == chunk_start && rem >= leaf.len() {
+                            pos += leaf.len();
+                            rem -= leaf.len();
+                            if !cur.step_to_next_leaf() {
+                                cursor = None;
+                            }
+                            continue;
+                        }
+                        let (seg, seg_start) = cur.current_segment();
+                        let seg_len = match seg {
+                            crate::tree::rope::CursorSegment::Inline(b) => b.len(),
+                            crate::tree::rope::CursorSegment::FilePiece(p) => p.len(),
+                        };
+                        let seg_end = seg_start + seg_len;
+                        let take = rem.min(seg_end - pos);
+                        pos += take;
+                        rem -= take;
+                        if pos == seg_end && !cur.step_forward() {
+                            cursor = None;
+                        }
+                    }
                 }
                 Operation::Delete(n) => {
-                    let start = ByteOffset(pos);
-                    let end = ByteOffset(pos + *n);
-                    if !before.try_is_char_boundary(start)? {
-                        return Err(EditError::InvalidUtf8Boundary { offset: start });
-                    }
-                    if !before.try_is_char_boundary(end)? {
-                        return Err(EditError::InvalidUtf8Boundary { offset: end });
-                    }
-                    let mut deleted = CompactString::with_capacity(*n);
-                    for chunk in before.try_chunks_in_range(start..end)? {
-                        let chunk = chunk?;
-                        deleted.push_str(chunk.as_str());
+                    let mut rem = *n;
+                    let mut deleted = CompactString::with_capacity(rem);
+                    while rem > 0 {
+                        let cur = cursor.as_mut().ok_or(EditError::LengthMismatch {
+                            expected: self.len_before,
+                            actual: pos,
+                        })?;
+                        let (chunk, c_start) = cur.current_chunk()?;
+                        let c_str = chunk.as_str();
+                        let c_end = c_start + c_str.len();
+                        let local_start = pos - c_start;
+                        let take = rem.min(c_end - pos);
+                        let local_end = local_start + take;
+
+                        if !c_str.is_char_boundary(local_start) {
+                            return Err(EditError::InvalidUtf8Boundary {
+                                offset: ByteOffset(pos),
+                            });
+                        }
+                        if !c_str.is_char_boundary(local_end) {
+                            return Err(EditError::InvalidUtf8Boundary {
+                                offset: ByteOffset(pos + take),
+                            });
+                        }
+                        deleted.push_str(&c_str[local_start..local_end]);
+                        pos += take;
+                        rem -= take;
+                        if pos == c_end && !cur.step_forward() {
+                            cursor = None;
+                        }
                     }
                     builder.insert_compact(deleted);
-                    pos += *n;
                 }
                 Operation::Insert(text) => {
                     builder.delete(text.len());
@@ -554,6 +611,237 @@ impl ChangeSet {
 
         Ok(events)
     }
+}
+
+/// Envelope consolidado de uma aplicação em lote (`apply_bulk_changeset`),
+/// compatível com `tree_sitter::InputEdit` sem materializar texto inalterado
+/// entre dezenas de milhares de substituições.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkEditSpan {
+    /// Deslocamento inicial em bytes da primeira alteração do lote.
+    pub start_byte: ByteOffset,
+    /// Deslocamento final antigo em bytes da última alteração do lote.
+    pub old_end_byte: ByteOffset,
+    /// Deslocamento final novo em bytes após a última alteração do lote.
+    pub new_end_byte: ByteOffset,
+    /// Coordenada `(row, col_byte)` inicial antes da edição.
+    pub start_point: Point,
+    /// Coordenada `(row, col_byte)` final antiga antes da edição.
+    pub old_end_point: Point,
+    /// Coordenada `(row, col_byte)` final nova após a edição.
+    pub new_end_point: Point,
+    /// Coordenada `(row, col_utf16)` inicial antes da edição.
+    pub start_utf16: PointUtf16,
+    /// Coordenada `(row, col_utf16)` final antiga antes da edição.
+    pub old_end_utf16: PointUtf16,
+}
+
+/// Resultado da aplicação otimizada em passagem única ([`apply_bulk_changeset`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkApplyResult {
+    /// Envelope consolidado da edição (`None` se o [`ChangeSet`] era identidade).
+    pub edit_span: Option<BulkEditSpan>,
+    /// Quantidade de hunks de substituição/inserção/deleção aplicados.
+    pub hunks_applied: usize,
+    /// Revisão única registrada no [`History`] (se fornecido).
+    pub revision: Option<RevisionId>,
+}
+
+/// Aplica um [`ChangeSet`] massivo (`Replace All` com dezenas/centenas de
+/// milhares de ocorrências) em **passagem única atômica** sobre `buffer`:
+///
+/// - Reconstrói a B+ Tree *bottom-up* em tempo linear preservando folhas e
+///   peças Tier 2 intocadas por `Arc::clone` (zero I/O);
+/// - Registra exatamente **1 nó no [`History`]** (com `EditKind::Other` e
+///   barreira de coalescência para `Undo` atômico em 1 passo);
+/// - Atualiza a [`MarkTree`] opcional em um único lote via
+///   [`MarkTree::apply_changeset`];
+/// - Projeta `SelectionSet` opcional via `Assoc::After`.
+pub fn apply_bulk_changeset(
+    buffer: &mut TextBuffer,
+    changeset: &ChangeSet,
+    selection: Option<&mut SelectionSet>,
+    history: Option<&mut History>,
+    marks: Option<&mut MarkTree>,
+) -> Result<BulkApplyResult, EditError> {
+    apply_bulk_changeset_at(
+        buffer,
+        changeset,
+        selection,
+        history,
+        marks,
+        Instant::now(),
+    )
+}
+
+/// Variante de [`apply_bulk_changeset`] com `timestamp` monotônico explícito
+/// para testes determinísticos de histórico.
+pub fn apply_bulk_changeset_at(
+    buffer: &mut TextBuffer,
+    changeset: &ChangeSet,
+    selection: Option<&mut SelectionSet>,
+    history: Option<&mut History>,
+    marks: Option<&mut MarkTree>,
+    timestamp: Instant,
+) -> Result<BulkApplyResult, EditError> {
+    if changeset.len_before() != buffer.len() {
+        return Err(EditError::LengthMismatch {
+            expected: changeset.len_before(),
+            actual: buffer.len(),
+        });
+    }
+
+    if changeset.is_identity() {
+        return Ok(BulkApplyResult {
+            edit_span: None,
+            hunks_applied: 0,
+            revision: None,
+        });
+    }
+
+    let (first_start, last_old_end, last_new_end, hunks_applied) =
+        compute_changeset_envelope(changeset);
+
+    let start_byte = ByteOffset(first_start);
+    let old_end_byte = ByteOffset(last_old_end);
+    let new_end_byte = ByteOffset(last_new_end);
+
+    let start_point = buffer.try_byte_to_point(start_byte)?;
+    let old_end_point = if last_old_end == first_start {
+        start_point
+    } else {
+        buffer.try_byte_to_point(old_end_byte)?
+    };
+    let start_utf16 = buffer.try_byte_to_point_utf16(start_byte)?;
+    let old_end_utf16 = if last_old_end == first_start {
+        start_utf16
+    } else {
+        buffer.try_byte_to_point_utf16(old_end_byte)?
+    };
+
+    let selection_before = selection.as_ref().map(|s| (**s).clone());
+    let next_selection = selection
+        .as_ref()
+        .map(|s| s.transform(changeset, Assoc::After));
+
+    let rollback = buffer.clone();
+    let inverse = buffer.try_apply_changeset_bulk(changeset, history.is_some())?;
+
+    if let Some(ref next_sel) = next_selection
+        && let Err(err) = next_sel.validate_for_buffer(buffer)
+    {
+        *buffer = rollback;
+        return Err(err);
+    }
+
+    let new_end_point = match buffer.try_byte_to_point(new_end_byte) {
+        Ok(pt) => pt,
+        Err(err) => {
+            *buffer = rollback;
+            return Err(EditError::Io(err));
+        }
+    };
+
+    let revision = if let (Some(hist), Some(inv)) = (history, inverse) {
+        hist.break_coalesce();
+        let sel_before = selection_before.unwrap_or_default();
+        let sel_after = next_selection.clone().unwrap_or_else(|| sel_before.clone());
+        match hist.commit_at(
+            changeset.clone(),
+            inv,
+            sel_before,
+            sel_after,
+            EditKind::Other,
+            timestamp,
+        ) {
+            Ok(rev) => {
+                hist.break_coalesce();
+                Some(rev)
+            }
+            Err(err) => {
+                *buffer = rollback;
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let (Some(sel_mut), Some(next_sel)) = (selection, next_selection) {
+        *sel_mut = next_sel;
+    }
+
+    if let Some(mark_tree) = marks {
+        mark_tree.apply_changeset(changeset);
+    }
+
+    Ok(BulkApplyResult {
+        edit_span: Some(BulkEditSpan {
+            start_byte,
+            old_end_byte,
+            new_end_byte,
+            start_point,
+            old_end_point,
+            new_end_point,
+            start_utf16,
+            old_end_utf16,
+        }),
+        hunks_applied,
+        revision,
+    })
+}
+
+fn compute_changeset_envelope(changeset: &ChangeSet) -> (usize, usize, usize, usize) {
+    let ops = changeset.ops();
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    let mut first_start = None;
+    let mut last_old_end = 0usize;
+    let mut last_new_end = 0usize;
+    let mut hunks = 0usize;
+    let mut idx = 0usize;
+
+    while idx < ops.len() {
+        match &ops[idx] {
+            Operation::Retain(n) => {
+                old_pos += *n;
+                new_pos += *n;
+                idx += 1;
+            }
+            Operation::Delete(del_len) => {
+                let ins_len = match ops.get(idx + 1) {
+                    Some(Operation::Insert(s)) => {
+                        idx += 2;
+                        s.len()
+                    }
+                    _ => {
+                        idx += 1;
+                        0
+                    }
+                };
+                if first_start.is_none() {
+                    first_start = Some(old_pos);
+                }
+                old_pos += *del_len;
+                new_pos += ins_len;
+                last_old_end = old_pos;
+                last_new_end = new_pos;
+                hunks += 1;
+            }
+            Operation::Insert(s) => {
+                if first_start.is_none() {
+                    first_start = Some(old_pos);
+                }
+                new_pos += s.len();
+                last_old_end = old_pos;
+                last_new_end = new_pos;
+                hunks += 1;
+                idx += 1;
+            }
+        }
+    }
+
+    (first_start.unwrap_or(0), last_old_end, last_new_end, hunks)
 }
 
 fn apply_hunk(

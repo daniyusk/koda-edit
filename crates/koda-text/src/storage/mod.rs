@@ -316,8 +316,8 @@ impl Tier2Storage {
         id
     }
 
-    /// Obtém o leitor posicional registrado para `file_id`.
-    fn get_reader(&self, file_id: FileId) -> io::Result<Arc<dyn PositionalReader>> {
+    /// Obtém o leitor posicional registrado para `file_id` (sem tocar no [`LruPageCache`]).
+    pub(crate) fn get_reader(&self, file_id: FileId) -> io::Result<Arc<dyn PositionalReader>> {
         let guard = self.files.read().unwrap_or_else(|e| e.into_inner());
         guard
             .get(file_id.0 as usize)

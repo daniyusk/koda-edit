@@ -64,6 +64,12 @@ impl BufferSnapshot {
     pub const fn version(&self) -> u64 {
         self.version
     }
+
+    /// Estima, sem I/O de disco, os bytes Tier 2 tocados por `changeset`.
+    #[inline]
+    pub fn estimate_tier2_touched_bytes(&self, changeset: &crate::edit::ChangeSet) -> usize {
+        self.buffer.estimate_tier2_touched_bytes(changeset)
+    }
 }
 
 /// Coordenada visual projetada pelo [`DisplayMap`].

@@ -431,6 +431,67 @@ impl TextBuffer {
         (inline_leaves, file_pieces)
     }
 
+    /// Estima, sem realizar **nenhum I/O de disco**, quantos bytes de peças
+    /// Tier 2 seriam tocados/materializados em RAM (incluindo vizinhança de
+    /// materialização, bytes deletados para o `ChangeSet` inverso e bytes
+    /// inseridos) ao aplicar `changeset` em memória.
+    ///
+    /// Permite ao `koda-core` decidir automaticamente entre aplicar `Replace All`
+    /// em memória via `apply_bulk_changeset` vs. streaming para arquivo temporário
+    /// seguido de reabertura Tier 2.
+    ///
+    /// Retorna `0` em $O(1)$ para documentos puramente Tier 1 ou `ChangeSet` identidade.
+    pub fn estimate_tier2_touched_bytes(&self, changeset: &crate::edit::ChangeSet) -> usize {
+        if self.storage.is_none() || changeset.is_identity() || self.is_empty() {
+            return 0;
+        }
+        estimate_tier2_touched_bytes_impl(self, changeset)
+    }
+
+    /// Aplica um [`ChangeSet`](crate::edit::ChangeSet) em passagem única linear
+    /// *bottom-up*, preservando folhas e peças Tier 2 intocadas por `Arc::clone`
+    /// (zero cópia, zero I/O) e construindo opcionalmente o `ChangeSet` inverso
+    /// na mesma passagem.
+    ///
+    /// Em caso de erro (fronteira UTF-8 inválida ou falha de I/O no Tier 2),
+    /// `self` permanece intacto (garantia forte de atomicidade).
+    pub(crate) fn try_apply_changeset_bulk(
+        &mut self,
+        changeset: &crate::edit::ChangeSet,
+        build_inverse: bool,
+    ) -> Result<Option<crate::edit::ChangeSet>, crate::edit::EditError> {
+        use crate::edit::{ChangeSet, EditError};
+
+        if changeset.len_before() != self.len() {
+            return Err(EditError::LengthMismatch {
+                expected: changeset.len_before(),
+                actual: self.len(),
+            });
+        }
+        if changeset.is_identity() {
+            return Ok(build_inverse.then(|| ChangeSet::identity(self.len())));
+        }
+
+        // Sincroniza sumários publicados sem mutar ainda `self.root` em caso de erro.
+        let snapshot_buf = if !self.edited && self.indexer.is_some() {
+            let mut tmp = self.clone();
+            tmp.pull_latest_for_mutation();
+            Some(tmp)
+        } else {
+            None
+        };
+        let src: &TextBuffer = snapshot_buf.as_ref().unwrap_or(self);
+        let (new_root, inverse) = apply_bulk_single_pass(src, changeset, build_inverse)?;
+
+        if snapshot_buf.is_some() {
+            self.pull_latest_for_mutation();
+        } else {
+            self.edited = true;
+        }
+        self.root = new_root;
+        Ok(inverse)
+    }
+
     /// Verifica em $O(\log N)$ se `offset` é uma fronteira válida de caractere
     /// UTF-8 dentro de `0..=self.len()`, tratando erros de I/O no Tier 2 via [`io::Result`].
     pub fn try_is_char_boundary(&self, offset: ByteOffset) -> io::Result<bool> {
@@ -1294,6 +1355,12 @@ impl TextBuffer {
         Ok((chunk.slice_local(0..slice_len), chunk_start))
     }
 
+    /// Retorna referência ao [`Tier2Storage`] se o buffer possuir peças Tier 2.
+    #[inline]
+    pub(crate) fn storage(&self) -> Option<&Tier2Storage> {
+        self.storage.as_deref()
+    }
+
     #[inline]
     fn require_storage(&self) -> io::Result<&Tier2Storage> {
         self.storage
@@ -1467,7 +1534,92 @@ pub(crate) struct LeafCursor<'a> {
     storage: Option<&'a Tier2Storage>,
 }
 
+/// Descritor do segmento atual apontado por [`LeafCursor`] sem acionar o LRU Page Cache.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CursorSegment<'a> {
+    /// Fatia emprestada diretamente de uma folha Tier 1 (`LeafNode::Inline`).
+    Inline(&'a [u8]),
+    /// Descritor imutável de peça Tier 2 (`FilePiece`) para leitura posicional direta.
+    FilePiece(FilePiece),
+}
+
 impl<'a> LeafCursor<'a> {
+    /// Retorna `(segmento_atual, chunk_start)` sem consultar o `LruPageCache`.
+    #[inline]
+    pub(crate) fn current_segment(&self) -> (CursorSegment<'a>, usize) {
+        match self.leaf {
+            LeafNode::Inline { .. } => (
+                CursorSegment::Inline(self.leaf.as_inline_bytes().expect("variante Inline")),
+                self.chunk_start,
+            ),
+            LeafNode::FilePieces { pieces, .. } => (
+                CursorSegment::FilePiece(pieces[self.piece_idx]),
+                self.chunk_start,
+            ),
+        }
+    }
+
+    /// Retorna o `Arc<LeafNode>` atual diretamente do pai (ou da raiz) em $O(1)$.
+    #[inline]
+    pub(crate) fn current_leaf_arc(&self, root: &Root) -> Arc<LeafNode> {
+        if let Some(&(parent, idx)) = self.stack.last() {
+            match &parent.children {
+                ChildArray::Leaf(leaves) => Arc::clone(&leaves[idx]),
+                ChildArray::Internal(_) => unreachable!("topo da pilha de LeafCursor tem height == 1"),
+            }
+        } else {
+            match root {
+                Root::Leaf(leaf) => Arc::clone(leaf),
+                Root::Internal(_) => unreachable!("pilha vazia implica Root::Leaf"),
+            }
+        }
+    }
+
+    /// Avança diretamente para a próxima folha (pulando eventuais peças restantes
+    /// na folha atual), retornando `false` se chegou ao fim do documento.
+    pub(crate) fn step_to_next_leaf(&mut self) -> bool {
+        let remaining_in_leaf = match self.leaf {
+            LeafNode::Inline { len, .. } => *len as usize,
+            LeafNode::FilePieces { pieces, .. } => pieces[self.piece_idx..]
+                .iter()
+                .map(FilePiece::len)
+                .sum(),
+        };
+        let next_start = self.chunk_start + remaining_in_leaf;
+        while let Some((node, idx)) = self.stack.pop() {
+            if idx + 1 < node.len() {
+                let next_idx = idx + 1;
+                self.stack.push((node, next_idx));
+                let mut cur_child = &node.children;
+                let mut child_idx = next_idx;
+                loop {
+                    match cur_child {
+                        ChildArray::Leaf(leaves) => {
+                            self.leaf = leaves[child_idx].as_ref();
+                            self.piece_idx = 0;
+                            self.chunk_start = next_start;
+                            return true;
+                        }
+                        ChildArray::Internal(nodes) => {
+                            let next_node = nodes[child_idx].as_ref();
+                            self.stack.push((next_node, 0));
+                            cur_child = &next_node.children;
+                            child_idx = 0;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Retorna o `Arc<LeafNode>` atual somente se `piece_idx == 0` e a folha inteira
+    /// estiver alinhada (utilizado para reuso $O(1)$ em `apply_bulk_changeset`).
+    #[inline]
+    pub(crate) fn current_leaf(&self) -> (&'a LeafNode, usize, usize) {
+        (self.leaf, self.piece_idx, self.chunk_start)
+    }
+
     /// Retorna `(fatia_inline, byte_inicial)` assumindo folha Tier 1 (`Inline`).
     #[inline]
     fn current_inline(&self) -> (&'a str, usize) {
@@ -1506,7 +1658,7 @@ impl<'a> LeafCursor<'a> {
     }
 
     /// Avança o cursor para a próxima peça ou próxima folha, retornando `false` no fim.
-    fn step_forward(&mut self) -> bool {
+    pub(crate) fn step_forward(&mut self) -> bool {
         let cur_len = self.current_chunk_len();
         if let LeafNode::FilePieces { pieces, .. } = self.leaf
             && self.piece_idx + 1 < pieces.len()
@@ -1545,7 +1697,7 @@ impl<'a> LeafCursor<'a> {
     }
 
     /// Recua o cursor para a peça anterior ou folha anterior, retornando `false` no início.
-    fn step_backward(&mut self) -> bool {
+    pub(crate) fn step_backward(&mut self) -> bool {
         if let LeafNode::FilePieces { pieces, .. } = self.leaf
             && self.piece_idx > 0
         {
@@ -3956,6 +4108,473 @@ fn count_tiers_in_internal(
             }
         }
     }
+}
+
+// ============================================================================
+// Helpers internos: estimador Tier 2 (zero I/O) e aplicação bulk em 1 passagem
+// ============================================================================
+
+/// Percorre apenas metadados da B+ Tree (zero I/O de disco) em lockstep com
+/// `changeset.ops()`, acumulando intervalos mesclados de materialização por
+/// `FilePiece` + bytes inseridos para evitar contagem duplicada.
+fn estimate_tier2_touched_bytes_impl(
+    buffer: &TextBuffer,
+    changeset: &crate::edit::ChangeSet,
+) -> usize {
+    use crate::edit::Operation;
+
+    let mut cursor = buffer.leaf_cursor_at(0);
+    let mut cursor_valid = !buffer.is_empty();
+    let mut total_touched = 0usize;
+
+    // Intervalo local mesclado `[win_s, win_e)` na `FilePiece` atualmente apontada.
+    let mut active_piece_start = usize::MAX;
+    let mut active_win: Option<(usize, usize)> = None;
+
+    let flush_win = |win: &mut Option<(usize, usize)>, total: &mut usize| {
+        if let Some((s, e)) = win.take() {
+            *total = total.saturating_add(e.saturating_sub(s));
+        }
+    };
+
+    let advance_cursor_to = |target: usize,
+                                 cursor: &mut LeafCursor<'_>,
+                                 cursor_valid: &mut bool,
+                                 active_piece_start: &mut usize,
+                                 active_win: &mut Option<(usize, usize)>,
+                                 total: &mut usize| {
+        while *cursor_valid {
+            let (seg, seg_start) = cursor.current_segment();
+            let seg_len = match seg {
+                CursorSegment::Inline(b) => b.len(),
+                CursorSegment::FilePiece(p) => p.len(),
+            };
+            if target < seg_start + seg_len {
+                break;
+            }
+            if seg_start == *active_piece_start {
+                flush_win(active_win, total);
+                *active_piece_start = usize::MAX;
+            }
+            if !cursor.step_forward() {
+                *cursor_valid = false;
+                break;
+            }
+        }
+    };
+
+    let ops = changeset.ops();
+    let mut idx = 0usize;
+    let mut src_pos = 0usize;
+
+    while idx < ops.len() {
+        match &ops[idx] {
+            Operation::Retain(n) => {
+                src_pos += *n;
+                idx += 1;
+            }
+            Operation::Delete(del_len) => {
+                let ins_len = match ops.get(idx + 1) {
+                    Some(Operation::Insert(s)) => {
+                        idx += 2;
+                        s.len()
+                    }
+                    _ => {
+                        idx += 1;
+                        0
+                    }
+                };
+                let hunk_start = src_pos;
+                let hunk_end = src_pos + *del_len;
+                total_touched = total_touched.saturating_add(ins_len);
+
+                advance_cursor_to(
+                    hunk_start,
+                    &mut cursor,
+                    &mut cursor_valid,
+                    &mut active_piece_start,
+                    &mut active_win,
+                    &mut total_touched,
+                );
+
+                // Percorre todos os segmentos intersectados por `[hunk_start, hunk_end)`.
+                while cursor_valid {
+                    let (seg, seg_start) = cursor.current_segment();
+                    let seg_len = match seg {
+                        CursorSegment::Inline(b) => b.len(),
+                        CursorSegment::FilePiece(p) => p.len(),
+                    };
+                    let seg_end = seg_start + seg_len;
+                    if seg_start >= hunk_end {
+                        break;
+                    }
+                    if let CursorSegment::FilePiece(piece) = seg {
+                        if active_piece_start != seg_start {
+                            flush_win(&mut active_win, &mut total_touched);
+                            active_piece_start = seg_start;
+                        }
+                        let rel_s = hunk_start.saturating_sub(seg_start);
+                        let rel_e = hunk_end.min(seg_end).saturating_sub(seg_start);
+                        let win_s = rel_s.saturating_sub(MATERIALIZE_HALF_WINDOW);
+                        let win_e = rel_e.saturating_add(MATERIALIZE_HALF_WINDOW).min(piece.len());
+                        match active_win {
+                            Some((cur_s, cur_e)) if win_s <= cur_e => {
+                                active_win = Some((cur_s, cur_e.max(win_e)));
+                            }
+                            Some(_) => {
+                                flush_win(&mut active_win, &mut total_touched);
+                                active_win = Some((win_s, win_e));
+                            }
+                            None => {
+                                active_win = Some((win_s, win_e));
+                            }
+                        }
+                    }
+                    if seg_end <= hunk_end {
+                        if seg_start == active_piece_start {
+                            flush_win(&mut active_win, &mut total_touched);
+                            active_piece_start = usize::MAX;
+                        }
+                        if !cursor.step_forward() {
+                            cursor_valid = false;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                src_pos = hunk_end;
+            }
+            Operation::Insert(s) => {
+                total_touched = total_touched.saturating_add(s.len());
+                advance_cursor_to(
+                    src_pos,
+                    &mut cursor,
+                    &mut cursor_valid,
+                    &mut active_piece_start,
+                    &mut active_win,
+                    &mut total_touched,
+                );
+                if cursor_valid {
+                    let (seg, seg_start) = cursor.current_segment();
+                    if let CursorSegment::FilePiece(piece) = seg {
+                        if active_piece_start != seg_start {
+                            flush_win(&mut active_win, &mut total_touched);
+                            active_piece_start = seg_start;
+                        }
+                        let rel = src_pos.saturating_sub(seg_start);
+                        let win_s = rel.saturating_sub(MATERIALIZE_HALF_WINDOW);
+                        let win_e = rel.saturating_add(MATERIALIZE_HALF_WINDOW).min(piece.len());
+                        match active_win {
+                            Some((cur_s, cur_e)) if win_s <= cur_e => {
+                                active_win = Some((cur_s, cur_e.max(win_e)));
+                            }
+                            Some(_) => {
+                                flush_win(&mut active_win, &mut total_touched);
+                                active_win = Some((win_s, win_e));
+                            }
+                            None => {
+                                active_win = Some((win_s, win_e));
+                            }
+                        }
+                    }
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    flush_win(&mut active_win, &mut total_touched);
+    total_touched
+}
+
+/// Constrói o novo [`Root`] (e opcionalmente o `ChangeSet` inverso) em uma
+/// única passagem linear esquerda->direita, reutilizando folhas e peças Tier 2
+/// intocadas por `Arc::clone` sem I/O e reparando costuras `\r | \n` e ocupação.
+fn apply_bulk_single_pass(
+    src: &TextBuffer,
+    changeset: &crate::edit::ChangeSet,
+    build_inverse: bool,
+) -> Result<(Root, Option<crate::edit::ChangeSet>), crate::edit::EditError> {
+    use crate::edit::{ChangeSetBuilder, EditError, Operation};
+
+    let storage = src.storage.as_deref();
+    let mut out_leaves: Vec<Arc<LeafNode>> =
+        Vec::with_capacity(changeset.len_after().div_ceil(MAX_INLINE_BYTES).min(65_536) + 4);
+    let mut pending_inline = String::with_capacity(4 * MAX_INLINE_BYTES);
+    let mut inv_builder = build_inverse.then(|| ChangeSetBuilder::with_capacity(changeset.ops().len()));
+
+    let mut cursor = if src.is_empty() {
+        None
+    } else {
+        Some(src.leaf_cursor_at(0))
+    };
+    let mut src_pos = 0usize;
+
+    for op in changeset.ops() {
+        match op {
+            Operation::Insert(text) => {
+                // Valida fronteira UTF-8 se estivermos no interior de um chunk.
+                if let Some(ref cur) = cursor {
+                    let (_, chunk_start) = cur.current_segment();
+                    if src_pos > chunk_start {
+                        let (chunk, c_start) = cur.current_chunk()?;
+                        let local = src_pos - c_start;
+                        if !chunk.as_str().is_char_boundary(local) {
+                            return Err(EditError::InvalidUtf8Boundary {
+                                offset: ByteOffset(src_pos),
+                            });
+                        }
+                    }
+                }
+                push_bulk_inline(&mut out_leaves, &mut pending_inline, text.as_str(), storage)?;
+                if let Some(ref mut inv) = inv_builder {
+                    inv.delete(text.len());
+                }
+            }
+            Operation::Retain(n) => {
+                let mut rem = *n;
+                if let Some(ref mut inv) = inv_builder {
+                    inv.retain(rem);
+                }
+                while rem > 0 {
+                    let cur = cursor.as_mut().ok_or(EditError::LengthMismatch {
+                        expected: changeset.len_before(),
+                        actual: src_pos,
+                    })?;
+
+                    let (leaf, piece_idx, chunk_start) = cur.current_leaf();
+
+                    // Fast-path 1: folha inteira (Inline ou FilePieces) coberta por Retain -> Arc::clone O(1)!
+                    if piece_idx == 0 && src_pos == chunk_start && rem >= leaf.len() {
+                        let leaf_len = leaf.len();
+                        let leaf_arc = cur.current_leaf_arc(&src.root);
+                        push_bulk_leaf(&mut out_leaves, &mut pending_inline, leaf_arc, storage)?;
+                        src_pos += leaf_len;
+                        rem -= leaf_len;
+                        if !cur.step_to_next_leaf() {
+                            cursor = None;
+                        }
+                        continue;
+                    }
+
+                    // Fast-path 2: uma ou mais FilePieces inteiras dentro de LeafNode::FilePieces sem I/O!
+                    if let LeafNode::FilePieces {
+                        indexed_mask,
+                        pieces,
+                        ..
+                    } = leaf
+                        && src_pos == chunk_start
+                        && rem >= pieces[piece_idx].len()
+                    {
+                        let mut kept_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+                        let mut kept_mask = 0u16;
+                        let mut idx_p = piece_idx;
+                        while idx_p < pieces.len() && rem >= pieces[idx_p].len() {
+                            let p = pieces[idx_p];
+                            let dst_i = kept_pieces.len();
+                            kept_pieces.push(p);
+                            if (*indexed_mask & (1u16 << idx_p)) != 0 {
+                                kept_mask |= 1u16 << dst_i;
+                            }
+                            src_pos += p.len();
+                            rem -= p.len();
+                            idx_p += 1;
+                            if !cur.step_forward() {
+                                cursor = None;
+                                break;
+                            }
+                        }
+                        let new_leaf =
+                            Arc::new(LeafNode::from_file_pieces(kept_pieces, kept_mask));
+                        push_bulk_leaf(&mut out_leaves, &mut pending_inline, new_leaf, storage)?;
+                        continue;
+                    }
+
+                    // Caminho geral: fatia parcial do chunk atual.
+                    let (chunk, c_start) = cur.current_chunk()?;
+                    let c_str = chunk.as_str();
+                    let c_end = c_start + c_str.len();
+                    let local_start = src_pos - c_start;
+                    let take = rem.min(c_end - src_pos);
+                    let local_end = local_start + take;
+
+                    if !c_str.is_char_boundary(local_start) {
+                        return Err(EditError::InvalidUtf8Boundary {
+                            offset: ByteOffset(src_pos),
+                        });
+                    }
+                    if !c_str.is_char_boundary(local_end) {
+                        return Err(EditError::InvalidUtf8Boundary {
+                            offset: ByteOffset(src_pos + take),
+                        });
+                    }
+
+                    push_bulk_inline(
+                        &mut out_leaves,
+                        &mut pending_inline,
+                        &c_str[local_start..local_end],
+                        storage,
+                    )?;
+                    src_pos += take;
+                    rem -= take;
+                    if src_pos == c_end && !cur.step_forward() {
+                        cursor = None;
+                    }
+                }
+            }
+            Operation::Delete(n) => {
+                let mut rem = *n;
+                while rem > 0 {
+                    let cur = cursor.as_mut().ok_or(EditError::LengthMismatch {
+                        expected: changeset.len_before(),
+                        actual: src_pos,
+                    })?;
+
+                    // Fast-path sem inversão: descarta folha/peça inteira sem I/O.
+                    if inv_builder.is_none() {
+                        let (leaf, piece_idx, chunk_start) = cur.current_leaf();
+                        if piece_idx == 0 && src_pos == chunk_start && rem >= leaf.len() {
+                            src_pos += leaf.len();
+                            rem -= leaf.len();
+                            if !cur.step_to_next_leaf() {
+                                cursor = None;
+                            }
+                            continue;
+                        }
+                        if let LeafNode::FilePieces { pieces, .. } = leaf
+                            && src_pos == chunk_start
+                            && rem >= pieces[piece_idx].len()
+                        {
+                            let p_len = pieces[piece_idx].len();
+                            src_pos += p_len;
+                            rem -= p_len;
+                            if !cur.step_forward() {
+                                cursor = None;
+                            }
+                            continue;
+                        }
+                    }
+
+                    let (chunk, c_start) = cur.current_chunk()?;
+                    let c_str = chunk.as_str();
+                    let c_end = c_start + c_str.len();
+                    let local_start = src_pos - c_start;
+                    let take = rem.min(c_end - src_pos);
+                    let local_end = local_start + take;
+
+                    if !c_str.is_char_boundary(local_start) {
+                        return Err(EditError::InvalidUtf8Boundary {
+                            offset: ByteOffset(src_pos),
+                        });
+                    }
+                    if !c_str.is_char_boundary(local_end) {
+                        return Err(EditError::InvalidUtf8Boundary {
+                            offset: ByteOffset(src_pos + take),
+                        });
+                    }
+
+                    if let Some(ref mut inv) = inv_builder {
+                        inv.insert(&c_str[local_start..local_end]);
+                    }
+                    src_pos += take;
+                    rem -= take;
+                    if src_pos == c_end && !cur.step_forward() {
+                        cursor = None;
+                    }
+                }
+            }
+        }
+    }
+
+    flush_bulk_inline(&mut out_leaves, &mut pending_inline, storage)?;
+    let new_root = build_root_from_leaves(out_leaves);
+    Ok((new_root, inv_builder.map(ChangeSetBuilder::finish)))
+}
+
+fn append_leaf_with_seam_repair(
+    out_leaves: &mut Vec<Arc<LeafNode>>,
+    leaf: Arc<LeafNode>,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<()> {
+    if leaf.is_empty() {
+        return Ok(());
+    }
+    let needs_repair = match out_leaves.last() {
+        Some(prev) => seam_needs_repair(prev, &leaf, storage)?,
+        None => false,
+    };
+    if needs_repair {
+        let prev_arc = out_leaves.pop().expect("last presente");
+        let repaired = join_seam_leaves(prev_arc, leaf, storage)?;
+        for r in repaired {
+            append_leaf_with_seam_repair(out_leaves, r, storage)?;
+        }
+        return Ok(());
+    }
+    out_leaves.push(leaf);
+    Ok(())
+}
+
+fn push_bulk_inline(
+    out_leaves: &mut Vec<Arc<LeafNode>>,
+    pending_inline: &mut String,
+    text: &str,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    pending_inline.push_str(text);
+    while pending_inline.len() > MAX_TWO_LEAF_SPLIT_BYTES {
+        let split = floor_valid_boundary(pending_inline, MAX_INLINE_BYTES);
+        let leaf = Arc::new(LeafNode::from_str(&pending_inline[..split]));
+        append_leaf_with_seam_repair(out_leaves, leaf, storage)?;
+        pending_inline.drain(..split);
+    }
+    Ok(())
+}
+
+fn flush_bulk_inline(
+    out_leaves: &mut Vec<Arc<LeafNode>>,
+    pending_inline: &mut String,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<()> {
+    if pending_inline.is_empty() {
+        return Ok(());
+    }
+    while pending_inline.len() > MAX_TWO_LEAF_SPLIT_BYTES {
+        let split = floor_valid_boundary(pending_inline, MAX_INLINE_BYTES);
+        let leaf = Arc::new(LeafNode::from_str(&pending_inline[..split]));
+        append_leaf_with_seam_repair(out_leaves, leaf, storage)?;
+        pending_inline.drain(..split);
+    }
+    if pending_inline.len() <= MAX_INLINE_BYTES {
+        let leaf = Arc::new(LeafNode::from_str(pending_inline));
+        pending_inline.clear();
+        append_leaf_with_seam_repair(out_leaves, leaf, storage)?;
+    } else {
+        let split = balanced_valid_split(pending_inline)
+            .expect("<= MAX_TWO_LEAF_SPLIT_BYTES sempre admite corte balanceado");
+        let left = Arc::new(LeafNode::from_str(&pending_inline[..split]));
+        let right = Arc::new(LeafNode::from_str(&pending_inline[split..]));
+        pending_inline.clear();
+        append_leaf_with_seam_repair(out_leaves, left, storage)?;
+        append_leaf_with_seam_repair(out_leaves, right, storage)?;
+    }
+    Ok(())
+}
+
+fn push_bulk_leaf(
+    out_leaves: &mut Vec<Arc<LeafNode>>,
+    pending_inline: &mut String,
+    leaf: Arc<LeafNode>,
+    storage: Option<&Tier2Storage>,
+) -> io::Result<()> {
+    if !pending_inline.is_empty() {
+        flush_bulk_inline(out_leaves, pending_inline, storage)?;
+    }
+    append_leaf_with_seam_repair(out_leaves, leaf, storage)
 }
 
 // ============================================================================

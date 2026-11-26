@@ -16,7 +16,10 @@ use std::io;
 
 use crate::tree::ByteOffset;
 
-pub use changeset::{Assoc, ChangeSet, ChangeSetBuilder, Operation, TextEditEvent};
+pub use changeset::{
+    Assoc, BulkApplyResult, BulkEditSpan, ChangeSet, ChangeSetBuilder, Operation, TextEditEvent,
+    apply_bulk_changeset, apply_bulk_changeset_at,
+};
 pub use history::{DEFAULT_COALESCE_WINDOW, EditKind, History, Revision, RevisionId, UndoRedoOutcome};
 pub use selection::{Direction, Range, SelectionSet};
 pub use transaction::{Transaction, TransactionResult};

@@ -233,6 +233,205 @@ pub fn count_byte_borrow_free(bytes: &[u8], target: u8) -> usize {
     count
 }
 
+/// Varre um prefixo UTF-8 válido (`bytes`) via SWAR 64-bit e retorna
+/// `(lines, last_line_bytes, last_line_utf16)`.
+///
+/// Projetado para conversões intra-folha `byte_to_point` e `byte_to_point_utf16`
+/// sem calcular métricas desnecessárias como `longest_row`.
+pub(crate) fn byte_prefix_lines_and_last_cols(bytes: &[u8]) -> (u32, u32, u32) {
+    let len = bytes.len();
+    let full_words_end = len & !(WORD_BYTES - 1);
+
+    let mut lines = 0u32;
+    let mut line_start = 0usize;
+    let mut last_line_utf16 = 0usize;
+    let mut offset = 0usize;
+
+    while offset < full_words_end {
+        // SAFETY: `offset < full_words_end <= bytes.len()` com passo `WORD_BYTES`
+        // garante `offset + WORD_BYTES <= bytes.len()`.
+        let word = unsafe { read_u64_le_unaligned(bytes, offset) };
+        let nl_mask = eq_byte_mask_u64(word, b'\n');
+
+        if nl_mask == 0 {
+            last_line_utf16 += count_utf16_units_u64(word);
+        } else {
+            lines = lines.saturating_add(nl_mask.count_ones());
+            // Em little-endian, o bit mais alto setado em `nl_mask` pertence à última
+            // lane com `\n` nesta palavra (`lane = 7 - (leading_zeros >> 3)`).
+            let last_lane = 7 - (nl_mask.leading_zeros() >> 3) as usize;
+            line_start = offset + last_lane + 1;
+            last_line_utf16 = count_utf16_units_scalar(&bytes[line_start..offset + WORD_BYTES]);
+        }
+
+        offset += WORD_BYTES;
+    }
+
+    while offset < len {
+        let b = bytes[offset];
+        if b == b'\n' {
+            lines = lines.saturating_add(1);
+            line_start = offset + 1;
+            last_line_utf16 = 0;
+        } else {
+            last_line_utf16 += utf16_units_for_byte(b);
+        }
+        offset += 1;
+    }
+
+    (
+        lines,
+        saturating_u32(len - line_start),
+        saturating_u32(last_line_utf16),
+    )
+}
+
+/// Avança `target_newlines` quebras `b'\n'` em `bytes` usando SWAR 64-bit e
+/// retorna o índice imediatamente após a n-ésima quebra (início da linha alvo).
+///
+/// Retorna `Some(0)` se `target_newlines == 0`, ou `None` se houver menos de
+/// `target_newlines` quebras em `bytes`.
+pub(crate) fn find_nth_newline_start(bytes: &[u8], target_newlines: u32) -> Option<usize> {
+    if target_newlines == 0 {
+        return Some(0);
+    }
+
+    let len = bytes.len();
+    let full_words_end = len & !(WORD_BYTES - 1);
+    let mut remaining = target_newlines;
+    let mut offset = 0usize;
+
+    while offset < full_words_end {
+        // SAFETY: `offset < full_words_end <= bytes.len()` com passo `WORD_BYTES`
+        // garante `offset + WORD_BYTES <= bytes.len()`.
+        let word = unsafe { read_u64_le_unaligned(bytes, offset) };
+        let mut nl_mask = eq_byte_mask_u64(word, b'\n');
+        let count = nl_mask.count_ones();
+
+        if count < remaining {
+            remaining -= count;
+        } else {
+            // Descarta as `remaining - 1` ocorrências anteriores na palavra.
+            for _ in 1..remaining {
+                nl_mask &= nl_mask - 1;
+            }
+            let lane = (nl_mask.trailing_zeros() >> 3) as usize;
+            return Some(offset + lane + 1);
+        }
+
+        offset += WORD_BYTES;
+    }
+
+    while offset < len {
+        if bytes[offset] == b'\n' {
+            remaining -= 1;
+            if remaining == 0 {
+                return Some(offset + 1);
+            }
+        }
+        offset += 1;
+    }
+
+    None
+}
+
+/// Localiza o fim do conteúdo lógico da linha iniciada em `line_start` dentro de
+/// `bytes`, excluindo `\n` ou `\r\n` terminais (caso presentes).
+pub(crate) fn line_content_end(bytes: &[u8], line_start: usize) -> usize {
+    let tail = &bytes[line_start..];
+    let len = tail.len();
+    let full_words_end = len & !(WORD_BYTES - 1);
+    let mut offset = 0usize;
+
+    let mut rel_nl = None;
+    while offset < full_words_end {
+        // SAFETY: `offset < full_words_end <= tail.len()` com passo `WORD_BYTES`
+        // garante `offset + WORD_BYTES <= tail.len()`.
+        let word = unsafe { read_u64_le_unaligned(tail, offset) };
+        let nl_mask = eq_byte_mask_u64(word, b'\n');
+        if nl_mask != 0 {
+            let lane = (nl_mask.trailing_zeros() >> 3) as usize;
+            rel_nl = Some(offset + lane);
+            break;
+        }
+        offset += WORD_BYTES;
+    }
+
+    if rel_nl.is_none() {
+        while offset < len {
+            if tail[offset] == b'\n' {
+                rel_nl = Some(offset);
+                break;
+            }
+            offset += 1;
+        }
+    }
+
+    match rel_nl {
+        Some(rel) => {
+            let abs_nl = line_start + rel;
+            if abs_nl > line_start && bytes[abs_nl - 1] == b'\r' {
+                abs_nl - 1
+            } else {
+                abs_nl
+            }
+        }
+        None => bytes.len(),
+    }
+}
+
+/// Converte uma coluna em unidades UTF-16 para deslocamento em bytes UTF-8
+/// dentro de uma fatia de linha válida (`line_bytes`, sem quebras `\n`).
+///
+/// Usa fast-path SWAR de 8 bytes para trechos ASCII e faz *floor* para o início
+/// do escalar Unicode caso `target_utf16` caia no meio de um par substituto
+/// (caractere UTF-8 de 4 bytes).
+pub(crate) fn utf16_offset_to_byte(line_bytes: &[u8], target_utf16: u32) -> usize {
+    let len = line_bytes.len();
+    let mut offset = 0usize;
+    let mut rem = target_utf16 as usize;
+
+    while rem > 0 && offset < len {
+        if rem >= WORD_BYTES && offset + WORD_BYTES <= len {
+            // SAFETY: `offset + WORD_BYTES <= len == line_bytes.len()`.
+            let word = unsafe { read_u64_le_unaligned(line_bytes, offset) };
+            if (word & HIGH_BIT_MASK) == 0 {
+                offset += WORD_BYTES;
+                rem -= WORD_BYTES;
+                continue;
+            }
+        }
+
+        let b = line_bytes[offset];
+        if b < 0x80 {
+            offset += 1;
+            rem -= 1;
+        } else {
+            let (char_bytes, char_utf16) = utf8_non_ascii_lead_lens(b);
+            if rem < char_utf16 {
+                break;
+            }
+            debug_assert!(offset + char_bytes <= len);
+            offset += char_bytes;
+            rem -= char_utf16;
+        }
+    }
+
+    offset
+}
+
+/// Retorna `(bytes_utf8, unidades_utf16)` para um byte líder UTF-8 não-ASCII (`>= 0x80`).
+#[inline]
+const fn utf8_non_ascii_lead_lens(lead: u8) -> (usize, usize) {
+    if lead < 0xE0 {
+        (2, 1)
+    } else if lead < 0xF0 {
+        (3, 1)
+    } else {
+        (4, 2)
+    }
+}
+
 /// Lê um bloco de 8 bytes a partir de `bytes[offset..offset + 8]` sem requisito
 /// de alinhamento, convertendo para representação little-endian (lane 0 nos bits 0..8).
 ///

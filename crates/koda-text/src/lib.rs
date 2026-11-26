@@ -13,4 +13,5 @@ pub mod storage;
 pub mod tree;
 pub mod unicode;
 
-pub use tree::{ByteOffset, Point, PointUtf16, TextSummary};
+pub use tree::{ByteOffset, Chunks, Point, PointUtf16, TextBuffer, TextSummary};
+pub use unicode::{next_grapheme_boundary, prev_grapheme_boundary};

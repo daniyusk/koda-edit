@@ -938,6 +938,137 @@ impl TextBuffer {
             .expect("falha em point_utf16_to_byte; use try_point_utf16_to_byte para Tier 2")
     }
 
+    /// Retorna a quantidade de linhas lógicas atualmente conhecidas (`summary().lines + 1`)
+    /// em $O(1)$.
+    ///
+    /// Um documento vazio possui exatamente 1 linha lógica vazia (`row = 0`).
+    #[inline]
+    pub fn line_count(&self) -> u32 {
+        self.summary().lines.saturating_add(1)
+    }
+
+    /// Retorna o intervalo de bytes `[line_start, line_end)` da linha lógica `row`
+    /// (excluindo o terminador `\n` ou `\r\n`) em $O(\log N)$, sem jamais varrer ou
+    /// materializar o conteúdo da linha.
+    ///
+    /// Se `row` estiver além da última linha do documento, retorna `len..len`.
+    pub fn try_line_byte_range(&self, row: u32) -> io::Result<Range<ByteOffset>> {
+        let total_len = self.len();
+        if total_len == 0 {
+            return Ok(ByteOffset::ZERO..ByteOffset::ZERO);
+        }
+
+        let fully_indexed = self.is_fully_indexed();
+        let total_lines = self.summary().lines;
+        if fully_indexed && row == 0 && total_lines == 0 {
+            return Ok(ByteOffset::ZERO..ByteOffset(total_len));
+        }
+
+        let start = if row == 0 {
+            ByteOffset::ZERO
+        } else {
+            self.try_point_to_byte(Point::new(row, 0))?
+        };
+
+        let next_start = if fully_indexed && row >= total_lines {
+            ByteOffset(total_len)
+        } else {
+            self.try_point_to_byte(Point::new(row.saturating_add(1), 0))?
+        };
+
+        if next_start <= start {
+            return Ok(start..start);
+        }
+
+        // Invariante 4: `\r\n` nunca é dividido entre folhas ou peças adjacentes,
+        // portanto basta inspecionar os últimos 2 bytes do chunk encerrado em `next_start`.
+        let (chunk, _) = self.try_chunk_ending_at(next_start.0)?;
+        let bytes = chunk.as_bytes();
+        let end = if bytes.ends_with(b"\n") {
+            if bytes.ends_with(b"\r\n") && next_start.0 >= start.0 + 2 {
+                next_start.0 - 2
+            } else {
+                next_start.0 - 1
+            }
+        } else {
+            next_start.0
+        };
+
+        Ok(start..ByteOffset(end))
+    }
+
+    /// Retorna o intervalo de bytes `[line_start, line_end)` da linha lógica `row`
+    /// (excluindo `\n`/`\r\n`) em $O(\log N)$.
+    ///
+    /// Para tratamento de erros de I/O em Tier 2, prefira [`Self::try_line_byte_range`].
+    pub fn line_byte_range(&self, row: u32) -> Range<ByteOffset> {
+        self.try_line_byte_range(row)
+            .expect("falha em line_byte_range; use try_line_byte_range para Tier 2")
+    }
+
+    /// Retorna a maior fronteira UTF-8 válida `<= offset` (limitada a `self.len()`)
+    /// em $O(\log N)$ sem ler além da folha/peça contendo `offset`.
+    pub fn try_floor_char_boundary(&self, offset: ByteOffset) -> io::Result<ByteOffset> {
+        let total = self.len();
+        if offset.0 == 0 {
+            return Ok(ByteOffset::ZERO);
+        }
+        if offset.0 >= total {
+            return Ok(ByteOffset(total));
+        }
+
+        let cursor = self.leaf_cursor_at(offset.0);
+        let (chunk, chunk_start) = cursor.current_chunk()?;
+        let s = chunk.as_str();
+        let mut local = offset.0 - chunk_start;
+        while local > 0 && !s.is_char_boundary(local) {
+            local -= 1;
+        }
+        Ok(ByteOffset(chunk_start + local))
+    }
+
+    /// Retorna a menor fronteira UTF-8 válida `>= offset` (limitada a `self.len()`)
+    /// em $O(\log N)$ sem ler além da folha/peça contendo `offset`.
+    pub fn try_ceil_char_boundary(&self, offset: ByteOffset) -> io::Result<ByteOffset> {
+        let total = self.len();
+        if offset.0 == 0 {
+            return Ok(ByteOffset::ZERO);
+        }
+        if offset.0 >= total {
+            return Ok(ByteOffset(total));
+        }
+
+        let cursor = self.leaf_cursor_at(offset.0);
+        let (chunk, chunk_start) = cursor.current_chunk()?;
+        let s = chunk.as_str();
+        let mut local = offset.0 - chunk_start;
+        while local < s.len() && !s.is_char_boundary(local) {
+            local += 1;
+        }
+        Ok(ByteOffset(chunk_start + local))
+    }
+
+    /// Anexa em `out` exclusivamente os bytes contidos na janela limitada `range`.
+    ///
+    /// Utilizado internamente por `edit/` e `layout/` apenas sobre fatias
+    /// comprovadamente limitadas (`viewport_width + overscan`, segmentos de 4 KiB
+    /// ou janelas locais de 512 B).
+    pub(crate) fn try_extract_bounded_str(
+        &self,
+        range: Range<ByteOffset>,
+        out: &mut String,
+    ) -> io::Result<()> {
+        if range.start == range.end {
+            return Ok(());
+        }
+        out.reserve(range.end.0 - range.start.0);
+        for chunk in self.try_chunks_in_range(range)? {
+            let chunk = chunk?;
+            out.push_str(chunk.as_str());
+        }
+        Ok(())
+    }
+
     /// Retorna um iterador zero-alocação sobre todas as fatias `&str` contíguas
     /// de um documento **Tier 1** (`LeafNode::Inline`).
     ///

@@ -10,10 +10,16 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["monospace"]
+monospace = ["dep:unicode-width"]
+
 [dependencies]
 arrayvec = "0.7"
+compact_str = "0.8"
 memchr = "2.8"
 unicode-segmentation = "1.13"
+unicode-width = { version = "0.2", optional = true }
 
 [dev-dependencies]
 proptest = "1.7"

@@ -13,7 +13,8 @@ Este arquivo define as regras obrigatórias para qualquer engenheiro humano ou a
 - **Privacy-first por construção:** zero telemetria, zero chamadas de rede silenciosas, zero coleta de métricas externas.
 - **Separação estrita de camadas (sem acoplamento reverso):**
   - `crates/koda-text` é uma *Text Engine* puramente headless. Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional ou LSP dentro de `koda-text`.
-  - `crates/koda-core` é um orquestrador puramente headless construído exclusivamente sobre `koda-text`. Nunca introduza dependências de janela, renderização, tipografia, TUI ou runtimes async dentro de `koda-core`.
+  - `crates/koda-syntax` é o motor headless de análise e destaque sintático incremental construído exclusivamente sobre `koda-text`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async dentro de `koda-syntax`.
+  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI ou runtimes async dentro de `koda-core`.
   - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, traduzindo `koda_core::RenderFrame` em instâncias GPU sem conhecer o loop de eventos (`ApplicationHandler`) nem mutar o estado de sessão de `koda-core`.
   - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core` e ao `koda-render`.
 
@@ -103,16 +104,54 @@ Qualquer alteração na Fase 2 que quebre um dos 6 invariantes abaixo deve ser r
 
 ---
 
-## 4. Disciplina de `unsafe` e Qualidade de Código
+## 4. Invariantes Inegociáveis da Fase 3 (`MarkTree`, Busca Dual-Tier, Usabilidade Diária e `koda-syntax`)
+
+Qualquer alteração na Fase 3 que quebre um dos 6 invariantes abaixo deve ser rejeitada imediatamente:
+
+1. **Separação Estrita de Spans (`MarkTree` vs. Efêmeros):**
+   - Nunca persistir tokens de *syntax highlighting* nem resultados de busca na `MarkTree`.
+   - A `MarkTree` armazena exclusivamente anotações esparsas com estado próprio (ex.: futuros diagnósticos LSP, dobras/*folds*, *inlays*, bookmarks).
+   - Highlights sintáticos vivem em um `Vec<HighlightSpan>` efêmero (~15 KiB reutilizado por frame) estritamente restrito ao `Viewport2D`.
+   - Ocorrências de busca vivem em um `Vec<MatchSpan>` compacto com teto configurável.
+
+2. **Tree-sitter `>= 0.27.2` e Zero `WasmStore` Padrão (`koda-syntax`):**
+   - Fixar `tree-sitter = "0.27.2"` (ou superior na série segura), evitando o loop infinito conhecido da série 0.25/0.26 em código incompleto.
+   - Carregar gramáticas via `libloading` nativo atrás da trait `GrammarProvider`, sem embarcar `wasmtime`/`WasmStore` no executável padrão.
+   - **Nunca** executar `drop` de um `libloading::Library` durante a vida do processo (manter handles vivos em arena/cache global dedicado) para prevenir *use-after-free* em símbolos `TSLanguage` referenciados por árvores/parsers.
+   - Chamar `parser.reset()` obrigatoriamente após qualquer cancelamento via `progress_callback`.
+
+3. **Guarda em 6 Camadas Contra Arquivos Gigantes (`koda-syntax`):**
+   - Só ativar parsing Tree-sitter completo quando `summary.bytes <= max_syntax_bytes` (padrão 2–4 MiB) **e** `summary.longest_row_bytes <= max_syntax_line_bytes` (padrão 16–32 KiB).
+   - Restringir consultas de highlight ao `Viewport2D` usando `QueryCursor::set_byte_range`.
+   - Configurar `QueryCursor::set_match_limit` para conter padrões patológicos.
+   - Reciclar periodicamente o `QueryCursor` para evitar retenção permanente de picos de memória interna.
+   - Desalocar (`drop`) a `Tree` antiga assincronamente na thread worker, nunca bloqueando a thread principal.
+
+4. **Busca Dual-Tier com Bypass de LRU e `Replace All` Seguro:**
+   - Em arquivos Tier 2 (> 64 MiB), a busca deve **contornar o LRU Page Cache interativo** do viewport e usar leitura posicional direta com um anel local privado de `4 × 64 KiB` (256 KiB fixos) na thread de busca.
+   - `Replace All` deve executar em passagem única atômica via `ChangeSet`, ou em modo streaming gravando para arquivo temporário seguido de reabertura Tier 2 caso exceda o orçamento de materialização em RAM.
+
+5. **Tetos em Operações Locais e Higiene de Crates:**
+   - Seleção de palavra no duplo clique limitada a uma janela local de ±256–512 bytes (nunca varrer uma linha lógica inteira).
+   - `TextMeasurer::hit_test_x` recebe exclusivamente a fatia recortada do `Viewport2D`.
+   - É **estritamente proibido** adicionar `ropey`, `rayon`, `tokio` ou `serde` ao núcleo; utilizar `toml-spanner` (sem `serde`), `ignore` e `frizbee` (`default-features = false, features = ["std"]`).
+
+6. **Monitoramento Resiliente de `config.toml`:**
+   - Vigiar o **diretório pai** de `config.toml` via `notify` com *debounce* explícito.
+   - Validar o arquivo fora do caminho crítico e aplicar `Arc<EditorConfig>` atomicamente; erros de sintaxe ou validação jamais podem derrubar a sessão ou descartar a configuração válida anterior.
+
+---
+
+## 5. Disciplina de `unsafe` e Qualidade de Código
 
 - `unsafe_op_in_unsafe_fn` e `clippy::undocumented_unsafe_blocks` estão configurados como **`deny`** no workspace.
-- Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/` ou wrappers de I/O posicional) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
+- Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/`, wrappers de I/O posicional ou carregamento FFI via `libloading` em `koda-syntax`) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
 - Evite `.clone()` gratuito em caminhos quentes; prefira empréstimo (`&T`, `&str`, `&[u8]`) e pré-alocação quando o tamanho for conhecido.
 - Toda API pública do workspace deve possuir documentação (`missing_docs = "warn"`).
 
 ---
 
-## 5. Anti-Patterns Proibidos
+## 6. Anti-Patterns Proibidos
 
 - `enum Node { Internal(InternalNode), Leaf(LeafNode) }` — viola o Invariante 2 de `koda-text`.
 - `memmap2` ou `mmap` retornando `&[u8]` no core — viola o Invariante 3 de `koda-text`.
@@ -124,12 +163,18 @@ Qualquer alteração na Fase 2 que quebre um dos 6 invariantes abaixo deve ser r
 - Texturas MSAA intermediárias, draw calls adicionais fora de `QuadInstance` + `GlyphInstance` ou renderização GPU acoplada fora de `SurfaceBackend` — viola o Invariante 3 da Fase 2.
 - Uso de `cosmic-text` ou `swash` — viola o Invariante 4 da Fase 2.
 - `ControlFlow::Poll`, emissão de redraw em `Occluded(true)` ou tradução manual de teclas físicas em vez de `KeyEvent::text` + IME — viola o Invariante 5 da Fase 2.
-- Vigiar diretamente o arquivo alvo no `notify` sem vigiar o diretório pai nem aplicar *debounce* — viola o Invariante 6 da Fase 2.
+- Vigiar diretamente o arquivo alvo no `notify` sem vigiar o diretório pai nem aplicar *debounce* — viola o Invariante 6 da Fase 2 e o Invariante 6 da Fase 3.
+- Persistir tokens de *syntax highlighting* ou matches de busca na `MarkTree` — viola o Invariante 1 da Fase 3.
+- Usar `tree-sitter < 0.27.2`, embarcar `wasmtime`/`WasmStore` no binário padrão, fazer `drop` de `libloading::Library` ou omitir `parser.reset()` após cancelamento via `progress_callback` — viola o Invariante 2 da Fase 3.
+- Executar Tree-sitter em arquivos que ultrapassem `max_syntax_bytes` ou `max_syntax_line_bytes`, rodar `QueryCursor` sem `set_byte_range`/`set_match_limit` ou fazer `drop` da `Tree` antiga na thread principal — viola o Invariante 3 da Fase 3.
+- Executar busca Tier 2 passando pelo LRU Page Cache interativo do viewport ou acumular edições de `Replace All` fora de `ChangeSet` atômico / fallback streaming em disco — viola o Invariante 4 da Fase 3.
+- Passar linha lógica inteira para `TextMeasurer::hit_test_x`, fazer seleção de palavra ilimitada no duplo clique ou adicionar `ropey`, `rayon`, `tokio` ou `serde` ao núcleo — viola o Invariante 5 da Fase 3.
+- Derrubar a sessão ou corromper o estado ativo ao recarregar um `config.toml` inválido — viola o Invariante 6 da Fase 3.
 - `unwrap()` ou `expect()` em caminhos alcançáveis por entrada de usuário ou falhas de I/O.
 
 ---
 
-## 6. Skills e Validação Obrigatória
+## 7. Skills e Validação Obrigatória
 
 Consulte as skills instaladas em `.agents/skills/` para diretrizes idiomáticas de Rust, performance, segurança de memória, revisão de código, Clean Code, filosofia de design de software e SOLID.
 

@@ -1081,6 +1081,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "koda-syntax"
+version = "0.1.0"
+dependencies = [
+ "koda-text",
+]
+
+[[package]]
 name = "koda-text"
 version = "0.1.0"
 dependencies = [

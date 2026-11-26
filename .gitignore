@@ -1,0 +1,25 @@
+# Rust / Cargo build artifacts
+/target
+**/*.rs.bk
+
+# Profiling, heap analysis (dhat) and perf outputs
+dhat-heap.json
+dhat-ad-hoc.json
+dhat-copy.json
+perf.data
+perf.data.old
+flamegraph.svg
+*.profraw
+*.profdata
+callgrind.out.*
+massif.out.*
+*.etl
+*.trace
+
+# OS and editor temporary files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~

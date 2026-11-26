@@ -1,0 +1,14 @@
+[package]
+name = "koda-render"
+description = "Minimalist 2-draw-call GPU rendering engine and on-demand typography stack for koda-edit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+koda-text = { path = "../koda-text" }

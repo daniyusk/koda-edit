@@ -1,0 +1,20 @@
+[package]
+name = "koda-app"
+description = "Desktop application entry point and winit event loop shell for koda-edit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "koda"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+koda-core = { path = "../koda-core" }
+koda-render = { path = "../koda-render" }
+koda-text = { path = "../koda-text" }

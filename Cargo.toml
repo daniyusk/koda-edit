@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/koda-text"]
+members = [
+    "crates/koda-text",
+    "crates/koda-core",
+    "crates/koda-render",
+    "crates/koda-app",
+]
 
 [workspace.package]
 version = "0.1.0"

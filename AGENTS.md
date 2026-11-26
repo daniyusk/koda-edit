@@ -11,7 +11,11 @@ Este arquivo define as regras obrigatórias para qualquer engenheiro humano ou a
 - **Módulos profundos, zero abstrações prematuras:** esconda complexidade atrás de interfaces simples e estáveis; evite *traits*, camadas de indireção ou *crates* vazios sem consumidor real.
 - **Zero dependências desnecessárias:** cada nova dependência no `Cargo.toml` deve justificar seu custo de compilação, superfície de segurança e tamanho binário. Prefira `core`/`std` quando suficiente.
 - **Privacy-first por construção:** zero telemetria, zero chamadas de rede silenciosas, zero coleta de métricas externas.
-- **Separação estrita de camadas (sem acoplamento reverso):** `crates/koda-text` é uma *Text Engine* puramente headless. Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional ou LSP dentro de `koda-text`.
+- **Separação estrita de camadas (sem acoplamento reverso):**
+  - `crates/koda-text` é uma *Text Engine* puramente headless. Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional ou LSP dentro de `koda-text`.
+  - `crates/koda-core` é um orquestrador puramente headless construído exclusivamente sobre `koda-text`. Nunca introduza dependências de janela, renderização, tipografia, TUI ou runtimes async dentro de `koda-core`.
+  - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, sem conhecer o ciclo de vida de janelas (`winit`) nem o orquestrador de sessão (`koda-core`).
+  - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core` e ao `koda-render`.
 
 ---
 
@@ -54,27 +58,78 @@ Qualquer alteração que quebre um dos 7 invariantes abaixo deve ser rejeitada i
 
 ---
 
-## 3. Disciplina de `unsafe` e Qualidade de Código
+## 3. Invariantes Inegociáveis da Fase 2 (`koda-core`, `koda-render` e `koda-app`)
+
+Qualquer alteração na Fase 2 que quebre um dos 6 invariantes abaixo deve ser rejeitada imediatamente:
+
+1. **Separação estrita de dependências em `koda-core`:**
+   - `koda-core` **jamais** pode depender de `winit`, `wgpu`, `skrifa`, `crossterm` ou runtimes async (`tokio`, `async-std`).
+   - `crates/koda-text` permanece intocado e desacoplado; nenhuma dependência reversa para `koda-core`, `koda-render` ou `koda-app` é permitida.
+
+2. **Inicialização restrita de `wgpu` em `koda-render`:**
+   - O dispositivo `wgpu` deve ser sempre inicializado com:
+     ```rust
+     wgpu::MemoryHints::Manual {
+         suballocated_device_memory_block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+     }
+     ```
+   - A configuração de superfície deve sempre fixar `desired_maximum_frame_latency: 1`.
+   - O build desktop padrão **não** pode habilitar os backends `gles` nem `webgpu` (`default-features = false`, mantendo apenas os backends nativos desktop necessários).
+
+3. **Renderização limitada a 2 draw calls instanciados atrás de `SurfaceBackend`:**
+   - Toda submissão à GPU é isolada atrás da trait `SurfaceBackend` e restrita a exatamente **2 draw calls instanciados por frame**:
+     - Passe 1: `QuadInstance` (**32 bytes**), com cantos arredondados e bordas avaliados via SDF (*Signed Distance Field*) no fragment shader.
+     - Passe 2: `GlyphInstance` (**32 bytes**), amostrando do atlas de glifos.
+   - **Zero texturas MSAA intermediárias** são permitidas no pipeline de renderização.
+   - O layout em memória das instâncias é contrato de compilação obrigatório:
+     ```rust
+     const _: () = assert!(core::mem::size_of::<QuadInstance>() == 32);
+     const _: () = assert!(core::mem::size_of::<GlyphInstance>() == 32);
+     ```
+
+4. **Pilha tipográfica sob demanda (`fontique` + `harfrust` + `skrifa` + `zeno` + `etagere`):**
+   - Descoberta e fallback de fontes via `fontique`, shaping via `harfrust`, inspeção de métricas/contornos/cores via `skrifa`, rasterização via `zeno` e empacotamento do atlas 2D via `etagere`.
+   - É **estritamente proibido** depender de `cosmic-text` ou `swash`, evitando `mmap` ansioso de fontes do sistema no startup e falhas de renderização em fontes `COLRv1`.
+
+5. **Loop de eventos `winit` orientado a demanda em `koda-app`:**
+   - O loop de eventos opera estritamente sob `ControlFlow::Wait` ou `ControlFlow::WaitUntil` (proibido `ControlFlow::Poll`).
+   - Mutações de estado acumulam `DirtyFlags` e são coalescidas em `about_to_wait()` antes de agendar um único redraw.
+   - Redraws devem ser bloqueados enquanto a janela estiver ocluída (`WindowEvent::Occluded(true)`).
+   - O texto digitado deve ser extraído exclusivamente de `KeyEvent::text` (em conjunto com eventos `WindowEvent::Ime`), garantindo suporte integral a *dead keys* (ABNT2 / US-Intl) e métodos de entrada (IME).
+
+6. **Concorrência de disco síncrona e watcher resiliente em `koda-core`:**
+   - Operações de disco fora da thread principal utilizam exclusivamente `std::thread` + canais + `BufferSnapshot` (`Arc`), sem runtimes async.
+   - O monitoramento externo com `notify` deve vigiar sempre o **diretório pai** do arquivo (nunca apenas o inode/arquivo alvo, garantindo resiliência a *atomic saves* via rename) com *debounce* explícito.
+
+---
+
+## 4. Disciplina de `unsafe` e Qualidade de Código
 
 - `unsafe_op_in_unsafe_fn` e `clippy::undocumented_unsafe_blocks` estão configurados como **`deny`** no workspace.
 - Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/` ou wrappers de I/O posicional) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
 - Evite `.clone()` gratuito em caminhos quentes; prefira empréstimo (`&T`, `&str`, `&[u8]`) e pré-alocação quando o tamanho for conhecido.
-- Toda API pública em `koda-text` deve possuir documentação (`missing_docs = "warn"`).
+- Toda API pública do workspace deve possuir documentação (`missing_docs = "warn"`).
 
 ---
 
-## 4. Anti-Patterns Proibidos
+## 5. Anti-Patterns Proibidos
 
-- `enum Node { Internal(InternalNode), Leaf(LeafNode) }` — viola o Invariante 2.
-- `memmap2` ou `mmap` retornando `&[u8]` no core — viola o Invariante 3.
-- `line_to_string()` / `collect::<String>()` sobre uma linha lógica sem recorte de viewport — viola o Invariante 5.
-- `Vec<Arc<Rope>>` como pilha de Undo/Redo — viola o Invariante 6.
+- `enum Node { Internal(InternalNode), Leaf(LeafNode) }` — viola o Invariante 2 de `koda-text`.
+- `memmap2` ou `mmap` retornando `&[u8]` no core — viola o Invariante 3 de `koda-text`.
+- `line_to_string()` / `collect::<String>()` sobre uma linha lógica sem recorte de viewport — viola o Invariante 5 de `koda-text`.
+- `Vec<Arc<Rope>>` como pilha de Undo/Redo — viola o Invariante 6 de `koda-text`.
 - Dependências de `winit`, `wgpu`, `tokio`, GUI toolkits ou protocolos LSP dentro de `crates/koda-text` — viola o desacoplamento headless.
+- Dependências de `winit`, `wgpu`, `skrifa`, `crossterm`, `tokio` ou `async-std` dentro de `crates/koda-core` — viola o Invariante 1 da Fase 2.
+- Inicializar `wgpu` sem `MemoryHints::Manual` (4–8 MiB), com `desired_maximum_frame_latency > 1` ou com features `gles`/`webgpu` no build desktop padrão — viola o Invariante 2 da Fase 2.
+- Texturas MSAA intermediárias, draw calls adicionais fora de `QuadInstance` + `GlyphInstance` ou renderização GPU acoplada fora de `SurfaceBackend` — viola o Invariante 3 da Fase 2.
+- Uso de `cosmic-text` ou `swash` — viola o Invariante 4 da Fase 2.
+- `ControlFlow::Poll`, emissão de redraw em `Occluded(true)` ou tradução manual de teclas físicas em vez de `KeyEvent::text` + IME — viola o Invariante 5 da Fase 2.
+- Vigiar diretamente o arquivo alvo no `notify` sem vigiar o diretório pai nem aplicar *debounce* — viola o Invariante 6 da Fase 2.
 - `unwrap()` ou `expect()` em caminhos alcançáveis por entrada de usuário ou falhas de I/O.
 
 ---
 
-## 5. Skills e Validação Obrigatória
+## 6. Skills e Validação Obrigatória
 
 Consulte as skills instaladas em `.agents/skills/` para diretrizes idiomáticas de Rust, performance, segurança de memória, revisão de código, Clean Code, filosofia de design de software e SOLID.
 

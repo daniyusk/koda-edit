@@ -29,7 +29,9 @@ pub use proto::{
     DeleteFileOptions, Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, DiagnosticTag,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentChangeOperation, DocumentFormattingParams,
-    DocumentRangeFormattingParams, Documentation, FormattingOptions, Hover, HoverContents,
+    DocumentRangeFormattingParams, Documentation, FoldingRange, FoldingRangeClientCapabilities,
+    FoldingRangeKind, FoldingRangeKindClientCapabilities, FoldingRangeParams,
+    FoldingRangeTextClientCapabilities, FormattingOptions, Hover, HoverContents,
     InitializeParams, InitializeResult, InitializedParams, InlayHint, InlayHintKind,
     InlayHintLabel, InlayHintLabelPart, InlayHintParams, InsertReplaceEdit, InsertTextFormat,
     InsertTextMode, Location, LocationLink, MarkedString, MarkupContent, MarkupKind,
@@ -42,7 +44,8 @@ pub use proto::{
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
     TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextEdit,
     VersionedTextDocumentIdentifier, WorkDoneProgressCreateParams, WorkDoneProgressValue,
-    WorkspaceEdit, WorkspaceFolder, file_path_to_url, methods, url_to_file_path,
+    WorkspaceEdit, WorkspaceFolder, file_path_to_url, folding_ranges_to_candidates, methods,
+    url_to_file_path,
 };
 pub use supervisor::{
     ConfigSource, LspSupervisor, ProgressSummary, ServerConfig, ServerConfigId, ServerKey,

@@ -10,7 +10,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use koda_text::{Point, PointUtf16};
+use koda_text::{
+    ByteOffset, DEFAULT_FOLD_PLACEHOLDER, FoldCandidate, FoldKind, FoldOrigin, Point, PointUtf16,
+    TextBuffer,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use url::Url;
@@ -74,6 +77,8 @@ pub mod methods {
     pub const FORMATTING: &str = "textDocument/formatting";
     /// Requisição de formatação de faixa selecionada.
     pub const RANGE_FORMATTING: &str = "textDocument/rangeFormatting";
+    /// Requisição de faixas dobráveis (*code folding*).
+    pub const FOLDING_RANGE: &str = "textDocument/foldingRange";
 }
 
 /// Converte um caminho de arquivo local para [`Url`] `file://` de forma determinística
@@ -661,6 +666,45 @@ pub struct InlayHintClientCapabilities {
     pub resolve_support: Option<ResolveSupportCapabilities>,
 }
 
+/// Capacidades de tipos de dobra suportados pelo cliente (`foldingRangeKind`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRangeKindClientCapabilities {
+    /// Valores suportados (`["comment", "imports", "region"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_set: Option<Vec<String>>,
+}
+
+/// Capacidades textuais de `FoldingRange` (LSP 3.17 `collapsedText`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRangeTextClientCapabilities {
+    /// Suporte ao campo `collapsedText` retornado pelo servidor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed_text: Option<bool>,
+}
+
+/// Capacidades de `textDocument/foldingRange` anunciadas pelo cliente.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRangeClientCapabilities {
+    /// Suporte a registro dinâmico.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_registration: Option<bool>,
+    /// Limite sugerido de faixas dobráveis por documento.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_limit: Option<u32>,
+    /// Se `true`, o cliente suporta apenas dobramento de linhas inteiras (`false` = suporta colunas).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_folding_only: Option<bool>,
+    /// Tipos semânticos de dobra suportados.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folding_range_kind: Option<FoldingRangeKindClientCapabilities>,
+    /// Capacidades específicas de `FoldingRange` (`collapsedText`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folding_range: Option<FoldingRangeTextClientCapabilities>,
+}
+
 /// Lista de tags de diagnóstico suportadas pelo cliente.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -721,6 +765,9 @@ pub struct TextDocumentClientCapabilities {
     /// *Inlay hints* inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inlay_hint: Option<InlayHintClientCapabilities>,
+    /// Faixas dobráveis (`textDocument/foldingRange`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folding_range: Option<FoldingRangeClientCapabilities>,
     /// Formatação de documento inteiro (`textDocument/formatting`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formatting: Option<DynamicRegistrationCapability>,
@@ -907,6 +954,21 @@ impl ClientCapabilities {
                             "label.location".to_owned(),
                             "label.command".to_owned(),
                         ],
+                    }),
+                }),
+                folding_range: Some(FoldingRangeClientCapabilities {
+                    dynamic_registration: Some(false),
+                    range_limit: Some(5_000),
+                    line_folding_only: Some(false),
+                    folding_range_kind: Some(FoldingRangeKindClientCapabilities {
+                        value_set: Some(vec![
+                            "comment".to_owned(),
+                            "imports".to_owned(),
+                            "region".to_owned(),
+                        ]),
+                    }),
+                    folding_range: Some(FoldingRangeTextClientCapabilities {
+                        collapsed_text: Some(true),
                     }),
                 }),
                 formatting: Some(DynamicRegistrationCapability {
@@ -1174,6 +1236,9 @@ pub struct ServerCapabilities {
     /// Provedor de *inlay hints*.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inlay_hint_provider: Option<CapabilityToggle>,
+    /// Provedor de faixas dobráveis (`textDocument/foldingRange`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folding_range_provider: Option<CapabilityToggle>,
     /// Provedor de formatação de documento inteiro (`textDocument/formatting`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_formatting_provider: Option<CapabilityToggle>,
@@ -1257,6 +1322,185 @@ pub struct DidSaveTextDocumentParams {
 pub struct DidCloseTextDocumentParams {
     /// Documento fechado.
     pub text_document: TextDocumentIdentifier,
+}
+
+// ---------------------------------------------------------------------------
+// Folding Ranges (`textDocument/foldingRange`)
+// ---------------------------------------------------------------------------
+
+/// Parâmetros da requisição `textDocument/foldingRange`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRangeParams {
+    /// Documento alvo.
+    pub text_document: TextDocumentIdentifier,
+}
+
+/// Classificação semântica de uma faixa dobrável LSP (`FoldingRangeKind`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FoldingRangeKind {
+    /// Bloco de comentários (`"comment"`).
+    Comment,
+    /// Bloco de imports (`"imports"`).
+    Imports,
+    /// Região explícita (`"region"`).
+    Region,
+    /// Tipo customizado futuro.
+    Other(String),
+}
+
+impl FoldingRangeKind {
+    /// Representação textual oficial no fio LSP.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Comment => "comment",
+            Self::Imports => "imports",
+            Self::Region => "region",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+
+    /// Converte para [`koda_text::FoldKind`].
+    #[must_use]
+    pub const fn to_fold_kind(&self) -> FoldKind {
+        match self {
+            Self::Comment => FoldKind::Comment,
+            Self::Imports => FoldKind::Imports,
+            Self::Region => FoldKind::Region,
+            Self::Other(_) => FoldKind::Generic,
+        }
+    }
+}
+
+impl Serialize for FoldingRangeKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for FoldingRangeKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "comment" => Self::Comment,
+            "imports" => Self::Imports,
+            "region" => Self::Region,
+            _ => Self::Other(raw),
+        })
+    }
+}
+
+/// Faixa dobrável retornada por `textDocument/foldingRange` (LSP 3.17).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRange {
+    /// Linha inicial 0-based da dobra.
+    pub start_line: u32,
+    /// Coluna inicial opcional (se omitida, começa no fim de `start_line`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_character: Option<u32>,
+    /// Linha final 0-based da dobra (inclusiva).
+    pub end_line: u32,
+    /// Coluna final opcional (se omitida, termina no fim de `end_line`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_character: Option<u32>,
+    /// Classificação semântica opcional (`comment`, `imports`, `region`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FoldingRangeKind>,
+    /// Texto sugerido pelo servidor quando a faixa está dobrada (LSP 3.17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed_text: Option<String>,
+}
+
+/// Converte uma lista de [`FoldingRange`] LSP (em UTF-16 ou UTF-8 conforme
+/// `encoding` negociado) em [`FoldCandidate`] canônicos sobre `buffer`.
+///
+/// Conforme a especificação LSP 3.17:
+/// - Quando `start_character` é `None`, a dobra inicia ao final de `start_line`.
+/// - Quando `end_character` é `None`, a dobra termina ao final de `end_line`.
+#[must_use]
+pub fn folding_ranges_to_candidates(
+    ranges: &[FoldingRange],
+    buffer: &TextBuffer,
+    encoding: &PositionEncodingKind,
+) -> Vec<FoldCandidate> {
+    let total_lines = buffer.line_count();
+    if total_lines == 0 || ranges.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(ranges.len());
+    for fr in ranges {
+        if fr.start_line >= total_lines || fr.end_line < fr.start_line {
+            continue;
+        }
+        let end_line = fr.end_line.min(total_lines - 1);
+
+        let Ok(start_offset) = resolve_folding_boundary(buffer, fr.start_line, fr.start_character, encoding) else {
+            continue;
+        };
+        let Ok(end_offset) = resolve_folding_boundary(buffer, end_line, fr.end_character, encoding) else {
+            continue;
+        };
+        if start_offset >= end_offset {
+            continue;
+        }
+
+        let Ok(start_pt) = buffer.try_byte_to_point(start_offset) else {
+            continue;
+        };
+        let Ok(end_pt) = buffer.try_byte_to_point(end_offset) else {
+            continue;
+        };
+        let placeholder = fr
+            .collapsed_text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_FOLD_PLACEHOLDER);
+        let kind = fr
+            .kind
+            .as_ref()
+            .map_or(FoldKind::Generic, FoldingRangeKind::to_fold_kind);
+
+        out.push(FoldCandidate::new(
+            start_offset..end_offset,
+            start_pt.row,
+            start_pt.col_byte,
+            end_pt.row,
+            end_pt.col_byte,
+            placeholder,
+            FoldOrigin::Lsp,
+            kind,
+        ));
+    }
+
+    out.sort_unstable_by(|a, b| {
+        a.start_row
+            .cmp(&b.start_row)
+            .then_with(|| b.end_row.cmp(&a.end_row))
+            .then_with(|| a.range.start.cmp(&b.range.start))
+    });
+    out
+}
+
+fn resolve_folding_boundary(
+    buffer: &TextBuffer,
+    line: u32,
+    character: Option<u32>,
+    encoding: &PositionEncodingKind,
+) -> std::io::Result<ByteOffset> {
+    let line_range = buffer.try_line_byte_range(line)?;
+    let Some(col) = character else {
+        return Ok(line_range.end);
+    };
+    let raw = match encoding {
+        PositionEncodingKind::Utf8 => buffer.try_point_to_byte(Point::new(line, col))?,
+        PositionEncodingKind::Utf16 | PositionEncodingKind::Utf32 | PositionEncodingKind::Other(_) => {
+            buffer.try_point_utf16_to_byte(PointUtf16::new(line, col))?
+        }
+    };
+    Ok(ByteOffset(raw.0.clamp(line_range.start.0, line_range.end.0)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2499,5 +2743,54 @@ mod tests {
         assert_eq!(url.scheme(), "file");
         let back = url_to_file_path(&url).expect("back to path");
         assert_eq!(back, strip_windows_verbatim(&dir));
+    }
+
+    #[test]
+    fn folding_range_capabilities_and_utf16_conversion_work() {
+        let caps = ClientCapabilities::koda_default();
+        let fr_caps = caps
+            .text_document
+            .expect("textDocument")
+            .folding_range
+            .expect("foldingRange capability");
+        assert_eq!(fr_caps.line_folding_only, Some(false));
+        assert_eq!(
+            fr_caps
+                .folding_range
+                .expect("foldingRange.foldingRange")
+                .collapsed_text,
+            Some(true)
+        );
+
+        let init_json = r#"{"capabilities":{"foldingRangeProvider":true}}"#;
+        let init_res: InitializeResult = serde_json::from_str(init_json).expect("init");
+        assert!(
+            init_res
+                .capabilities
+                .folding_range_provider
+                .expect("provider")
+                .is_enabled()
+        );
+
+        // Linha 0 contém emoji 🦀 (4 bytes UTF-8, 2 unidades UTF-16).
+        let text = "fn 🦀() {\n    let x = 1;\n}\n// comment 1\n// comment 2\n";
+        let buf = TextBuffer::from_str(text);
+        let wire: Vec<FoldingRange> = serde_json::from_str(
+            r#"[
+                {"startLine":0,"startCharacter":9,"endLine":2,"endCharacter":0,"collapsedText":"{...}"},
+                {"startLine":3,"endLine":4,"kind":"comment"}
+            ]"#,
+        )
+        .expect("wire folding ranges");
+
+        let candidates = folding_ranges_to_candidates(&wire, &buf, &PositionEncodingKind::Utf16);
+        assert_eq!(candidates.len(), 2);
+        // Em UTF-16, "fn 🦀() {" tem 3 + 2 + 4 = 9 unidades -> aponta exatamente após `{` (byte 11).
+        assert_eq!(candidates[0].range.start, ByteOffset(11));
+        assert_eq!(candidates[0].placeholder.as_str(), "{...}");
+        assert_eq!(candidates[0].origin, FoldOrigin::Lsp);
+        assert_eq!(candidates[1].kind, FoldKind::Comment);
+        assert_eq!(candidates[1].start_row, 3);
+        assert_eq!(candidates[1].end_row, 4);
     }
 }

@@ -547,9 +547,41 @@ impl KeyResolver {
         r.bind(KeyStroke::named(NamedKey::F(12), shift), Action::LspReferences);
         r.bind(KeyStroke::named(NamedKey::F(2), none), Action::LspRename);
         r.bind(KeyStroke::char('.', ctrl), Action::LspCodeAction);
+        r.bind(
+            KeyStroke::named(NamedKey::F(8), none),
+            Action::JumpToDiagnostic { next: true },
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(8), shift),
+            Action::JumpToDiagnostic { next: false },
+        );
         r.bind_chord(
             &[KeyStroke::char('k', ctrl), KeyStroke::char('i', ctrl)],
             Action::LspHover,
+        );
+
+        // Code Folding (Etapa 6A.1)
+        r.bind(KeyStroke::char('[', ctrl_shift), Action::ToggleFold);
+        r.bind(KeyStroke::char(']', ctrl_shift), Action::ToggleFold);
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('0', ctrl)],
+            Action::FoldAll,
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('j', ctrl)],
+            Action::UnfoldAll,
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('1', ctrl)],
+            Action::FoldLevel(1),
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('2', ctrl)],
+            Action::FoldLevel(2),
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('3', ctrl)],
+            Action::FoldLevel(3),
         );
 
         // Contexto SnippetActive (Tab / Shift+Tab / Escape — tem precedência sobre inserção de Tab)

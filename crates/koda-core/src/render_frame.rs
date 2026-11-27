@@ -12,6 +12,7 @@ use koda_text::{ByteOffset, VisualSpanKind};
 
 use crate::arena::{DocumentId, PaneId, ViewId};
 use crate::document::{LineEnding, Tier2IndexingState};
+use crate::folding::FoldIndicator;
 use crate::hit_test::OverlayButtonId;
 use crate::lsp::{DiagnosticCounts, DiagnosticSeverity};
 use crate::overlay::PickerKind;
@@ -106,6 +107,8 @@ pub struct RenderRow {
     pub height: f32,
     /// Indica se o cursor primário da view está sobre esta linha lógica.
     pub is_active_line: bool,
+    /// Indicador opcional de dobra (`▾` expandida / `▸` recolhida) na calha da gutter.
+    pub fold_indicator: Option<FoldIndicator>,
     /// Spans horizontais recortados à área de texto visível.
     pub spans: Vec<RenderSpan>,
 }

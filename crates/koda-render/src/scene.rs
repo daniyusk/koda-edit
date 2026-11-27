@@ -11,10 +11,10 @@
 use core::fmt::Write;
 
 use koda_core::{
-    CompletionOverlayFrame, FindReplaceOverlayFrame, HoverCardFrame, MiniInputVisual, OverlayFrame,
-    PaneRenderFrame, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, Rgba8,
-    SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, Tier2IndexingState,
-    TrustState,
+    CompletionOverlayFrame, FindReplaceOverlayFrame, FoldIndicator, HoverCardFrame,
+    MiniInputVisual, OverlayFrame, PaneRenderFrame, PickerOverlayFrame, Rect, RenameOverlayFrame,
+    RenderFrame, Rgba8, SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame,
+    Tier2IndexingState, TrustState,
 };
 use koda_text::VisualSpanKind;
 
@@ -381,6 +381,7 @@ impl SceneBuilder {
             let baseline_y = compute_baseline_y(row.y, row.height, metrics.ascent, metrics.descent);
 
             if row.wrap_subrow == 0 && !pane.gutter_rect.is_empty() {
+                let fold_col_w = 14.0f32.min(pane.gutter_rect.width * 0.35);
                 self.scratch_left.clear();
                 let _ = write!(self.scratch_left, "{}", row.logical_row.saturating_add(1));
 
@@ -395,7 +396,7 @@ impl SceneBuilder {
                 };
 
                 let num_width = text.shape_into(&self.scratch_left, style, &mut self.shaped_scratch);
-                let num_x = (pane.gutter_rect.right() - GUTTER_RIGHT_PADDING_PX - num_width)
+                let num_x = (pane.gutter_rect.right() - fold_col_w - GUTTER_RIGHT_PADDING_PX * 0.5 - num_width)
                     .max(pane.gutter_rect.x + 2.0);
                 self.emit_shaped_glyphs(
                     num_x,
@@ -406,6 +407,25 @@ impl SceneBuilder {
                     subpixel_lcd,
                     true,
                 );
+
+                if let Some(ind) = row.fold_indicator {
+                    let glyph = match ind {
+                        FoldIndicator::Expanded => "▾",
+                        FoldIndicator::Collapsed => "▸",
+                    };
+                    let ind_w = text.shape_into(glyph, FontStyleKey::default(), &mut self.shaped_scratch);
+                    let ind_x = (pane.gutter_rect.right() - fold_col_w * 0.5 - ind_w * 0.5)
+                        .max(pane.gutter_rect.x + 2.0);
+                    self.emit_shaped_glyphs(
+                        ind_x,
+                        baseline_y,
+                        pane.gutter_fg,
+                        pane.gutter_rect,
+                        text,
+                        subpixel_lcd,
+                        true,
+                    );
+                }
             }
         }
 
@@ -481,16 +501,17 @@ impl SceneBuilder {
         for row in &pane.rows {
             let baseline_y = compute_baseline_y(row.y, row.height, metrics.ascent, metrics.descent);
             for span in &row.spans {
+                let is_pill = span.kind.is_inlay() || span.kind.is_fold_placeholder();
                 if let Some(span_bg) = span.style.bg
                     && span_bg != pane.background
                 {
-                    let bg_rect = if span.kind.is_inlay() {
+                    let bg_rect = if is_pill {
                         Rect::new(span.x, row.y + 1.0, span.width, (row.height - 2.0).max(2.0))
                     } else {
                         Rect::new(span.x, row.y, span.width, row.height)
                     };
                     if let Some(clipped) = clip_rect(bg_rect, pane.text_rect) {
-                        if span.kind.is_inlay() {
+                        if is_pill {
                             self.quads.push(QuadInstance::rounded(
                                 clipped.x,
                                 clipped.y,

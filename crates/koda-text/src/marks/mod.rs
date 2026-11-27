@@ -88,6 +88,21 @@ pub const MARK_LAYER_SNIPPET_TABSTOPS: u8 = 5;
 /// Máscara de 1 bit selecionando exclusivamente a camada temporária de *tab-stops* de snippets.
 pub const MARK_SNIPPET_LAYER_MASK: u32 = 1 << MARK_LAYER_SNIPPET_TABSTOPS;
 
+/// Camada autoritativa reservada na [`MarkTree`] para dobras de código (*folds*).
+///
+/// Dobras aninhadas são persistidas com `start_bias: Bias::Right` e `end_bias: Bias::Left`
+/// e projetadas em intervalos disjuntos pelo [`crate::layout::FoldMap`].
+pub const MARK_LAYER_FOLDS: u8 = 6;
+
+/// Máscara de 1 bit selecionando exclusivamente a camada de dobras de código (*folds*).
+pub const MARK_FOLD_LAYER_MASK: u32 = 1 << MARK_LAYER_FOLDS;
+
+/// Camada reservada na [`MarkTree`] para bookmarks/marcadores de usuário.
+pub const MARK_LAYER_BOOKMARKS: u8 = 7;
+
+/// Máscara de 1 bit selecionando exclusivamente a camada de bookmarks.
+pub const MARK_BOOKMARK_LAYER_MASK: u32 = 1 << MARK_LAYER_BOOKMARKS;
+
 const ID_MASK: u32 = MARK_MAX_ID;
 const START_BIAS_BIT: u32 = 1 << 24;
 const END_BIAS_BIT: u32 = 1 << 25;

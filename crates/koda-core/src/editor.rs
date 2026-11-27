@@ -16,8 +16,8 @@ use compact_str::CompactString;
 use koda_text::{
     Assoc, BufferSnapshot, ByteOffset, ChangeSet, DisplayPoint, MARK_DIAG_LAYERS_MASK, MatchSpan,
     Point, ResolvedSpan, SelectionRange, SelectionSet, TextBuffer, TextEditEvent, TextMeasurer,
-    Transaction, VisualRow, VisualSpan, VisualSpanKind, WrapMode, try_next_grapheme_boundary,
-    try_next_word_boundary, try_prev_grapheme_boundary, try_prev_word_boundary, try_word_range_at,
+    Transaction, VisualRow, VisualSpan, VisualSpanKind, WrapMode, try_next_word_boundary,
+    try_prev_word_boundary, try_word_range_at,
 };
 
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
@@ -887,13 +887,25 @@ impl EditorCore {
             }
             InputEvent::SyntaxUpdated { doc_id, rev, mode } => {
                 let clear_cache = !matches!(mode, SyntaxMode::Active(_));
+                let mut should_clear_cache = false;
                 if let Some(doc) = self.workspace.document_mut(doc_id)
                     && (doc.revision() == rev || mode == SyntaxMode::PlainLargeFile)
                 {
                     doc.set_syntax_mode(mode);
                     if clear_cache {
-                        self.clear_syntax_caches_for_document(doc_id);
+                        doc.set_syntax_fold_candidates(Vec::new());
+                        should_clear_cache = true;
                     }
+                }
+                if should_clear_cache {
+                    self.clear_syntax_caches_for_document(doc_id);
+                }
+            }
+            InputEvent::SyntaxFoldsUpdated { doc_id, rev, folds } => {
+                if let Some(doc) = self.workspace.document_mut(doc_id)
+                    && doc.revision() == rev
+                {
+                    doc.set_syntax_fold_candidates(folds);
                 }
             }
             InputEvent::LspFlushTick => {
@@ -925,6 +937,7 @@ impl EditorCore {
                     .collect();
                 for doc_id in doc_ids {
                     self.flush_pending_lsp_changes(doc_id, &mut effects);
+                    self.request_lsp_folding_ranges(doc_id, &mut effects);
                 }
                 self.request_visible_inlay_hints(&mut effects);
             }
@@ -1591,6 +1604,24 @@ impl EditorCore {
             Action::SnippetExit => {
                 self.exit_snippet_session();
             }
+            Action::ToggleFold => {
+                self.toggle_fold_at_active_cursor();
+            }
+            Action::FoldAll => {
+                self.fold_all_active();
+            }
+            Action::UnfoldAll => {
+                self.unfold_all_active();
+            }
+            Action::FoldLevel(level) => {
+                self.fold_level_active(level);
+            }
+            Action::GoToLine(row) => {
+                self.go_to_line(row, measurer);
+            }
+            Action::JumpToDiagnostic { next } => {
+                self.jump_to_diagnostic(next, measurer);
+            }
             Action::Dynamic(name) => {
                 let reg_cmd = self
                     .registered_commands
@@ -1785,12 +1816,214 @@ impl EditorCore {
         let span = self.find_state.all_matches[idx];
         self.find_state.current_match_idx = Some(idx);
 
+        // Auto-unfold determinístico de dobras que contenham a ocorrência alvo.
+        self.reveal_offset_in_document(doc_id, ByteOffset(span.start_byte));
+
         let lh = self.config.line_height_px;
         if let Some(view) = self.workspace.view_mut(view_id) {
             view.selections = SelectionSet::single(SelectionRange::new(
                 ByteOffset(span.start_byte),
                 ByteOffset(span.end_byte),
             ));
+            view.preferred_x = None;
+            view.ensure_primary_cursor_visible(lh, measurer);
+        }
+    }
+
+    /// Expande todas as dobras que contenham `offset` em `doc_id` e sincroniza todas
+    /// as views abertas daquele documento em $O(1)$ (`Arc` clone).
+    pub(crate) fn reveal_offset_in_document(&mut self, doc_id: DocumentId, offset: ByteOffset) {
+        let changed = self
+            .workspace
+            .document_mut(doc_id)
+            .is_some_and(|doc| doc.reveal_offset(offset));
+        if changed {
+            self.workspace.sync_folds_for_document(doc_id);
+        }
+    }
+
+    fn toggle_fold_at_active_cursor(&mut self) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some((doc_id, head)) = self
+            .workspace
+            .view(view_id)
+            .map(|v| (v.doc_id(), v.selections.primary().head))
+        else {
+            return;
+        };
+        let row = self
+            .workspace
+            .document(doc_id)
+            .and_then(|d| d.buffer().try_byte_to_point(head).ok())
+            .map_or(0, |pt| pt.row);
+        self.toggle_fold_at_row(doc_id, row);
+    }
+
+    fn toggle_fold_at_row(&mut self, doc_id: DocumentId, row: u32) {
+        let changed = self
+            .workspace
+            .document_mut(doc_id)
+            .is_some_and(|doc| doc.toggle_fold_at_row(row));
+        if changed {
+            self.workspace.sync_folds_for_document(doc_id);
+            // Garante que nenhum cursor fique preso no interior estrito de uma dobra recém-fechada.
+            self.snap_cursors_outside_closed_folds(doc_id);
+        }
+    }
+
+    fn fold_all_active(&mut self) {
+        let Some(doc_id) = self.workspace.active_document_id() else {
+            return;
+        };
+        let count = self
+            .workspace
+            .document_mut(doc_id)
+            .map_or(0, crate::Document::fold_all);
+        if count > 0 {
+            self.workspace.sync_folds_for_document(doc_id);
+            self.snap_cursors_outside_closed_folds(doc_id);
+        }
+    }
+
+    fn unfold_all_active(&mut self) {
+        let Some(doc_id) = self.workspace.active_document_id() else {
+            return;
+        };
+        if self
+            .workspace
+            .document_mut(doc_id)
+            .is_some_and(crate::Document::unfold_all)
+        {
+            self.workspace.sync_folds_for_document(doc_id);
+        }
+    }
+
+    fn fold_level_active(&mut self, level: u8) {
+        let Some(doc_id) = self.workspace.active_document_id() else {
+            return;
+        };
+        if let Some(doc) = self.workspace.document_mut(doc_id) {
+            let _ = doc.fold_level(level);
+            self.workspace.sync_folds_for_document(doc_id);
+            self.snap_cursors_outside_closed_folds(doc_id);
+        }
+    }
+
+    fn snap_cursors_outside_closed_folds(&mut self, doc_id: DocumentId) {
+        let Some(fold_snap) = self.workspace.document(doc_id).map(crate::Document::fold_snapshot)
+        else {
+            return;
+        };
+        if fold_snap.is_empty() {
+            return;
+        }
+        let view_ids: Vec<ViewId> = self
+            .workspace
+            .views()
+            .iter()
+            .filter(|(_, v)| v.doc_id() == doc_id)
+            .map(|(id, _)| id)
+            .collect();
+        for vid in view_ids {
+            if let Some(view) = self.workspace.view_mut(vid) {
+                let mut changed = false;
+                let mut next = Vec::with_capacity(view.selections.len());
+                for &r in view.selections.ranges() {
+                    let mut head = r.head;
+                    let mut anchor = r.anchor;
+                    if let Some((_, _, range)) = fold_snap.enclosing_fold_at_offset(head) {
+                        head = range.start;
+                        changed = true;
+                    }
+                    if let Some((_, _, range)) = fold_snap.enclosing_fold_at_offset(anchor) {
+                        anchor = range.start;
+                        changed = true;
+                    }
+                    next.push(SelectionRange::new(anchor, head));
+                }
+                if changed
+                    && let Ok(sel) = SelectionSet::new(next, view.selections.primary_idx())
+                {
+                    view.selections = sel;
+                }
+            }
+        }
+    }
+
+    fn go_to_line(&mut self, target_row: u32, measurer: &dyn TextMeasurer) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
+            return;
+        };
+        let Some(offset) = self.workspace.document(doc_id).map(|doc| {
+            let max_row = doc.buffer().line_count().saturating_sub(1);
+            let row = target_row.min(max_row);
+            doc.buffer()
+                .try_line_byte_range(row)
+                .map_or(ByteOffset::ZERO, |r| r.start)
+        }) else {
+            return;
+        };
+
+        // Auto-unfold determinístico antes de posicionar o cursor na linha destino.
+        self.reveal_offset_in_document(doc_id, offset);
+        let lh = self.config.line_height_px;
+        if let Some(view) = self.workspace.view_mut(view_id) {
+            view.selections = SelectionSet::point(offset);
+            view.preferred_x = None;
+            view.ensure_primary_cursor_visible(lh, measurer);
+        }
+    }
+
+    fn jump_to_diagnostic(&mut self, next: bool, measurer: &dyn TextMeasurer) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some((doc_id, cursor_off)) = self
+            .workspace
+            .view(view_id)
+            .map(|v| (v.doc_id(), v.selections.primary().head))
+        else {
+            return;
+        };
+
+        let mut spans: Vec<ResolvedSpan> = Vec::new();
+        if let Some(doc) = self.workspace.document(doc_id) {
+            doc.marks()
+                .query_overlapping(0..usize::MAX, MARK_DIAG_LAYERS_MASK, &mut spans);
+        }
+        if spans.is_empty() {
+            return;
+        }
+        spans.sort_unstable_by_key(|s| (s.start, s.end));
+        spans.dedup_by_key(|s| s.start);
+
+        let target = if next {
+            spans
+                .iter()
+                .find(|s| s.start > cursor_off.0)
+                .or_else(|| spans.first())
+        } else {
+            spans
+                .iter()
+                .rev()
+                .find(|s| s.start < cursor_off.0)
+                .or_else(|| spans.last())
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let offset = ByteOffset(target.start);
+
+        // Auto-unfold determinístico de dobras contendo o diagnóstico alvo.
+        self.reveal_offset_in_document(doc_id, offset);
+        let lh = self.config.line_height_px;
+        if let Some(view) = self.workspace.view_mut(view_id) {
+            view.selections = SelectionSet::point(offset);
             view.preferred_x = None;
             view.ensure_primary_cursor_visible(lh, measurer);
         }
@@ -2378,16 +2611,26 @@ impl EditorCore {
                 self.click_tracker.reset();
                 self.focus_editor_from_click();
                 self.workspace.set_active_pane(pane_id);
-                let Some((row, _)) = self
-                    .hit_layout
-                    .pane_rows(pane_id)
-                    .and_then(|p| p.hit_test_text(x, y, measurer))
-                else {
+                let Some((row, gutter_rect)) = self.hit_layout.pane_rows(pane_id).and_then(|p| {
+                    let (r, _) = p.hit_test_text(x, y, measurer)?;
+                    Some((r, p.gutter_rect))
+                }) else {
                     return;
                 };
                 let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
                     return;
                 };
+                // Clique na coluna do indicador `▾`/`▸` (margem direita da gutter) alterna a dobra.
+                let fold_col_w = 14.0f32.min(gutter_rect.width * 0.35);
+                if x >= gutter_rect.right() - fold_col_w
+                    && self
+                        .workspace
+                        .document(doc_id)
+                        .is_some_and(|d| d.fold_indicator_for_row(row).is_some())
+                {
+                    self.toggle_fold_at_row(doc_id, row);
+                    return;
+                }
                 let Some(line_span) = self
                     .workspace
                     .document(doc_id)
@@ -2419,16 +2662,38 @@ impl EditorCore {
                 self.focus_editor_from_click();
                 self.workspace.set_active_pane(pane_id);
 
-                let Some((logical_row, offset)) = self
+                let Some((logical_row, hit_target)) = self
                     .hit_layout
                     .pane_rows(pane_id)
-                    .and_then(|p| p.hit_test_text(x, y, measurer))
+                    .and_then(|p| p.hit_test_text_target(x, y, measurer))
                 else {
                     return;
                 };
 
                 let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
                     return;
+                };
+
+                let offset = match hit_target {
+                    koda_text::HitTarget::FoldPlaceholder(fold_id) => {
+                        self.click_tracker.reset();
+                        let start_off = self
+                            .workspace
+                            .document_mut(doc_id)
+                            .and_then(|d| d.unfold_by_id(fold_id));
+                        if let Some(off) = start_off {
+                            self.workspace.sync_folds_for_document(doc_id);
+                            if let Some(view) = self.workspace.view_mut(view_id) {
+                                view.selections = SelectionSet::point(off);
+                                view.preferred_x = None;
+                            }
+                            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                                doc.break_history_coalesce();
+                            }
+                        }
+                        return;
+                    }
+                    koda_text::HitTarget::Text(off) => off,
                 };
                 let (click_count, granularity) =
                     self.click_tracker.register_click(pane_id, x, y, timestamp_ms);
@@ -2896,7 +3161,7 @@ impl EditorCore {
             return;
         };
         doc.break_history_coalesce();
-        let total_lines = doc.buffer().line_count();
+        let total_lines = view.display_line_count();
         let last_row = total_lines.saturating_sub(1);
 
         let anchor_head = if row_delta < 0 {
@@ -3097,6 +3362,7 @@ impl EditorCore {
         };
         doc.break_history_coalesce();
         let buf = doc.buffer();
+        let fold_snap = view.display_map().fold_map().snapshot();
 
         let mut next_ranges = Vec::with_capacity(view.selections.len());
         for &r in view.selections.ranges() {
@@ -3105,9 +3371,8 @@ impl EditorCore {
                     if !extend_selection && !r.is_empty() {
                         r.from()
                     } else {
-                        try_prev_grapheme_boundary(buf, r.head)
-                            .ok()
-                            .flatten()
+                        fold_snap
+                            .step_horizontal_offset(buf, r.head, false)
                             .unwrap_or(r.head)
                     }
                 }
@@ -3115,9 +3380,8 @@ impl EditorCore {
                     if !extend_selection && !r.is_empty() {
                         r.to()
                     } else {
-                        try_next_grapheme_boundary(buf, r.head)
-                            .ok()
-                            .flatten()
+                        fold_snap
+                            .step_horizontal_offset(buf, r.head, true)
                             .unwrap_or(r.head)
                     }
                 }
@@ -3159,7 +3423,7 @@ impl EditorCore {
             return;
         };
         doc.break_history_coalesce();
-        let total_lines = doc.buffer().line_count();
+        let total_lines = view.display_line_count();
         let total_len = doc.buffer().len();
         let primary_idx = view.selections.primary_idx();
 
@@ -3419,7 +3683,8 @@ impl EditorCore {
     ) -> Option<PaneRenderFrame> {
         let doc_id = self.workspace.view(layout.view_id)?.doc_id();
         let (doc_rev, total_logical_lines) = {
-            let doc = self.workspace.document(doc_id)?;
+            let doc = self.workspace.document_mut(doc_id)?;
+            doc.ensure_fold_candidates();
             (doc.revision(), doc.buffer().line_count())
         };
         let (gutter_rect, text_rect, scrollbar_track) =
@@ -3429,6 +3694,7 @@ impl EditorCore {
         let editor_fg_style = self.theme.style(ThemeRole::EditorFg);
         let tab_style = self.theme.style(ThemeRole::TabIndicatorFg);
         let inlay_style = self.theme.style(ThemeRole::InlayHintFg);
+        let fold_placeholder_style = self.theme.style(ThemeRole::FoldPlaceholderFg);
         let selection_color = self.theme.bg_or_fg(ThemeRole::SelectionBg);
         let search_match_bg = self.theme.bg_or_fg(ThemeRole::SearchMatchBg);
         let search_cur_bg = self.theme.bg_or_fg(ThemeRole::SearchCurrentMatchBg);
@@ -3525,11 +3791,14 @@ impl EditorCore {
 
         let view = self.workspace.view(layout.view_id)?;
         let viewport = view.viewport();
+        let total_display_lines = view.display_line_count();
         let syntax_spans = view.syntax_cache().spans();
+        let doc_ref = self.workspace.document(doc_id);
         let theme = &self.theme;
         let mut hl_cursor = 0usize;
 
         let mut rows = Vec::with_capacity(viewport.rows.len());
+        let mut row_fold_indices: Vec<(u32, u32)> = Vec::with_capacity(viewport.rows.len());
         let mut hit_rows = Vec::with_capacity(viewport.rows.len());
         let mut selections = Vec::new();
         let mut search_matches = Vec::new();
@@ -3539,6 +3808,11 @@ impl EditorCore {
         for (row_idx, vrow) in viewport.rows.iter().enumerate() {
             let row_y = text_rect.y + (row_idx as f32) * lh - subpixel_y;
             let is_active_line = vrow.logical_row == primary_logical_row;
+            let fold_indicator = if vrow.wrap_subrow == 0 {
+                doc_ref.and_then(|d| d.fold_indicator_for_row(vrow.logical_row))
+            } else {
+                None
+            };
 
             let mut spans = Vec::with_capacity(vrow.spans.len());
             let mut hit_spans = Vec::with_capacity(vrow.spans.len());
@@ -3552,6 +3826,7 @@ impl EditorCore {
                     editor_fg_style,
                     tab_style,
                     inlay_style,
+                    fold_placeholder_style,
                     theme,
                     measurer,
                     &mut spans,
@@ -3666,12 +3941,14 @@ impl EditorCore {
                 doc_x_end: vrow.x_end,
                 spans: hit_spans,
             });
+            row_fold_indices.push((vrow.fold_row, vrow.wrap_subrow));
             rows.push(RenderRow {
                 logical_row: vrow.logical_row,
                 wrap_subrow: vrow.wrap_subrow,
                 y: row_y,
                 height: lh,
                 is_active_line,
+                fold_indicator,
                 spans,
             });
         }
@@ -3691,13 +3968,13 @@ impl EditorCore {
                     as f32;
                 (r, vis)
             } else {
-                let max_scroll_y = (total_logical_lines.saturating_sub(1) as f32) * lh;
+                let max_scroll_y = (total_display_lines.saturating_sub(1) as f32) * lh;
                 let r = if max_scroll_y > 0.0 {
                     (scroll_y / max_scroll_y).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let total_h = (total_logical_lines.max(1) as f32) * lh;
+                let total_h = (total_display_lines.max(1) as f32) * lh;
                 let vis = (text_rect.height / total_h.max(1.0)).clamp(0.0, 1.0);
                 (r, vis)
             };
@@ -3738,14 +4015,16 @@ impl EditorCore {
             rows: hit_rows,
         });
 
-        // Projeta cursores e preedit IME nas linhas visíveis.
+        // Projeta cursores e preedit IME nas linhas visíveis (casando por `fold_row`).
         let mut cursors = Vec::with_capacity(cursor_display_points.len());
         let mut ime_preedit = None;
 
         for (dp, is_primary) in cursor_display_points {
-            if let Some(row) = rows
+            if let Some((idx, _)) = row_fold_indices
                 .iter()
-                .find(|r| r.logical_row == dp.logical_row && r.wrap_subrow == dp.wrap_subrow)
+                .enumerate()
+                .find(|&(_, &(frow, wsub))| frow == dp.logical_row && wsub == dp.wrap_subrow)
+                && let Some(row) = rows.get(idx)
             {
                 let cx = text_rect.x + (dp.x - scroll_x);
                 if cx + cursor_w >= text_rect.x && cx <= text_rect.right() {
@@ -5171,13 +5450,21 @@ fn emit_highlighted_render_spans(
     editor_fg_style: Style,
     tab_style: Style,
     inlay_style: Style,
+    fold_placeholder_style: Style,
     theme: &Theme,
     measurer: &dyn TextMeasurer,
     out: &mut Vec<RenderSpan>,
 ) {
-    if span.kind.is_inlay() || span.kind == VisualSpanKind::Tab || span.text.is_empty() || syntax_spans.is_empty() {
+    if span.kind.is_inlay()
+        || span.kind.is_fold_placeholder()
+        || span.kind == VisualSpanKind::Tab
+        || span.text.is_empty()
+        || syntax_spans.is_empty()
+    {
         let style = if span.kind.is_inlay() {
             inlay_style
+        } else if span.kind.is_fold_placeholder() {
+            fold_placeholder_style
         } else if span.kind == VisualSpanKind::Tab {
             tab_style
         } else {
@@ -5530,6 +5817,15 @@ fn command_id_to_action(id: &str) -> Option<Action> {
         "editor.format" | ":format" => Action::FormatDocument,
         "editor.format_force" | ":format-force" => Action::FormatDocumentForce,
         "editor.format_selection" | ":format-range" => Action::FormatSelection,
+        "editor.fold.toggle" => Action::ToggleFold,
+        "editor.fold.all" => Action::FoldAll,
+        "editor.fold.unfold_all" => Action::UnfoldAll,
+        "editor.fold.level1" => Action::FoldLevel(1),
+        "editor.fold.level2" => Action::FoldLevel(2),
+        "editor.fold.level3" => Action::FoldLevel(3),
+        "editor.fold.level4" => Action::FoldLevel(4),
+        "lsp.diagnostic.next" => Action::JumpToDiagnostic { next: true },
+        "lsp.diagnostic.prev" => Action::JumpToDiagnostic { next: false },
         other => {
             if let Some(theme_id) = other.strip_prefix("theme.")
                 && !theme_id.is_empty()

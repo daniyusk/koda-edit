@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use koda_text::{ChangeSet, MatchSpan, PluginId, TextBuffer};
+use koda_text::{ChangeSet, FoldCandidate, MatchSpan, PluginId, TextBuffer};
 
 use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::DocumentId;
@@ -204,6 +204,15 @@ pub enum InputEvent {
         rev: u64,
         /// Modo sintático ativo (`Active(lang)`, `Plain` ou `PlainLargeFile`).
         mode: SyntaxMode,
+    },
+    /// Notificação do worker `koda-syntax` com faixas dobráveis extraídas via `folds.scm`.
+    SyntaxFoldsUpdated {
+        /// Documento atualizado.
+        doc_id: DocumentId,
+        /// Revisão do documento correspondente às faixas extraídas.
+        rev: u64,
+        /// Candidatos de dobra extraídos pela gramática Tree-sitter.
+        folds: Vec<FoldCandidate>,
     },
     /// Disparo do timer curto de coalescência para descarregar `didChange` LSP pendentes.
     LspFlushTick,

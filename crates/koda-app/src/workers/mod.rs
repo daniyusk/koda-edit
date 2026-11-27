@@ -506,6 +506,8 @@ pub enum WorkerEvent {
         mode: SyntaxMode,
         /// Árvore analisada pronta para consultas efêmeras no viewport (ou `None` em modo `Plain`).
         parsed_tree: Option<ParsedTree>,
+        /// Faixas dobráveis extraídas via `folds.scm` (fora da thread principal).
+        folds: Vec<koda_text::FoldCandidate>,
         /// Duração do parsing em microssegundos (para métricas locais `--metrics`).
         parse_us: u64,
     },

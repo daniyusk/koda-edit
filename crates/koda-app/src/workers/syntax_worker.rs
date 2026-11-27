@@ -21,7 +21,7 @@ use koda_core::{DocumentId, SyntaxMode as CoreSyntaxMode};
 use koda_syntax::{
     CompiledLanguage, GrammarProvider, HybridGrammarProvider, LanguageRegistration, ParseOutcome,
     ParsedTree, Parser, SyntaxConfig, Tree, admit_document, extract_bounded_first_line,
-    parse_snapshot_with_options, text_edit_to_input_edit,
+    extract_fold_ranges, parse_snapshot_with_options, text_edit_to_input_edit,
 };
 use koda_text::{BufferSnapshot, TextEditEvent};
 
@@ -191,6 +191,7 @@ fn run_syntax_worker_with_provider(
                         rev,
                         mode: CoreSyntaxMode::PlainLargeFile,
                         parsed_tree: None,
+                        folds: Vec::new(),
                         parse_us: t0.elapsed().as_micros() as u64,
                     });
                     wake.wake();
@@ -206,6 +207,7 @@ fn run_syntax_worker_with_provider(
                         rev,
                         mode: CoreSyntaxMode::Plain,
                         parsed_tree: None,
+                        folds: Vec::new(),
                         parse_us: t0.elapsed().as_micros() as u64,
                     });
                     wake.wake();
@@ -228,6 +230,7 @@ fn run_syntax_worker_with_provider(
                         rev,
                         mode: CoreSyntaxMode::Plain,
                         parsed_tree: None,
+                        folds: Vec::new(),
                         parse_us: t0.elapsed().as_micros() as u64,
                     });
                     wake.wake();
@@ -271,6 +274,13 @@ fn run_syntax_worker_with_provider(
                 match parse_snapshot_with_options(&mut parser, &snapshot, old_tree_for_parse, &cancel)
                 {
                     ParseOutcome::Complete(new_tree) => {
+                        let folds = extract_fold_ranges(
+                            &new_tree,
+                            &compiled,
+                            &snapshot,
+                            &guard_cfg,
+                            &cancel,
+                        );
                         let parse_us = t0.elapsed().as_micros() as u64;
                         let ui_tree = ParsedTree::new(new_tree.clone(), Arc::clone(&compiled), rev);
                         docs.insert(
@@ -286,6 +296,7 @@ fn run_syntax_worker_with_provider(
                             rev,
                             mode: CoreSyntaxMode::Active(lang_name),
                             parsed_tree: Some(ui_tree),
+                            folds,
                             parse_us,
                         });
                         wake.wake();

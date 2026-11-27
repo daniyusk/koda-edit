@@ -32,7 +32,8 @@ use koda_lsp::{
     Diagnostic as WireDiagnostic, DiagnosticRelatedInformation, DiagnosticSeverity as WireSeverity,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentChangeOperation, DocumentFormattingParams,
-    DocumentRangeFormattingParams, Documentation, FormattingOptions, Hover, HoverContents,
+    DocumentRangeFormattingParams, Documentation, FoldingRange, FoldingRangeParams,
+    FormattingOptions, Hover, HoverContents,
     InlayHint, InlayHintKind, InlayHintParams, InsertTextFormat, Location, LspSupervisor,
     MarkedString, NumberOrString, ParameterLabel, Position as WirePosition, PositionEncodingKind,
     PrepareRenameResponse, PublishDiagnosticsParams, Range as WireRange, ReferenceContext,
@@ -41,7 +42,7 @@ use koda_lsp::{
     SignatureHelpTriggerKind, SupervisorConfig, SupervisorEvent, TextDocumentContentChangeEvent,
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncKind,
     TextEdit as WireTextEdit, VersionedTextDocumentIdentifier, WorkspaceEdit, WorkspaceRoot,
-    WorkspaceTrust, file_path_to_url, methods, url_to_file_path,
+    WorkspaceTrust, file_path_to_url, folding_ranges_to_candidates, methods, url_to_file_path,
 };
 use koda_plugin::{ExtensionOrigin, ResolvedLspServer, refine_lsp_text_edits};
 use koda_text::BufferSnapshot;
@@ -127,6 +128,7 @@ enum InFlightExtra {
     None,
     CompletionResolve { item_index: usize },
     InlayHint { covered_lines: Range<u32> },
+    FoldingRange { snapshot: BufferSnapshot },
     Formatting {
         snapshot: BufferSnapshot,
         /// Quando presente, emite `WorkerEvent::FormatCompleted` com `(expected_rev, trigger)`.
@@ -701,6 +703,16 @@ impl LspBridge {
                 self.supervisor
                     .send_request(doc.server_key.clone(), methods::INLAY_HINT, &params)
             }
+            LspRequestPayload::FoldingRange => {
+                extra = InFlightExtra::FoldingRange {
+                    snapshot: doc.latest_snapshot.clone(),
+                };
+                let params = FoldingRangeParams {
+                    text_document: text_doc,
+                };
+                self.supervisor
+                    .send_request(doc.server_key.clone(), methods::FOLDING_RANGE, &params)
+            }
             LspRequestPayload::Formatting {
                 tab_size,
                 insert_spaces,
@@ -1236,6 +1248,10 @@ fn summarize_server_capabilities(caps: &ServerCapabilities) -> LspServerCapabili
             .inlay_hint_provider
             .as_ref()
             .is_some_and(CapabilityToggle::is_enabled),
+        supports_folding_range: caps
+            .folding_range_provider
+            .as_ref()
+            .is_some_and(CapabilityToggle::is_enabled),
         supports_formatting: caps
             .document_formatting_provider
             .as_ref()
@@ -1458,6 +1474,23 @@ fn decode_response_payload(
                 encoding,
                 hints,
             }
+        }
+        LspRequestKind::FoldingRange => {
+            let candidates = match extra {
+                InFlightExtra::FoldingRange { snapshot } if raw_str != "null" => {
+                    let wire_enc = match encoding {
+                        LspPositionEncoding::Utf8 => PositionEncodingKind::Utf8,
+                        LspPositionEncoding::Utf16 => PositionEncodingKind::Utf16,
+                    };
+                    serde_json::from_str::<Vec<FoldingRange>>(raw_str)
+                        .map(|ranges| {
+                            folding_ranges_to_candidates(&ranges, snapshot.buffer(), &wire_enc)
+                        })
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            LspResponsePayload::FoldingRanges(candidates)
         }
         LspRequestKind::Formatting | LspRequestKind::RangeFormatting => {
             let cs = match extra {

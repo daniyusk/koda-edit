@@ -1012,6 +1012,7 @@ impl KodaApp {
                     rev,
                     mode,
                     parsed_tree,
+                    folds,
                     parse_us,
                 } => {
                     self.metrics.on_syntax_ready(&mode, parse_us);
@@ -1043,6 +1044,12 @@ impl KodaApp {
                         InputEvent::SyntaxUpdated { doc_id, rev, mode },
                         DirtyFlags::CONTENT,
                     );
+                    if !folds.is_empty() {
+                        self.dispatch_core_event(
+                            InputEvent::SyntaxFoldsUpdated { doc_id, rev, folds },
+                            DirtyFlags::CONTENT,
+                        );
+                    }
                 }
                 WorkerEvent::LspServerReady {
                     server_id,

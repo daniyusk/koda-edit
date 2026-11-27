@@ -1400,6 +1400,7 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
                 supports_rename: true,
                 supports_prepare_rename: false,
                 supports_inlay_hints: false,
+                supports_folding_range: false,
                 supports_formatting: true,
                 supports_range_formatting: true,
             },

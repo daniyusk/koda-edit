@@ -10,13 +10,15 @@ use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use koda_text::{
-    BufferSnapshot, BulkApplyResult, ChangeSet, EditError, History, IndexingProgress,
-    MARK_LAYER_SNIPPET_TABSTOPS, MarkError, MarkTree, PluginId, RevisionId, SelectionSet,
-    TextBuffer, Transaction, TransactionResult, UndoRedoOutcome, apply_bulk_changeset,
+    BufferSnapshot, BulkApplyResult, ChangeSet, EditError, FoldCandidate, FoldSnapshot, History,
+    IndexingProgress, InlayMap, MARK_LAYER_SNIPPET_TABSTOPS, MarkError, MarkTree, PluginId,
+    RevisionId, SelectionSet, TextBuffer, Transaction, TransactionResult, UndoRedoOutcome,
+    apply_bulk_changeset,
 };
 
 use crate::arena::DocumentId;
 use crate::effect::PluginMarkBatch;
+use crate::folding::{DocumentFoldState, FoldIndicator};
 use crate::lsp::{
     DiagnosticPayload, DiagnosticStore, InlayHintPayload, InlayHintStore, LspDiagnosticInput,
     LspInlayHintInput, LspPositionEncoding, LspRevisionEntry, LspRevisionRing, LspSyncStatus,
@@ -114,6 +116,7 @@ pub struct Document {
     marks: MarkTree,
     diagnostics: DiagnosticStore,
     inlays: InlayHintStore,
+    folds: DocumentFoldState,
     path: Option<PathBuf>,
     line_ending: LineEnding,
     revision: u64,
@@ -148,6 +151,7 @@ impl Document {
             marks: MarkTree::new(),
             diagnostics: DiagnosticStore::new(),
             inlays: InlayHintStore::new(),
+            folds: DocumentFoldState::new(),
             path,
             line_ending,
             revision: 0,
@@ -203,6 +207,137 @@ impl Document {
         &self.inlays
     }
 
+    /// Referência somente-leitura ao estado autoritativo de dobramento de código ([`DocumentFoldState`]).
+    #[inline]
+    pub const fn folds(&self) -> &DocumentFoldState {
+        &self.folds
+    }
+
+    /// Snapshot imutável das dobras ativas clonável em $O(1)$ (`Arc`).
+    #[inline]
+    pub fn fold_snapshot(&self) -> FoldSnapshot {
+        self.folds.snapshot().clone()
+    }
+
+    /// Atualiza os candidatos de dobra oriundos de `textDocument/foldingRange`.
+    pub fn set_lsp_fold_candidates(&mut self, candidates: Vec<FoldCandidate>) {
+        self.folds.set_lsp_candidates(candidates);
+    }
+
+    /// Atualiza os candidatos de dobra extraídos via Tree-sitter (`folds.scm`).
+    pub fn set_syntax_fold_candidates(&mut self, candidates: Vec<FoldCandidate>) {
+        self.folds.set_syntax_candidates(candidates);
+    }
+
+    /// Garante que os candidatos de dobra (incluindo fallback por indentação $O(L)$)
+    /// estejam atualizados para a revisão atual do documento.
+    pub fn ensure_fold_candidates(&mut self) {
+        let lang = self.effective_fold_language();
+        self.folds
+            .ensure_candidates(&self.buffer, self.revision, lang.as_deref());
+    }
+
+    /// Indicador visual de dobra (`▾`/`▸`) para `row` na calha (gutter).
+    #[inline]
+    pub fn fold_indicator_for_row(&self, row: u32) -> Option<FoldIndicator> {
+        self.folds.indicator_for_row(row)
+    }
+
+    /// Alterna dobra na linha `row` (ou região mais interna que contém `row`).
+    pub fn toggle_fold_at_row(&mut self, row: u32) -> bool {
+        let lang = self.effective_fold_language();
+        let inlay_map = self.ephemeral_inlay_map();
+        self.folds
+            .toggle_fold_at_row(
+                &self.buffer,
+                &mut self.marks,
+                &inlay_map,
+                row,
+                lang.as_deref(),
+                self.revision,
+            )
+            .unwrap_or(false)
+    }
+
+    /// Recolhe todas as regiões dobráveis do documento.
+    pub fn fold_all(&mut self) -> usize {
+        let lang = self.effective_fold_language();
+        let inlay_map = self.ephemeral_inlay_map();
+        self.folds
+            .fold_all(
+                &self.buffer,
+                &mut self.marks,
+                &inlay_map,
+                lang.as_deref(),
+                self.revision,
+            )
+            .unwrap_or(0)
+    }
+
+    /// Expande todas as dobras ativas do documento.
+    pub fn unfold_all(&mut self) -> bool {
+        self.folds.unfold_all(&mut self.marks)
+    }
+
+    /// Recolhe todas as regiões dobráveis cuja profundidade de aninhamento é `level` (1-based).
+    pub fn fold_level(&mut self, level: u8) -> usize {
+        let lang = self.effective_fold_language();
+        let inlay_map = self.ephemeral_inlay_map();
+        self.folds
+            .fold_level(
+                &self.buffer,
+                &mut self.marks,
+                &inlay_map,
+                level,
+                lang.as_deref(),
+                self.revision,
+            )
+            .unwrap_or(0)
+    }
+
+    /// Expande a dobra identificada por `outermost_fold_id`, retornando seu offset inicial.
+    pub fn unfold_by_id(&mut self, fold_id: u32) -> Option<koda_text::ByteOffset> {
+        let inlay_map = self.ephemeral_inlay_map();
+        self.folds
+            .unfold_by_id(&self.buffer, &mut self.marks, &inlay_map, fold_id)
+            .ok()
+            .flatten()
+    }
+
+    /// Expande todas as dobras que contenham `offset` em seu interior estrito.
+    pub fn reveal_offset(&mut self, offset: koda_text::ByteOffset) -> bool {
+        let inlay_map = self.ephemeral_inlay_map();
+        self.folds
+            .reveal_offset(&self.buffer, &mut self.marks, &inlay_map, offset)
+            .unwrap_or(false)
+    }
+
+    /// Reprojeta o [`FoldSnapshot`] (ex.: após atualização de *Inlay Hints*).
+    pub fn rebuild_fold_snapshot(&mut self) {
+        let inlay_map = self.ephemeral_inlay_map();
+        let _ = self
+            .folds
+            .rebuild_snapshot(&self.buffer, &self.marks, &inlay_map);
+    }
+
+    fn ephemeral_inlay_map(&self) -> InlayMap {
+        let mut imap = InlayMap::new();
+        if !self.inlays.is_empty() {
+            imap.sync_inlays(self.marks.clone(), self.inlays.shared_labels());
+        }
+        imap
+    }
+
+    fn effective_fold_language(&self) -> Option<CompactString> {
+        if let SyntaxMode::Active(ref lang) = self.syntax_mode {
+            return Some(lang.clone());
+        }
+        self.path
+            .as_deref()
+            .and_then(|p| p.extension().and_then(|e| e.to_str()))
+            .map(|e| CompactString::new(e.to_ascii_lowercase()))
+    }
+
     /// Referência somente-leitura ao anel curto de revisões LSP para projeção de faixas.
     #[inline]
     pub const fn lsp_revisions(&self) -> &LspRevisionRing {
@@ -229,6 +364,7 @@ impl Document {
             self.lsp_revisions.clear();
             self.diagnostics.clear_all(&mut self.marks);
             self.inlays.clear_all(&mut self.marks);
+            self.folds.clear_lsp_candidates();
         }
     }
 
@@ -367,12 +503,18 @@ impl Document {
         }
         self.inlays
             .replace_all(&mut self.marks, covered_lines, lsp_version, resolved);
+        if self.folds.has_active_folds() {
+            self.rebuild_fold_snapshot();
+        }
         true
     }
 
     /// Remove todos os *Inlay Hints* ativos deste documento.
     pub fn clear_all_inlays(&mut self) {
         self.inlays.clear_all(&mut self.marks);
+        if self.folds.has_active_folds() {
+            self.rebuild_fold_snapshot();
+        }
     }
 
     /// Invalida a cobertura em cache de *Inlay Hints*, forçando nova consulta ao servidor.
@@ -477,11 +619,20 @@ impl Document {
         let before_snapshot =
             (!is_noop && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
 
+        // Auto-abertura determinística de dobras envolventes ANTES do commit do ChangeSet.
+        if let Some(ref cs) = track_cs {
+            self.folds.auto_unfold_for_changeset(&mut self.marks, cs);
+        }
+
         let result = tx.apply(&mut self.buffer, selection, Some(&mut self.history))?;
         if !is_noop {
             self.inlays.invalidate_coverage();
             if let Some(cs) = track_cs {
                 self.marks.apply_changeset(&cs);
+                let inlay_map = self.ephemeral_inlay_map();
+                let _ = self
+                    .folds
+                    .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
                 let prev_lsp_ver = self.lsp_version;
                 self.revision = self.revision.saturating_add(1);
                 self.lsp_version = self.lsp_version.saturating_add(1);
@@ -494,6 +645,7 @@ impl Document {
                     });
                 }
             } else {
+                self.folds.invalidate_indent_cache();
                 self.revision = self.revision.saturating_add(1);
                 self.lsp_version = self.lsp_version.saturating_add(1);
             }
@@ -513,6 +665,10 @@ impl Document {
         let before_snapshot =
             (inv_cs.is_some() && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
 
+        if let Some(ref cs) = inv_cs {
+            self.folds.auto_unfold_for_changeset(&mut self.marks, cs);
+        }
+
         let outcome = self.history.undo(&mut self.buffer)?;
         if let Some(ref out) = outcome {
             self.inlays.invalidate_coverage();
@@ -522,6 +678,10 @@ impl Document {
             self.lsp_version = self.lsp_version.saturating_add(1);
             if let Some(cs) = inv_cs {
                 self.marks.apply_changeset(&cs);
+                let inlay_map = self.ephemeral_inlay_map();
+                let _ = self
+                    .folds
+                    .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
                 if let Some(before) = before_snapshot {
                     self.lsp_revisions.push(LspRevisionEntry {
                         from_version: prev_lsp_ver,
@@ -548,6 +708,10 @@ impl Document {
         let before_snapshot =
             (fwd_cs.is_some() && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
 
+        if let Some(ref cs) = fwd_cs {
+            self.folds.auto_unfold_for_changeset(&mut self.marks, cs);
+        }
+
         let outcome = self.history.redo(&mut self.buffer)?;
         if let Some(ref out) = outcome {
             self.inlays.invalidate_coverage();
@@ -557,6 +721,10 @@ impl Document {
             self.lsp_version = self.lsp_version.saturating_add(1);
             if let Some(cs) = fwd_cs {
                 self.marks.apply_changeset(&cs);
+                let inlay_map = self.ephemeral_inlay_map();
+                let _ = self
+                    .folds
+                    .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
                 if let Some(before) = before_snapshot {
                     self.lsp_revisions.push(LspRevisionEntry {
                         from_version: prev_lsp_ver,
@@ -593,6 +761,7 @@ impl Document {
         self.history = History::default();
         self.diagnostics.clear_all(&mut self.marks);
         self.inlays.clear_all(&mut self.marks);
+        self.folds.clear_all(&mut self.marks);
         self.marks.clear();
         self.lsp_revisions.clear();
         self.revision = self.revision.saturating_add(1);
@@ -611,6 +780,10 @@ impl Document {
         let before_snapshot =
             (!changeset.is_identity() && self.lsp_status == LspSyncStatus::Open)
                 .then(|| self.snapshot());
+        if !changeset.is_identity() {
+            self.folds
+                .auto_unfold_for_changeset(&mut self.marks, changeset);
+        }
         let result = apply_bulk_changeset(
             &mut self.buffer,
             changeset,
@@ -620,6 +793,10 @@ impl Document {
         )?;
         if result.hunks_applied > 0 {
             self.inlays.invalidate_coverage();
+            let inlay_map = self.ephemeral_inlay_map();
+            let _ = self
+                .folds
+                .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
             let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
             self.lsp_version = self.lsp_version.saturating_add(1);
@@ -646,6 +823,7 @@ impl Document {
         self.history = History::default();
         self.diagnostics.clear_all(&mut self.marks);
         self.inlays.clear_all(&mut self.marks);
+        self.folds.clear_all(&mut self.marks);
         self.marks.clear();
         self.lsp_revisions.clear();
         self.revision = self.revision.saturating_add(1);

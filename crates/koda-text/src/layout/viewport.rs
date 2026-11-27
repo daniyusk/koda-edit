@@ -8,12 +8,21 @@
 use core::ops::Range;
 use std::io;
 
+use compact_str::CompactString;
+use memchr::memchr;
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::edit::TextEditEvent;
+use crate::marks::{Bias, MarkId};
 use crate::tree::{ByteOffset, Point, TextBuffer, TextSummary};
 
-use super::inlay_map::InlayMap;
+use super::fold_map::{FoldMap, HitTarget};
+use super::inlay_map::{InlayMap, InlayPoint};
 use super::measurer::TextMeasurer;
-use super::tab_map::{TabMap, VisualSpan, recycle_spans_into_pool};
+use super::tab_map::{
+    TabMap, VisualSpan, VisualSpanKind, measure_text_segment, push_recycled_span,
+    recycle_spans_into_pool,
+};
 use super::wrap_map::{
     EXACT_WRAP_MAX_LINE_BYTES, FAST_WRAP_SEGMENT_BYTES, WrapMap, WrapMode, WrapRegime,
     WrappedSubrow, align_to_grapheme_ceil, align_to_grapheme_floor,
@@ -93,7 +102,7 @@ impl BufferSnapshot {
 /// Coordenada visual projetada pelo [`DisplayMap`].
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct DisplayPoint {
-    /// Linha lógica (0-based) à qual a sublinha visual pertence.
+    /// Linha visual pós-[`FoldMap`] (0-based; idêntica à linha lógica do buffer quando `F == 0`).
     pub logical_row: u32,
     /// Sublinha visual dentro de `logical_row` (sempre `0` no modo sem wrap).
     pub wrap_subrow: u32,
@@ -116,7 +125,7 @@ impl DisplayPoint {
 /// Especificação da janela visível 2D solicitada ao [`DisplayMap`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportSpec {
-    /// Primeira linha lógica visível (0-based).
+    /// Primeira linha visual pós-[`FoldMap`] visível (0-based; idêntica à linha lógica quando `F == 0`).
     pub first_row: u32,
     /// Primeira sublinha visual dentro de `first_row` (relevante em modo soft-wrap).
     pub first_subrow: u32,
@@ -147,9 +156,11 @@ impl Default for ViewportSpec {
 /// Linha visual recortada pronta para consumo pelo renderizador.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisualRow {
-    /// Linha lógica de origem (0-based).
+    /// Linha lógica inicial de origem no [`TextBuffer`] (0-based, exibida na gutter).
     pub logical_row: u32,
-    /// Índice da sublinha visual dentro da linha lógica (0 no modo sem wrap).
+    /// Linha visual 0-based após projeção do [`FoldMap`] (igual a `logical_row` quando `F == 0`).
+    pub fold_row: u32,
+    /// Índice da sublinha visual dentro da linha dobrada (0 no modo sem wrap).
     pub wrap_subrow: u32,
     /// Intervalo canônico de bytes visível/extraído nesta linha.
     pub byte_range: Range<ByteOffset>,
@@ -157,7 +168,7 @@ pub struct VisualRow {
     pub x_start: f32,
     /// Coordenada horizontal final efetivamente coberta pelos spans.
     pub x_end: f32,
-    /// Spans horizontais recortados (texto literal e expansões de tabulação).
+    /// Spans horizontais recortados (texto literal, tabs, inlays e placeholders de dobras).
     pub spans: Vec<VisualSpan>,
 }
 
@@ -197,12 +208,8 @@ pub struct Viewport2D {
     pub metrics: ViewportMetrics,
 }
 
-/// Ponto de extensão zero-overhead reservado para o futuro `FoldMap`.
-#[derive(Debug, Default, Clone, Copy)]
-struct FoldStage;
-
 /// Pipeline headless de projeção 2D:
-/// `BufferSnapshot -> [FoldStage] -> InlayMap -> TabMap -> WrapMap -> Viewport2D`.
+/// `BufferSnapshot -> InlayMap -> FoldMap -> TabMap -> WrapMap -> Viewport2D`.
 ///
 /// Nenhuma operação deste pipeline materializa uma linha lógica inteira sem
 /// limite horizontal. Mantém buffers internos reutilizáveis para que
@@ -210,8 +217,8 @@ struct FoldStage;
 #[derive(Debug, Clone)]
 pub struct DisplayMap {
     snapshot: BufferSnapshot,
-    _fold_stage: FoldStage,
     inlay_map: InlayMap,
+    fold_map: FoldMap,
     tab_map: TabMap,
     wrap_map: WrapMap,
     scratch: String,
@@ -232,8 +239,8 @@ impl DisplayMap {
     pub fn with_config(buffer: &TextBuffer, tab_size: u8, wrap_mode: WrapMode) -> Self {
         Self {
             snapshot: BufferSnapshot::from_buffer(buffer, 0),
-            _fold_stage: FoldStage,
             inlay_map: InlayMap::new(),
+            fold_map: FoldMap::new(),
             tab_map: TabMap::new(tab_size),
             wrap_map: WrapMap::new(wrap_mode),
             scratch: String::new(),
@@ -259,6 +266,28 @@ impl DisplayMap {
     #[inline]
     pub fn inlay_map_mut(&mut self) -> &mut InlayMap {
         &mut self.inlay_map
+    }
+
+    /// Retorna referência somente-leitura à camada [`FoldMap`] do pipeline.
+    #[inline]
+    pub const fn fold_map(&self) -> &FoldMap {
+        &self.fold_map
+    }
+
+    /// Retorna referência mutável à camada [`FoldMap`] do pipeline.
+    #[inline]
+    pub fn fold_map_mut(&mut self) -> &mut FoldMap {
+        &mut self.fold_map
+    }
+
+    /// Retorna o total de linhas visuais após aplicação do [`FoldMap`] em $O(1)$.
+    #[inline]
+    pub fn display_line_count(&self) -> u32 {
+        let logical = self.snapshot.buffer().line_count();
+        if !self.fold_map.is_active() {
+            return logical;
+        }
+        self.fold_map.snapshot().total_fold_rows(logical)
     }
 
     /// Retorna referência ao [`TabMap`] do pipeline.
@@ -352,7 +381,8 @@ impl DisplayMap {
         out.longest_row_bytes = longest_row_bytes;
         out.metrics = ViewportMetrics::default();
 
-        if spec.visible_rows == 0 || spec.first_row >= total_logical_lines {
+        let total_display_lines = self.display_line_count();
+        if spec.visible_rows == 0 || spec.first_row >= total_display_lines {
             return Ok(());
         }
 
@@ -363,7 +393,7 @@ impl DisplayMap {
             WrapMode::None => {
                 self.build_nowrap_viewport(
                     spec,
-                    total_logical_lines,
+                    total_display_lines,
                     longest_row_bytes,
                     measurer,
                     &mut out.rows,
@@ -373,7 +403,7 @@ impl DisplayMap {
             WrapMode::Width(wrap_width) if wrap_width.is_finite() && wrap_width > 0.0 => {
                 self.build_wrapped_viewport(
                     spec,
-                    total_logical_lines,
+                    total_display_lines,
                     wrap_width,
                     measurer,
                     &mut out.rows,
@@ -383,7 +413,7 @@ impl DisplayMap {
             WrapMode::Width(_) => {
                 self.build_nowrap_viewport(
                     spec,
-                    total_logical_lines,
+                    total_display_lines,
                     longest_row_bytes,
                     measurer,
                     &mut out.rows,
@@ -399,6 +429,7 @@ impl DisplayMap {
     fn take_recycled_row(row_pool: &mut Vec<VisualRow>) -> VisualRow {
         row_pool.pop().unwrap_or_else(|| VisualRow {
             logical_row: 0,
+            fold_row: 0,
             wrap_subrow: 0,
             byte_range: ByteOffset::ZERO..ByteOffset::ZERO,
             x_start: 0.0,
@@ -411,7 +442,7 @@ impl DisplayMap {
     fn build_nowrap_viewport<M: TextMeasurer>(
         &mut self,
         spec: ViewportSpec,
-        total_logical_lines: u32,
+        total_display_lines: u32,
         longest_row_bytes: u32,
         measurer: &M,
         rows: &mut Vec<VisualRow>,
@@ -421,6 +452,8 @@ impl DisplayMap {
         let summary = self.snapshot.summary();
         let tab_map = self.tab_map;
         let inlay_map = &mut self.inlay_map;
+        let fold_active = self.fold_map.is_active();
+        let fold_snap = self.fold_map.snapshot();
         let scratch = &mut self.scratch;
         let row_pool = &mut self.row_pool;
         let span_pool = &mut self.span_pool;
@@ -435,10 +468,41 @@ impl DisplayMap {
         let end_row = spec
             .first_row
             .saturating_add(spec.visible_rows)
-            .min(total_logical_lines);
+            .min(total_display_lines);
 
-        for row in spec.first_row..end_row {
-            let line_range = buf.try_line_byte_range(row)?;
+        for fold_row in spec.first_row..end_row {
+            let logical_row = if fold_active {
+                fold_snap.fold_row_to_inlay_row(fold_row)
+            } else {
+                fold_row
+            };
+
+            if fold_active {
+                let fold_indices = fold_snap.fold_indices_on_fold_row(fold_row);
+                if !fold_indices.is_empty() {
+                    let mut visual_row = Self::take_recycled_row(row_pool);
+                    project_folded_nowrap_row_into(
+                        buf,
+                        summary,
+                        inlay_map,
+                        fold_snap,
+                        logical_row,
+                        fold_row,
+                        fold_indices,
+                        clip_start_x,
+                        clip_end_x,
+                        measurer,
+                        scratch,
+                        span_pool,
+                        &mut visual_row,
+                        metrics,
+                    )?;
+                    rows.push(visual_row);
+                    continue;
+                }
+            }
+
+            let line_range = buf.try_line_byte_range(logical_row)?;
             let line_len = line_range.end.0 - line_range.start.0;
 
             if all_lines_compact || line_len <= COMPACT_LINE_THRESHOLD_BYTES {
@@ -473,7 +537,8 @@ impl DisplayMap {
                     )
                 };
                 metrics.graphemes_measured += clipped.graphemes_measured;
-                visual_row.logical_row = row;
+                visual_row.logical_row = logical_row;
+                visual_row.fold_row = fold_row;
                 visual_row.wrap_subrow = 0;
                 visual_row.byte_range = clipped.visible_byte_range;
                 visual_row.x_start = clipped.x_start;
@@ -487,7 +552,8 @@ impl DisplayMap {
                 project_giant_nowrap_row_into(
                     buf,
                     tab_map,
-                    row,
+                    logical_row,
+                    fold_row,
                     line_range,
                     clip_start_x,
                     clip_end_x,
@@ -508,7 +574,7 @@ impl DisplayMap {
     fn build_wrapped_viewport<M: TextMeasurer>(
         &mut self,
         spec: ViewportSpec,
-        total_logical_lines: u32,
+        total_display_lines: u32,
         wrap_width: f32,
         measurer: &M,
         rows: &mut Vec<VisualRow>,
@@ -518,19 +584,54 @@ impl DisplayMap {
         let summary = self.snapshot.summary();
         let tab_map = self.tab_map;
         let inlay_map = &mut self.inlay_map;
+        let fold_active = self.fold_map.is_active();
+        let fold_snap = self.fold_map.snapshot();
         let wrap_map = &mut self.wrap_map;
         let scratch = &mut self.scratch;
         let subrow_scratch = &mut self.subrow_scratch;
         let row_pool = &mut self.row_pool;
         let span_pool = &mut self.span_pool;
 
-        let mut row = spec.first_row;
+        let mut fold_row = spec.first_row;
         let mut skip_subrows = spec.first_subrow;
         let max_rows = spec.visible_rows as usize;
         let clip_end_x = wrap_width + spec.horizontal_overscan.max(0.0);
 
-        while row < total_logical_lines && rows.len() < max_rows {
-            let line_range = buf.try_line_byte_range(row)?;
+        while fold_row < total_display_lines && rows.len() < max_rows {
+            let logical_row = if fold_active {
+                fold_snap.fold_row_to_inlay_row(fold_row)
+            } else {
+                fold_row
+            };
+
+            if fold_active {
+                let fold_indices = fold_snap.fold_indices_on_fold_row(fold_row);
+                if !fold_indices.is_empty() {
+                    project_folded_wrapped_row_into(
+                        buf,
+                        summary,
+                        inlay_map,
+                        fold_snap,
+                        logical_row,
+                        fold_row,
+                        fold_indices,
+                        wrap_width,
+                        skip_subrows,
+                        max_rows,
+                        measurer,
+                        scratch,
+                        rows,
+                        row_pool,
+                        span_pool,
+                        metrics,
+                    )?;
+                    skip_subrows = 0;
+                    fold_row = fold_row.saturating_add(1);
+                    continue;
+                }
+            }
+
+            let line_range = buf.try_line_byte_range(logical_row)?;
             let line_len = line_range.end.0 - line_range.start.0;
 
             if inlay_map.is_active_for(summary, line_len)
@@ -540,7 +641,8 @@ impl DisplayMap {
                 buf.try_extract_bounded_str(line_range.clone(), scratch)?;
                 metrics.bytes_extracted += scratch.len();
                 let measured = inlay_map.project_wrapped_line_into(
-                    row,
+                    logical_row,
+                    fold_row,
                     scratch,
                     line_range.start,
                     wrap_width,
@@ -553,7 +655,7 @@ impl DisplayMap {
                 );
                 metrics.graphemes_measured += measured;
                 skip_subrows = 0;
-                row = row.saturating_add(1);
+                fold_row = fold_row.saturating_add(1);
                 continue;
             }
 
@@ -561,7 +663,7 @@ impl DisplayMap {
                 WrapRegime::Exact => {
                     let (cache_hit, extracted) = wrap_map.exact_subrows_into(
                         buf,
-                        row,
+                        logical_row,
                         line_range,
                         wrap_width,
                         measurer,
@@ -595,7 +697,8 @@ impl DisplayMap {
                             span_pool,
                         );
                         metrics.graphemes_measured += clipped.graphemes_measured;
-                        visual_row.logical_row = row;
+                        visual_row.logical_row = logical_row;
+                        visual_row.fold_row = fold_row;
                         visual_row.wrap_subrow = sub.subrow_index;
                         visual_row.byte_range = sub.byte_range.clone();
                         visual_row.x_start = clipped.x_start;
@@ -619,7 +722,7 @@ impl DisplayMap {
                     while seg_idx < num_segments && rows.len() < max_rows {
                         let (computed, extracted) = wrap_map.fast_segment_subrows_into(
                             buf,
-                            row,
+                            logical_row,
                             line_range.clone(),
                             seg_idx,
                             subrow_cursor,
@@ -654,7 +757,8 @@ impl DisplayMap {
                                 span_pool,
                             );
                             metrics.graphemes_measured += clipped.graphemes_measured;
-                            visual_row.logical_row = row;
+                            visual_row.logical_row = logical_row;
+                            visual_row.fold_row = fold_row;
                             visual_row.wrap_subrow = sub.subrow_index;
                             visual_row.byte_range = sub.byte_range.clone();
                             visual_row.x_start = clipped.x_start;
@@ -670,7 +774,7 @@ impl DisplayMap {
                 }
             }
 
-            row = row.saturating_add(1);
+            fold_row = fold_row.saturating_add(1);
         }
 
         Ok(())
@@ -678,6 +782,10 @@ impl DisplayMap {
 
     /// Projeta uma posição canônica [`ByteOffset`] do buffer para [`DisplayPoint`]
     /// sem materializar linhas gigantes inteiras.
+    ///
+    /// Quando o [`FoldMap`] está ativo, `DisplayPoint::logical_row` representa a
+    /// `fold_row` resultante e offsets no interior estrito de uma dobra fechada
+    /// colapsam para o início do placeholder.
     pub fn buffer_to_display<M: TextMeasurer>(
         &mut self,
         offset: ByteOffset,
@@ -686,7 +794,39 @@ impl DisplayMap {
         let buf = self.snapshot.buffer();
         let summary = self.snapshot.summary();
         let clamped = ByteOffset(offset.0.min(buf.len()));
-        let aligned = buf.try_floor_char_boundary(clamped)?;
+        let mut aligned = buf.try_floor_char_boundary(clamped)?;
+
+        let fold_active = self.fold_map.is_active();
+        let fold_row = if fold_active {
+            let fold_snap = self.fold_map.snapshot();
+            if let Some((_, _, range)) = fold_snap.enclosing_fold_at_offset(aligned) {
+                aligned = range.start;
+            }
+            let pt = buf.try_byte_to_point(aligned)?;
+            let line_start = buf.try_line_byte_range(pt.row)?.start;
+            let inlay_col = if self.inlay_map.is_active_for_doc(summary) {
+                self.inlay_map
+                    .buffer_col_to_inlay_col_on_line(line_start, aligned, true)
+            } else {
+                pt.col_byte
+            };
+            let fold_pt = fold_snap.inlay_point_to_fold(InlayPoint::new(pt.row, inlay_col));
+            let f_indices = fold_snap.fold_indices_on_fold_row(fold_pt.row);
+            if !f_indices.is_empty() {
+                let start_logical = fold_snap.fold_row_to_inlay_row(fold_pt.row);
+                return self.buffer_to_display_on_folded_row(
+                    start_logical,
+                    fold_pt.row,
+                    f_indices,
+                    aligned,
+                    measurer,
+                );
+            }
+            fold_pt.row
+        } else {
+            buf.try_byte_to_point(aligned)?.row
+        };
+
         let point = buf.try_byte_to_point(aligned)?;
         let line_range = buf.try_line_byte_range(point.row)?;
         let line_len = line_range.end.0 - line_range.start.0;
@@ -706,7 +846,7 @@ impl DisplayMap {
                         self.tab_map,
                         measurer,
                     );
-                    return Ok(DisplayPoint::new(point.row, 0, x));
+                    return Ok(DisplayPoint::new(fold_row, 0, x));
                 }
                 if col_bytes <= COMPACT_LINE_THRESHOLD_BYTES {
                     self.scratch.clear();
@@ -714,11 +854,11 @@ impl DisplayMap {
                     let (w, _) = self
                         .tab_map
                         .measure_bounded_width(&self.scratch, 0.0, measurer);
-                    Ok(DisplayPoint::new(point.row, 0, w))
+                    Ok(DisplayPoint::new(fold_row, 0, w))
                 } else {
                     // Linha gigante sem wrap: estimativa O(1) consistente com salto virtualizado.
                     let x = (col_bytes as f32) * measurer.nominal_cell_width().max(1e-3);
-                    Ok(DisplayPoint::new(point.row, 0, x))
+                    Ok(DisplayPoint::new(fold_row, 0, x))
                 }
             }
             WrapMode::Width(wrap_width) if wrap_width.is_finite() && wrap_width > 0.0 => {
@@ -727,14 +867,16 @@ impl DisplayMap {
                 {
                     self.scratch.clear();
                     buf.try_extract_bounded_str(line_range.clone(), &mut self.scratch)?;
-                    return Ok(self.inlay_map.buffer_to_display_wrapped(
+                    let mut dp = self.inlay_map.buffer_to_display_wrapped(
                         point.row,
                         &self.scratch,
                         line_range.start,
                         aligned,
                         wrap_width,
                         measurer,
-                    ));
+                    );
+                    dp.logical_row = fold_row;
+                    return Ok(dp);
                 }
                 let scratch = &mut self.scratch;
                 let subrow_scratch = &mut self.subrow_scratch;
@@ -767,22 +909,91 @@ impl DisplayMap {
                         scratch.clear();
                         buf.try_extract_bounded_str(sub.byte_range.start..aligned, scratch)?;
                         let (w, _) = self.tab_map.measure_bounded_width(scratch, 0.0, measurer);
-                        return Ok(DisplayPoint::new(point.row, sub.subrow_index, w));
+                        return Ok(DisplayPoint::new(fold_row, sub.subrow_index, w));
                     }
                 }
-                Ok(DisplayPoint::new(point.row, 0, 0.0))
+                Ok(DisplayPoint::new(fold_row, 0, 0.0))
             }
             WrapMode::Width(_) => {
                 let x = (col_bytes as f32) * measurer.nominal_cell_width().max(1e-3);
-                Ok(DisplayPoint::new(point.row, 0, x))
+                Ok(DisplayPoint::new(fold_row, 0, x))
             }
         }
     }
 
+    /// Resolve o alvo exato clicado em `point`, identificando cliques sobre o
+    /// placeholder `…` de uma dobra fechada ([`HitTarget::FoldPlaceholder`]) ou
+    /// sobre texto real ([`HitTarget::Text`]).
+    pub fn hit_test_x<M: TextMeasurer>(
+        &mut self,
+        point: DisplayPoint,
+        measurer: &M,
+    ) -> io::Result<HitTarget> {
+        let total_display = self.display_line_count();
+        if total_display == 0 {
+            return Ok(HitTarget::Text(ByteOffset::ZERO));
+        }
+        let fold_row = point.logical_row.min(total_display - 1);
+
+        if self.fold_map.is_active() {
+            let fold_snap = self.fold_map.snapshot();
+            let f_indices = fold_snap.fold_indices_on_fold_row(fold_row);
+            if !f_indices.is_empty() {
+                let start_logical = fold_snap.fold_row_to_inlay_row(fold_row);
+                return self.hit_test_on_folded_row(
+                    start_logical,
+                    fold_row,
+                    f_indices,
+                    point.wrap_subrow,
+                    point.x.max(0.0),
+                    measurer,
+                );
+            }
+        }
+
+        let offset = self.display_to_buffer_unfolded_row(fold_row, point, measurer)?;
+        Ok(HitTarget::Text(offset))
+    }
+
     /// Projeta um [`DisplayPoint`] visual de volta para o [`ByteOffset`] canônico
-    /// mais próximo no buffer, em `O(log N + W_viewport)`.
+    /// mais próximo no buffer, em `O(log N + log F + W_viewport)`.
+    ///
+    /// Quando o ponto cai sobre um placeholder de dobra fechada (ex.: navegação
+    /// vertical), posiciona-se na fronteira mais próxima (`start` ou `end`) sem
+    /// entrar no interior da dobra.
     pub fn display_to_buffer<M: TextMeasurer>(
         &mut self,
+        point: DisplayPoint,
+        measurer: &M,
+    ) -> io::Result<ByteOffset> {
+        let total_display = self.display_line_count();
+        if total_display == 0 {
+            return Ok(ByteOffset::ZERO);
+        }
+        let fold_row = point.logical_row.min(total_display - 1);
+
+        if self.fold_map.is_active() {
+            let fold_snap = self.fold_map.snapshot();
+            let f_indices = fold_snap.fold_indices_on_fold_row(fold_row);
+            if !f_indices.is_empty() {
+                let start_logical = fold_snap.fold_row_to_inlay_row(fold_row);
+                return self.display_to_buffer_on_folded_row(
+                    start_logical,
+                    fold_row,
+                    f_indices,
+                    point.wrap_subrow,
+                    point.x.max(0.0),
+                    measurer,
+                );
+            }
+        }
+
+        self.display_to_buffer_unfolded_row(fold_row, point, measurer)
+    }
+
+    fn display_to_buffer_unfolded_row<M: TextMeasurer>(
+        &mut self,
+        fold_row: u32,
         point: DisplayPoint,
         measurer: &M,
     ) -> io::Result<ByteOffset> {
@@ -792,7 +1003,14 @@ impl DisplayMap {
         if total_lines == 0 {
             return Ok(ByteOffset::ZERO);
         }
-        let row = point.logical_row.min(total_lines - 1);
+        let row = if self.fold_map.is_active() {
+            self.fold_map
+                .snapshot()
+                .fold_row_to_inlay_row(fold_row)
+                .min(total_lines - 1)
+        } else {
+            fold_row.min(total_lines - 1)
+        };
         let line_range = buf.try_line_byte_range(row)?;
         let line_len = line_range.end.0 - line_range.start.0;
         let target_x = point.x.max(0.0);
@@ -890,13 +1108,783 @@ impl DisplayMap {
             WrapMode::Width(_) => Ok(buf.try_point_to_byte(Point::new(row, 0))?),
         }
     }
+
+    fn buffer_to_display_on_folded_row<M: TextMeasurer>(
+        &mut self,
+        start_logical_row: u32,
+        fold_row: u32,
+        fold_indices: Range<usize>,
+        target_offset: ByteOffset,
+        measurer: &M,
+    ) -> io::Result<DisplayPoint> {
+        let mut rows = Vec::new();
+        let mut metrics = ViewportMetrics::default();
+        self.project_folded_row_for_query(
+            start_logical_row,
+            fold_row,
+            fold_indices,
+            measurer,
+            &mut rows,
+            &mut metrics,
+        )?;
+
+        for row in &rows {
+            for span in &row.spans {
+                match span.kind {
+                    VisualSpanKind::FoldPlaceholder { .. } => {
+                        if target_offset == span.byte_range.start {
+                            return Ok(DisplayPoint::new(fold_row, row.wrap_subrow, span.x_start));
+                        }
+                        if target_offset == span.byte_range.end {
+                            return Ok(DisplayPoint::new(fold_row, row.wrap_subrow, span.x_end));
+                        }
+                    }
+                    VisualSpanKind::Inlay { bias, .. } => {
+                        if span.byte_range.start == target_offset && bias == Bias::Left {
+                            return Ok(DisplayPoint::new(fold_row, row.wrap_subrow, span.x_start));
+                        }
+                    }
+                    VisualSpanKind::Tab => {
+                        if target_offset <= span.byte_range.start {
+                            return Ok(DisplayPoint::new(fold_row, row.wrap_subrow, span.x_start));
+                        }
+                        if target_offset == span.byte_range.end {
+                            return Ok(DisplayPoint::new(fold_row, row.wrap_subrow, span.x_end));
+                        }
+                    }
+                    VisualSpanKind::Text => {
+                        if target_offset >= span.byte_range.start
+                            && target_offset <= span.byte_range.end
+                        {
+                            let mut rel = target_offset.0 - span.byte_range.start.0;
+                            rel = rel.min(span.text.len());
+                            while rel > 0 && !span.text.is_char_boundary(rel) {
+                                rel -= 1;
+                            }
+                            let (_, w) =
+                                measurer.fit_prefix(&span.text[..rel], span.x_start, f32::INFINITY);
+                            return Ok(DisplayPoint::new(
+                                fold_row,
+                                row.wrap_subrow,
+                                span.x_start + w,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let fallback = rows.last().map_or(
+            DisplayPoint::new(fold_row, 0, 0.0),
+            |r| DisplayPoint::new(fold_row, r.wrap_subrow, r.x_end),
+        );
+        Ok(fallback)
+    }
+
+    fn hit_test_on_folded_row<M: TextMeasurer>(
+        &mut self,
+        start_logical_row: u32,
+        fold_row: u32,
+        fold_indices: Range<usize>,
+        wrap_subrow: u32,
+        target_x: f32,
+        measurer: &M,
+    ) -> io::Result<HitTarget> {
+        let mut rows = Vec::new();
+        let mut metrics = ViewportMetrics::default();
+        self.project_folded_row_for_query(
+            start_logical_row,
+            fold_row,
+            fold_indices,
+            measurer,
+            &mut rows,
+            &mut metrics,
+        )?;
+        let Some(row) = rows.get(wrap_subrow as usize).or_else(|| rows.last()) else {
+            let line_start = self
+                .snapshot
+                .buffer()
+                .try_line_byte_range(start_logical_row)?
+                .start;
+            return Ok(HitTarget::Text(line_start));
+        };
+
+        for span in &row.spans {
+            if target_x <= span.x_end {
+                return Ok(match span.kind {
+                    VisualSpanKind::FoldPlaceholder { fold_id } => {
+                        if target_x >= span.x_start {
+                            HitTarget::FoldPlaceholder(fold_id)
+                        } else {
+                            HitTarget::Text(span.byte_range.start)
+                        }
+                    }
+                    VisualSpanKind::Inlay { .. } => HitTarget::Text(span.byte_range.start),
+                    VisualSpanKind::Tab => {
+                        let mid = (span.x_start + span.x_end) * 0.5;
+                        HitTarget::Text(if target_x < mid {
+                            span.byte_range.start
+                        } else {
+                            span.byte_range.end
+                        })
+                    }
+                    VisualSpanKind::Text => {
+                        let rel = measurer.hit_test_x(&span.text, span.x_start, target_x);
+                        let clamped = rel.min(span.byte_range.end.0 - span.byte_range.start.0);
+                        HitTarget::Text(ByteOffset(span.byte_range.start.0 + clamped))
+                    }
+                });
+            }
+        }
+
+        let end_off = row
+            .spans
+            .last()
+            .map_or(row.byte_range.end, |s| s.byte_range.end);
+        Ok(HitTarget::Text(end_off))
+    }
+
+    fn display_to_buffer_on_folded_row<M: TextMeasurer>(
+        &mut self,
+        start_logical_row: u32,
+        fold_row: u32,
+        fold_indices: Range<usize>,
+        wrap_subrow: u32,
+        target_x: f32,
+        measurer: &M,
+    ) -> io::Result<ByteOffset> {
+        let mut rows = Vec::new();
+        let mut metrics = ViewportMetrics::default();
+        self.project_folded_row_for_query(
+            start_logical_row,
+            fold_row,
+            fold_indices,
+            measurer,
+            &mut rows,
+            &mut metrics,
+        )?;
+        let Some(row) = rows.get(wrap_subrow as usize).or_else(|| rows.last()) else {
+            return Ok(self
+                .snapshot
+                .buffer()
+                .try_line_byte_range(start_logical_row)?
+                .start);
+        };
+
+        for span in &row.spans {
+            if target_x <= span.x_end {
+                return Ok(match span.kind {
+                    VisualSpanKind::FoldPlaceholder { .. } | VisualSpanKind::Tab => {
+                        let mid = (span.x_start + span.x_end) * 0.5;
+                        if target_x < mid {
+                            span.byte_range.start
+                        } else {
+                            span.byte_range.end
+                        }
+                    }
+                    VisualSpanKind::Inlay { .. } => span.byte_range.start,
+                    VisualSpanKind::Text => {
+                        let rel = measurer.hit_test_x(&span.text, span.x_start, target_x);
+                        let clamped = rel.min(span.byte_range.end.0 - span.byte_range.start.0);
+                        ByteOffset(span.byte_range.start.0 + clamped)
+                    }
+                });
+            }
+        }
+
+        Ok(row
+            .spans
+            .last()
+            .map_or(row.byte_range.end, |s| s.byte_range.end))
+    }
+
+    fn project_folded_row_for_query<M: TextMeasurer>(
+        &mut self,
+        start_logical_row: u32,
+        fold_row: u32,
+        fold_indices: Range<usize>,
+        measurer: &M,
+        out_rows: &mut Vec<VisualRow>,
+        metrics: &mut ViewportMetrics,
+    ) -> io::Result<()> {
+        let buf = self.snapshot.buffer();
+        let summary = self.snapshot.summary();
+        let inlay_map = &self.inlay_map;
+        let fold_snap = self.fold_map.snapshot();
+        let scratch = &mut self.scratch;
+        let row_pool = &mut self.row_pool;
+        let span_pool = &mut self.span_pool;
+
+        match self.wrap_map.mode() {
+            WrapMode::Width(wrap_width) if wrap_width.is_finite() && wrap_width > 0.0 => {
+                project_folded_wrapped_row_into(
+                    buf,
+                    summary,
+                    inlay_map,
+                    fold_snap,
+                    start_logical_row,
+                    fold_row,
+                    fold_indices,
+                    wrap_width,
+                    0,
+                    usize::MAX,
+                    measurer,
+                    scratch,
+                    out_rows,
+                    row_pool,
+                    span_pool,
+                    metrics,
+                )
+            }
+            _ => {
+                let mut vrow = Self::take_recycled_row(row_pool);
+                project_folded_nowrap_row_into(
+                    buf,
+                    summary,
+                    inlay_map,
+                    fold_snap,
+                    start_logical_row,
+                    fold_row,
+                    fold_indices,
+                    0.0,
+                    f32::INFINITY,
+                    measurer,
+                    scratch,
+                    span_pool,
+                    &mut vrow,
+                    metrics,
+                )?;
+                out_rows.push(vrow);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Projeta uma linha dobrada (sem soft-wrap) combinando segmentos visíveis do
+/// buffer, inlays ativos adjacentes e placeholders `VisualSpanKind::FoldPlaceholder`.
+#[allow(clippy::too_many_arguments)]
+fn project_folded_nowrap_row_into<M: TextMeasurer>(
+    buf: &TextBuffer,
+    summary: TextSummary,
+    inlay_map: &InlayMap,
+    fold_snap: &super::fold_map::FoldSnapshot,
+    start_logical_row: u32,
+    fold_row: u32,
+    fold_indices: Range<usize>,
+    clip_start_x: f32,
+    clip_end_x: f32,
+    measurer: &M,
+    scratch: &mut String,
+    span_pool: &mut Vec<VisualSpan>,
+    out_row: &mut VisualRow,
+    metrics: &mut ViewportMetrics,
+) -> io::Result<()> {
+    recycle_spans_into_pool(&mut out_row.spans, span_pool);
+
+    let first_line_range = buf.try_line_byte_range(start_logical_row)?;
+    let inlays_active = inlay_map.is_active_for_doc(summary);
+    let mut seg_inlays: Vec<(ByteOffset, MarkId, Bias, CompactString)> = Vec::new();
+
+    let mut cur_byte = first_line_range.start;
+    let mut cur_logical_row = start_logical_row;
+    let mut after_fold = false;
+    let mut cur_x = 0.0f32;
+    let mut vis_byte_start: Option<ByteOffset> = None;
+    let mut vis_byte_end = cur_byte;
+    let mut row_x_start: Option<f32> = None;
+    let mut row_x_end = 0.0f32;
+
+    for idx in fold_indices {
+        let mf = fold_snap.merged_folds()[idx];
+        let Some(f_range) = fold_snap.buffer_range(idx) else {
+            continue;
+        };
+        let ph_text = fold_snap.placeholder(idx);
+
+        if f_range.start >= cur_byte {
+            emit_folded_visible_segment(
+                buf,
+                inlays_active,
+                inlay_map,
+                cur_byte..f_range.start,
+                !after_fold,
+                false,
+                &mut cur_x,
+                clip_start_x,
+                clip_end_x,
+                measurer,
+                scratch,
+                &mut seg_inlays,
+                &mut out_row.spans,
+                span_pool,
+                metrics,
+                &mut vis_byte_start,
+                &mut vis_byte_end,
+                &mut row_x_start,
+                &mut row_x_end,
+            )?;
+        }
+
+        let (ph_w, g_count) = measure_text_segment(ph_text, cur_x, measurer);
+        metrics.graphemes_measured += g_count;
+        if cur_x + ph_w > clip_start_x && cur_x < clip_end_x {
+            push_recycled_span(
+                &mut out_row.spans,
+                span_pool,
+                VisualSpanKind::FoldPlaceholder {
+                    fold_id: mf.outermost_fold_id,
+                },
+                f_range.clone(),
+                ph_text,
+                cur_x,
+                cur_x + ph_w,
+            );
+            if row_x_start.is_none() {
+                row_x_start = Some(cur_x);
+            }
+            row_x_end = cur_x + ph_w;
+            if vis_byte_start.is_none() {
+                vis_byte_start = Some(f_range.start);
+            }
+            vis_byte_end = vis_byte_end.max(f_range.end);
+        }
+        cur_x += ph_w;
+        cur_byte = f_range.end;
+        cur_logical_row = mf.inlay_end_row;
+        after_fold = true;
+    }
+
+    let tail_line_range = buf.try_line_byte_range(cur_logical_row)?;
+    if tail_line_range.end >= cur_byte {
+        emit_folded_visible_segment(
+            buf,
+            inlays_active,
+            inlay_map,
+            cur_byte..tail_line_range.end,
+            !after_fold,
+            true,
+            &mut cur_x,
+            clip_start_x,
+            clip_end_x,
+            measurer,
+            scratch,
+            &mut seg_inlays,
+            &mut out_row.spans,
+            span_pool,
+            metrics,
+            &mut vis_byte_start,
+            &mut vis_byte_end,
+            &mut row_x_start,
+            &mut row_x_end,
+        )?;
+    }
+
+    let final_start = vis_byte_start.unwrap_or(first_line_range.start);
+    let final_end = vis_byte_end.max(final_start);
+    out_row.logical_row = start_logical_row;
+    out_row.fold_row = fold_row;
+    out_row.wrap_subrow = 0;
+    out_row.byte_range = final_start..final_end;
+    out_row.x_start = row_x_start.unwrap_or(0.0);
+    out_row.x_end = row_x_end;
+    Ok(())
+}
+
+/// Projeta uma linha dobrada sob soft-wrap (`WrapMode::Width(wrap_width)`),
+/// emitindo sublinhas visuais com `VisualSpanKind::FoldPlaceholder` indivisível.
+#[allow(clippy::too_many_arguments)]
+fn project_folded_wrapped_row_into<M: TextMeasurer>(
+    buf: &TextBuffer,
+    summary: TextSummary,
+    inlay_map: &InlayMap,
+    fold_snap: &super::fold_map::FoldSnapshot,
+    start_logical_row: u32,
+    fold_row: u32,
+    fold_indices: Range<usize>,
+    wrap_width: f32,
+    skip_subrows: u32,
+    max_rows: usize,
+    measurer: &M,
+    scratch: &mut String,
+    rows: &mut Vec<VisualRow>,
+    row_pool: &mut Vec<VisualRow>,
+    span_pool: &mut Vec<VisualSpan>,
+    metrics: &mut ViewportMetrics,
+) -> io::Result<()> {
+    // Primeiro projeta a linha dobrada sem clipping horizontal e particiona em sublinhas.
+    let mut flat = DisplayMap::take_recycled_row(row_pool);
+    project_folded_nowrap_row_into(
+        buf,
+        summary,
+        inlay_map,
+        fold_snap,
+        start_logical_row,
+        fold_row,
+        fold_indices,
+        0.0,
+        f32::INFINITY,
+        measurer,
+        scratch,
+        span_pool,
+        &mut flat,
+        metrics,
+    )?;
+
+    let mut subrow_idx = 0u32;
+    let mut cur_x = 0.0f32;
+    let mut cur_spans: Vec<VisualSpan> = Vec::new();
+    let mut cur_byte_start: Option<ByteOffset> = None;
+    let mut cur_byte_end = flat.byte_range.start;
+
+    let flush = |sub_idx: u32,
+                 spans: &mut Vec<VisualSpan>,
+                 b_start: &mut Option<ByteOffset>,
+                 b_end: &mut ByteOffset,
+                 x_end: f32,
+                 rows: &mut Vec<VisualRow>,
+                 row_pool: &mut Vec<VisualRow>,
+                 span_pool: &mut Vec<VisualSpan>| {
+        if sub_idx >= skip_subrows && rows.len() < max_rows {
+            let mut vrow = DisplayMap::take_recycled_row(row_pool);
+            recycle_spans_into_pool(&mut vrow.spans, span_pool);
+            core::mem::swap(&mut vrow.spans, spans);
+            let start = b_start.unwrap_or(*b_end);
+            let end = (*b_end).max(start);
+            vrow.logical_row = start_logical_row;
+            vrow.fold_row = fold_row;
+            vrow.wrap_subrow = sub_idx;
+            vrow.byte_range = start..end;
+            vrow.x_start = 0.0;
+            vrow.x_end = x_end;
+            rows.push(vrow);
+        } else {
+            recycle_spans_into_pool(spans, span_pool);
+        }
+        *b_start = None;
+    };
+
+    for span in flat.spans.drain(..) {
+        match span.kind {
+            VisualSpanKind::FoldPlaceholder { .. }
+            | VisualSpanKind::Inlay { .. }
+            | VisualSpanKind::Tab => {
+                let w = match span.kind {
+                    VisualSpanKind::Tab => measurer.tab_advance(cur_x),
+                    _ => span.x_end - span.x_start,
+                };
+                if cur_x > 0.0 && cur_x + w > wrap_width + 1e-4 {
+                    flush(
+                        subrow_idx,
+                        &mut cur_spans,
+                        &mut cur_byte_start,
+                        &mut cur_byte_end,
+                        cur_x,
+                        rows,
+                        row_pool,
+                        span_pool,
+                    );
+                    subrow_idx = subrow_idx.saturating_add(1);
+                    cur_x = 0.0;
+                }
+                let final_w = if span.kind == VisualSpanKind::Tab {
+                    measurer.tab_advance(cur_x)
+                } else {
+                    w
+                };
+                if cur_byte_start.is_none() {
+                    cur_byte_start = Some(span.byte_range.start);
+                }
+                cur_byte_end = cur_byte_end.max(span.byte_range.end);
+                push_recycled_span(
+                    &mut cur_spans,
+                    span_pool,
+                    span.kind,
+                    span.byte_range,
+                    span.text.as_str(),
+                    cur_x,
+                    cur_x + final_w,
+                );
+                cur_x += final_w;
+            }
+            VisualSpanKind::Text => {
+                let mut pos = 0usize;
+                let text = span.text.as_str();
+                while pos < text.len() {
+                    let rem = &text[pos..];
+                    let avail = (wrap_width - cur_x).max(0.0);
+                    let (mut take, mut w) = measurer.fit_prefix(rem, cur_x, avail);
+                    if take == 0 {
+                        if cur_x > 0.0 {
+                            flush(
+                                subrow_idx,
+                                &mut cur_spans,
+                                &mut cur_byte_start,
+                                &mut cur_byte_end,
+                                cur_x,
+                                rows,
+                                row_pool,
+                                span_pool,
+                            );
+                            subrow_idx = subrow_idx.saturating_add(1);
+                            cur_x = 0.0;
+                            continue;
+                        }
+                        if let Some(g) = rem.graphemes(true).next() {
+                            take = g.len();
+                            w = measurer.measure_grapheme(g);
+                        } else {
+                            break;
+                        }
+                    }
+                    let piece = &rem[..take];
+                    let b0 = ByteOffset(span.byte_range.start.0 + pos);
+                    let b1 = ByteOffset(b0.0 + piece.len());
+                    if cur_byte_start.is_none() {
+                        cur_byte_start = Some(b0);
+                    }
+                    cur_byte_end = cur_byte_end.max(b1);
+                    push_recycled_span(
+                        &mut cur_spans,
+                        span_pool,
+                        VisualSpanKind::Text,
+                        b0..b1,
+                        piece,
+                        cur_x,
+                        cur_x + w,
+                    );
+                    cur_x += w;
+                    pos += take;
+                    if pos < text.len() {
+                        flush(
+                            subrow_idx,
+                            &mut cur_spans,
+                            &mut cur_byte_start,
+                            &mut cur_byte_end,
+                            cur_x,
+                            rows,
+                            row_pool,
+                            span_pool,
+                        );
+                        subrow_idx = subrow_idx.saturating_add(1);
+                        cur_x = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    if !cur_spans.is_empty() || subrow_idx == 0 {
+        flush(
+            subrow_idx,
+            &mut cur_spans,
+            &mut cur_byte_start,
+            &mut cur_byte_end,
+            cur_x,
+            rows,
+            row_pool,
+            span_pool,
+        );
+    }
+
+    row_pool.push(flat);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_folded_visible_segment<M: TextMeasurer>(
+    buf: &TextBuffer,
+    inlays_active: bool,
+    inlay_map: &InlayMap,
+    seg_range: Range<ByteOffset>,
+    include_left_at_start: bool,
+    include_right_at_end: bool,
+    cur_x: &mut f32,
+    clip_start_x: f32,
+    clip_end_x: f32,
+    measurer: &M,
+    scratch: &mut String,
+    seg_inlays: &mut Vec<(ByteOffset, MarkId, Bias, CompactString)>,
+    out_spans: &mut Vec<VisualSpan>,
+    span_pool: &mut Vec<VisualSpan>,
+    metrics: &mut ViewportMetrics,
+    vis_byte_start: &mut Option<ByteOffset>,
+    vis_byte_end: &mut ByteOffset,
+    row_x_start: &mut Option<f32>,
+    row_x_end: &mut f32,
+) -> io::Result<()> {
+    scratch.clear();
+    if seg_range.end > seg_range.start {
+        buf.try_extract_bounded_str(seg_range.clone(), scratch)?;
+        metrics.bytes_extracted += scratch.len();
+    }
+
+    seg_inlays.clear();
+    if inlays_active {
+        inlay_map.collect_segment_inlays(
+            seg_range.start,
+            seg_range.end,
+            include_left_at_start,
+            include_right_at_end,
+            seg_inlays,
+        );
+    }
+
+    let mut rel_pos = 0usize;
+    for &(anchor, id, bias, ref label) in seg_inlays.iter() {
+        let mut rel_anchor = anchor.0.saturating_sub(seg_range.start.0).min(scratch.len());
+        while rel_anchor > 0 && !scratch.is_char_boundary(rel_anchor) {
+            rel_anchor -= 1;
+        }
+        if rel_anchor > rel_pos {
+            emit_real_text_run(
+                &scratch[rel_pos..rel_anchor],
+                ByteOffset(seg_range.start.0 + rel_pos),
+                cur_x,
+                clip_start_x,
+                clip_end_x,
+                measurer,
+                out_spans,
+                span_pool,
+                metrics,
+                vis_byte_start,
+                vis_byte_end,
+                row_x_start,
+                row_x_end,
+            );
+            rel_pos = rel_anchor;
+        }
+        let (w, g_count) = measure_text_segment(label.as_str(), *cur_x, measurer);
+        metrics.graphemes_measured += g_count;
+        if *cur_x + w > clip_start_x && *cur_x < clip_end_x {
+            push_recycled_span(
+                out_spans,
+                span_pool,
+                VisualSpanKind::Inlay { id, bias },
+                anchor..anchor,
+                label.as_str(),
+                *cur_x,
+                *cur_x + w,
+            );
+            if row_x_start.is_none() {
+                *row_x_start = Some(*cur_x);
+            }
+            *row_x_end = *cur_x + w;
+            if vis_byte_start.is_none() {
+                *vis_byte_start = Some(anchor);
+            }
+            *vis_byte_end = (*vis_byte_end).max(anchor);
+        }
+        *cur_x += w;
+    }
+
+    if rel_pos < scratch.len() {
+        emit_real_text_run(
+            &scratch[rel_pos..],
+            ByteOffset(seg_range.start.0 + rel_pos),
+            cur_x,
+            clip_start_x,
+            clip_end_x,
+            measurer,
+            out_spans,
+            span_pool,
+            metrics,
+            vis_byte_start,
+            vis_byte_end,
+            row_x_start,
+            row_x_end,
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_real_text_run<M: TextMeasurer>(
+    seg: &str,
+    seg_byte_start: ByteOffset,
+    cur_x: &mut f32,
+    clip_start_x: f32,
+    clip_end_x: f32,
+    measurer: &M,
+    out_spans: &mut Vec<VisualSpan>,
+    span_pool: &mut Vec<VisualSpan>,
+    metrics: &mut ViewportMetrics,
+    vis_byte_start: &mut Option<ByteOffset>,
+    vis_byte_end: &mut ByteOffset,
+    row_x_start: &mut Option<f32>,
+    row_x_end: &mut f32,
+) {
+    let mut pos = 0usize;
+    while pos < seg.len() {
+        let rest = &seg[pos..];
+        match memchr(b'\t', rest.as_bytes()) {
+            Some(0) => {
+                let adv = measurer.tab_advance(*cur_x);
+                let b0 = ByteOffset(seg_byte_start.0 + pos);
+                let b1 = ByteOffset(b0.0 + 1);
+                if *cur_x + adv > clip_start_x && *cur_x < clip_end_x {
+                    push_recycled_span(
+                        out_spans,
+                        span_pool,
+                        VisualSpanKind::Tab,
+                        b0..b1,
+                        "\t",
+                        *cur_x,
+                        *cur_x + adv,
+                    );
+                    if row_x_start.is_none() {
+                        *row_x_start = Some(*cur_x);
+                    }
+                    *row_x_end = *cur_x + adv;
+                    if vis_byte_start.is_none() {
+                        *vis_byte_start = Some(b0);
+                    }
+                    *vis_byte_end = (*vis_byte_end).max(b1);
+                }
+                *cur_x += adv;
+                metrics.graphemes_measured += 1;
+                pos += 1;
+            }
+            tab_opt => {
+                let run_len = tab_opt.unwrap_or(rest.len());
+                let run = &rest[..run_len];
+                let run_byte_start = ByteOffset(seg_byte_start.0 + pos);
+                let (w, g_count) = measure_text_segment(run, *cur_x, measurer);
+                metrics.graphemes_measured += g_count;
+                if *cur_x + w > clip_start_x && *cur_x < clip_end_x {
+                    let b0 = run_byte_start;
+                    let b1 = ByteOffset(b0.0 + run.len());
+                    push_recycled_span(
+                        out_spans,
+                        span_pool,
+                        VisualSpanKind::Text,
+                        b0..b1,
+                        run,
+                        *cur_x,
+                        *cur_x + w,
+                    );
+                    if row_x_start.is_none() {
+                        *row_x_start = Some(*cur_x);
+                    }
+                    *row_x_end = *cur_x + w;
+                    if vis_byte_start.is_none() {
+                        *vis_byte_start = Some(b0);
+                    }
+                    *vis_byte_end = (*vis_byte_end).max(b1);
+                }
+                *cur_x += w;
+                pos += run_len;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn project_giant_nowrap_row_into<M: TextMeasurer>(
     buf: &TextBuffer,
     tab_map: TabMap,
-    row: u32,
+    logical_row: u32,
+    fold_row: u32,
     line_range: Range<ByteOffset>,
     clip_start_x: f32,
     clip_end_x: f32,
@@ -928,7 +1916,8 @@ fn project_giant_nowrap_row_into<M: TextMeasurer>(
 
     if window_start >= line_range.end {
         recycle_spans_into_pool(&mut out_row.spans, span_pool);
-        out_row.logical_row = row;
+        out_row.logical_row = logical_row;
+        out_row.fold_row = fold_row;
         out_row.wrap_subrow = 0;
         out_row.byte_range = line_range.end..line_range.end;
         out_row.x_start = anchor_x;
@@ -994,7 +1983,8 @@ fn project_giant_nowrap_row_into<M: TextMeasurer>(
     );
     metrics.graphemes_measured += clipped.graphemes_measured;
 
-    out_row.logical_row = row;
+    out_row.logical_row = logical_row;
+    out_row.fold_row = fold_row;
     out_row.wrap_subrow = 0;
     out_row.byte_range = clipped.visible_byte_range;
     out_row.x_start = clipped.x_start;

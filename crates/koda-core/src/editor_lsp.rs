@@ -347,6 +347,7 @@ impl EditorCore {
             | LspRequestKind::CodeActionResolve
             | LspRequestKind::Rename
             | LspRequestKind::InlayHint
+            | LspRequestKind::FoldingRange
             | LspRequestKind::Formatting
             | LspRequestKind::RangeFormatting => return,
         };
@@ -951,6 +952,11 @@ impl EditorCore {
                     );
                 }
             }
+            LspResponsePayload::FoldingRanges(candidates) => {
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.set_lsp_fold_candidates(candidates);
+                }
+            }
             LspResponsePayload::Completion(list) => {
                 self.handle_completion_list_response(doc_id, lsp_version, list, effects);
             }
@@ -1263,12 +1269,46 @@ impl EditorCore {
             .map_or(ByteOffset::ZERO, |doc| {
                 lsp_position_to_byte(doc.buffer(), pos, encoding)
             });
+        // Auto-unfold determinístico de dobras que envolvam o destino de navegação.
+        self.reveal_offset_in_document(doc_id, offset);
         let lh = self.config.line_height_px;
         if let Some(view) = self.workspace.view_mut(target_view_id) {
             view.selections = SelectionSet::point(offset);
             view.preferred_x = None;
             view.ensure_primary_cursor_visible(lh, measurer);
         }
+    }
+
+    /// Solicita `textDocument/foldingRange` para `doc_id` se o servidor LSP suportar
+    /// `foldingRangeProvider` e o documento respeitar o portão Tier 2.
+    pub(crate) fn request_lsp_folding_ranges(
+        &mut self,
+        doc_id: DocumentId,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some((lang_id, supports)) = self.workspace.document(doc_id).and_then(|d| {
+            if d.lsp_status() != LspSyncStatus::Open {
+                return None;
+            }
+            let lang = d.path().and_then(detect_lsp_language_id)?;
+            let sup = self
+                .lsp_capabilities
+                .get(lang)
+                .is_some_and(|c| c.supports_folding_range);
+            Some((lang, sup))
+        }) else {
+            return;
+        };
+        let _ = lang_id;
+        if !supports {
+            return;
+        }
+        let _ = self.send_lsp_request_for_doc(
+            doc_id,
+            LspRequestKind::FoldingRange,
+            LspRequestPayload::FoldingRange,
+            effects,
+        );
     }
 
     fn open_lsp_locations_picker(&mut self, locs: Vec<LspLocation>) {

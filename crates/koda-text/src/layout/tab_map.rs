@@ -31,6 +31,12 @@ pub enum VisualSpanKind {
         /// Gravidade semântica (`Bias::Left` pós-expressão/tipo; `Bias::Right` pré-argumento/parâmetro).
         bias: Bias,
     },
+    /// Placeholder visual (ex.: `" … "` ou `collapsedText`) projetado pelo
+    /// [`super::FoldMap`] representando uma ou mais dobras fechadas mescladas.
+    FoldPlaceholder {
+        /// Identificador bruto (`MarkId::raw()`) da dobra mais externa representada.
+        fold_id: u32,
+    },
 }
 
 impl VisualSpanKind {
@@ -38,6 +44,21 @@ impl VisualSpanKind {
     #[inline]
     pub const fn is_inlay(self) -> bool {
         matches!(self, Self::Inlay { .. })
+    }
+
+    /// Retorna `true` se este span representa o placeholder visual de uma dobra fechada.
+    #[inline]
+    pub const fn is_fold_placeholder(self) -> bool {
+        matches!(self, Self::FoldPlaceholder { .. })
+    }
+
+    /// Retorna o `outermost_fold_id` caso este span seja um [`Self::FoldPlaceholder`].
+    #[inline]
+    pub const fn fold_id(self) -> Option<u32> {
+        match self {
+            Self::FoldPlaceholder { fold_id } => Some(fold_id),
+            _ => None,
+        }
     }
 }
 

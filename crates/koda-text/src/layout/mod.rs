@@ -1,17 +1,24 @@
 //! Virtualização estritamente 2D e projeção de coordenadas visuais.
 //!
-//! Compõe [`DisplayMap`] (`BufferSnapshot -> InlayMap -> TabMap -> WrapMap -> Viewport2D`)
+//! Compõe [`DisplayMap`] (`BufferSnapshot -> InlayMap -> FoldMap -> TabMap -> WrapMap -> Viewport2D`)
 //! sob o contrato tipográfico injetável [`TextMeasurer`], garantindo
-//! complexidade `O(log N + W_viewport)` sem materialização horizontal ilimitada.
+//! complexidade `O(log N + log F + W_viewport)` sem materialização horizontal ilimitada.
 
+pub mod fold_map;
 pub mod inlay_map;
 pub mod measurer;
 pub mod tab_map;
 pub mod viewport;
 pub mod wrap_map;
 
+pub use fold_map::{
+    DEFAULT_FOLD_MAX_BYTES, DEFAULT_FOLD_MAX_LINE_BYTES, DEFAULT_FOLD_PLACEHOLDER, FoldCandidate,
+    FoldKind, FoldMap, FoldMeta, FoldMetaMap, FoldOrigin, FoldPoint, FoldSnapshot, HitTarget,
+    MergedFold, SharedFoldMeta, auto_unfold_for_changeset, clear_all_folds, insert_fold,
+    prune_collapsed_folds, remove_fold, unfold_enclosing_offset,
+};
 pub use inlay_map::{
-    DEFAULT_INLAY_MAX_BYTES, DEFAULT_INLAY_MAX_LINE_BYTES, InlayMap, SharedInlayLabels,
+    DEFAULT_INLAY_MAX_BYTES, DEFAULT_INLAY_MAX_LINE_BYTES, InlayMap, InlayPoint, SharedInlayLabels,
 };
 pub use measurer::{MonospaceMeasurer, TextMeasurer};
 pub use tab_map::{TabMap, VisualSpan, VisualSpanKind};

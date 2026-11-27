@@ -25,10 +25,13 @@ use core::fmt;
 use core::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use compact_str::CompactString;
-use koda_text::{BufferSnapshot, TextEditEvent, TextSummary};
+use koda_text::{
+    BufferSnapshot, ByteOffset, DEFAULT_FOLD_PLACEHOLDER, FoldCandidate, FoldKind, FoldOrigin,
+    TextEditEvent, TextSummary,
+};
 use tree_sitter::{InputEdit, Language, Parser, Point as TsPoint, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::SyntaxError;
@@ -164,14 +167,19 @@ pub const fn text_edit_to_input_edit(ev: &TextEditEvent) -> InputEdit {
     }
 }
 
-/// Linguagem Tree-sitter compilada juntamente com sua [`Query`] de highlights e
-/// tabela `O(1)` de mapeamento `capture_index -> Option<SyntaxRole>`.
+/// Teto máximo de regiões dobráveis extraídas por documento via Tree-sitter.
+pub const MAX_SYNTAX_FOLD_REGIONS: usize = 5_000;
+
+/// Linguagem Tree-sitter compilada juntamente com sua [`Query`] de highlights,
+/// [`Query`] opcional de dobras (`folds.scm`) e tabela `O(1)` de mapeamento
+/// `capture_index -> Option<SyntaxRole>`.
 ///
 /// Compartilhável via `Arc<CompiledLanguage>` entre worker e UI thread.
 pub struct CompiledLanguage {
     name: CompactString,
     language: Language,
     query: Query,
+    folds_query: Option<Query>,
     capture_roles: Box<[Option<SyntaxRole>]>,
 }
 
@@ -181,6 +189,7 @@ impl fmt::Debug for CompiledLanguage {
             .field("name", &self.name)
             .field("abi_version", &self.language.abi_version())
             .field("captures", &self.capture_roles.len())
+            .field("has_folds_query", &self.folds_query.is_some())
             .finish()
     }
 }
@@ -192,6 +201,16 @@ impl CompiledLanguage {
         language: Language,
         highlights_query: &str,
     ) -> Result<Self, SyntaxError> {
+        Self::compile_with_folds(name, language, highlights_query, None)
+    }
+
+    /// Compila e valida `language`, `highlights_query` e opcionalmente `folds_query`.
+    pub fn compile_with_folds(
+        name: impl Into<CompactString>,
+        language: Language,
+        highlights_query: &str,
+        folds_query_src: Option<&str>,
+    ) -> Result<Self, SyntaxError> {
         let name = name.into();
         validate_language_abi(&name, &language)?;
         let query = Query::new(&language, highlights_query).map_err(|err| {
@@ -202,6 +221,7 @@ impl CompiledLanguage {
                 message: err.message,
             }
         })?;
+        let folds_query = folds_query_src.and_then(|src| Query::new(&language, src).ok());
         let capture_roles: Box<[Option<SyntaxRole>]> = query
             .capture_names()
             .iter()
@@ -212,18 +232,20 @@ impl CompiledLanguage {
             name,
             language,
             query,
+            folds_query,
             capture_roles,
         })
     }
 
-    /// Carrega e compila `lang` através de `provider`.
+    /// Carrega e compila `lang` (highlights e `folds.scm` opcional) através de `provider`.
     pub fn load_with_provider(
         lang: &str,
         provider: &dyn GrammarProvider,
     ) -> Result<Self, SyntaxError> {
         let language = provider.load_grammar(lang)?;
         let query_src = provider.highlight_query(lang)?;
-        Self::compile(lang, language, &query_src)
+        let folds_src = provider.fold_query(lang).ok().flatten();
+        Self::compile_with_folds(lang, language, &query_src, folds_src.as_deref())
     }
 
     /// Nome canônico da linguagem (ex.: `"rust"`).
@@ -242,6 +264,12 @@ impl CompiledLanguage {
     #[inline]
     pub fn query(&self) -> &Query {
         &self.query
+    }
+
+    /// Referência à [`Query`] opcional de `folds.scm`.
+    #[inline]
+    pub fn folds_query(&self) -> Option<&Query> {
+        self.folds_query.as_ref()
     }
 
     /// Resolve em `O(1)` o papel sintático da captura `capture_index`.
@@ -691,4 +719,132 @@ impl SyntaxSession {
             out,
         );
     }
+
+    /// Extrai faixas dobráveis (`folds.scm`) da CST ativa sob o portão de 6 camadas,
+    /// `QueryCursor::set_match_limit` e cancelamento cooperativo via `cancel`.
+    pub fn extract_fold_ranges(
+        &self,
+        snapshot: &BufferSnapshot,
+        cancel: &AtomicBool,
+    ) -> Vec<FoldCandidate> {
+        let (Some(tree), Some(compiled)) = (self.tree.as_ref(), self.compiled.as_ref()) else {
+            return Vec::new();
+        };
+        extract_fold_ranges(tree, compiled, snapshot, &self.config, cancel)
+    }
+}
+
+/// Extrai faixas dobráveis (`folds.scm`) de uma CST Tree-sitter respeitando:
+/// - **Camada 1 (`admit_document`):** portão $O(1)$ contra arquivos gigantes e linhas minificadas;
+/// - **`QueryCursor::set_match_limit`:** contenção contra padrões patológicos;
+/// - **Cancelamento cooperativo (`AtomicBool`):** interrompe imediatamente e descarta o cursor.
+pub fn extract_fold_ranges(
+    tree: &Tree,
+    compiled: &CompiledLanguage,
+    snapshot: &BufferSnapshot,
+    config: &SyntaxConfig,
+    cancel: &AtomicBool,
+) -> Vec<FoldCandidate> {
+    if admit_document(snapshot.summary(), config).is_err() {
+        return Vec::new();
+    }
+    let Some(folds_query) = compiled.folds_query() else {
+        return Vec::new();
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    let buf = snapshot.buffer();
+    let buf_len = buf.len();
+    let mut cursor = QueryCursor::new();
+    cursor.set_match_limit(config.query_match_limit.clamp(1, 65_536));
+
+    let provider = SnapshotTextProvider::new(buf);
+    let mut captures = cursor.captures(folds_query, tree.root_node(), provider);
+
+    let mut out: Vec<FoldCandidate> = Vec::new();
+    while let Some((query_match, cap_idx)) = captures.next() {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let cap = query_match.captures()[*cap_idx];
+        let node = cap.node;
+        let start_pos = node.start_position();
+        let end_pos = node.end_position();
+        if end_pos.row <= start_pos.row {
+            continue;
+        }
+
+        let mut start_byte = node.start_byte().min(buf_len);
+        let mut end_byte = node.end_byte().min(buf_len);
+        if start_byte >= end_byte {
+            continue;
+        }
+
+        // Mantém delimitadores de abertura (`{`, `[`, `(`) e fechamento (`}`, `]`, `)`)
+        // visíveis na linha dobrada (ex.: `fn foo() { … }`).
+        if let Ok(mut ch_iter) = buf.try_chunks_in_range(ByteOffset(start_byte)..ByteOffset(end_byte))
+            && let Some(Ok(first)) = ch_iter.next()
+            && matches!(first.as_bytes().first(), Some(b'{' | b'[' | b'('))
+            && start_byte + 1 < end_byte
+        {
+            start_byte += 1;
+        }
+        if end_byte > start_byte + 1
+            && let Ok(tail_start) = buf.try_floor_char_boundary(ByteOffset(end_byte - 1))
+            && let Ok(mut ch_iter) = buf.try_chunks_in_range(tail_start..ByteOffset(end_byte))
+            && let Some(Ok(last)) = ch_iter.next()
+            && matches!(last.as_bytes().last(), Some(b'}' | b']' | b')'))
+        {
+            end_byte -= 1;
+        }
+
+        if start_byte >= end_byte {
+            continue;
+        }
+        let Ok(s_pt) = buf.try_byte_to_point(ByteOffset(start_byte)) else {
+            continue;
+        };
+        let Ok(e_pt) = buf.try_byte_to_point(ByteOffset(end_byte)) else {
+            continue;
+        };
+        if e_pt.row <= s_pt.row {
+            continue;
+        }
+
+        let node_kind = node.kind();
+        let fold_kind = if node_kind.contains("comment") {
+            FoldKind::Comment
+        } else if node_kind.contains("use") || node_kind.contains("import") {
+            FoldKind::Imports
+        } else {
+            FoldKind::Generic
+        };
+
+        out.push(FoldCandidate::new(
+            ByteOffset(start_byte)..ByteOffset(end_byte),
+            s_pt.row,
+            s_pt.col_byte,
+            e_pt.row,
+            e_pt.col_byte,
+            DEFAULT_FOLD_PLACEHOLDER,
+            FoldOrigin::TreeSitter,
+            fold_kind,
+        ));
+        if out.len() >= MAX_SYNTAX_FOLD_REGIONS {
+            break;
+        }
+    }
+
+    // Ordena por linha inicial crescente e extensão decrescente, mantendo uma única
+    // faixa mais ampla por `start_row` para a gutter.
+    out.sort_unstable_by(|a, b| {
+        a.start_row
+            .cmp(&b.start_row)
+            .then_with(|| b.end_row.cmp(&a.end_row))
+            .then_with(|| a.range.start.cmp(&b.range.start))
+    });
+    out.dedup_by_key(|c| c.start_row);
+    out
 }

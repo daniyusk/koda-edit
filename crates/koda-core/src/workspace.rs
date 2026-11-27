@@ -659,10 +659,10 @@ impl Workspace {
         changes: Option<&ChangeSet>,
         events: &[TextEditEvent],
     ) {
-        let Some((buffer_clone, marks_clone)) = self
+        let Some((buffer_clone, marks_clone, fold_snap)) = self
             .documents
             .get(doc_id)
-            .map(|d| (d.buffer().clone(), d.marks().clone()))
+            .map(|d| (d.buffer().clone(), d.marks().clone(), d.fold_snapshot()))
         else {
             return;
         };
@@ -680,19 +680,23 @@ impl Workspace {
             }
             view.sync_snapshot(&buffer_clone, events);
             view.sync_inlay_marks(marks_clone.clone());
+            view.sync_folds(fold_snap.clone());
         }
     }
 
     /// Reinicia o `DisplayMap` e garante seleções válidas em todas as views de
     /// `doc_id` (ex.: após reload completo do disco ou `Replace All` em lote).
     pub fn reset_views_for_document(&mut self, doc_id: DocumentId) {
-        let Some((buffer_clone, marks_clone, labels_clone)) = self.documents.get(doc_id).map(|d| {
-            (
-                d.buffer().clone(),
-                d.marks().clone(),
-                d.inlays().shared_labels(),
-            )
-        }) else {
+        let Some((buffer_clone, marks_clone, labels_clone, fold_snap)) =
+            self.documents.get(doc_id).map(|d| {
+                (
+                    d.buffer().clone(),
+                    d.marks().clone(),
+                    d.inlays().shared_labels(),
+                    d.fold_snapshot(),
+                )
+            })
+        else {
             return;
         };
         for (_, view) in self.views.iter_mut() {
@@ -707,6 +711,7 @@ impl Workspace {
                 koda_text::DEFAULT_INLAY_MAX_BYTES,
                 koda_text::DEFAULT_INLAY_MAX_LINE_BYTES,
             );
+            view.sync_folds(fold_snap.clone());
         }
     }
 
@@ -717,10 +722,10 @@ impl Workspace {
         max_bytes: usize,
         max_line_bytes: usize,
     ) {
-        let Some((marks_clone, labels_clone)) = self
+        let Some((marks_clone, labels_clone, fold_snap)) = self
             .documents
             .get(doc_id)
-            .map(|d| (d.marks().clone(), d.inlays().shared_labels()))
+            .map(|d| (d.marks().clone(), d.inlays().shared_labels(), d.fold_snapshot()))
         else {
             return;
         };
@@ -732,6 +737,19 @@ impl Workspace {
                     max_bytes,
                     max_line_bytes,
                 );
+                view.sync_folds(fold_snap.clone());
+            }
+        }
+    }
+
+    /// Sincroniza o [`koda_text::FoldSnapshot`] em todas as views abertas de `doc_id` em $O(1)$ (`Arc` clone).
+    pub fn sync_folds_for_document(&mut self, doc_id: DocumentId) {
+        let Some(fold_snap) = self.documents.get(doc_id).map(Document::fold_snapshot) else {
+            return;
+        };
+        for (_, view) in self.views.iter_mut() {
+            if view.doc_id() == doc_id {
+                view.sync_folds(fold_snap.clone());
             }
         }
     }

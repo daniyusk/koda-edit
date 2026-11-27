@@ -1208,6 +1208,69 @@ impl TextBuffer {
             .expect("falha em line_byte_range; use try_line_byte_range para Tier 2")
     }
 
+    /// Retorna `true` se o documento utiliza armazenamento Tier 2 (arquivo grande
+    /// com leitura posicional e LRU Page Cache).
+    #[inline]
+    pub fn is_tier2(&self) -> bool {
+        self.storage.is_some()
+    }
+
+    /// Calcula a indentação visual inicial da linha `row` lendo **no máximo**
+    /// `max_bytes` bytes a partir do início da linha, com **zero alocações** e
+    /// imunidade total a linhas gigantes (ex.: 50 MiB sem `\n`).
+    ///
+    /// Retorna `(indent_cols, is_blank)`:
+    /// - `indent_cols`: largura acumulada de espaços (`+1`) e tabulações (`\t`
+    ///   alinhando ao próximo múltiplo de 4) até o primeiro byte não-whitespace;
+    /// - `is_blank`: `true` somente quando todos os bytes da linha (até o fim da
+    ///   linha, sem atingir o teto `max_bytes` prematuramente) são espaços/tabs.
+    pub fn try_line_indent_bounded(
+        &self,
+        row: u32,
+        max_bytes: usize,
+    ) -> io::Result<(u32, bool)> {
+        let line_range = self.try_line_byte_range(row)?;
+        let line_len = line_range.end.0.saturating_sub(line_range.start.0);
+        if line_len == 0 {
+            return Ok((0, true));
+        }
+        if max_bytes == 0 {
+            return Ok((0, false));
+        }
+
+        let scan_len = line_len.min(max_bytes);
+        let scan_end =
+            self.try_floor_char_boundary(ByteOffset(line_range.start.0 + scan_len))?;
+        let mut indent_cols = 0u32;
+
+        for chunk in self.try_chunks_in_range(line_range.start..scan_end)? {
+            let chunk = chunk?;
+            for &b in chunk.as_bytes() {
+                match b {
+                    b' ' => indent_cols = indent_cols.saturating_add(1),
+                    b'\t' => {
+                        let rem = indent_cols % 4;
+                        indent_cols = indent_cols.saturating_add(4 - rem);
+                    }
+                    _ => return Ok((indent_cols, false)),
+                }
+            }
+        }
+
+        // A linha só é considerada totalmente em branco se toda ela coube na janela
+        // analisada sem encontrar nenhum caractere não-whitespace.
+        Ok((indent_cols, scan_end == line_range.end))
+    }
+
+    /// Calcula a indentação visual inicial da linha `row` lendo no máximo
+    /// `max_bytes` bytes (tipicamente `128`).
+    ///
+    /// Para tratamento de erros de I/O em Tier 2, prefira [`Self::try_line_indent_bounded`].
+    pub fn line_indent_bounded(&self, row: u32, max_bytes: usize) -> (u32, bool) {
+        self.try_line_indent_bounded(row, max_bytes)
+            .expect("falha em line_indent_bounded; use try_line_indent_bounded para Tier 2")
+    }
+
     /// Retorna a maior fronteira UTF-8 válida `<= offset` (limitada a `self.len()`)
     /// em $O(\log N)$ sem ler além da folha/peça contendo `offset`.
     pub fn try_floor_char_boundary(&self, offset: ByteOffset) -> io::Result<ByteOffset> {

@@ -8,7 +8,9 @@
 //! 3. `primary_idx` é sempre válido (`primary_idx < ranges.len()`).
 
 use core::ops::Range as ByteRange;
+use std::io;
 
+use crate::layout::{DisplayMap, DisplayPoint, TextMeasurer};
 use crate::tree::{ByteOffset, TextBuffer};
 
 use super::EditError;
@@ -317,6 +319,91 @@ impl SelectionSet {
             ranges: normalized,
             primary_idx,
         }
+    }
+
+    /// Move todos os cursores verticalmente em coordenadas [`DisplayPoint`] (linhas
+    /// visuais pós-[`crate::FoldMap`]), saltando dobras fechadas **sem abri-las**.
+    ///
+    /// Preserva `preferred_x` (coluna horizontal alvo do cursor primário) ao longo
+    /// de sequências consecutivas de movimentos verticais.
+    pub fn move_vertical_in_display<M: TextMeasurer>(
+        &self,
+        display_map: &mut DisplayMap,
+        delta_rows: i32,
+        preferred_x: &mut Option<f32>,
+        extend: bool,
+        measurer: &M,
+    ) -> io::Result<Self> {
+        let total_display_rows = display_map.display_line_count();
+        if total_display_rows == 0 {
+            return Ok(self.clone());
+        }
+
+        let primary_dp = display_map.buffer_to_display(self.primary().head, measurer)?;
+        let shared_target_x = *preferred_x.get_or_insert(primary_dp.x);
+
+        let mut next_ranges = Vec::with_capacity(self.ranges.len());
+        for (idx, r) in self.ranges.iter().enumerate() {
+            let dp = if idx == self.primary_idx {
+                primary_dp
+            } else {
+                display_map.buffer_to_display(r.head, measurer)?
+            };
+            let target_row = if delta_rows < 0 {
+                dp.logical_row.saturating_sub(delta_rows.unsigned_abs())
+            } else {
+                dp.logical_row
+                    .saturating_add(delta_rows as u32)
+                    .min(total_display_rows.saturating_sub(1))
+            };
+            let target_x = if idx == self.primary_idx {
+                shared_target_x
+            } else {
+                dp.x
+            };
+            let next_head = display_map.display_to_buffer(
+                DisplayPoint::new(target_row, 0, target_x),
+                measurer,
+            )?;
+            let next_anchor = if extend { r.anchor } else { next_head };
+            next_ranges.push(Range::new(next_anchor, next_head));
+        }
+
+        let (normalized, primary_idx) = normalize_ranges(next_ranges, self.primary_idx);
+        Ok(Self {
+            ranges: normalized,
+            primary_idx,
+        })
+    }
+
+    /// Move todos os cursores horizontalmente em um passo (`forward == true` para
+    /// direita, `false` para esquerda), tratando o placeholder `…` de qualquer dobra
+    /// fechada como um **átomo indivisível** sem abrir a dobra.
+    pub fn move_horizontal_in_display(
+        &self,
+        display_map: &DisplayMap,
+        forward: bool,
+        extend: bool,
+    ) -> io::Result<Self> {
+        let buf = display_map.snapshot().buffer();
+        let fold_snap = display_map.fold_map().snapshot();
+
+        let mut next_ranges = Vec::with_capacity(self.ranges.len());
+        for &r in &self.ranges {
+            let next_head = if !extend && !r.is_empty() {
+                if forward { r.to() } else { r.from() }
+            } else {
+                fold_snap.step_horizontal_offset(buf, r.head, forward)?
+            };
+            let next_anchor = if extend { r.anchor } else { next_head };
+            next_ranges.push(Range::new(next_anchor, next_head));
+        }
+
+        let (normalized, primary_idx) = normalize_ranges(next_ranges, self.primary_idx);
+        Ok(Self {
+            ranges: normalized,
+            primary_idx,
+        })
     }
 }
 

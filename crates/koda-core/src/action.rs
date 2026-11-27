@@ -448,6 +448,23 @@ pub enum Action {
     /// Encerra a sessão de snippet ativo (`Escape`).
     SnippetExit,
 
+    // --- Code Folding e Navegação Direta (Etapa 6A.1) ---
+    /// Alterna dobra de código na linha atual do cursor (`Ctrl+Shift+[` / gutter).
+    ToggleFold,
+    /// Recolhe todas as regiões dobráveis do documento ativo.
+    FoldAll,
+    /// Expande todas as dobras ativas do documento ativo.
+    UnfoldAll,
+    /// Recolhe todas as regiões dobráveis na profundidade `level` (1-based).
+    FoldLevel(u8),
+    /// Salta diretamente para a linha lógica 0-based especificada (com auto-unfold).
+    GoToLine(u32),
+    /// Salta para o próximo (`true`) ou anterior (`false`) diagnóstico LSP (com auto-unfold).
+    JumpToDiagnostic {
+        /// Se `true`, avança para o próximo diagnóstico; se `false`, recua para o anterior.
+        next: bool,
+    },
+
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).
     Dynamic(CompactString),

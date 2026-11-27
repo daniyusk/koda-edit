@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_text::{
-    Assoc, Bias, BufferSnapshot, ByteOffset, ChangeSet, MARK_LAYER_DIAG_ERROR,
+    Assoc, Bias, BufferSnapshot, ByteOffset, ChangeSet, FoldCandidate, MARK_LAYER_DIAG_ERROR,
     MARK_LAYER_DIAG_HINT, MARK_LAYER_DIAG_INFO, MARK_LAYER_DIAG_WARNING, MARK_LAYER_LSP_INLAYS,
     MarkId, MarkTree, Operation, Point, PointUtf16, SharedInlayLabels, TextBuffer, TextEditEvent,
 };
@@ -140,6 +140,8 @@ pub enum LspRequestKind {
     Rename,
     /// `textDocument/inlayHint`.
     InlayHint,
+    /// `textDocument/foldingRange`.
+    FoldingRange,
     /// `textDocument/formatting`.
     Formatting,
     /// `textDocument/rangeFormatting`.
@@ -171,6 +173,8 @@ pub struct LspServerCapabilitiesSummary {
     pub supports_prepare_rename: bool,
     /// Servidor suporta `textDocument/inlayHint`.
     pub supports_inlay_hints: bool,
+    /// Servidor suporta `textDocument/foldingRange`.
+    pub supports_folding_range: bool,
     /// Servidor suporta `textDocument/formatting`.
     pub supports_formatting: bool,
     /// Servidor suporta `textDocument/rangeFormatting`.
@@ -667,6 +671,8 @@ pub enum LspRequestPayload {
         /// Intervalo de linhas visíveis em coordenadas LSP.
         range: LspRange,
     },
+    /// `textDocument/foldingRange` para o documento completo.
+    FoldingRange,
     /// `textDocument/formatting`.
     Formatting {
         /// Largura da tabulação em espaços.
@@ -720,6 +726,8 @@ pub enum LspResponsePayload {
         /// Hints retornados pelo servidor.
         hints: Vec<LspInlayHintInput>,
     },
+    /// Faixas dobráveis convertidas de `textDocument/foldingRange`.
+    FoldingRanges(Vec<FoldCandidate>),
     /// Resultado de `textDocument/formatting` / `rangeFormatting` já refinado pelo
     /// diff em dois estágios (`compute_minimal_edits`) em um [`ChangeSet`] atômico.
     FormatChangeSet(Option<ChangeSet>),

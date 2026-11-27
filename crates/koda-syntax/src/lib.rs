@@ -27,14 +27,15 @@ use compact_str::CompactString;
 
 pub use provider::{
     GrammarProvider, HybridGrammarProvider, LanguageRegistration, MAX_FIRST_LINE_MATCH_BYTES,
-    default_data_dir, extract_bounded_first_line, native_library_extension, validate_language_abi,
+    default_data_dir, extract_bounded_first_line, native_library_extension,
+    resolve_query_with_inherits, validate_language_abi,
 };
 pub use roles::{HighlightSpan, SyntaxRole};
 pub use session::{
     CompiledLanguage, DEFAULT_CURSOR_RECYCLE_INTERVAL, DEFAULT_MAX_SYNTAX_BYTES,
-    DEFAULT_MAX_SYNTAX_LINE_BYTES, DEFAULT_QUERY_MATCH_LIMIT, ParsedTree, PlainReason,
-    SyntaxConfig, SyntaxMode, SyntaxSession, ViewportHighlighter, admit_document,
-    text_edit_to_input_edit,
+    DEFAULT_MAX_SYNTAX_LINE_BYTES, DEFAULT_QUERY_MATCH_LIMIT, MAX_SYNTAX_FOLD_REGIONS, ParsedTree,
+    PlainReason, SyntaxConfig, SyntaxMode, SyntaxSession, ViewportHighlighter, admit_document,
+    extract_fold_ranges, text_edit_to_input_edit,
 };
 pub use text_source::{ParseOutcome, parse_snapshot_with_options};
 pub use tree_sitter::{InputEdit, Language, Parser, Query, QueryCursor, Tree};

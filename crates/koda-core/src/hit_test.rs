@@ -213,6 +213,61 @@ impl HitPaneRows {
         self.rows.last()
     }
 
+    /// Resolve o alvo clicado em `(x, y)` distinguindo texto normal ([`koda_text::HitTarget::Text`])
+    /// de clique sobre o placeholder `…` de uma dobra fechada ([`koda_text::HitTarget::FoldPlaceholder`]).
+    pub fn hit_test_text_target(
+        &self,
+        x: f32,
+        y: f32,
+        measurer: &dyn TextMeasurer,
+    ) -> Option<(u32, koda_text::HitTarget)> {
+        let row = self.row_at_y(y)?;
+        let doc_x = (x - self.text_rect.x) + self.scroll_x;
+
+        if row.spans.is_empty() {
+            return Some((row.logical_row, koda_text::HitTarget::Text(row.byte_range.start)));
+        }
+
+        if doc_x <= row.spans[0].doc_x_start {
+            return Some((
+                row.logical_row,
+                koda_text::HitTarget::Text(row.spans[0].byte_range.start),
+            ));
+        }
+
+        for span in &row.spans {
+            if doc_x <= span.doc_x_end {
+                if let Some(fold_id) = span.kind.fold_id() {
+                    if doc_x >= span.doc_x_start {
+                        return Some((row.logical_row, koda_text::HitTarget::FoldPlaceholder(fold_id)));
+                    }
+                    return Some((row.logical_row, koda_text::HitTarget::Text(span.byte_range.start)));
+                }
+                if span.kind.is_inlay() {
+                    return Some((row.logical_row, koda_text::HitTarget::Text(span.byte_range.start)));
+                }
+                if span.kind == VisualSpanKind::Tab {
+                    let mid = (span.doc_x_start + span.doc_x_end) * 0.5;
+                    let off = if doc_x < mid {
+                        span.byte_range.start
+                    } else {
+                        span.byte_range.end
+                    };
+                    return Some((row.logical_row, koda_text::HitTarget::Text(off)));
+                }
+                let rel = measurer.hit_test_x(&span.text, span.doc_x_start, doc_x);
+                let clamped_rel = rel.min(span.byte_range.end.0 - span.byte_range.start.0);
+                return Some((
+                    row.logical_row,
+                    koda_text::HitTarget::Text(ByteOffset(span.byte_range.start.0 + clamped_rel)),
+                ));
+            }
+        }
+
+        let last = row.spans.last()?;
+        Some((row.logical_row, koda_text::HitTarget::Text(last.byte_range.end)))
+    }
+
     /// Resolve o [`ByteOffset`] exato clicado em `(x, y)` usando estritamente
     /// `TextMeasurer::hit_test_x` sobre a fatia recortada pelo `Viewport2D`.
     pub fn hit_test_text(
@@ -238,7 +293,7 @@ impl HitPaneRows {
                     // Inlay Hint virtual mapeia qualquer clique diretamente para o `ByteOffset` real da âncora.
                     return Some((row.logical_row, span.byte_range.start));
                 }
-                if span.kind == VisualSpanKind::Tab {
+                if span.kind == VisualSpanKind::Tab || span.kind.is_fold_placeholder() {
                     let mid = (span.doc_x_start + span.doc_x_end) * 0.5;
                     let off = if doc_x < mid {
                         span.byte_range.start

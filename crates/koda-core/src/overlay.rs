@@ -527,6 +527,14 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "editor.format", label: "Format: Document (:format)", shortcut: "Shift+Alt+F" },
     CommandSpec { id: "editor.format_force", label: "Format: Document Force (:format-force)", shortcut: "" },
     CommandSpec { id: "editor.format_selection", label: "Format: Selection (:format-range)", shortcut: "" },
+    CommandSpec { id: "editor.fold.toggle", label: "Fold: Toggle Fold", shortcut: "Ctrl+Shift+[" },
+    CommandSpec { id: "editor.fold.all", label: "Fold: Fold All", shortcut: "Ctrl+K Ctrl+0" },
+    CommandSpec { id: "editor.fold.unfold_all", label: "Fold: Unfold All", shortcut: "Ctrl+K Ctrl+J" },
+    CommandSpec { id: "editor.fold.level1", label: "Fold: Fold Level 1", shortcut: "Ctrl+K Ctrl+1" },
+    CommandSpec { id: "editor.fold.level2", label: "Fold: Fold Level 2", shortcut: "Ctrl+K Ctrl+2" },
+    CommandSpec { id: "editor.fold.level3", label: "Fold: Fold Level 3", shortcut: "Ctrl+K Ctrl+3" },
+    CommandSpec { id: "lsp.diagnostic.next", label: "LSP: Next Diagnostic", shortcut: "F8" },
+    CommandSpec { id: "lsp.diagnostic.prev", label: "LSP: Previous Diagnostic", shortcut: "Shift+F8" },
 ];
 
 /// Especificação dinâmica de um comando registrado declarativamente por uma extensão.

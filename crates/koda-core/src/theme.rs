@@ -278,13 +278,19 @@ pub enum ThemeRole {
     HoverCodeBg,
     /// Cor de destaque do parâmetro ativo no cartão `SignatureHelp`.
     SignatureActiveParamFg,
+    /// Cor do texto do placeholder visual de dobra fechada (`" … "`).
+    FoldPlaceholderFg,
+    /// Cor de fundo da pílula SDF do placeholder de dobra fechada.
+    FoldPlaceholderBg,
+    /// Cor dos indicadores `▾`/`▸` de dobramento na calha (gutter).
+    FoldIndicatorFg,
     /// Papel de destaque sintático indexado por `u16` (alinhado a [`syntax_role`]).
     Syntax(u16),
 }
 
 impl ThemeRole {
     /// Quantidade de papéis fixos de interface.
-    pub const UI_COUNT: usize = 41;
+    pub const UI_COUNT: usize = 44;
 
     /// Quantidade total de papéis (UI + sintaxe) suportados pelo [`Theme`].
     pub const COUNT: usize = Self::UI_COUNT + syntax_role::COUNT;
@@ -333,6 +339,9 @@ impl ThemeRole {
             Self::InlayHintBg => 38,
             Self::HoverCodeBg => 39,
             Self::SignatureActiveParamFg => 40,
+            Self::FoldPlaceholderFg => 41,
+            Self::FoldPlaceholderBg => 42,
+            Self::FoldIndicatorFg => 43,
             Self::Syntax(_) => return None,
         })
     }
@@ -416,6 +425,9 @@ impl ThemeRole {
             "inlay_hint_bg" => Self::InlayHintBg,
             "hover_code_bg" => Self::HoverCodeBg,
             "signature_active_param_fg" => Self::SignatureActiveParamFg,
+            "fold_placeholder_fg" => Self::FoldPlaceholderFg,
+            "fold_placeholder_bg" => Self::FoldPlaceholderBg,
+            "fold_indicator_fg" => Self::FoldIndicatorFg,
             _ => return None,
         })
     }
@@ -551,6 +563,9 @@ impl Theme {
                 Style::fg_bg(inlay_fg, inlay_bg),                                         // InlayHintBg
                 Style::fg_bg(editor_fg, hover_code_bg),                                   // HoverCodeBg
                 Style::fg(sig_active_fg).with_attrs(StyleAttrs::BOLD),                    // SignatureActiveParamFg
+                Style::fg_bg(Rgba8::from_hex_rgb(0x94A3B8), Rgba8::rgba(0x28, 0x33, 0x47, 0xDD)), // FoldPlaceholderFg
+                Style::fg_bg(Rgba8::from_hex_rgb(0x94A3B8), Rgba8::rgba(0x28, 0x33, 0x47, 0xDD)), // FoldPlaceholderBg
+                Style::fg(Rgba8::from_hex_rgb(0x7C899E)),                                 // FoldIndicatorFg
             ],
             syntax_styles: [
                 Style::fg(editor_fg),                                                     // 0: Plain
@@ -698,6 +713,9 @@ impl Theme {
                 Style::fg_bg(inlay_fg, inlay_bg),
                 Style::fg_bg(editor_fg, hover_code_bg),
                 Style::fg(sig_active_fg).with_attrs(StyleAttrs::BOLD),
+                Style::fg_bg(Rgba8::from_hex_rgb(0x475569), Rgba8::rgba(0xE2, 0xE8, 0xF0, 0xEE)),
+                Style::fg_bg(Rgba8::from_hex_rgb(0x475569), Rgba8::rgba(0xE2, 0xE8, 0xF0, 0xEE)),
+                Style::fg(Rgba8::from_hex_rgb(0x64748B)),
             ],
             syntax_styles: [
                 Style::fg(editor_fg),

@@ -22,6 +22,7 @@ pub mod document;
 pub mod editor;
 mod editor_lsp;
 pub mod effect;
+pub mod folding;
 pub mod hit_test;
 pub mod input;
 pub mod keymap;
@@ -49,6 +50,10 @@ pub use config::{
 pub use document::{Document, LineEnding, Tier2IndexingState};
 pub use editor::{AcceptedLspResponse, EditorCore};
 pub use effect::{CoreEffect, FormatTrigger, PluginMarkBatch};
+pub use folding::{
+    DocumentFoldState, FoldIndicator, LINE_INDENT_MAX_BYTES, MAX_FOLD_REGIONS,
+    compute_indent_fold_ranges, is_off_side_language,
+};
 pub use hit_test::{
     ClickTracker, DIVIDER_HIT_SLOP_PX, DragState, HitLayout, HitPaneRows, HitRow, HitSpan,
     HitTarget, MULTI_CLICK_MAX_DIST_PX, MULTI_CLICK_MAX_DT_MS, OverlayButtonId,

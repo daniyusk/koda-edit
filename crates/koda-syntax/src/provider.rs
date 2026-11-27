@@ -135,8 +135,8 @@ pub trait GrammarProvider: Send + Sync {
     /// Retorna o texto-fonte da query `highlights.scm` para `lang`.
     fn highlight_query(&self, lang: &str) -> Result<Cow<'static, str>, SyntaxError>;
 
-    /// Retorna o texto-fonte opcional de uma query auxiliar (`"highlights"`, `"injections"`,
-    /// `"locals"`, `"indents"`) para `lang`.
+    /// Retorna o texto-fonte opcional de uma query auxiliar (`"highlights"`, `"folds"`,
+    /// `"injections"`, `"locals"`, `"indents"`) para `lang`.
     fn query_source(
         &self,
         lang: &str,
@@ -147,6 +147,13 @@ pub trait GrammarProvider: Send + Sync {
         } else {
             Ok(None)
         }
+    }
+
+    /// Retorna a query `folds.scm` opcional para `lang`, resolvendo recursivamente
+    /// diretivas `; inherits: lang1,lang2` no cabeçalho com proteção contra ciclos.
+    fn fold_query(&self, lang: &str) -> Result<Option<Cow<'static, str>>, SyntaxError> {
+        let mut visited = std::collections::HashSet::new();
+        resolve_query_with_inherits(self, lang, "folds", &mut visited)
     }
 
     /// Indica se o registro dinâmico ativo para `lang` opera em modo `highlights_only = true`.
@@ -355,7 +362,7 @@ impl HybridGrammarProvider {
         }
     }
 
-    /// Tenta retornar a query estática embutida para uma gramática habilitada por feature.
+    /// Tenta retornar a query estática embutida de `highlights.scm` para uma gramática habilitada por feature.
     fn static_highlight_query(lang: &str) -> Option<&'static str> {
         match lang {
             #[cfg(feature = "lang-rust")]
@@ -364,6 +371,19 @@ impl HybridGrammarProvider {
             "toml" => Some(TOML_HIGHLIGHTS_QUERY),
             #[cfg(feature = "lang-json")]
             "json" => Some(JSON_HIGHLIGHTS_QUERY),
+            _ => None,
+        }
+    }
+
+    /// Tenta retornar a query estática embutida de `folds.scm` para uma gramática habilitada por feature.
+    fn static_fold_query(lang: &str) -> Option<&'static str> {
+        match lang {
+            #[cfg(feature = "lang-rust")]
+            "rust" => Some(RUST_FOLDS_QUERY),
+            #[cfg(feature = "lang-toml")]
+            "toml" => Some(TOML_FOLDS_QUERY),
+            #[cfg(feature = "lang-json")]
+            "json" => Some(JSON_FOLDS_QUERY),
             _ => None,
         }
     }
@@ -608,6 +628,11 @@ impl GrammarProvider for HybridGrammarProvider {
                 }),
             };
         }
+        if query_name == "folds"
+            && let Some(static_folds) = Self::static_fold_query(lang)
+        {
+            return Ok(Some(Cow::Borrowed(static_folds)));
+        }
         Ok(None)
     }
 
@@ -688,6 +713,107 @@ impl GrammarProvider for HybridGrammarProvider {
         Ok(())
     }
 }
+
+/// Resolve uma query `.scm` expandindo recursivamente diretivas `; inherits: a,b`
+/// encontradas no cabeçalho, com guarda contra ciclos de herança.
+pub fn resolve_query_with_inherits<P: GrammarProvider + ?Sized>(
+    provider: &P,
+    lang: &str,
+    query_name: &str,
+    visited: &mut std::collections::HashSet<CompactString>,
+) -> Result<Option<Cow<'static, str>>, SyntaxError> {
+    let key = CompactString::new(lang);
+    if !visited.insert(key) {
+        return Ok(None);
+    }
+
+    let Some(raw) = provider.query_source(lang, query_name)? else {
+        return Ok(None);
+    };
+
+    let parents = parse_inherits_directive(&raw);
+    if parents.is_empty() {
+        return Ok(Some(raw));
+    }
+
+    let mut combined = String::with_capacity(raw.len());
+    for parent in parents {
+        if let Some(parent_src) =
+            resolve_query_with_inherits(provider, parent, query_name, visited)?
+        {
+            combined.push_str(&parent_src);
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+        }
+    }
+    combined.push_str(&raw);
+    Ok(Some(Cow::Owned(combined)))
+}
+
+fn parse_inherits_directive(source: &str) -> Vec<&str> {
+    let mut parents = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("; inherits:")
+            .or_else(|| trimmed.strip_prefix(";inherits:"))
+        {
+            for part in rest.split(',') {
+                let name = part.trim();
+                if !name.is_empty() {
+                    parents.push(name);
+                }
+            }
+            continue;
+        }
+        if !trimmed.starts_with(';') {
+            break;
+        }
+    }
+    parents
+}
+
+/// Query embutida `folds.scm` para Rust.
+#[cfg(feature = "lang-rust")]
+pub const RUST_FOLDS_QUERY: &str = r#"
+[
+  (block)
+  (match_block)
+  (field_declaration_list)
+  (enum_variant_list)
+  (declaration_list)
+  (array_expression)
+  (token_tree)
+  (use_list)
+  (block_comment)
+  (arguments)
+  (parameters)
+] @fold
+"#;
+
+/// Query embutida `folds.scm` para TOML.
+#[cfg(feature = "lang-toml")]
+pub const TOML_FOLDS_QUERY: &str = r#"
+[
+  (table)
+  (table_array_element)
+  (array)
+  (inline_table)
+] @fold
+"#;
+
+/// Query embutida `folds.scm` para JSON.
+#[cfg(feature = "lang-json")]
+pub const JSON_FOLDS_QUERY: &str = r#"
+[
+  (object)
+  (array)
+] @fold
+"#;
 
 /// Arena vitalícia de bibliotecas dinâmicas (`libloading::Library`).
 ///
@@ -1188,6 +1314,84 @@ mod tests {
         {
             let lang = provider.load_grammar("rust").expect("static rust preserved");
             validate_language_abi("rust", &lang).expect("abi ok");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fold_query_resolves_inherits_with_cycle_guard_and_extracts_rust_folds() {
+        let tmp = std::env::temp_dir().join(format!(
+            "koda_syntax_folds_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let q_base = tmp.join("queries").join("base");
+        let q_child = tmp.join("queries").join("child");
+        let q_cyc_a = tmp.join("queries").join("cyc_a");
+        let q_cyc_b = tmp.join("queries").join("cyc_b");
+        std::fs::create_dir_all(&q_base).expect("base dir");
+        std::fs::create_dir_all(&q_child).expect("child dir");
+        std::fs::create_dir_all(&q_cyc_a).expect("cyc_a dir");
+        std::fs::create_dir_all(&q_cyc_b).expect("cyc_b dir");
+
+        std::fs::write(q_base.join("folds.scm"), "(block) @fold\n").expect("write base");
+        std::fs::write(
+            q_child.join("folds.scm"),
+            "; inherits: base\n(match_block) @fold\n",
+        )
+        .expect("write child");
+        std::fs::write(
+            q_cyc_a.join("folds.scm"),
+            "; inherits: cyc_b\n(block) @fold\n",
+        )
+        .expect("write cyc_a");
+        std::fs::write(
+            q_cyc_b.join("folds.scm"),
+            "; inherits: cyc_a\n(match_block) @fold\n",
+        )
+        .expect("write cyc_b");
+
+        let provider = HybridGrammarProvider::with_data_dir(tmp.clone());
+        let resolved = provider
+            .fold_query("child")
+            .expect("resolve child")
+            .expect("child folds");
+        assert!(resolved.contains("(block) @fold"));
+        assert!(resolved.contains("(match_block) @fold"));
+
+        // Ciclo de herança termina deterministicamente sem stack overflow.
+        let cyc = provider
+            .fold_query("cyc_a")
+            .expect("resolve cyc")
+            .expect("cyc folds");
+        assert!(cyc.contains("(block) @fold"));
+        assert!(cyc.contains("(match_block) @fold"));
+
+        #[cfg(feature = "lang-rust")]
+        {
+            use std::sync::atomic::AtomicBool;
+            use koda_text::{FoldOrigin, TextBuffer};
+
+            let code = "fn alpha() {\n    let x = 1;\n    if x > 0 {\n        println!(\"{x}\");\n    }\n}\n";
+            let buf = TextBuffer::from_str(code);
+            let snap = BufferSnapshot::from_buffer(&buf, 1);
+            let mut session = crate::SyntaxSession::default();
+            session
+                .open_document(Some(Path::new("lib.rs")), &snap, &provider)
+                .expect("open rust");
+            let cancel = AtomicBool::new(false);
+            session.update(&snap, &[], true, &cancel).expect("parse");
+
+            let folds = session.extract_fold_ranges(&snap, &cancel);
+            assert!(folds.len() >= 2, "esperadas >= 2 dobras em Rust, obtidas {folds:?}");
+            assert!(folds.iter().all(|f| f.origin == FoldOrigin::TreeSitter));
+            assert_eq!(folds[0].start_row, 0);
+            assert_eq!(folds[0].end_row, 5);
+
+            // Cancelamento cooperativo devolve lista vazia imediatamente.
+            let cancelled = AtomicBool::new(true);
+            assert!(session.extract_fold_ranges(&snap, &cancelled).is_empty());
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -9,8 +9,8 @@ use std::io;
 
 use compact_str::CompactString;
 use koda_text::{
-    Assoc, ChangeSet, DisplayMap, DisplayPoint, MarkTree, SelectionSet, SharedInlayLabels,
-    TextBuffer, TextEditEvent, TextMeasurer, Viewport2D, ViewportSpec, WrapMode,
+    Assoc, ChangeSet, DisplayMap, DisplayPoint, FoldSnapshot, MarkTree, SelectionSet,
+    SharedInlayLabels, TextBuffer, TextEditEvent, TextMeasurer, Viewport2D, ViewportSpec, WrapMode,
 };
 
 use crate::arena::{DocumentId, ViewId};
@@ -161,6 +161,18 @@ impl View {
         self.display_map.inlay_map_mut().sync_marks(marks);
     }
 
+    /// Sincroniza a camada [`koda_text::FoldMap`] desta view em $O(1)$ (`Arc` clone).
+    #[inline]
+    pub fn sync_folds(&mut self, snapshot: FoldSnapshot) {
+        self.display_map.fold_map_mut().sync_snapshot(snapshot);
+    }
+
+    /// Quantidade total de linhas visuais após aplicação do [`koda_text::FoldMap`] em $O(1)$.
+    #[inline]
+    pub fn display_line_count(&self) -> u32 {
+        self.display_map.display_line_count()
+    }
+
     /// Sincroniza o [`DisplayMap`] desta view em `O(1)` (`Arc` clone) com
     /// invalidação incremental do cache de wrap e deslocamento otimista dos
     /// spans sintáticos em cache (**Camada 5**).
@@ -294,7 +306,7 @@ impl View {
         let height = text_area_px.1.max(0.0);
         self.last_text_area_px = (width, height);
 
-        let total_lines = self.display_map.snapshot().buffer().line_count();
+        let total_lines = self.display_map.display_line_count();
         let max_scroll_y = (total_lines.saturating_sub(1) as f32) * lh;
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll_y);
 

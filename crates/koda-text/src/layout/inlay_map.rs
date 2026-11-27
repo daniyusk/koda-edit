@@ -23,7 +23,7 @@ use memchr::memchr;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::marks::{Bias, MARK_INLAY_LAYER_MASK, MarkId, MarkTree, ResolvedSpan};
-use crate::tree::{ByteOffset, TextSummary};
+use crate::tree::{ByteOffset, Point, TextBuffer, TextSummary};
 
 use super::measurer::TextMeasurer;
 use super::tab_map::{
@@ -31,6 +31,26 @@ use super::tab_map::{
     recycle_spans_into_pool,
 };
 use super::viewport::{COMPACT_LINE_THRESHOLD_BYTES, DisplayPoint, VisualRow};
+
+/// Coordenada projetada na saída do [`InlayMap`] (entrada do [`super::FoldMap`]).
+///
+/// - `row`: linha lógica 0-based (inlays são estritamente inline e nunca alteram quebras de linha).
+/// - `col`: deslocamento em bytes na linha após a inserção dos rótulos virtuais dos inlays.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InlayPoint {
+    /// Linha lógica 0-based.
+    pub row: u32,
+    /// Coluna em bytes na linha projetada com inlays.
+    pub col: u32,
+}
+
+impl InlayPoint {
+    /// Cria um novo [`InlayPoint`].
+    #[inline]
+    pub const fn new(row: u32, col: u32) -> Self {
+        Self { row, col }
+    }
+}
 
 /// Limite padrão de tamanho total de documento para ativar o [`InlayMap`] (2 MiB).
 pub const DEFAULT_INLAY_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -117,21 +137,227 @@ impl InlayMap {
         self.resolved_scratch.clear();
     }
 
+    /// Portão $O(1)$ zero-alloc determinando se o [`InlayMap`] está ativo para o documento.
+    #[inline]
+    pub fn is_active_for_doc(&self, summary: TextSummary) -> bool {
+        self.enabled
+            && summary.bytes <= self.max_bytes
+            && (summary.longest_row_bytes as usize) <= self.max_line_bytes
+            && self
+                .marks
+                .as_ref()
+                .is_some_and(|m| (m.layer_mask() & MARK_INLAY_LAYER_MASK) != 0)
+            && self.labels.as_ref().is_some_and(|l| !l.is_empty())
+    }
+
     /// Portão $O(1)$ zero-alloc determinando se o [`InlayMap`] deve atuar nesta linha.
     ///
     /// Retorna `false` imediatamente para arquivos Tier 2, linhas gigantes, camada
     /// desabilitada ou ausência de marcas ativas em [`MARK_INLAY_LAYER_MASK`].
     #[inline]
     pub fn is_active_for(&self, summary: TextSummary, line_len: usize) -> bool {
-        self.enabled
-            && summary.bytes <= self.max_bytes
-            && (summary.longest_row_bytes as usize) <= self.max_line_bytes
-            && line_len <= COMPACT_LINE_THRESHOLD_BYTES
-            && self
-                .marks
-                .as_ref()
-                .is_some_and(|m| (m.layer_mask() & MARK_INLAY_LAYER_MASK) != 0)
-            && self.labels.as_ref().is_some_and(|l| !l.is_empty())
+        self.is_active_for_doc(summary) && line_len <= COMPACT_LINE_THRESHOLD_BYTES
+    }
+
+    /// Coleta todos os inlays ativos ordenados como `(byte_offset, bias, label_len)`.
+    pub(crate) fn collect_all_sorted_inlays(&self) -> Vec<(usize, Bias, usize)> {
+        let (Some(marks), Some(labels)) = (self.marks.as_ref(), self.labels.as_ref()) else {
+            return Vec::new();
+        };
+        let mut spans = Vec::new();
+        marks.query_overlapping(0..usize::MAX, MARK_INLAY_LAYER_MASK, &mut spans);
+        let mut out = Vec::with_capacity(spans.len());
+        for s in spans {
+            if let Some(text) = labels.get(&s.id)
+                && !text.is_empty()
+            {
+                out.push((s.start, s.start_bias, text.len()));
+            }
+        }
+        out.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                let ord_a = usize::from(a.1 != Bias::Left);
+                let ord_b = usize::from(b.1 != Bias::Left);
+                ord_a.cmp(&ord_b)
+            })
+        });
+        out
+    }
+
+    /// Calcula a coluna em bytes no espaço [`InlayPoint`] para `offset` em uma linha
+    /// iniciada em `line_start`.
+    ///
+    /// Quando `include_left_at_offset` é `true`, inlays com `Bias::Left` ancorados
+    /// exatamente em `offset` são somados antes da posição; inlays com `Bias::Right`
+    /// ficam depois.
+    pub(crate) fn buffer_col_to_inlay_col_on_line(
+        &self,
+        line_start: ByteOffset,
+        offset: ByteOffset,
+        include_left_at_offset: bool,
+    ) -> u32 {
+        let base_col = offset.0.saturating_sub(line_start.0);
+        let (Some(marks), Some(labels)) = (self.marks.as_ref(), self.labels.as_ref()) else {
+            return base_col as u32;
+        };
+        let mut spans = Vec::new();
+        marks.query_overlapping(
+            line_start.0..offset.0.saturating_add(1),
+            MARK_INLAY_LAYER_MASK,
+            &mut spans,
+        );
+        let mut extra = 0usize;
+        for s in spans {
+            if s.start < line_start.0 {
+                continue;
+            }
+            let before = if s.start < offset.0 {
+                true
+            } else if s.start == offset.0 {
+                include_left_at_offset && s.start_bias == Bias::Left
+            } else {
+                false
+            };
+            if before && let Some(label) = labels.get(&s.id) {
+                extra = extra.saturating_add(label.len());
+            }
+        }
+        base_col.saturating_add(extra).min(u32::MAX as usize) as u32
+    }
+
+    /// Converte uma posição canônica `(offset, point)` do buffer para `(inlay_byte, InlayPoint)`.
+    ///
+    /// Opera em *fast-path* $O(1)$ sem consultas quando o [`InlayMap`] não está ativo.
+    pub fn buffer_point_to_inlay(
+        &self,
+        buffer: &TextBuffer,
+        offset: ByteOffset,
+        point: Point,
+    ) -> std::io::Result<(usize, InlayPoint)> {
+        let summary = buffer.summary();
+        if !self.is_active_for_doc(summary) {
+            return Ok((offset.0, InlayPoint::new(point.row, point.col_byte)));
+        }
+        let line_start = buffer.try_line_byte_range(point.row)?.start;
+        let col = self.buffer_col_to_inlay_col_on_line(line_start, offset, true);
+        let all = self.collect_all_sorted_inlays();
+        let mut extra_total = 0usize;
+        for (pos, bias, len) in all {
+            if pos < offset.0 || (pos == offset.0 && bias == Bias::Left) {
+                extra_total = extra_total.saturating_add(len);
+            } else {
+                break;
+            }
+        }
+        Ok((offset.0.saturating_add(extra_total), InlayPoint::new(point.row, col)))
+    }
+
+    /// Converte um [`InlayPoint`] de volta para o [`ByteOffset`] canônico no buffer.
+    pub fn inlay_point_to_buffer(
+        &self,
+        buffer: &TextBuffer,
+        point: InlayPoint,
+    ) -> std::io::Result<ByteOffset> {
+        let line_range = buffer.try_line_byte_range(point.row)?;
+        let summary = buffer.summary();
+        let line_len = line_range.end.0.saturating_sub(line_range.start.0);
+        if !self.is_active_for(summary, line_len) {
+            let off = line_range
+                .start
+                .0
+                .saturating_add(point.col as usize)
+                .min(line_range.end.0);
+            return buffer.try_floor_char_boundary(ByteOffset(off));
+        }
+        let (Some(marks), Some(labels)) = (self.marks.as_ref(), self.labels.as_ref()) else {
+            let off = line_range
+                .start
+                .0
+                .saturating_add(point.col as usize)
+                .min(line_range.end.0);
+            return buffer.try_floor_char_boundary(ByteOffset(off));
+        };
+        let mut spans = Vec::new();
+        marks.query_overlapping(
+            line_range.start.0..line_range.end.0.saturating_add(1),
+            MARK_INLAY_LAYER_MASK,
+            &mut spans,
+        );
+        spans.retain(|s| s.start >= line_range.start.0 && labels.get(&s.id).is_some_and(|t| !t.is_empty()));
+        spans.sort_unstable_by(|a, b| {
+            a.start.cmp(&b.start).then_with(|| {
+                let oa = usize::from(a.start_bias != Bias::Left);
+                let ob = usize::from(b.start_bias != Bias::Left);
+                oa.cmp(&ob)
+            })
+        });
+
+        let target = point.col as usize;
+        let mut cur_inlay_col = 0usize;
+        let mut cur_buf_col = 0usize;
+        for s in spans {
+            let anchor_col = s.start.saturating_sub(line_range.start.0).min(line_len);
+            let real_gap = anchor_col.saturating_sub(cur_buf_col);
+            if target <= cur_inlay_col + real_gap {
+                let off = line_range.start.0 + cur_buf_col + (target - cur_inlay_col);
+                return buffer.try_floor_char_boundary(ByteOffset(off));
+            }
+            cur_inlay_col += real_gap;
+            cur_buf_col = anchor_col;
+            let label_len = labels.get(&s.id).map_or(0, CompactString::len);
+            if target < cur_inlay_col + label_len {
+                return buffer.try_floor_char_boundary(ByteOffset(line_range.start.0 + cur_buf_col));
+            }
+            cur_inlay_col += label_len;
+        }
+        let remaining = target.saturating_sub(cur_inlay_col);
+        let off = (line_range.start.0 + cur_buf_col + remaining).min(line_range.end.0);
+        buffer.try_floor_char_boundary(ByteOffset(off))
+    }
+
+    /// Coleta inlays ativos dentro de um sub-segmento `[seg_start, seg_end]` de uma linha
+    /// dobrada, respeitando inclusão de fronteiras com dobras adjacentes.
+    pub(crate) fn collect_segment_inlays(
+        &self,
+        seg_start: ByteOffset,
+        seg_end: ByteOffset,
+        include_left_at_start: bool,
+        include_right_at_end: bool,
+        out: &mut Vec<(ByteOffset, MarkId, Bias, CompactString)>,
+    ) {
+        out.clear();
+        let (Some(marks), Some(labels)) = (self.marks.as_ref(), self.labels.as_ref()) else {
+            return;
+        };
+        let mut spans = Vec::new();
+        marks.query_overlapping(
+            seg_start.0..seg_end.0.saturating_add(1),
+            MARK_INLAY_LAYER_MASK,
+            &mut spans,
+        );
+        for s in spans {
+            if s.start < seg_start.0 || s.start > seg_end.0 {
+                continue;
+            }
+            if s.start == seg_start.0 && !include_left_at_start && s.start_bias == Bias::Left {
+                continue;
+            }
+            if s.start == seg_end.0 && !include_right_at_end && s.start_bias == Bias::Right {
+                continue;
+            }
+            if let Some(label) = labels.get(&s.id)
+                && !label.is_empty()
+            {
+                out.push((ByteOffset(s.start), s.id, s.start_bias, label.clone()));
+            }
+        }
+        out.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                let oa = usize::from(a.2 != Bias::Left);
+                let ob = usize::from(b.2 != Bias::Left);
+                oa.cmp(&ob)
+            })
+        });
     }
 
     /// Consulta na [`MarkTree`] os inlays pontuais pertencentes à linha `line_range`
@@ -295,6 +521,7 @@ impl InlayMap {
     pub(crate) fn project_wrapped_line_into<M: TextMeasurer>(
         &self,
         logical_row: u32,
+        fold_row: u32,
         line_text: &str,
         line_start: ByteOffset,
         wrap_width: f32,
@@ -327,6 +554,7 @@ impl InlayMap {
             if sub_idx >= skip_subrows && rows.len() < max_rows {
                 let mut vrow = row_pool.pop().unwrap_or_else(|| VisualRow {
                     logical_row: 0,
+                    fold_row: 0,
                     wrap_subrow: 0,
                     byte_range: ByteOffset::ZERO..ByteOffset::ZERO,
                     x_start: 0.0,
@@ -338,6 +566,7 @@ impl InlayMap {
                 let start = b_start.unwrap_or(*b_end);
                 let end = (*b_end).max(start);
                 vrow.logical_row = logical_row;
+                vrow.fold_row = fold_row;
                 vrow.wrap_subrow = sub_idx;
                 vrow.byte_range = start..end;
                 vrow.x_start = 0.0;
@@ -583,6 +812,7 @@ impl InlayMap {
         let mut span_pool = Vec::new();
         self.project_wrapped_line_into(
             logical_row,
+            logical_row,
             line_text,
             line_start,
             wrap_width,
@@ -624,6 +854,14 @@ impl InlayMap {
                             return DisplayPoint::new(logical_row, row.wrap_subrow, span.x_start + w);
                         }
                     }
+                    VisualSpanKind::FoldPlaceholder { .. } => {
+                        if target_offset <= span.byte_range.start {
+                            return DisplayPoint::new(logical_row, row.wrap_subrow, span.x_start);
+                        }
+                        if target_offset == span.byte_range.end {
+                            return DisplayPoint::new(logical_row, row.wrap_subrow, span.x_end);
+                        }
+                    }
                 }
             }
             return DisplayPoint::new(logical_row, row.wrap_subrow, row.x_end);
@@ -649,6 +887,7 @@ impl InlayMap {
         let mut span_pool = Vec::new();
         self.project_wrapped_line_into(
             point.logical_row,
+            point.logical_row,
             line_text,
             line_start,
             wrap_width,
@@ -667,7 +906,7 @@ impl InlayMap {
             if target_x <= span.x_end {
                 return match span.kind {
                     VisualSpanKind::Inlay { .. } => span.byte_range.start,
-                    VisualSpanKind::Tab => {
+                    VisualSpanKind::Tab | VisualSpanKind::FoldPlaceholder { .. } => {
                         let mid = (span.x_start + span.x_end) * 0.5;
                         if target_x < mid {
                             span.byte_range.start

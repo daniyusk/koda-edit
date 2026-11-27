@@ -34,6 +34,8 @@ const MAX_INDEXED_FILES: usize = 250_000;
 pub enum PickerJob {
     /// Define/atualiza a raiz do workspace para indexação sob demanda.
     SetWorkspaceRoot(PathBuf),
+    /// Atualiza comandos adicionais registrados declarativamente por extensões na Command Palette.
+    SetExtraCommands(Vec<PickerItem>),
     /// Executa filtragem fuzzy em 2 estágios para `CommandPalette` ou `QuickOpen`.
     Filter {
         generation: u64,
@@ -129,10 +131,20 @@ pub fn run_picker_worker(
     let index = Arc::new(Mutex::new(WorkspaceIndex::default()));
     let cancel_walk = Arc::new(AtomicBool::new(false));
 
-    // Pré-normaliza o catálogo embutido da Command Palette uma única vez.
-    let cmd_folded: Vec<String> = BUILTIN_COMMANDS
+    // Pré-normaliza o catálogo embutido da Command Palette uma única vez,
+    // acrescido dinamicamente por comandos declarativos de extensões.
+    let mut all_commands: Vec<PickerItem> = BUILTIN_COMMANDS
         .iter()
-        .map(|c| fold_pt_br(c.label))
+        .map(|c| PickerItem {
+            id: CompactString::const_new(c.id),
+            label: CompactString::const_new(c.label),
+            detail: (!c.shortcut.is_empty()).then(|| CompactString::const_new(c.shortcut)),
+            match_indices: Vec::new(),
+        })
+        .collect();
+    let mut cmd_folded: Vec<String> = all_commands
+        .iter()
+        .map(|c| fold_pt_br(c.label.as_str()))
         .collect();
 
     let mut last_quick_open: Option<(u64, String, usize)> = None;
@@ -148,6 +160,18 @@ pub fn run_picker_worker(
                     idx.indexing = false;
                     idx.started = false;
                 }
+            }
+            PickerJob::SetExtraCommands(extra) => {
+                all_commands.truncate(BUILTIN_COMMANDS.len());
+                for item in extra {
+                    if !all_commands.iter().any(|c| c.id == item.id) {
+                        all_commands.push(item);
+                    }
+                }
+                cmd_folded = all_commands
+                    .iter()
+                    .map(|c| fold_pt_br(c.label.as_str()))
+                    .collect();
             }
             PickerJob::IndexUpdated => {
                 if let Some((generation, ref query, max_visible)) = last_quick_open
@@ -175,12 +199,17 @@ pub fn run_picker_worker(
                 match kind {
                     PickerKind::CommandPalette => {
                         last_quick_open = None;
-                        let items = filter_command_palette(&query, &cmd_folded, max_visible);
+                        let items = filter_command_palette_items(
+                            &all_commands,
+                            &cmd_folded,
+                            &query,
+                            max_visible,
+                        );
                         let _ = event_tx.send(WorkerEvent::PickerResults {
                             generation,
                             kind,
                             items,
-                            total_candidates: BUILTIN_COMMANDS.len(),
+                            total_candidates: all_commands.len(),
                             indexing: false,
                         });
                         wake.wake();
@@ -381,24 +410,17 @@ fn run_quick_open_filter(
     wake.wake();
 }
 
-/// Filtra a Command Palette em dois estágios com `frizbee` + folding PT-BR.
-pub fn filter_command_palette(
-    query: &str,
+/// Filtra a Command Palette (builtin + comandos declarativos de extensões) em dois
+/// estágios com `frizbee` + folding PT-BR.
+pub fn filter_command_palette_items(
+    commands: &[PickerItem],
     cmd_folded: &[String],
+    query: &str,
     max_visible: usize,
 ) -> Vec<PickerItem> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return BUILTIN_COMMANDS
-            .iter()
-            .take(max_visible)
-            .map(|c| PickerItem {
-                id: CompactString::const_new(c.id),
-                label: CompactString::const_new(c.label),
-                detail: (!c.shortcut.is_empty()).then(|| CompactString::const_new(c.shortcut)),
-                match_indices: Vec::new(),
-            })
-            .collect();
+        return commands.iter().take(max_visible).cloned().collect();
     }
 
     let folded_query = fold_pt_br(trimmed);
@@ -423,14 +445,9 @@ pub fn filter_command_palette(
         .into_iter()
         .filter_map(|m| {
             let orig_idx = *top_indices.get(m.index as usize)?;
-            let spec = BUILTIN_COMMANDS.get(orig_idx)?;
-            Some(PickerItem {
-                id: CompactString::const_new(spec.id),
-                label: CompactString::const_new(spec.label),
-                detail: (!spec.shortcut.is_empty())
-                    .then(|| CompactString::const_new(spec.shortcut)),
-                match_indices: normalize_frizbee_indices(&cmd_folded[orig_idx], &m.indices),
-            })
+            let mut item = commands.get(orig_idx)?.clone();
+            item.match_indices = normalize_frizbee_indices(&cmd_folded[orig_idx], &m.indices);
+            Some(item)
         })
         .collect()
 }

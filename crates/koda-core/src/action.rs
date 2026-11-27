@@ -399,8 +399,16 @@ pub enum Action {
     ToggleWordWrap,
     /// Alterna tema visual (`Dark` / `Light`).
     SetTheme(ThemePreset),
+    /// Seleciona um tema visual por nome (embutido `"dark"`/`"light"` ou registrado por extensão).
+    SetNamedTheme(CompactString),
     /// Abre (ou cria) `config.toml` em uma aba do editor para edição ao vivo.
     OpenConfig,
+
+    // --- Workspace Trust (Fase 5 — Etapa 5.1) ---
+    /// Aprova explicitamente o workspace atual (`:workspace-trust`), pinando o hash SHA-256 de `.koda/`.
+    TrustWorkspace,
+    /// Revoga a confiança do workspace atual (`:workspace-untrust`), retornando a `Restricted`.
+    UntrustWorkspace,
 
     // --- Inteligência LSP (Fase 4) ---
     /// Solicita documentação sob o cursor (`textDocument/hover`).

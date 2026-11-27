@@ -28,9 +28,13 @@ use koda_core::{
     ConfigDiagnostic, DocumentId, EditorConfig, LspContentChange, LspDiagnosticInput,
     LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
     LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, SyntaxMode,
-    parse_editor_config_toml,
+    TrustState, parse_editor_config_toml,
 };
-use koda_syntax::ParsedTree;
+use koda_plugin::{
+    DeclarativeCatalog, ResolvedLspServer, WorkspaceTrustState, WorkspaceTrustStore,
+    default_extensions_dir,
+};
+use koda_syntax::{LanguageRegistration, ParsedTree};
 use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, TextBuffer, TextEditEvent};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -268,6 +272,43 @@ pub enum WorkerJob {
         /// Identificador da transação a abortar.
         tx_id: u64,
     },
+    /// Avalia o estado SHA-256 de *Workspace Trust* e carrega o catálogo declarativo Nível 0.
+    EvaluateWorkspaceTrust {
+        /// Diretório raiz do workspace aberto.
+        workspace_root: PathBuf,
+    },
+    /// Executa `:workspace-trust` gravando `<sha256>.toml` fora do repositório e recarregando extensões.
+    TrustWorkspace {
+        /// Diretório raiz do workspace a aprovar.
+        workspace_root: PathBuf,
+    },
+    /// Executa `:workspace-untrust` removendo `<sha256>.toml` e bloqueando recursos locais.
+    UntrustWorkspace {
+        /// Diretório raiz do workspace a revogar.
+        workspace_root: PathBuf,
+    },
+    /// Registra dinamicamente pacotes de linguagem no `koda-syntax-worker`.
+    RegisterSyntaxLanguages {
+        /// Pacotes resolvidos a registrar no `HybridGrammarProvider`.
+        languages: Vec<LanguageRegistration>,
+    },
+    /// Registra servidores LSP declarativos `[lsp.<id>]` no `koda-lsp-bridge`.
+    RegisterLspServers {
+        /// Servidores declarativos (já filtrados quanto a `highlights_only`).
+        servers: Vec<ResolvedLspServer>,
+    },
+    /// Atualiza o estado do portão de *Workspace Trust* no `koda-lsp-bridge`.
+    SetLspWorkspaceTrust {
+        /// Diretório raiz do workspace.
+        workspace_root: PathBuf,
+        /// `true` apenas quando `TrustState::Trusted`.
+        trusted: bool,
+    },
+    /// Sincroniza comandos declarativos de extensões na Command Palette (`koda-picker-worker`).
+    SetExtraPaletteCommands {
+        /// Itens prontos para filtragem fuzzy.
+        commands: Vec<PickerItem>,
+    },
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -457,6 +498,16 @@ pub enum WorkerEvent {
         /// Total de arquivos promovidos + operações estruturais, ou erro.
         result: Result<usize, CompactString>,
     },
+    /// Estado de *Workspace Trust* avaliado ou alterado (`Restricted`, `Trusted`, `StaleConfig`)
+    /// juntamente com o catálogo declarativo Nível 0 recarregado sob este nível de confiança.
+    WorkspaceTrustAndCatalog {
+        /// Diretório raiz do workspace avaliado.
+        workspace_root: PathBuf,
+        /// Estado de confiança resultante.
+        trust_state: TrustState,
+        /// Catálogo declarativo carregado (`UserGlobal` + `WorkspaceLocal` se `Trusted`).
+        catalog: Box<DeclarativeCatalog>,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -477,6 +528,9 @@ enum WatcherCmd {
     WatchConfig {
         parent_dir: PathBuf,
         file_name: CompactString,
+    },
+    WatchWorkspaceTrust {
+        workspace_root: PathBuf,
     },
     Shutdown,
 }
@@ -699,6 +753,11 @@ impl WorkerPool {
                 if let Some(ref tx) = self.lsp_tx {
                     let _ = tx.send(LspJob::SetWorkspaceRoot(root.clone()));
                 }
+                if let Some(ref tx) = self.watch_tx {
+                    let _ = tx.send(WatcherCmd::WatchWorkspaceTrust {
+                        workspace_root: root.clone(),
+                    });
+                }
                 if let Some(ref tx) = self.picker_tx {
                     let _ = tx.send(PickerJob::SetWorkspaceRoot(root));
                 }
@@ -862,6 +921,32 @@ impl WorkerPool {
                     let _ = tx.send(WorkspaceEditJob::Abort { tx_id });
                 }
             }
+            WorkerJob::RegisterSyntaxLanguages { languages } => {
+                if let Some(ref tx) = self.syntax_tx {
+                    let _ = tx.send(SyntaxJob::RegisterLanguages(languages));
+                }
+            }
+            WorkerJob::RegisterLspServers { servers } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::RegisterServers(servers));
+                }
+            }
+            WorkerJob::SetLspWorkspaceTrust {
+                workspace_root,
+                trusted,
+            } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::SetWorkspaceTrust {
+                        workspace_root,
+                        trusted,
+                    });
+                }
+            }
+            WorkerJob::SetExtraPaletteCommands { commands } => {
+                if let Some(ref tx) = self.picker_tx {
+                    let _ = tx.send(PickerJob::SetExtraCommands(commands));
+                }
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -975,9 +1060,62 @@ fn run_io_worker(
             WorkerJob::LoadConfig { path } => {
                 load_and_emit_config(&path, &event_tx, &wake);
             }
+            WorkerJob::EvaluateWorkspaceTrust { workspace_root } => {
+                evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);
+            }
+            WorkerJob::TrustWorkspace { workspace_root } => {
+                let store = WorkspaceTrustStore::new();
+                if let Err(err) = store.trust_workspace(&workspace_root) {
+                    let _ = event_tx.send(WorkerEvent::IoError {
+                        operation: "workspace-trust",
+                        path: workspace_root.clone(),
+                        message: err.to_string(),
+                    });
+                }
+                evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);
+            }
+            WorkerJob::UntrustWorkspace { workspace_root } => {
+                let store = WorkspaceTrustStore::new();
+                if let Err(err) = store.untrust_workspace(&workspace_root) {
+                    let _ = event_tx.send(WorkerEvent::IoError {
+                        operation: "workspace-untrust",
+                        path: workspace_root.clone(),
+                        message: err.to_string(),
+                    });
+                }
+                evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);
+            }
             _ => {}
         }
     }
+}
+
+fn map_trust_state(state: WorkspaceTrustState) -> TrustState {
+    match state {
+        WorkspaceTrustState::Restricted => TrustState::Restricted,
+        WorkspaceTrustState::Trusted => TrustState::Trusted,
+        WorkspaceTrustState::StaleConfig => TrustState::StaleConfig,
+    }
+}
+
+fn evaluate_trust_and_emit(
+    workspace_root: &Path,
+    event_tx: &Sender<WorkerEvent>,
+    wake: &WakeHandle,
+) {
+    let store = WorkspaceTrustStore::new();
+    let eval = store.evaluate(workspace_root);
+    let catalog = DeclarativeCatalog::load(
+        &default_extensions_dir(),
+        Some(&eval.canonical_root),
+        eval.state,
+    );
+    let _ = event_tx.send(WorkerEvent::WorkspaceTrustAndCatalog {
+        workspace_root: eval.canonical_root,
+        trust_state: map_trust_state(eval.state),
+        catalog: Box::new(catalog),
+    });
+    wake.wake();
 }
 
 fn load_and_emit_config(path: &Path, event_tx: &Sender<WorkerEvent>, wake: &WakeHandle) {
@@ -1106,14 +1244,17 @@ fn run_watcher_thread(
     let mut config_target: Option<((PathBuf, String), PathBuf)> = None;
     let mut pending_config: Option<(PathBuf, Instant)> = None;
 
+    // Alvo opcional de `.koda/` no workspace para detecção automática de `StaleConfig`.
+    let mut trust_ws_root: Option<PathBuf> = None;
+    let mut pending_trust_recheck: Option<Instant> = None;
+
     loop {
         let next_doc_due = pending_docs.values().map(|(_, due)| *due).min();
         let next_cfg_due = pending_config.as_ref().map(|(_, due)| *due);
-        let next_due = match (next_doc_due, next_cfg_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let next_due = [next_doc_due, next_cfg_due, pending_trust_recheck]
+            .into_iter()
+            .flatten()
+            .min();
 
         let timeout = next_due.map(|due| due.saturating_duration_since(Instant::now()));
 
@@ -1153,10 +1294,35 @@ fn run_watcher_thread(
                     let key = (norm_dir, normalize_filename(file_name.as_str()));
                     config_target = Some((key, full_path));
                 }
+                Ok(WatcherCmd::WatchWorkspaceTrust { workspace_root }) => {
+                    let norm_ws = normalize_dir(&workspace_root);
+                    // Vigia o diretório pai (raiz do workspace) para detectar criação/remoção de `.koda/`
+                    // e a própria pasta `.koda/` (recursiva) se já existir.
+                    register_watch_dir(&mut watcher, &mut watched_dirs, &norm_ws, &event_tx, &wake);
+                    let koda_dir = norm_ws.join(".koda");
+                    if koda_dir.is_dir()
+                        && let Some(w) = watcher.as_mut()
+                    {
+                        let _ = w.watch(&koda_dir, RecursiveMode::Recursive);
+                    }
+                    trust_ws_root = Some(norm_ws);
+                }
                 Ok(WatcherCmd::Shutdown) | Err(_) => break,
             },
             Ok(oper) if oper.index() == raw_idx => match oper.recv(&raw_rx) {
                 Ok(Ok(fs_event)) => {
+                    let now = Instant::now();
+                    if let Some(ref ws_root) = trust_ws_root
+                        && event_touches_koda_dir(&fs_event, ws_root)
+                    {
+                        let koda_dir = ws_root.join(".koda");
+                        if koda_dir.is_dir()
+                            && let Some(w) = watcher.as_mut()
+                        {
+                            let _ = w.watch(&koda_dir, RecursiveMode::Recursive);
+                        }
+                        pending_trust_recheck = Some(now + CONFIG_WATCHER_DEBOUNCE);
+                    }
                     process_notify_event(
                         &fs_event,
                         &doc_targets,
@@ -1164,7 +1330,7 @@ fn run_watcher_thread(
                         &self_saves,
                         &mut pending_docs,
                         &mut pending_config,
-                        Instant::now(),
+                        now,
                     );
                 }
                 Ok(Err(_)) => {}
@@ -1201,9 +1367,34 @@ fn run_watcher_thread(
             pending_config = None;
             load_and_emit_config(&path, &event_tx, &wake);
         }
+
+        // 3. Reavalia SHA-256 de `.koda/` após debounce de 200 ms (transição automática para StaleConfig).
+        if let Some(due) = pending_trust_recheck
+            && now >= due
+        {
+            pending_trust_recheck = None;
+            if let Some(ref ws_root) = trust_ws_root {
+                evaluate_trust_and_emit(ws_root, &event_tx, &wake);
+            }
+        }
     }
 
     drop(watcher);
+}
+
+fn event_touches_koda_dir(event: &Event, workspace_root: &Path) -> bool {
+    if matches!(event.kind, EventKind::Access(_)) {
+        return false;
+    }
+    let koda_dir = workspace_root.join(".koda");
+    event.paths.iter().any(|p| {
+        if p == &koda_dir || p.starts_with(&koda_dir) {
+            return true;
+        }
+        p.components().any(|c| {
+            matches!(c, Component::Normal(seg) if seg.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".koda")))
+        })
+    })
 }
 
 fn register_watch_dir(

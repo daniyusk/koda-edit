@@ -16,6 +16,7 @@ use crate::hit_test::OverlayButtonId;
 use crate::lsp::{DiagnosticCounts, DiagnosticSeverity};
 use crate::overlay::PickerKind;
 use crate::theme::{Rgba8, Style};
+use crate::trust::TrustState;
 
 /// Retângulo bidimensional em coordenadas de pixels do viewport.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -576,6 +577,10 @@ pub struct StatusBarFrame {
     pub config_error: Option<CompactString>,
     /// Cor de destaque para mensagens de erro na barra de status.
     pub error_fg: Rgba8,
+    /// Cor de destaque para avisos na barra de status (ex.: `[⚠ Restricted]`).
+    pub warning_fg: Rgba8,
+    /// Estado atual de *Workspace Trust* (`Restricted`, `Trusted` ou `StaleConfig`).
+    pub trust_state: TrustState,
     /// Contadores agregados de diagnósticos LSP no documento ativo.
     pub diagnostic_counts: DiagnosticCounts,
     /// Status/progresso LSP compacto (ex.: `"rust-analyzer: Indexing"`, `"LSP: Offline"`).

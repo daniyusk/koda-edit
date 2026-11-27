@@ -11,19 +11,122 @@
 //! *use-after-free* (UB / `SIGSEGV`).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use compact_str::CompactString;
+use koda_text::{BufferSnapshot, ByteOffset};
+use regex::{Regex, RegexBuilder};
 use tree_sitter::{LANGUAGE_VERSION, Language, MIN_COMPATIBLE_LANGUAGE_VERSION};
 
 use crate::SyntaxError;
 
+/// Teto rígido de bytes inspecionados na primeira linha para detecção de *shebang*
+/// (`first_line_pattern`), preservando a virtualização 2D (Invariante 5 de `koda-text`).
+pub const MAX_FIRST_LINE_MATCH_BYTES: usize = 256;
+
+/// Teto de memória do autômato compilado para `first_line_pattern` (64 KiB, anti-DoS).
+const FIRST_LINE_REGEX_SIZE_LIMIT: usize = 64 * 1024;
+
+/// Registro declarativo de um pacote de linguagem (proveniente de `$DATA_DIR/koda/extensions/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageRegistration {
+    /// Identificador canônico da linguagem (ex.: `"python"`, `"rust"`, `"zig"`).
+    pub language_id: CompactString,
+    /// Extensões de arquivo (sem ponto inicial, minúsculas).
+    pub extensions: Vec<CompactString>,
+    /// Nomes de arquivo exatos (ex.: `"Dockerfile"`, `"Justfile"`).
+    pub filenames: Vec<CompactString>,
+    /// Expressão regular opcional aplicada aos primeiros `<= 256` bytes da primeira linha (*shebang*).
+    pub first_line_pattern: Option<String>,
+    /// Caminho explícito da biblioteca compartilhada nativa (`grammars/<lang>.{dll,so,dylib}`).
+    pub grammar_path: Option<PathBuf>,
+    /// Diretório contendo arquivos `.scm` (`highlights.scm`, `injections.scm`, `locals.scm`, `indents.scm`).
+    pub queries_dir: Option<PathBuf>,
+    /// Quando `true`, atualiza exclusivamente queries `.scm` sem sobrescrever a gramática
+    /// existente nem sinalizar substituição de LSP/formatters da linguagem.
+    pub highlights_only: bool,
+}
+
+/// Extrai no máximo [`MAX_FIRST_LINE_MATCH_BYTES`] bytes (alinhados a fronteira UTF-8)
+/// da primeira linha de `snapshot`, sem jamais materializar linhas gigantes.
+#[must_use]
+pub fn extract_bounded_first_line(snapshot: &BufferSnapshot) -> Option<String> {
+    let buf = snapshot.buffer();
+    let total = buf.len();
+    if total == 0 {
+        return None;
+    }
+    let line0_end = buf
+        .try_line_byte_range(0)
+        .map_or(total, |r| r.end.0)
+        .min(total);
+    let capped_end = line0_end.min(MAX_FIRST_LINE_MATCH_BYTES);
+    if capped_end == 0 {
+        return None;
+    }
+    let floor_end = buf
+        .try_floor_char_boundary(ByteOffset(capped_end))
+        .unwrap_or(ByteOffset::ZERO);
+    if floor_end.0 == 0 {
+        return None;
+    }
+    let iter = buf.try_chunks_in_range(ByteOffset::ZERO..floor_end).ok()?;
+    let mut out = String::with_capacity(floor_end.0);
+    for chunk_res in iter {
+        let chunk = chunk_res.ok()?;
+        let remaining = floor_end.0.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let s = chunk.as_str();
+        if s.len() <= remaining {
+            out.push_str(s);
+        } else {
+            let mut cut = remaining;
+            while cut > 0 && !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&s[..cut]);
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 /// Contrato desacoplado de descoberta e carregamento de gramáticas Tree-sitter
-/// e suas respectivas queries `highlights.scm`.
+/// e suas respectivas queries `.scm`.
 pub trait GrammarProvider: Send + Sync {
     /// Identifica a linguagem canônica (ex.: `"rust"`, `"toml"`, `"json"`) a
     /// partir do caminho/extensão do arquivo.
     fn language_for_path(&self, path: &Path) -> Option<CompactString>;
+
+    /// Identifica a linguagem canônica a partir da primeira linha do documento (*shebang* /
+    /// `first_line_pattern`), aplicando teto rígido de [`MAX_FIRST_LINE_MATCH_BYTES`].
+    fn language_for_first_line(&self, first_line: &str) -> Option<CompactString> {
+        let _ = first_line;
+        None
+    }
+
+    /// Detecta a linguagem canônica combinando `path` (prioritário) e fallback por `first_line`.
+    fn detect_language(
+        &self,
+        path: Option<&Path>,
+        first_line: Option<&str>,
+    ) -> Option<CompactString> {
+        if let Some(p) = path
+            && let Some(lang) = self.language_for_path(p)
+        {
+            return Some(lang);
+        }
+        first_line.and_then(|line| self.language_for_first_line(line))
+    }
 
     /// Carrega a [`Language`] para `lang`, validando obrigatoriamente
     /// `Language::abi_version()` contra `[MIN_COMPATIBLE_LANGUAGE_VERSION..=LANGUAGE_VERSION]`.
@@ -31,6 +134,33 @@ pub trait GrammarProvider: Send + Sync {
 
     /// Retorna o texto-fonte da query `highlights.scm` para `lang`.
     fn highlight_query(&self, lang: &str) -> Result<Cow<'static, str>, SyntaxError>;
+
+    /// Retorna o texto-fonte opcional de uma query auxiliar (`"highlights"`, `"injections"`,
+    /// `"locals"`, `"indents"`) para `lang`.
+    fn query_source(
+        &self,
+        lang: &str,
+        query_name: &str,
+    ) -> Result<Option<Cow<'static, str>>, SyntaxError> {
+        if query_name == "highlights" {
+            self.highlight_query(lang).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Indica se o registro dinâmico ativo para `lang` opera em modo `highlights_only = true`.
+    fn is_highlights_only(&self, lang: &str) -> bool {
+        let _ = lang;
+        false
+    }
+
+    /// Registra dinamicamente um pacote de linguagem (gramática nativa, queries `.scm`,
+    /// extensões, nomes de arquivo e `first_line_pattern`).
+    fn register_language(&self, reg: LanguageRegistration) -> Result<(), SyntaxError> {
+        let _ = reg;
+        Ok(())
+    }
 }
 
 /// Valida que `language` possui `abi_version()` compatível com o runtime
@@ -122,13 +252,31 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from(".koda-data")
 }
 
+#[derive(Debug, Default)]
+struct DynamicLanguageEntry {
+    grammar_path: Option<PathBuf>,
+    queries_dir: Option<PathBuf>,
+    highlights_only: bool,
+}
+
+#[derive(Debug, Default)]
+struct DynamicLanguageRegistry {
+    languages: HashMap<CompactString, DynamicLanguageEntry>,
+    extensions: HashMap<CompactString, CompactString>,
+    filenames: HashMap<CompactString, CompactString>,
+    first_line_patterns: Vec<(CompactString, Regex)>,
+}
+
 /// Provedor híbrido de gramáticas: verifica primeiro gramáticas estáticas
-/// habilitadas por *feature* (`lang-rust`, `lang-toml`, `lang-json`) e, em caso
-/// negativo, carrega nativamente de `$DATA_DIR/grammars/<lang>.{dll,so,dylib}`
-/// + `$DATA_DIR/queries/<lang>/highlights.scm` via `libloading` em arena vitalícia.
+/// habilitadas por *feature* (`lang-rust`, `lang-toml`, `lang-json`) e pacotes
+/// declarativos registrados de `$DATA_DIR/koda/extensions/`, carregando
+/// bibliotecas nativas de `$DATA_DIR/grammars/<lang>.{dll,so,dylib}` +
+/// queries `.scm` via `libloading` em arena vitalícia.
 #[derive(Debug, Clone)]
 pub struct HybridGrammarProvider {
     data_dir: PathBuf,
+    extensions_dir: PathBuf,
+    dynamic_registry: Arc<RwLock<DynamicLanguageRegistry>>,
 }
 
 impl Default for HybridGrammarProvider {
@@ -138,23 +286,39 @@ impl Default for HybridGrammarProvider {
 }
 
 impl HybridGrammarProvider {
-    /// Cria um [`HybridGrammarProvider`] apontando para [`default_data_dir`].
+    /// Cria um [`HybridGrammarProvider`] apontando para [`default_data_dir`] e
+    /// `$DATA_DIR/koda/extensions/`.
     pub fn new() -> Self {
+        let data_dir = default_data_dir();
+        let extensions_dir = default_extensions_dir_from(&data_dir);
         Self {
-            data_dir: default_data_dir(),
+            data_dir,
+            extensions_dir,
+            dynamic_registry: Arc::new(RwLock::new(DynamicLanguageRegistry::default())),
         }
     }
 
     /// Cria um [`HybridGrammarProvider`] com diretório de dados explícito
     /// (útil para instalação portátil e testes determinísticos).
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
-        Self { data_dir }
+        let extensions_dir = data_dir.join("extensions");
+        Self {
+            data_dir,
+            extensions_dir,
+            dynamic_registry: Arc::new(RwLock::new(DynamicLanguageRegistry::default())),
+        }
     }
 
     /// Diretório raiz `$DATA_DIR` utilizado para gramáticas e queries dinâmicas.
     #[inline]
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Diretório de extensões declarativas (`$DATA_DIR/koda/extensions`).
+    #[inline]
+    pub fn extensions_dir(&self) -> &Path {
+        &self.extensions_dir
     }
 
     /// Caminho canônico da pasta de bibliotecas compartilhadas (`$DATA_DIR/grammars`).
@@ -166,10 +330,16 @@ impl HybridGrammarProvider {
     /// Caminho canônico da query `highlights.scm` dinâmica de `lang`.
     #[inline]
     pub fn query_path_for(&self, lang: &str) -> PathBuf {
+        self.query_file_path_for(lang, "highlights")
+    }
+
+    /// Caminho canônico da query `<query_name>.scm` dinâmica de `lang`.
+    #[inline]
+    pub fn query_file_path_for(&self, lang: &str, query_name: &str) -> PathBuf {
         self.data_dir
             .join("queries")
             .join(lang)
-            .join("highlights.scm")
+            .join(format!("{query_name}.scm"))
     }
 
     /// Tenta resolver uma gramática estática habilitada por feature de compilação.
@@ -198,23 +368,91 @@ impl HybridGrammarProvider {
         }
     }
 
-    /// Resolve o primeiro caminho existente em `$DATA_DIR/grammars/` para `lang`.
+    /// Resolve o primeiro caminho existente em registros dinâmicos, `$DATA_DIR/grammars/`
+    /// ou `$DATA_DIR/koda/extensions/*/grammars/` para `lang`.
     #[cfg(feature = "dynamic")]
     fn find_dynamic_library_path(&self, lang: &str) -> Option<PathBuf> {
+        if let Ok(guard) = self.dynamic_registry.read()
+            && let Some(entry) = guard.languages.get(lang)
+            && let Some(ref explicit) = entry.grammar_path
+            && explicit.is_file()
+        {
+            return Some(explicit.clone());
+        }
+
         let dir = self.grammars_dir();
-        let ext = native_library_extension();
-        let underscore = lang.replace('-', "_");
-        let candidates = [
-            dir.join(format!("{lang}.{ext}")),
-            dir.join(format!("tree_sitter_{underscore}.{ext}")),
-            dir.join(format!("libtree_sitter_{underscore}.{ext}")),
-        ];
-        candidates.into_iter().find(|p| p.is_file())
+        if let Some(found) = find_grammar_in_dir(&dir, lang) {
+            return Some(found);
+        }
+
+        if let Ok(entries) = std::fs::read_dir(&self.extensions_dir) {
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            for ext_dir in dirs {
+                let gdir = ext_dir.join("grammars");
+                if let Some(found) = find_grammar_in_dir(&gdir, lang) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
+
+    fn dynamic_query_file_for(&self, lang: &str, query_name: &str) -> Option<PathBuf> {
+        let guard = self.dynamic_registry.read().ok()?;
+        let entry = guard.languages.get(lang)?;
+        let qdir = entry.queries_dir.as_ref()?;
+        let path = qdir.join(format!("{query_name}.scm"));
+        path.is_file().then_some(path)
+    }
+}
+
+#[cfg(feature = "dynamic")]
+fn find_grammar_in_dir(dir: &Path, lang: &str) -> Option<PathBuf> {
+    let ext = native_library_extension();
+    let underscore = lang.replace('-', "_");
+    let candidates = [
+        dir.join(format!("{lang}.{ext}")),
+        dir.join(format!("tree_sitter_{underscore}.{ext}")),
+        dir.join(format!("libtree_sitter_{underscore}.{ext}")),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn default_extensions_dir_from(data_dir: &Path) -> PathBuf {
+    if std::env::var("KODA_DATA_DIR").is_ok_and(|v| !v.trim().is_empty()) {
+        return data_dir.join("extensions");
+    }
+    if let Some(parent) = data_dir.parent() {
+        return parent.join("koda").join("extensions");
+    }
+    data_dir.join("extensions")
 }
 
 impl GrammarProvider for HybridGrammarProvider {
     fn language_for_path(&self, path: &Path) -> Option<CompactString> {
+        if let Ok(guard) = self.dynamic_registry.read() {
+            if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+                if let Some(lang) = guard.filenames.get(file_name) {
+                    return Some(lang.clone());
+                }
+                let lower = file_name.to_ascii_lowercase();
+                if let Some(lang) = guard.filenames.get(lower.as_str()) {
+                    return Some(lang.clone());
+                }
+            }
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                let lower = ext.to_ascii_lowercase();
+                if let Some(lang) = guard.extensions.get(lower.as_str()) {
+                    return Some(lang.clone());
+                }
+            }
+        }
+
         if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
             if file_name.eq_ignore_ascii_case("Cargo.lock") {
                 return Some(CompactString::const_new("toml"));
@@ -250,7 +488,44 @@ impl GrammarProvider for HybridGrammarProvider {
         Some(CompactString::const_new(lang))
     }
 
+    fn language_for_first_line(&self, first_line: &str) -> Option<CompactString> {
+        let mut limit = first_line.len().min(MAX_FIRST_LINE_MATCH_BYTES);
+        while limit > 0 && !first_line.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let sample = first_line[..limit].trim_end_matches(['\r', '\n']);
+        if sample.is_empty() {
+            return None;
+        }
+
+        if let Ok(guard) = self.dynamic_registry.read() {
+            for (lang, re) in guard.first_line_patterns.iter().rev() {
+                if re.is_match(sample) {
+                    return Some(lang.clone());
+                }
+            }
+        }
+        None
+    }
+
     fn load_grammar(&self, lang: &str) -> Result<Language, SyntaxError> {
+        // Se uma extensão registrou uma gramática nativa explícita (não `highlights_only`),
+        // ela tem precedência; caso contrário tenta embutida -> diretórios dinâmicos.
+        #[cfg(feature = "dynamic")]
+        {
+            let explicit_path = self.dynamic_registry.read().ok().and_then(|guard| {
+                guard
+                    .languages
+                    .get(lang)
+                    .filter(|e| !e.highlights_only)
+                    .and_then(|e| e.grammar_path.clone())
+                    .filter(|p| p.is_file())
+            });
+            if let Some(lib_path) = explicit_path {
+                return dynamic_arena::load_language_from_shared_lib(lang, &lib_path);
+            }
+        }
+
         if let Some(static_lang) = Self::load_static_grammar(lang) {
             validate_language_abi(lang, &static_lang)?;
             return Ok(static_lang);
@@ -275,10 +550,24 @@ impl GrammarProvider for HybridGrammarProvider {
     }
 
     fn highlight_query(&self, lang: &str) -> Result<Cow<'static, str>, SyntaxError> {
+        // 1. Queries `.scm` registradas dinamicamente (incluindo extensões `highlights_only = true`).
+        if let Some(dyn_path) = self.dynamic_query_file_for(lang, "highlights") {
+            return match std::fs::read_to_string(&dyn_path) {
+                Ok(source) => Ok(Cow::Owned(source)),
+                Err(err) => Err(SyntaxError::QueryIo {
+                    language: CompactString::new(lang),
+                    path: dyn_path,
+                    message: err.to_string(),
+                }),
+            };
+        }
+
+        // 2. Queries embutidas de compilação.
         if let Some(static_query) = Self::static_highlight_query(lang) {
             return Ok(Cow::Borrowed(static_query));
         }
 
+        // 3. Diretório legado `$DATA_DIR/queries/<lang>/highlights.scm`.
         let query_path = self.query_path_for(lang);
         match std::fs::read_to_string(&query_path) {
             Ok(source) => Ok(Cow::Owned(source)),
@@ -288,6 +577,115 @@ impl GrammarProvider for HybridGrammarProvider {
                 message: err.to_string(),
             }),
         }
+    }
+
+    fn query_source(
+        &self,
+        lang: &str,
+        query_name: &str,
+    ) -> Result<Option<Cow<'static, str>>, SyntaxError> {
+        if query_name == "highlights" {
+            return self.highlight_query(lang).map(Some);
+        }
+        if let Some(dyn_path) = self.dynamic_query_file_for(lang, query_name) {
+            return match std::fs::read_to_string(&dyn_path) {
+                Ok(source) => Ok(Some(Cow::Owned(source))),
+                Err(err) => Err(SyntaxError::QueryIo {
+                    language: CompactString::new(lang),
+                    path: dyn_path,
+                    message: err.to_string(),
+                }),
+            };
+        }
+        let fallback_path = self.query_file_path_for(lang, query_name);
+        if fallback_path.is_file() {
+            return match std::fs::read_to_string(&fallback_path) {
+                Ok(source) => Ok(Some(Cow::Owned(source))),
+                Err(err) => Err(SyntaxError::QueryIo {
+                    language: CompactString::new(lang),
+                    path: fallback_path,
+                    message: err.to_string(),
+                }),
+            };
+        }
+        Ok(None)
+    }
+
+    fn is_highlights_only(&self, lang: &str) -> bool {
+        self.dynamic_registry
+            .read()
+            .ok()
+            .and_then(|g| g.languages.get(lang).map(|e| e.highlights_only))
+            .unwrap_or(false)
+    }
+
+    fn register_language(&self, reg: LanguageRegistration) -> Result<(), SyntaxError> {
+        let compiled_pattern = match reg.first_line_pattern {
+            Some(ref pat) => {
+                let re = RegexBuilder::new(pat)
+                    .size_limit(FIRST_LINE_REGEX_SIZE_LIMIT)
+                    .build()
+                    .map_err(|err| SyntaxError::InvalidFirstLinePattern {
+                        language: reg.language_id.clone(),
+                        pattern: pat.clone(),
+                        message: err.to_string(),
+                    })?;
+                Some(re)
+            }
+            None => None,
+        };
+
+        let mut guard = self
+            .dynamic_registry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+
+        for ext in &reg.extensions {
+            let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() {
+                guard
+                    .extensions
+                    .insert(CompactString::new(norm), reg.language_id.clone());
+            }
+        }
+        for name in &reg.filenames {
+            if !name.is_empty() {
+                guard
+                    .filenames
+                    .insert(name.clone(), reg.language_id.clone());
+            }
+        }
+        if let Some(re) = compiled_pattern {
+            guard
+                .first_line_patterns
+                .retain(|(lang, _)| *lang != reg.language_id);
+            guard
+                .first_line_patterns
+                .push((reg.language_id.clone(), re));
+        }
+
+        let entry = guard.languages.entry(reg.language_id).or_default();
+        if reg.highlights_only {
+            // Modo `highlights_only = true`: atualiza somente `queries_dir` sem
+            // sobrescrever gramática nativa prévia (a menos que nenhuma exista).
+            if reg.queries_dir.is_some() {
+                entry.queries_dir = reg.queries_dir;
+            }
+            if entry.grammar_path.is_none() {
+                entry.grammar_path = reg.grammar_path;
+            }
+            entry.highlights_only = true;
+        } else {
+            if reg.grammar_path.is_some() {
+                entry.grammar_path = reg.grammar_path;
+            }
+            if reg.queries_dir.is_some() {
+                entry.queries_dir = reg.queries_dir;
+            }
+            entry.highlights_only = false;
+        }
+
+        Ok(())
     }
 }
 
@@ -702,5 +1100,96 @@ mod tests {
         validate_language_abi("json", &lang).expect("ABI valid");
         let q_src = provider.highlight_query("json").expect("json query");
         tree_sitter::Query::new(&lang, &q_src).expect("json highlights query compiles");
+    }
+
+    #[test]
+    fn dynamic_language_registration_supports_first_line_pattern_and_highlights_only() {
+        use koda_text::TextBuffer;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "koda_syntax_dyn_lang_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let qdir = tmp.join("ext/queries/rust");
+        std::fs::create_dir_all(&qdir).expect("mkdir qdir");
+        std::fs::write(qdir.join("highlights.scm"), "(line_comment) @comment\n")
+            .expect("write custom highlights");
+        std::fs::write(qdir.join("locals.scm"), "(block) @local.scope\n")
+            .expect("write locals");
+
+        let provider = HybridGrammarProvider::with_data_dir(tmp.clone());
+
+        // 1. Registra linguagem com `first_line_pattern` (shebang) e extensões customizadas.
+        provider
+            .register_language(LanguageRegistration {
+                language_id: CompactString::const_new("python"),
+                extensions: vec![CompactString::const_new("pyw")],
+                filenames: vec![CompactString::const_new("SConstruct")],
+                first_line_pattern: Some(String::from(r"^#!.*\bpython[23]?\b")),
+                grammar_path: None,
+                queries_dir: None,
+                highlights_only: false,
+            })
+            .expect("register python");
+
+        assert_eq!(
+            provider.language_for_path(Path::new("script.pyw")).as_deref(),
+            Some("python")
+        );
+        assert_eq!(
+            provider.language_for_path(Path::new("SConstruct")).as_deref(),
+            Some("python")
+        );
+        assert_eq!(
+            provider
+                .detect_language(Some(Path::new("bin/tool")), Some("#!/usr/bin/env python3"))
+                .as_deref(),
+            Some("python")
+        );
+
+        // Primeira linha gigante é recortada em <= 256 bytes sem materializar a linha inteira.
+        let giant_first_line = format!("#!/usr/bin/env python3 {}\nprint(1)\n", "x".repeat(4096));
+        let buf = TextBuffer::from_str(&giant_first_line);
+        let snap = BufferSnapshot::from_buffer(&buf, 0);
+        let extracted = extract_bounded_first_line(&snap).expect("first line");
+        assert!(extracted.len() <= MAX_FIRST_LINE_MATCH_BYTES);
+        assert_eq!(
+            provider.language_for_first_line(&extracted).as_deref(),
+            Some("python")
+        );
+
+        // 2. Registro `highlights_only = true` atualiza `.scm` de `rust` preservando gramática estática.
+        provider
+            .register_language(LanguageRegistration {
+                language_id: CompactString::const_new("rust"),
+                extensions: Vec::new(),
+                filenames: Vec::new(),
+                first_line_pattern: None,
+                grammar_path: None,
+                queries_dir: Some(qdir.clone()),
+                highlights_only: true,
+            })
+            .expect("register rust highlights_only");
+
+        assert!(provider.is_highlights_only("rust"));
+        assert_eq!(
+            provider.highlight_query("rust").expect("custom rust query").as_ref(),
+            "(line_comment) @comment\n"
+        );
+        assert_eq!(
+            provider
+                .query_source("rust", "locals")
+                .expect("locals query")
+                .as_deref(),
+            Some("(block) @local.scope\n")
+        );
+        #[cfg(feature = "lang-rust")]
+        {
+            let lang = provider.load_grammar("rust").expect("static rust preserved");
+            validate_language_abi("rust", &lang).expect("abi ok");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

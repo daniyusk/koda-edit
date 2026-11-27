@@ -128,6 +128,7 @@ fn mock_server_config(
         args: Vec::new(),
         env: env_vars,
         initialization_options: None,
+        root_markers: Vec::new(),
         source,
     }
 }

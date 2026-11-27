@@ -253,4 +253,10 @@ pub enum CoreEffect {
         /// Identificador da transação a descartar.
         tx_id: u64,
     },
+    /// Solicita ao host aprovar explicitamente o workspace atual (`:workspace-trust`),
+    /// computando e pinando o digest SHA-256 de `.koda/` fora do repositório.
+    TrustWorkspace,
+    /// Solicita ao host revogar a confiança do workspace atual (`:workspace-untrust`),
+    /// removendo o registro pinado e retornando a `TrustState::Restricted`.
+    UntrustWorkspace,
 }

@@ -26,8 +26,8 @@ use std::path::PathBuf;
 use compact_str::CompactString;
 
 pub use provider::{
-    GrammarProvider, HybridGrammarProvider, default_data_dir, native_library_extension,
-    validate_language_abi,
+    GrammarProvider, HybridGrammarProvider, LanguageRegistration, MAX_FIRST_LINE_MATCH_BYTES,
+    default_data_dir, extract_bounded_first_line, native_library_extension, validate_language_abi,
 };
 pub use roles::{HighlightSpan, SyntaxRole};
 pub use session::{
@@ -106,6 +106,15 @@ pub enum SyntaxError {
         /// Mensagem do `LanguageError`.
         message: String,
     },
+    /// Expressão regular inválida em `first_line_pattern` ao registrar linguagem.
+    InvalidFirstLinePattern {
+        /// Nome canônico da linguagem.
+        language: CompactString,
+        /// Padrão regex inválido.
+        pattern: String,
+        /// Mensagem do compilador regex.
+        message: String,
+    },
 }
 
 impl fmt::Display for SyntaxError {
@@ -164,6 +173,14 @@ impl fmt::Display for SyntaxError {
             Self::ParserLanguage { language, message } => {
                 write!(f, "parser rejected language '{language}': {message}")
             }
+            Self::InvalidFirstLinePattern {
+                language,
+                pattern,
+                message,
+            } => write!(
+                f,
+                "invalid first_line_pattern '{pattern}' for '{language}': {message}"
+            ),
         }
     }
 }

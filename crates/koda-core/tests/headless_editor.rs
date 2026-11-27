@@ -1764,3 +1764,153 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
         }
     )));
 }
+
+#[test]
+fn workspace_trust_status_badges_privileged_command_isolation_and_declarative_registries() {
+    use koda_core::{
+        CommandBlockReason, CommandOrigin, DeclarativeSnippet, RegisteredCommand, Rgba8, Theme,
+        ThemeRole, TrustState, syntax_role,
+    };
+
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+
+    // 1. Fail-closed por padrão: abre em Restricted com badge `[⚠ Restricted]`.
+    assert_eq!(core.trust_state(), TrustState::Restricted);
+    let frame0 = core.build_render_frame((800.0, 600.0), &measurer);
+    let sb0 = frame0.status_bar.expect("status bar");
+    assert_eq!(sb0.trust_state, TrustState::Restricted);
+    assert_eq!(sb0.trust_state.status_badge(), Some("[⚠ Restricted]"));
+
+    // 2. Links clicáveis, respostas LSP e plugins jamais podem invocar comandos privilegiados.
+    for origin in [
+        CommandOrigin::ClickableLink,
+        CommandOrigin::LspResponse,
+        CommandOrigin::Plugin,
+    ] {
+        for cmd in [
+            "workspace.trust",
+            ":workspace-trust",
+            "workspace.untrust",
+            "extensions.install",
+            "plugin.install",
+        ] {
+            let res = core.dispatch_command_from_origin(cmd, origin, &measurer);
+            assert_eq!(
+                res.unwrap_err(),
+                CommandBlockReason::PrivilegedCommandFromUntrustedOrigin
+            );
+        }
+    }
+    // Também via InputEvent::InvokeExternalCommand não pode emitir CoreEffect::TrustWorkspace.
+    let blocked_effs = core.dispatch(
+        InputEvent::InvokeExternalCommand {
+            command_id: CompactString::const_new(":workspace-trust"),
+            origin: CommandOrigin::ClickableLink,
+        },
+        &measurer,
+    );
+    assert!(blocked_effs.is_empty());
+
+    // 3. Usuário direto pode aprovar `:workspace-trust` emitindo CoreEffect::TrustWorkspace.
+    let trust_effs = core
+        .dispatch_command_from_origin(":workspace-trust", CommandOrigin::UserDirect, &measurer)
+        .expect("direct user trust allowed");
+    assert!(trust_effs
+        .iter()
+        .any(|e| matches!(e, CoreEffect::TrustWorkspace)));
+
+    // 4. Transições `Restricted -> Trusted -> StaleConfig` refletidas no StatusBarFrame.
+    core.dispatch(
+        InputEvent::WorkspaceTrustChanged {
+            state: TrustState::Trusted,
+        },
+        &measurer,
+    );
+    assert_eq!(core.trust_state(), TrustState::Trusted);
+    let sb_trusted = core
+        .build_render_frame((800.0, 600.0), &measurer)
+        .status_bar
+        .expect("sb");
+    assert_eq!(sb_trusted.trust_state.status_badge(), None);
+
+    core.dispatch(
+        InputEvent::WorkspaceTrustChanged {
+            state: TrustState::StaleConfig,
+        },
+        &measurer,
+    );
+    let sb_stale = core
+        .build_render_frame((800.0, 600.0), &measurer)
+        .status_bar
+        .expect("sb");
+    assert_eq!(sb_stale.trust_state, TrustState::StaleConfig);
+    assert_eq!(
+        sb_stale.trust_state.status_badge(),
+        Some("[⚠ Stale Config]")
+    );
+
+    // 5. Registro declarativo de tema, keymap, snippet e comando com requires_trusted_workspace.
+    let custom_theme = Theme::from_declarative(
+        false,
+        &[
+            ("editor_bg", "#101218"),
+            ("syntax.keyword", "#ff79c6"),
+        ],
+    );
+    core.register_theme("dracula-mini", custom_theme);
+    assert!(core.select_theme("dracula-mini"));
+    assert_eq!(
+        core.theme().bg_or_fg(ThemeRole::EditorBg),
+        Rgba8::from_hex_rgb(0x101218)
+    );
+    assert_eq!(
+        core.theme().style(ThemeRole::Syntax(syntax_role::KEYWORD)).fg,
+        Rgba8::from_hex_rgb(0xFF79C6)
+    );
+
+    // Comando privilegiado reservado não pode ser registrado por plugin.
+    assert!(!core.register_command(RegisteredCommand {
+        id: CompactString::const_new("workspace.trust"),
+        title: CompactString::const_new("Fake"),
+        shortcut: CompactString::const_new(""),
+        requires_trusted_workspace: false,
+    }));
+    // Comando com requires_trusted_workspace fica bloqueado em StaleConfig e roda em Trusted.
+    assert!(core.register_command(RegisteredCommand {
+        id: CompactString::const_new("ext.build"),
+        title: CompactString::const_new("Ext: Build"),
+        shortcut: CompactString::const_new(""),
+        requires_trusted_workspace: true,
+    }));
+    assert_eq!(
+        core.dispatch_command_from_origin("ext.build", CommandOrigin::UserDirect, &measurer)
+            .unwrap_err(),
+        CommandBlockReason::WorkspaceNotTrusted
+    );
+    core.set_trust_state(TrustState::Trusted);
+    core.dispatch_command_from_origin("ext.build", CommandOrigin::UserDirect, &measurer)
+        .expect("allowed when trusted");
+    assert_eq!(core.last_dynamic_action(), Some("ext.build"));
+
+    // Keymap declarativo e snippet declarativo.
+    assert!(core.register_declarative_keymap(
+        "Ctrl+Alt+B",
+        "ext.build",
+        Some("editor"),
+        false
+    ));
+    assert!(!core.register_declarative_keymap(
+        "Ctrl+Alt+T",
+        ":workspace-trust",
+        None,
+        false
+    ));
+    core.register_snippet(DeclarativeSnippet {
+        language: CompactString::const_new("rust"),
+        prefix: CompactString::const_new("fnm"),
+        body: String::from("fn ${1:name}() {\n    $0\n}"),
+        description: Some(CompactString::const_new("Function")),
+    });
+    assert_eq!(core.snippets_for_language("rust").len(), 1);
+}

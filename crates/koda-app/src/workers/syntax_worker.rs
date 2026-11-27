@@ -19,8 +19,9 @@ use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
 use koda_core::{DocumentId, SyntaxMode as CoreSyntaxMode};
 use koda_syntax::{
-    CompiledLanguage, GrammarProvider, HybridGrammarProvider, ParseOutcome, ParsedTree, Parser,
-    SyntaxConfig, Tree, admit_document, parse_snapshot_with_options, text_edit_to_input_edit,
+    CompiledLanguage, GrammarProvider, HybridGrammarProvider, LanguageRegistration, ParseOutcome,
+    ParsedTree, Parser, SyntaxConfig, Tree, admit_document, extract_bounded_first_line,
+    parse_snapshot_with_options, text_edit_to_input_edit,
 };
 use koda_text::{BufferSnapshot, TextEditEvent};
 
@@ -43,6 +44,9 @@ pub(crate) enum SyntaxJob {
         max_line_bytes: usize,
         cancel: Arc<AtomicBool>,
     },
+    /// Registra dinamicamente pacotes de linguagem de extensões declarativas e invalida
+    /// entradas afetadas do cache de linguagens compiladas (suporta `highlights_only = true`).
+    RegisterLanguages(Vec<LanguageRegistration>),
     /// Remove o estado sintático de um documento fechado (liberando sua `Tree` no worker).
     CloseDoc { doc_id: DocumentId },
     /// **Camada 6:** libera uma [`ParsedTree`] substituída pela UI fora da thread principal.
@@ -96,6 +100,14 @@ fn run_syntax_worker_with_provider(
             SyntaxJob::DropTree(old_tree) => {
                 // Camada 6: `ts_tree_delete` ocorre estritamente na thread worker.
                 drop(old_tree);
+            }
+            SyntaxJob::RegisterLanguages(regs) => {
+                for reg in regs {
+                    let lang_id = reg.language_id.clone();
+                    if provider.register_language(reg).is_ok() {
+                        compiled_cache.remove(&lang_id);
+                    }
+                }
             }
             SyntaxJob::CloseDoc { doc_id } => {
                 docs.remove(&doc_id);
@@ -185,7 +197,9 @@ fn run_syntax_worker_with_provider(
                     continue;
                 }
 
-                let Some(lang_name) = provider.language_for_path(&path) else {
+                let first_line = extract_bounded_first_line(&snapshot);
+                let Some(lang_name) = provider.detect_language(Some(&path), first_line.as_deref())
+                else {
                     docs.remove(&doc_id);
                     let _ = event_tx.send(WorkerEvent::SyntaxReady {
                         doc_id,

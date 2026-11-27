@@ -30,6 +30,7 @@ frizbee = { version = "0.13", default-features = false, features = ["std"] }
 ignore = "0.4"
 koda-core = { path = "../koda-core" }
 koda-lsp = { path = "../koda-lsp" }
+koda-plugin = { path = "../koda-plugin" }
 koda-render = { path = "../koda-render" }
 koda-syntax = { path = "../koda-syntax" }
 koda-text = { path = "../koda-text" }

@@ -31,6 +31,7 @@ pub mod render_frame;
 pub mod snippet;
 pub mod syntax;
 pub mod theme;
+pub mod trust;
 pub mod view;
 pub mod workspace;
 
@@ -56,7 +57,7 @@ pub use hit_test::{
 pub use input::{ImeEvent, InputEvent};
 pub use keymap::{
     BindingTarget, ContextFlags, ContextMatcher, EditorMode, FocusTarget, KeyContext,
-    KeyResolution, KeyResolver, KeyTrie, KeyTrieEntry,
+    KeyResolution, KeyResolver, KeyTrie, KeyTrieEntry, parse_context_matcher, parse_key_sequence,
 };
 pub use lsp::{
     DiagnosticCode, DiagnosticCounts, DiagnosticPayload, DiagnosticRelatedInfo, DiagnosticSeverity,
@@ -74,8 +75,8 @@ pub use lsp::{
 };
 pub use overlay::{
     ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FindField, FindReplaceState, HoverCardState,
-    MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem, PickerKind, PickerState, RenamePromptState,
-    SignatureHelpState, filter_picker_items_local,
+    MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem, PickerKind, PickerState, RegisteredCommand,
+    RenamePromptState, SignatureHelpState, filter_picker_items_local,
 };
 pub use render_frame::{
     CompletionItemVisual, CompletionOverlayFrame, CursorVisual, DiagnosticUndercurlRect,
@@ -84,10 +85,17 @@ pub use render_frame::{
     RenderFrame, RenderRow, RenderSpan, RenameOverlayFrame, ScrollbarVisual, SearchHighlightRect,
     SelectionRect, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TabItemVisual,
 };
-pub use snippet::{ParsedSnippet, ParsedTabStopGroup, SnippetSession, parse_snippet};
+pub use snippet::{
+    DeclarativeSnippet, ParsedSnippet, ParsedTabStopGroup, SnippetCatalog, SnippetSession,
+    parse_snippet,
+};
 pub use syntax::{
     HighlightSpan, SyntaxHighlighter, SyntaxMode, ViewportHighlightCache, shift_highlight_spans,
 };
 pub use theme::{Rgba8, Style, StyleAttrs, Theme, ThemeRole, syntax_role};
+pub use trust::{
+    CommandBlockReason, CommandOrigin, TrustState, authorize_command, is_privileged_action,
+    is_privileged_command_id,
+};
 pub use view::{ImePreedit, View};
 pub use workspace::{DividerLayout, Pane, PaneLayout, PaneNode, SplitAxis, Workspace};

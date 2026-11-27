@@ -141,6 +141,8 @@ pub struct ServerConfig {
     pub env: Vec<(String, String)>,
     /// Opções de inicialização específicas do servidor (`initializationOptions`).
     pub initialization_options: Option<Box<RawValue>>,
+    /// Marcadores declarativos de raiz do workspace (ex.: `["pyproject.toml", ".git"]`).
+    pub root_markers: Vec<String>,
     /// Origem da configuração (`UserGlobal` vs. `WorkspaceLocal`).
     pub source: ConfigSource,
 }
@@ -312,6 +314,7 @@ pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 enum SupervisorCmd {
     RegisterServer(ServerConfig),
+    UnregisterServer(ServerConfigId),
     SetWorkspaceTrust {
         workspace_root: WorkspaceRoot,
         trust: WorkspaceTrust,
@@ -399,6 +402,11 @@ impl LspSupervisor {
     /// Registra ou atualiza uma configuração de servidor de linguagem.
     pub fn register_server(&self, config: ServerConfig) -> Result<(), LspError> {
         self.send_cmd(SupervisorCmd::RegisterServer(config))
+    }
+
+    /// Remove uma configuração de servidor previamente registrada e encerra suas instâncias ativas.
+    pub fn unregister_server(&self, id: ServerConfigId) -> Result<(), LspError> {
+        self.send_cmd(SupervisorCmd::UnregisterServer(id))
     }
 
     /// Atualiza o estado do portão de *Workspace Trust* para `workspace_root`.
@@ -1020,6 +1028,18 @@ impl Coordinator {
             SupervisorCmd::RegisterServer(cfg) => {
                 self.configs.insert(cfg.id.clone(), cfg);
             }
+            SupervisorCmd::UnregisterServer(id) => {
+                self.configs.remove(&id);
+                let active_keys: Vec<ServerKey> = self
+                    .instances
+                    .keys()
+                    .filter(|k| k.config_id == id)
+                    .cloned()
+                    .collect();
+                for key in active_keys {
+                    self.initiate_shutdown(&key, StopReason::Requested, false);
+                }
+            }
             SupervisorCmd::SetWorkspaceTrust {
                 workspace_root,
                 trust,
@@ -1039,6 +1059,30 @@ impl Coordinator {
                         .collect();
                     for key in keys {
                         self.ensure_started(&key);
+                    }
+                } else {
+                    // Fail-closed: ao revogar confiança ou entrar em StaleConfig,
+                    // encerra quaisquer servidores que dependam de confiança neste workspace.
+                    let untrusted_keys: Vec<ServerKey> = self
+                        .instances
+                        .iter()
+                        .filter(|(k, inst)| {
+                            k.workspace_root == workspace_root
+                                && matches!(
+                                    inst.state,
+                                    InstanceState::Starting { .. }
+                                        | InstanceState::Running { .. }
+                                        | InstanceState::Backoff { .. }
+                                )
+                                && self
+                                    .configs
+                                    .get(&k.config_id)
+                                    .is_some_and(|cfg| !self.is_trusted(cfg, &k.workspace_root))
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in untrusted_keys {
+                        self.initiate_shutdown(&key, StopReason::Requested, false);
                     }
                 }
             }
@@ -1189,6 +1233,10 @@ impl Coordinator {
     }
 
     fn is_trusted(&self, cfg: &ServerConfig, workspace_root: &WorkspaceRoot) -> bool {
+        let points_into_workspace = command_points_inside_workspace(&cfg.command, workspace_root.as_path());
+        if points_into_workspace {
+            return self.trust_map.get(workspace_root) == Some(&WorkspaceTrust::Trusted);
+        }
         match cfg.source {
             ConfigSource::UserGlobal => true,
             ConfigSource::WorkspaceLocal => {
@@ -1984,6 +2032,21 @@ pub fn compute_exponential_backoff(base: Duration, max: Duration, attempt: u32) 
     base.saturating_mul(factor).min(max)
 }
 
+fn command_points_inside_workspace(command: &std::path::Path, workspace_root: &std::path::Path) -> bool {
+    let raw = command.to_string_lossy();
+    // Qualquer caminho relativo explícito (`./...`, `../...`, `sub/bin`) resolve contra o workspace.
+    if command.is_relative() && (raw.contains('/') || raw.contains('\\')) {
+        return true;
+    }
+    if command.is_absolute() {
+        let norm_ws = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let norm_cmd = std::fs::canonicalize(command).unwrap_or_else(|_| command.to_path_buf());
+        return norm_cmd.starts_with(&norm_ws);
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2075,5 +2138,26 @@ mod tests {
             .expect("end emits immediately");
         assert_eq!(ended.active_count, 0);
         assert!(ended.status_text.is_none());
+    }
+
+    #[test]
+    fn command_points_inside_workspace_detects_relative_and_nested_binaries() {
+        let ws = std::path::Path::new("/tmp/untrusted-repo");
+        assert!(command_points_inside_workspace(
+            std::path::Path::new("./node_modules/.bin/tsserver"),
+            ws
+        ));
+        assert!(command_points_inside_workspace(
+            std::path::Path::new("target/debug/my-lsp"),
+            ws
+        ));
+        assert!(command_points_inside_workspace(
+            std::path::Path::new("/tmp/untrusted-repo/bin/lsp"),
+            ws
+        ));
+        assert!(!command_points_inside_workspace(
+            std::path::Path::new("rust-analyzer"),
+            ws
+        ));
     }
 }

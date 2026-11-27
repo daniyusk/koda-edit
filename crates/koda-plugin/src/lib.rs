@@ -20,3 +20,95 @@
 //!
 //! Consulte `AGENTS.md` e `docs/architecture/ADR-005-plugin-ecosystem-and-formatting.md`
 //! para os invariantes arquiteturais obrigatórios da Fase 5.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+pub mod manifest;
+pub mod registry;
+pub mod trust;
+
+pub use manifest::{
+    CommandContribution, DEFAULT_PLUGIN_MAX_FUEL, DEFAULT_TIMEOUT_MS, ExecCommandPolicy,
+    FormatterContribution, KeymapContribution, LanguageConfigFile, LanguageConfigOutcome,
+    LanguageContribution, LspContribution, MAX_READ_BYTES_PER_CALL,
+    MAX_READ_BYTES_PER_INVOCATION, MAX_TIMEOUT_MS, MAX_WASM_MEMORY_BYTES, ManifestDiagnostic,
+    ManifestDiagnosticLevel, ManifestParseOutcome, PluginCapabilities, PluginLimits,
+    PluginManifest, PluginMeta, PluginRuntime, SnippetContribution, ThemeContribution,
+    is_reserved_privileged_command_id, parse_language_config_toml, parse_plugin_manifest,
+    parse_theme_colors_toml, span_to_line_col,
+};
+pub use registry::{
+    DeclarativeCatalog, ExtensionLoadDiagnostic, ExtensionOrigin, FormatterRegistry, FormatterSpec,
+    LoadedExtension, ResolvedCommand, ResolvedKeymap, ResolvedLanguagePack, ResolvedLspServer,
+    ResolvedSnippet, ResolvedTheme,
+};
+pub use trust::{
+    TrustError, TrustEvaluation, TrustRecord, WorkspaceTrustState, WorkspaceTrustStore,
+    compute_koda_config_hash, normalize_canonical_path_key, sha256_hex,
+};
+
+/// Resolve o diretório de dados padrão `$DATA_DIR/koda` do ecossistema de extensões e
+/// confiança de workspace (respeitando `KODA_DATA_DIR` como override explícito).
+#[must_use]
+pub fn default_koda_data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("KODA_DATA_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return PathBuf::from(local).join("koda");
+        }
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
+            return PathBuf::from(appdata).join("koda");
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE")
+            && !profile.trim().is_empty()
+        {
+            return PathBuf::from(profile)
+                .join(".local")
+                .join("share")
+                .join("koda");
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("koda");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("koda");
+        }
+    }
+
+    PathBuf::from(".koda-data")
+}
+
+/// Diretório padrão de extensões declarativas instaladas (`$DATA_DIR/koda/extensions`).
+#[must_use]
+pub fn default_extensions_dir() -> PathBuf {
+    default_koda_data_dir().join("extensions")
+}
+
+/// Diretório padrão de pinagem SHA-256 de *Workspace Trust* (`$DATA_DIR/koda/workspace_trust`).
+#[must_use]
+pub fn default_workspace_trust_dir() -> PathBuf {
+    default_koda_data_dir().join("workspace_trust")
+}

@@ -7,14 +7,74 @@
 //! atômica junto ao `ChangeSet` do completion.
 
 use core::ops::Range;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use compact_str::CompactString;
 use koda_text::{
     Bias, ByteOffset, MARK_LAYER_SNIPPET_TABSTOPS, MarkId, MarkTree, ResolvedSpan, SelectionRange,
     SelectionSet, TextBuffer,
 };
 
 use crate::arena::{DocumentId, ViewId};
+
+/// Definição declarativa de snippet registrada por uma extensão (`[[snippets]]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarativeSnippet {
+    /// Linguagem alvo (ex.: `"rust"`, `"python"`, ou `"*"` para global).
+    pub language: CompactString,
+    /// Prefixo de ativação do snippet.
+    pub prefix: CompactString,
+    /// Corpo na sintaxe de snippet LSP (`$1`, `${1:default}`, `$0`).
+    pub body: String,
+    /// Descrição curta opcional.
+    pub description: Option<CompactString>,
+}
+
+/// Catálogo leve de snippets declarativos indexado por linguagem.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SnippetCatalog {
+    by_language: HashMap<CompactString, Vec<DeclarativeSnippet>>,
+}
+
+impl SnippetCatalog {
+    /// Cria um catálogo vazio de snippets declarativos.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registra ou atualiza (por `(language, prefix)`) um snippet declarativo.
+    pub fn register(&mut self, snippet: DeclarativeSnippet) {
+        let lang = CompactString::new(snippet.language.to_ascii_lowercase());
+        let list = self.by_language.entry(lang).or_default();
+        if let Some(existing) = list.iter_mut().find(|s| s.prefix == snippet.prefix) {
+            *existing = snippet;
+        } else {
+            list.push(snippet);
+        }
+    }
+
+    /// Retorna todos os snippets aplicáveis a `language` (específicos + curinga `"*"`).
+    #[must_use]
+    pub fn for_language(&self, language: &str) -> Vec<&DeclarativeSnippet> {
+        let lower = language.to_ascii_lowercase();
+        let mut out = Vec::new();
+        if let Some(specific) = self.by_language.get(lower.as_str()) {
+            out.extend(specific.iter());
+        }
+        if lower != "*"
+            && let Some(global) = self.by_language.get("*")
+        {
+            out.extend(global.iter());
+        }
+        out
+    }
+
+    /// Remove todos os snippets registrados.
+    pub fn clear(&mut self) {
+        self.by_language.clear();
+    }
+}
 
 /// Grupo de intervalos (espelhos) que compartilham o mesmo índice de tab-stop
 /// (ex.: `$1` aparecendo duas vezes no snippet).

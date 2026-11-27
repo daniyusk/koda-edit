@@ -20,15 +20,17 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use koda_core::{
-    CoreEffect, DocumentId, EditorConfig, EditorCore, HighlightSpan as CoreHighlightSpan,
-    InputEvent, Modifiers, Rect, SyntaxHighlighter, SyntaxMode, Tier2IndexingState,
+    CoreEffect, DeclarativeSnippet, DocumentId, EditorConfig, EditorCore,
+    HighlightSpan as CoreHighlightSpan, InputEvent, Modifiers, PickerItem, Rect, RegisteredCommand,
+    SyntaxHighlighter, SyntaxMode, Theme, Tier2IndexingState, TrustState,
     default_config_toml_template,
 };
+use koda_plugin::{DeclarativeCatalog, FormatterRegistry};
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, SystemClipboard,
     TextSystem, WgpuBackend,
 };
-use koda_syntax::{ParsedTree, ViewportHighlighter};
+use koda_syntax::{LanguageRegistration, ParsedTree, ViewportHighlighter};
 use koda_text::BufferSnapshot;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -256,6 +258,8 @@ pub struct KodaApp {
     wake: WakeHandle,
 
     app_start: Instant,
+    workspace_root: PathBuf,
+    formatters: FormatterRegistry,
     config_path: PathBuf,
     config_watched: bool,
     base_config: Arc<EditorConfig>,
@@ -324,7 +328,10 @@ impl KodaApp {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         workers.submit(WorkerJob::SetWorkspaceRoot {
-            root: workspace_root,
+            root: workspace_root.clone(),
+        });
+        workers.submit(WorkerJob::EvaluateWorkspaceTrust {
+            workspace_root: workspace_root.clone(),
         });
 
         // Carrega `config.toml` e registra watcher no diretório pai (debounce 200 ms).
@@ -374,6 +381,8 @@ impl KodaApp {
             workers,
             wake,
             app_start: opts.process_start,
+            workspace_root,
+            formatters: FormatterRegistry::new(),
             config_path,
             config_watched,
             base_config,
@@ -691,6 +700,16 @@ impl KodaApp {
                 }
                 CoreEffect::AbortWorkspaceEdit { tx_id } => {
                     self.workers.submit(WorkerJob::AbortWorkspaceEdit { tx_id });
+                }
+                CoreEffect::TrustWorkspace => {
+                    self.workers.submit(WorkerJob::TrustWorkspace {
+                        workspace_root: self.workspace_root.clone(),
+                    });
+                }
+                CoreEffect::UntrustWorkspace => {
+                    self.workers.submit(WorkerJob::UntrustWorkspace {
+                        workspace_root: self.workspace_root.clone(),
+                    });
                 }
             }
         }
@@ -1023,6 +1042,13 @@ impl KodaApp {
                         DirtyFlags::CONTENT,
                     );
                 }
+                WorkerEvent::WorkspaceTrustAndCatalog {
+                    workspace_root,
+                    trust_state,
+                    catalog,
+                } => {
+                    self.apply_workspace_trust_and_catalog(workspace_root, trust_state, *catalog);
+                }
                 WorkerEvent::IoError {
                     operation,
                     path,
@@ -1035,6 +1061,125 @@ impl KodaApp {
                 }
             }
         }
+    }
+
+    fn apply_workspace_trust_and_catalog(
+        &mut self,
+        workspace_root: PathBuf,
+        trust_state: TrustState,
+        catalog: DeclarativeCatalog,
+    ) {
+        for load_diag in &catalog.diagnostics {
+            for diag in &load_diag.diagnostics {
+                eprintln!(
+                    "koda: diagnóstico em {} ({}): {}",
+                    load_diag.file_path.display(),
+                    diag.format_short(),
+                    diag.message
+                );
+            }
+        }
+
+        // 1. Atualiza TrustState no núcleo síncrono e no supervisor LSP.
+        self.dispatch_core_event(
+            InputEvent::WorkspaceTrustChanged { state: trust_state },
+            DirtyFlags::CONTENT,
+        );
+        self.workers.submit(WorkerJob::SetLspWorkspaceTrust {
+            workspace_root,
+            trusted: trust_state.is_trusted(),
+        });
+
+        // 2. Registra pacotes de linguagem no `koda-syntax` (`GrammarProvider`) e no `koda-core`.
+        let mut syntax_regs = Vec::with_capacity(catalog.languages.len());
+        for lang in &catalog.languages {
+            if !lang.highlights_only {
+                self.editor.register_language_mapping(
+                    lang.language_id.as_str(),
+                    &lang.extensions,
+                    &lang.filenames,
+                );
+            }
+            syntax_regs.push(LanguageRegistration {
+                language_id: lang.language_id.clone(),
+                extensions: lang.extensions.clone(),
+                filenames: lang.filenames.clone(),
+                first_line_pattern: lang.first_line_pattern.clone(),
+                grammar_path: lang.grammar_native.clone(),
+                queries_dir: lang.queries_dir.clone(),
+                highlights_only: lang.highlights_only,
+            });
+        }
+        if !syntax_regs.is_empty() {
+            self.workers.submit(WorkerJob::RegisterSyntaxLanguages {
+                languages: syntax_regs,
+            });
+        }
+
+        // 3. Registra definições declarativas `[lsp.<id>]` no supervisor LSP (já filtradas quanto a `highlights_only`).
+        if !catalog.lsp_servers.is_empty() {
+            self.workers.submit(WorkerJob::RegisterLspServers {
+                servers: catalog.lsp_servers,
+            });
+        }
+
+        // 4. Armazena registro de formatters `[formatters.<id>]`.
+        self.formatters = catalog.formatters;
+
+        // 5. Registra temas, keymaps, snippets e comandos declarativos no `koda-core` e Command Palette.
+        let mut extra_palette_items: Vec<PickerItem> = Vec::new();
+        for theme_spec in &catalog.themes {
+            let base_is_light = theme_spec.base.eq_ignore_ascii_case("light");
+            let theme = Theme::from_declarative(base_is_light, &theme_spec.colors);
+            self.editor.register_theme(theme_spec.id.clone(), theme);
+            extra_palette_items.push(PickerItem {
+                id: CompactString::new(format!("theme.{}", theme_spec.id)),
+                label: CompactString::new(format!("Theme: {}", theme_spec.name)),
+                detail: None,
+                match_indices: Vec::new(),
+            });
+        }
+
+        for km in &catalog.keymaps {
+            let _ = self.editor.register_declarative_keymap(
+                km.keys.as_str(),
+                km.action.as_str(),
+                km.when.as_deref(),
+                km.unbind,
+            );
+        }
+
+        for sn in catalog.snippets {
+            self.editor.register_snippet(DeclarativeSnippet {
+                language: sn.language,
+                prefix: sn.prefix,
+                body: sn.body,
+                description: sn.description,
+            });
+        }
+
+        for cmd in catalog.commands {
+            let palette_item = PickerItem {
+                id: cmd.id.clone(),
+                label: cmd.title.clone(),
+                detail: cmd
+                    .requires_trusted_workspace
+                    .then(|| CompactString::const_new("trusted")),
+                match_indices: Vec::new(),
+            };
+            if self.editor.register_command(RegisteredCommand {
+                id: cmd.id,
+                title: cmd.title,
+                shortcut: CompactString::const_new(""),
+                requires_trusted_workspace: cmd.requires_trusted_workspace,
+            }) {
+                extra_palette_items.push(palette_item);
+            }
+        }
+
+        self.workers.submit(WorkerJob::SetExtraPaletteCommands {
+            commands: extra_palette_items,
+        });
     }
 
     fn sync_ime_cursor_area(&mut self) {

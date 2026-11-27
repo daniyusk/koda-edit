@@ -31,7 +31,10 @@ use crate::hit_test::{
     SelectionGranularity,
 };
 use crate::input::{ImeEvent, InputEvent};
-use crate::keymap::{ContextFlags, EditorMode, FocusTarget, KeyContext, KeyResolution, KeyResolver};
+use crate::keymap::{
+    ContextFlags, ContextMatcher, EditorMode, FocusTarget, KeyContext, KeyResolution, KeyResolver,
+    parse_context_matcher, parse_key_sequence,
+};
 use crate::lsp::{
     DiagnosticCounts, DiagnosticSeverity, LSP_FLUSH_DEBOUNCE_MS, LspCodeActionItem, LspLocation,
     LspPosition, LspPositionEncoding, LspRequestKind, LspServerCapabilitiesSummary, LspSyncStatus,
@@ -40,7 +43,7 @@ use crate::lsp::{
 };
 use crate::overlay::{
     ActiveOverlay, FindField, FindReplaceState, HoverCardState, MiniInput, PickerItem, PickerKind,
-    PickerState, RenamePromptState, SignatureHelpState,
+    PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
 };
 use crate::render_frame::{
     CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame, ImePreeditVisual,
@@ -48,9 +51,12 @@ use crate::render_frame::{
     PickerOverlayFrame, Rect, RenderFrame, RenderRow, RenderSpan, ScrollbarVisual,
     SearchHighlightRect, SelectionRect, StatusBarFrame, TabBarFrame, TabItemVisual,
 };
-use crate::snippet::SnippetSession;
+use crate::snippet::{DeclarativeSnippet, SnippetCatalog, SnippetSession};
 use crate::syntax::{HighlightSpan, SyntaxHighlighter, SyntaxMode};
 use crate::theme::{Rgba8, Style, Theme, ThemeRole};
+use crate::trust::{
+    CommandBlockReason, CommandOrigin, TrustState, authorize_command, is_privileged_command_id,
+};
 use crate::workspace::{PaneLayout, SplitAxis, Workspace};
 
 /// Limite máximo de bytes copiados por operação de clipboard para evitar OOM
@@ -154,6 +160,14 @@ pub struct EditorCore {
     pub(crate) ws_edit_tx_gen: u64,
     pub(crate) pending_workspace_edit: Option<PendingWorkspaceEditTx>,
     pub(crate) status_notice: Option<CompactString>,
+
+    trust_state: TrustState,
+    custom_themes: HashMap<CompactString, Theme>,
+    active_theme_name: Option<CompactString>,
+    snippet_catalog: SnippetCatalog,
+    registered_commands: Vec<RegisteredCommand>,
+    extra_language_extensions: HashMap<CompactString, CompactString>,
+    extra_language_filenames: HashMap<CompactString, CompactString>,
 }
 
 impl Default for EditorCore {
@@ -218,6 +232,13 @@ impl EditorCore {
             ws_edit_tx_gen: 0,
             pending_workspace_edit: None,
             status_notice: None,
+            trust_state: TrustState::Restricted,
+            custom_themes: HashMap::new(),
+            active_theme_name: None,
+            snippet_catalog: SnippetCatalog::new(),
+            registered_commands: Vec::new(),
+            extra_language_extensions: HashMap::new(),
+            extra_language_filenames: HashMap::new(),
         }
     }
 
@@ -323,6 +344,188 @@ impl EditorCore {
     #[inline]
     pub fn last_dynamic_action(&self) -> Option<&str> {
         self.last_dynamic_action.as_deref()
+    }
+
+    /// Estado atual de *Workspace Trust* (`Restricted`, `Trusted` ou `StaleConfig`).
+    #[inline]
+    pub const fn trust_state(&self) -> TrustState {
+        self.trust_state
+    }
+
+    /// Atualiza diretamente o [`TrustState`] da sessão.
+    #[inline]
+    pub fn set_trust_state(&mut self, state: TrustState) {
+        self.trust_state = state;
+    }
+
+    /// Registra um tema visual declarativo (proveniente de extensão `plugin.toml`).
+    pub fn register_theme(&mut self, id: impl Into<CompactString>, theme: Theme) {
+        let key = CompactString::new(id.into().to_ascii_lowercase());
+        let is_active = self
+            .active_theme_name
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(key.as_str()));
+        self.custom_themes.insert(key, theme);
+        if is_active {
+            self.theme = theme;
+        }
+    }
+
+    /// Seleciona um tema por nome (`"dark"`, `"light"` ou tema registrado por extensão).
+    /// Retorna `true` se o tema foi encontrado e aplicado.
+    pub fn select_theme(&mut self, id: &str) -> bool {
+        let lower = id.trim().to_ascii_lowercase();
+        if lower == "dark" {
+            self.theme = Theme::dark();
+            self.active_theme_name = Some(CompactString::const_new("dark"));
+            self.config_mut().theme = ThemePreset::Dark;
+            return true;
+        }
+        if lower == "light" {
+            self.theme = Theme::light();
+            self.active_theme_name = Some(CompactString::const_new("light"));
+            self.config_mut().theme = ThemePreset::Light;
+            return true;
+        }
+        if let Some(&theme) = self.custom_themes.get(lower.as_str()) {
+            self.theme = theme;
+            self.active_theme_name = Some(CompactString::new(lower));
+            return true;
+        }
+        false
+    }
+
+    /// Registra um atalho declarativo (`[[keymaps]]`) no [`KeyResolver`].
+    ///
+    /// Bloqueia qualquer tentativa de vincular comandos privilegiados de Trust/instalação.
+    pub fn register_declarative_keymap(
+        &mut self,
+        keys: &str,
+        action_id: &str,
+        when: Option<&str>,
+        unbind: bool,
+    ) -> bool {
+        let Some(sequence) = parse_key_sequence(keys) else {
+            return false;
+        };
+        let matcher = match when {
+            Some(expr) => match parse_context_matcher(expr) {
+                Some(m) => m,
+                None => return false,
+            },
+            None => ContextMatcher::always(),
+        };
+        if unbind {
+            self.key_resolver.unbind_with_context(&sequence, matcher);
+            return true;
+        }
+        if is_privileged_command_id(action_id) {
+            return false;
+        }
+        let action = command_id_to_action(action_id)
+            .unwrap_or_else(|| Action::Dynamic(CompactString::new(action_id)));
+        self.key_resolver
+            .bind_chord_with_context(&sequence, matcher, action);
+        true
+    }
+
+    /// Registra um snippet declarativo (`[[snippets]]`) no [`SnippetCatalog`].
+    pub fn register_snippet(&mut self, snippet: DeclarativeSnippet) {
+        self.snippet_catalog.register(snippet);
+    }
+
+    /// Consulta os snippets declarativos disponíveis para `language`.
+    #[must_use]
+    pub fn snippets_for_language(&self, language: &str) -> Vec<&DeclarativeSnippet> {
+        self.snippet_catalog.for_language(language)
+    }
+
+    /// Registra um comando declarativo (`[[commands]]`) na Command Palette.
+    /// Retorna `false` se o comando tentar sequestrar um ID privilegiado reservado.
+    pub fn register_command(&mut self, cmd: RegisteredCommand) -> bool {
+        if is_privileged_command_id(&cmd.id) {
+            return false;
+        }
+        self.registered_commands.retain(|c| c.id != cmd.id);
+        self.registered_commands.push(cmd);
+        true
+    }
+
+    /// Lista de comandos declarativos registrados por extensões.
+    #[inline]
+    #[must_use]
+    pub fn registered_commands(&self) -> &[RegisteredCommand] {
+        &self.registered_commands
+    }
+
+    /// Registra extensões e nomes de arquivo adicionais para detecção de `language_id` LSP.
+    pub fn register_language_mapping(
+        &mut self,
+        language_id: &str,
+        extensions: &[CompactString],
+        filenames: &[CompactString],
+    ) {
+        let lang = CompactString::new(language_id);
+        for ext in extensions {
+            let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() {
+                self.extra_language_extensions
+                    .insert(CompactString::new(norm), lang.clone());
+            }
+        }
+        for name in filenames {
+            if !name.is_empty() {
+                self.extra_language_filenames
+                    .insert(name.clone(), lang.clone());
+            }
+        }
+    }
+
+    /// Resolve o `language_id` canônico para `path` consultando extensões declarativas
+    /// registradas e, em seguida, o mapeamento embutido [`detect_lsp_language_id`].
+    #[must_use]
+    pub fn detect_language_id_for_path(&self, path: &Path) -> Option<CompactString> {
+        if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+            && let Some(lang) = self.extra_language_filenames.get(file_name)
+        {
+            return Some(lang.clone());
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if let Some(lang) = self.extra_language_extensions.get(lower.as_str()) {
+                return Some(lang.clone());
+            }
+        }
+        detect_lsp_language_id(path).map(CompactString::const_new)
+    }
+
+    /// Despacha um comando por ID validando rigorosamente [`CommandOrigin`] e [`TrustState`].
+    ///
+    /// Links clicáveis, respostas LSP e plugins jamais podem invocar comandos privilegiados
+    /// (`:workspace-trust`, `:workspace-untrust`, instalação de extensões).
+    pub fn dispatch_command_from_origin(
+        &mut self,
+        command_id: &str,
+        origin: CommandOrigin,
+        measurer: &dyn TextMeasurer,
+    ) -> Result<Vec<CoreEffect>, CommandBlockReason> {
+        let requires_trusted = self
+            .registered_commands
+            .iter()
+            .find(|c| c.id.as_str() == command_id)
+            .is_some_and(|c| c.requires_trusted_workspace);
+
+        if let Err(reason) = authorize_command(command_id, origin, requires_trusted, self.trust_state)
+        {
+            self.status_notice = Some(CompactString::new(reason.to_string()));
+            return Err(reason);
+        }
+
+        let mut effects = Vec::new();
+        let action = command_id_to_action(command_id)
+            .unwrap_or_else(|| Action::Dynamic(CompactString::new(command_id)));
+        self.execute_action(action, measurer, &mut effects);
+        Ok(effects)
     }
 
     /// Última resposta LSP interativa aceita após validação da tripla
@@ -819,6 +1022,23 @@ impl EditorCore {
                     )));
                 }
             },
+            InputEvent::WorkspaceTrustChanged { state } => {
+                self.trust_state = state;
+                self.status_notice = match state {
+                    TrustState::Trusted => Some(CompactString::const_new("Workspace trusted")),
+                    TrustState::Restricted => None,
+                    TrustState::StaleConfig => Some(CompactString::const_new(
+                        ".koda/ changed on disk — run :workspace-trust to re-approve",
+                    )),
+                };
+            }
+            InputEvent::InvokeExternalCommand { command_id, origin } => {
+                if let Ok(extra) =
+                    self.dispatch_command_from_origin(command_id.as_str(), origin, measurer)
+                {
+                    effects.extend(extra);
+                }
+            }
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
                 if self.config.word_wrap {
@@ -1233,11 +1453,25 @@ impl EditorCore {
                 let mut next = (*self.config).clone();
                 next.theme = preset;
                 let arc = Arc::new(next);
+                self.active_theme_name = Some(CompactString::const_new(preset.as_str()));
                 self.apply_config(Arc::clone(&arc));
                 effects.push(CoreEffect::ConfigApplied(arc));
             }
+            Action::SetNamedTheme(name) => {
+                if !self.select_theme(&name) {
+                    self.status_notice = Some(CompactString::new(format!(
+                        "Theme '{name}' not found"
+                    )));
+                }
+            }
             Action::OpenConfig => {
                 effects.push(CoreEffect::OpenConfigFile);
+            }
+            Action::TrustWorkspace => {
+                effects.push(CoreEffect::TrustWorkspace);
+            }
+            Action::UntrustWorkspace => {
+                effects.push(CoreEffect::UntrustWorkspace);
             }
             Action::LspHover => {
                 self.request_lsp_interactive(LspRequestKind::Hover, effects);
@@ -1282,7 +1516,18 @@ impl EditorCore {
                 self.exit_snippet_session();
             }
             Action::Dynamic(name) => {
-                self.last_dynamic_action = Some(name);
+                let requires_trusted = self
+                    .registered_commands
+                    .iter()
+                    .find(|c| c.id == name)
+                    .is_some_and(|c| c.requires_trusted_workspace);
+                if requires_trusted && !self.trust_state.is_trusted() {
+                    self.status_notice = Some(CompactString::const_new(
+                        "Command requires a trusted workspace (:workspace-trust)",
+                    ));
+                } else {
+                    self.last_dynamic_action = Some(name);
+                }
             }
         }
     }
@@ -1838,6 +2083,8 @@ impl EditorCore {
             PickerKind::CommandPalette => {
                 if let Some(action) = command_id_to_action(item.id.as_str()) {
                     self.execute_action(action, measurer, effects);
+                } else if self.registered_commands.iter().any(|c| c.id == item.id) {
+                    self.execute_action(Action::Dynamic(item.id.clone()), measurer, effects);
                 }
             }
             PickerKind::LspLocations | PickerKind::CodeActions => {
@@ -3824,6 +4071,8 @@ impl EditorCore {
     fn build_status_bar(&self, rect: Rect) -> StatusBarFrame {
         let style = self.theme.style(ThemeRole::StatusBarFg);
         let error_fg = self.theme.style(ThemeRole::ErrorFg).fg;
+        let warning_fg = self.theme.style(ThemeRole::DiagnosticWarning).fg;
+        let trust_state = self.trust_state;
         let pending_chord = self.key_resolver.pending_label().map(CompactString::new);
         let config_error = self
             .config_diagnostics
@@ -3859,6 +4108,8 @@ impl EditorCore {
                 indexing_state: doc.indexing_state().clone(),
                 config_error,
                 error_fg,
+                warning_fg,
+                trust_state,
                 diagnostic_counts: doc.diagnostics().counts(),
                 lsp_status,
             };
@@ -3878,6 +4129,8 @@ impl EditorCore {
             indexing_state: crate::document::Tier2IndexingState::NotApplicable,
             config_error,
             error_fg,
+            warning_fg,
+            trust_state,
             diagnostic_counts: DiagnosticCounts::default(),
             lsp_status: active_lsp_progress,
         }
@@ -4043,15 +4296,23 @@ impl EditorCore {
         let max_bytes = self.config.max_lsp_bytes;
         let max_line_bytes = self.config.max_lsp_line_bytes;
 
-        let Some(doc) = self.workspace.document_mut(doc_id) else {
+        let Some(doc) = self.workspace.document(doc_id) else {
             return;
         };
         let Some(path) = doc.path().map(Path::to_path_buf) else {
-            doc.set_lsp_status(LspSyncStatus::NotApplicable);
+            if let Some(d) = self.workspace.document_mut(doc_id) {
+                d.set_lsp_status(LspSyncStatus::NotApplicable);
+            }
             return;
         };
-        let Some(lang) = detect_lsp_language_id(&path) else {
-            doc.set_lsp_status(LspSyncStatus::NotApplicable);
+        let Some(lang) = self.detect_language_id_for_path(&path) else {
+            if let Some(d) = self.workspace.document_mut(doc_id) {
+                d.set_lsp_status(LspSyncStatus::NotApplicable);
+            }
+            return;
+        };
+
+        let Some(doc) = self.workspace.document_mut(doc_id) else {
             return;
         };
 
@@ -4071,7 +4332,7 @@ impl EditorCore {
         effects.push(CoreEffect::LspOpen {
             doc_id,
             path,
-            language_id: CompactString::const_new(lang),
+            language_id: lang,
             lsp_version,
             snapshot,
         });
@@ -4695,7 +4956,16 @@ fn command_id_to_action(id: &str) -> Option<Action> {
         "lsp.references" => Action::LspReferences,
         "lsp.code_action" => Action::LspCodeAction,
         "lsp.rename" => Action::LspRename,
-        _ => return None,
+        "workspace.trust" | ":workspace-trust" => Action::TrustWorkspace,
+        "workspace.untrust" | ":workspace-untrust" => Action::UntrustWorkspace,
+        other => {
+            if let Some(theme_id) = other.strip_prefix("theme.")
+                && !theme_id.is_empty()
+            {
+                return Some(Action::SetNamedTheme(CompactString::new(theme_id)));
+            }
+            return None;
+        }
     })
 }
 

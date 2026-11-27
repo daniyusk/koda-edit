@@ -19,6 +19,7 @@ use crate::lsp::{
 };
 use crate::overlay::{PickerItem, PickerKind};
 use crate::syntax::SyntaxMode;
+use crate::trust::{CommandOrigin, TrustState};
 
 /// Eventos do ciclo de composição IME do sistema operacional.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +273,19 @@ pub enum InputEvent {
         tx_id: u64,
         /// Quantidade de arquivos fechados promovidos + ops estruturais, ou erro de commit.
         result: Result<usize, CompactString>,
+    },
+    /// Atualização do estado de *Workspace Trust* avaliado pelo host (`koda-plugin`).
+    WorkspaceTrustChanged {
+        /// Novo estado criptograficamente verificado (`Restricted`, `Trusted` ou `StaleConfig`).
+        state: TrustState,
+    },
+    /// Tentativa de invocação de comando originada por link clicável, resposta LSP ou plugin
+    /// (bloqueada automaticamente para comandos privilegiados de Trust/instalação).
+    InvokeExternalCommand {
+        /// Identificador canônico do comando solicitado.
+        command_id: CompactString,
+        /// Origem da invocação para verificação de privilégios.
+        origin: CommandOrigin,
     },
     /// Redimensionamento do viewport da janela em pixels.
     Resize {

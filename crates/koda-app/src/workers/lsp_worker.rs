@@ -39,8 +39,9 @@ use koda_lsp::{
     SignatureHelpContext, SignatureHelpParams, SignatureHelpTriggerKind, SupervisorConfig,
     SupervisorEvent, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, TextDocumentSyncKind, VersionedTextDocumentIdentifier,
-    WorkspaceEdit, WorkspaceRoot, file_path_to_url, methods, url_to_file_path,
+    WorkspaceEdit, WorkspaceRoot, WorkspaceTrust, file_path_to_url, methods, url_to_file_path,
 };
+use koda_plugin::{ExtensionOrigin, ResolvedLspServer};
 use koda_text::BufferSnapshot;
 use serde_json::value::RawValue;
 use url::Url;
@@ -52,6 +53,11 @@ use crate::workers::WorkerEvent;
 #[derive(Debug)]
 pub(super) enum LspJob {
     SetWorkspaceRoot(PathBuf),
+    SetWorkspaceTrust {
+        workspace_root: PathBuf,
+        trusted: bool,
+    },
+    RegisterServers(Vec<ResolvedLspServer>),
     Open {
         doc_id: DocumentId,
         path: PathBuf,
@@ -126,6 +132,7 @@ struct LspBridge {
     fallback_workspace_root: PathBuf,
     lang_to_server: HashMap<CompactString, ServerConfigId>,
     server_langs: HashMap<ServerConfigId, Vec<CompactString>>,
+    server_root_markers: HashMap<ServerConfigId, Vec<CompactString>>,
     servers: HashMap<ServerKey, ServerRuntime>,
     docs: HashMap<DocumentId, OpenDoc>,
     uri_to_doc: HashMap<Url, DocumentId>,
@@ -155,6 +162,7 @@ pub(super) fn run_lsp_bridge(
         fallback_workspace_root: fallback_root,
         lang_to_server: HashMap::new(),
         server_langs: HashMap::new(),
+        server_root_markers: HashMap::new(),
         servers: HashMap::new(),
         docs: HashMap::new(),
         uri_to_doc: HashMap::new(),
@@ -191,13 +199,49 @@ impl LspBridge {
             args: Vec::new(),
             env: Vec::new(),
             initialization_options: None,
+            root_markers: vec!["Cargo.toml".to_owned()],
             source: ConfigSource::UserGlobal,
         };
         if self.supervisor.register_server(ra_cfg).is_ok() {
             self.lang_to_server
                 .insert(CompactString::const_new("rust"), ra_id.clone());
             self.server_langs
-                .insert(ra_id, vec![CompactString::const_new("rust")]);
+                .insert(ra_id.clone(), vec![CompactString::const_new("rust")]);
+            self.server_root_markers
+                .insert(ra_id, vec![CompactString::const_new("Cargo.toml")]);
+        }
+    }
+
+    fn register_declarative_servers(&mut self, servers: Vec<ResolvedLspServer>) {
+        for srv in servers {
+            let id = ServerConfigId::new(srv.id.as_str());
+            let init_opts = srv
+                .initialization_options_json
+                .as_deref()
+                .and_then(|raw| RawValue::from_string(raw.to_owned()).ok());
+            let source = match srv.origin {
+                ExtensionOrigin::UserGlobal => ConfigSource::UserGlobal,
+                ExtensionOrigin::WorkspaceLocal => ConfigSource::WorkspaceLocal,
+            };
+            let cfg = ServerConfig {
+                id: id.clone(),
+                language_ids: srv.language_ids.iter().map(|s| s.to_string()).collect(),
+                command: srv.command,
+                args: srv.args,
+                env: srv.env,
+                initialization_options: init_opts,
+                root_markers: srv.root_markers.iter().map(|s| s.to_string()).collect(),
+                source,
+            };
+            if self.supervisor.register_server(cfg).is_ok() {
+                for lang in &srv.language_ids {
+                    self.lang_to_server.insert(lang.clone(), id.clone());
+                }
+                self.server_langs.insert(id.clone(), srv.language_ids);
+                if !srv.root_markers.is_empty() {
+                    self.server_root_markers.insert(id, srv.root_markers);
+                }
+            }
         }
     }
 
@@ -210,6 +254,23 @@ impl LspBridge {
         match job {
             LspJob::SetWorkspaceRoot(root) => {
                 self.fallback_workspace_root = root;
+            }
+            LspJob::SetWorkspaceTrust {
+                workspace_root,
+                trusted,
+            } => {
+                let canonical = canonicalize_best_effort(&workspace_root);
+                let trust = if trusted {
+                    WorkspaceTrust::Trusted
+                } else {
+                    WorkspaceTrust::Untrusted
+                };
+                let _ = self
+                    .supervisor
+                    .set_workspace_trust(WorkspaceRoot::new(canonical), trust);
+            }
+            LspJob::RegisterServers(servers) => {
+                self.register_declarative_servers(servers);
             }
             LspJob::Open {
                 doc_id,
@@ -269,7 +330,12 @@ impl LspBridge {
         let Ok(uri) = file_path_to_url(&abs_path) else {
             return;
         };
-        let ws_root = resolve_lsp_workspace_root(&abs_path, &self.fallback_workspace_root);
+        let markers = self
+            .server_root_markers
+            .get(&config_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ws_root = resolve_lsp_workspace_root(&abs_path, &self.fallback_workspace_root, markers);
         let server_key = ServerKey::new(config_id.clone(), WorkspaceRoot::new(ws_root));
 
         let server_ready = self
@@ -1569,18 +1635,29 @@ fn strip_windows_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn resolve_lsp_workspace_root(file_path: &Path, fallback: &Path) -> PathBuf {
+fn resolve_lsp_workspace_root(
+    file_path: &Path,
+    fallback: &Path,
+    root_markers: &[CompactString],
+) -> PathBuf {
     let start_dir = if file_path.is_dir() {
         file_path
     } else {
         file_path.parent().unwrap_or(fallback)
     };
 
+    let mut nearest_marker: Option<PathBuf> = None;
     let mut nearest_cargo: Option<PathBuf> = None;
     let mut workspace_cargo: Option<PathBuf> = None;
     let mut nearest_git: Option<PathBuf> = None;
 
     for dir in start_dir.ancestors() {
+        if nearest_marker.is_none()
+            && !root_markers.is_empty()
+            && root_markers.iter().any(|m| dir.join(m.as_str()).exists())
+        {
+            nearest_marker = Some(dir.to_path_buf());
+        }
         let cargo_toml = dir.join("Cargo.toml");
         if cargo_toml.is_file() {
             if nearest_cargo.is_none() {
@@ -1598,6 +1675,7 @@ fn resolve_lsp_workspace_root(file_path: &Path, fallback: &Path) -> PathBuf {
     }
 
     let chosen = workspace_cargo
+        .or(nearest_marker)
         .or(nearest_cargo)
         .or(nearest_git)
         .unwrap_or_else(|| canonicalize_best_effort(fallback));

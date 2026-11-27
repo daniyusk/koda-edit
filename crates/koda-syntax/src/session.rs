@@ -32,7 +32,7 @@ use koda_text::{BufferSnapshot, TextEditEvent, TextSummary};
 use tree_sitter::{InputEdit, Language, Parser, Point as TsPoint, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::SyntaxError;
-use crate::provider::{GrammarProvider, validate_language_abi};
+use crate::provider::{GrammarProvider, extract_bounded_first_line, validate_language_abi};
 use crate::roles::{HighlightSpan, RawCapture, SyntaxRole, resolve_overlapping_captures};
 use crate::text_source::{ParseOutcome, SnapshotTextProvider, parse_snapshot_with_options};
 
@@ -569,7 +569,8 @@ impl SyntaxSession {
             return Ok(&self.mode);
         }
 
-        let Some(lang_name) = path.and_then(|p| provider.language_for_path(p)) else {
+        let first_line = extract_bounded_first_line(snapshot);
+        let Some(lang_name) = provider.detect_language(path, first_line.as_deref()) else {
             self.mode = SyntaxMode::Plain {
                 reason: PlainReason::NoLanguage,
             };

@@ -822,6 +822,155 @@ fn format_stroke(stroke: KeyStroke) -> CompactString {
     s
 }
 
+/// Analisa uma sequência declarativa de teclas (ex.: `"Ctrl+S"`, `"Ctrl+K Ctrl+F"`,
+/// `"Alt+Shift+ArrowUp"`) em `Vec<KeyStroke>` para registro de keymaps de extensões.
+#[must_use]
+pub fn parse_key_sequence(raw: &str) -> Option<Vec<KeyStroke>> {
+    let mut strokes = Vec::new();
+    for chord in raw.split_whitespace() {
+        strokes.push(parse_single_key_stroke(chord)?);
+    }
+    if strokes.is_empty() {
+        None
+    } else {
+        Some(strokes)
+    }
+}
+
+fn parse_single_key_stroke(raw: &str) -> Option<KeyStroke> {
+    let mut mods = Modifiers::empty();
+    let mut key_token: Option<&str> = None;
+
+    for part in raw.split('+') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        match p.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= Modifiers::CTRL,
+            "alt" | "opt" | "option" => mods |= Modifiers::ALT,
+            "shift" => mods |= Modifiers::SHIFT,
+            "super" | "cmd" | "meta" | "win" => mods |= Modifiers::SUPER,
+            _ => key_token = Some(p),
+        }
+    }
+
+    let token = key_token?;
+    let lower = token.to_ascii_lowercase();
+    let key = match lower.as_str() {
+        "enter" | "return" => CoreKey::Named(NamedKey::Enter),
+        "tab" => CoreKey::Named(NamedKey::Tab),
+        "backspace" | "bs" => CoreKey::Named(NamedKey::Backspace),
+        "delete" | "del" => CoreKey::Named(NamedKey::Delete),
+        "escape" | "esc" => CoreKey::Named(NamedKey::Escape),
+        "space" => CoreKey::Named(NamedKey::Space),
+        "left" | "arrowleft" => CoreKey::Named(NamedKey::ArrowLeft),
+        "right" | "arrowright" => CoreKey::Named(NamedKey::ArrowRight),
+        "up" | "arrowup" => CoreKey::Named(NamedKey::ArrowUp),
+        "down" | "arrowdown" => CoreKey::Named(NamedKey::ArrowDown),
+        "home" => CoreKey::Named(NamedKey::Home),
+        "end" => CoreKey::Named(NamedKey::End),
+        "pageup" | "pgup" => CoreKey::Named(NamedKey::PageUp),
+        "pagedown" | "pgdn" => CoreKey::Named(NamedKey::PageDown),
+        "insert" | "ins" => CoreKey::Named(NamedKey::Insert),
+        other => {
+            if let Some(num_str) = other.strip_prefix('f')
+                && let Ok(n) = num_str.parse::<u8>()
+                && (1..=24).contains(&n)
+            {
+                CoreKey::Named(NamedKey::F(n))
+            } else {
+                let mut chars = token.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                CoreKey::Character(if ch.is_ascii_alphabetic() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    ch
+                })
+            }
+        }
+    };
+
+    Some(KeyStroke {
+        key,
+        physical: None,
+        mods,
+    })
+}
+
+/// Analisa uma expressão simples `when` declarativa (ex.: `"editor && has_selection && !read_only"`)
+/// em [`ContextMatcher`].
+#[must_use]
+pub fn parse_context_matcher(raw: &str) -> Option<ContextMatcher> {
+    let mut matcher = ContextMatcher::always();
+    let mut any = false;
+    for clause in raw.split("&&") {
+        let token = clause.trim();
+        if token.is_empty() {
+            continue;
+        }
+        any = true;
+        let (negated, name) = match token.strip_prefix('!') {
+            Some(rest) => (true, rest.trim().to_ascii_lowercase()),
+            None => (false, token.to_ascii_lowercase()),
+        };
+        match name.as_str() {
+            "editor" if !negated => matcher = matcher.in_focus(FocusTarget::Editor),
+            "overlay" if !negated => matcher = matcher.in_focus(FocusTarget::Overlay),
+            "status_bar" if !negated => matcher = matcher.in_focus(FocusTarget::StatusBar),
+            "normal" if !negated => matcher = matcher.in_mode(EditorMode::Normal),
+            "command_palette" if !negated => matcher = matcher.in_mode(EditorMode::CommandPalette),
+            "has_selection" => {
+                matcher = if negated {
+                    matcher.forbid_flags(ContextFlags::HAS_SELECTION)
+                } else {
+                    matcher.require_flags(ContextFlags::HAS_SELECTION)
+                };
+            }
+            "multi_cursor" => {
+                matcher = if negated {
+                    matcher.forbid_flags(ContextFlags::MULTI_CURSOR)
+                } else {
+                    matcher.require_flags(ContextFlags::MULTI_CURSOR)
+                };
+            }
+            "read_only" => {
+                matcher = if negated {
+                    matcher.forbid_flags(ContextFlags::READ_ONLY)
+                } else {
+                    matcher.require_flags(ContextFlags::READ_ONLY)
+                };
+            }
+            "modified" => {
+                matcher = if negated {
+                    matcher.forbid_flags(ContextFlags::MODIFIED)
+                } else {
+                    matcher.require_flags(ContextFlags::MODIFIED)
+                };
+            }
+            "snippet_active" => {
+                matcher = if negated {
+                    matcher.forbid_flags(ContextFlags::SNIPPET_ACTIVE)
+                } else {
+                    matcher.require_flags(ContextFlags::SNIPPET_ACTIVE)
+                };
+            }
+            "completion_active" => {
+                matcher = if negated {
+                    matcher.forbid_flags(ContextFlags::COMPLETION_ACTIVE)
+                } else {
+                    matcher.require_flags(ContextFlags::COMPLETION_ACTIVE)
+                };
+            }
+            _ => return None,
+        }
+    }
+    any.then_some(matcher)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

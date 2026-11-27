@@ -112,6 +112,28 @@ impl Rgba8 {
     pub const fn to_packed_u32(self) -> u32 {
         u32::from_le_bytes([self.r, self.g, self.b, self.a])
     }
+
+    /// Analisa uma cor hexadecimal `"#RRGGBB"` ou `"#RRGGBBAA"`.
+    #[must_use]
+    pub fn from_hex_str(raw: &str) -> Option<Self> {
+        let hex = raw.trim().strip_prefix('#')?;
+        match hex.len() {
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(Self::rgb(r, g, b))
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                Some(Self::rgba(r, g, b, a))
+            }
+            _ => None,
+        }
+    }
 }
 
 bitflags! {
@@ -312,6 +334,89 @@ impl ThemeRole {
             Self::HoverCodeBg => 39,
             Self::SignatureActiveParamFg => 40,
             Self::Syntax(_) => return None,
+        })
+    }
+
+    /// Resolve o nome declarativo (usado em temas de extensões `plugin.toml`) para um [`ThemeRole`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let norm = name.trim().to_ascii_lowercase();
+        if let Some(syn) = norm.strip_prefix("syntax.") {
+            let role_id = match syn {
+                "plain" => syntax_role::PLAIN,
+                "comment" => syntax_role::COMMENT,
+                "comment_doc" | "comment.documentation" => syntax_role::COMMENT_DOC,
+                "keyword" => syntax_role::KEYWORD,
+                "string" => syntax_role::STRING,
+                "string_escape" | "escape" => syntax_role::STRING_ESCAPE,
+                "number" => syntax_role::NUMBER,
+                "boolean" => syntax_role::BOOLEAN,
+                "constant" => syntax_role::CONSTANT,
+                "constant_builtin" | "constant.builtin" => syntax_role::CONSTANT_BUILTIN,
+                "type" => syntax_role::TYPE,
+                "type_builtin" | "type.builtin" => syntax_role::TYPE_BUILTIN,
+                "function" => syntax_role::FUNCTION,
+                "function_method" | "function.method" => syntax_role::FUNCTION_METHOD,
+                "function_macro" | "function.macro" => syntax_role::FUNCTION_MACRO,
+                "variable" => syntax_role::VARIABLE,
+                "variable_builtin" | "variable.builtin" => syntax_role::VARIABLE_BUILTIN,
+                "variable_parameter" | "variable.parameter" => syntax_role::VARIABLE_PARAMETER,
+                "property" => syntax_role::PROPERTY,
+                "constructor" => syntax_role::CONSTRUCTOR,
+                "operator" => syntax_role::OPERATOR,
+                "punctuation_bracket" | "punctuation.bracket" => syntax_role::PUNCTUATION_BRACKET,
+                "punctuation_delimiter" | "punctuation.delimiter" => syntax_role::PUNCTUATION_DELIMITER,
+                "attribute" => syntax_role::ATTRIBUTE,
+                "label" => syntax_role::LABEL,
+                "tag" => syntax_role::TAG,
+                _ => return None,
+            };
+            return Some(Self::Syntax(role_id));
+        }
+
+        Some(match norm.as_str() {
+            "editor_bg" => Self::EditorBg,
+            "editor_fg" => Self::EditorFg,
+            "selection_bg" => Self::SelectionBg,
+            "cursor_primary" => Self::CursorPrimary,
+            "cursor_secondary" => Self::CursorSecondary,
+            "gutter_bg" => Self::GutterBg,
+            "gutter_fg" => Self::GutterFg,
+            "gutter_active_fg" => Self::GutterActiveFg,
+            "active_line_bg" => Self::ActiveLineBg,
+            "pane_divider" => Self::PaneDivider,
+            "status_bar_bg" => Self::StatusBarBg,
+            "status_bar_fg" => Self::StatusBarFg,
+            "preedit_bg" => Self::PreeditBg,
+            "preedit_fg" => Self::PreeditFg,
+            "preedit_underline" => Self::PreeditUnderline,
+            "tab_indicator_fg" => Self::TabIndicatorFg,
+            "tab_bar_bg" => Self::TabBarBg,
+            "tab_active_bg" => Self::TabActiveBg,
+            "tab_active_fg" => Self::TabActiveFg,
+            "tab_inactive_fg" => Self::TabInactiveFg,
+            "tab_accent" => Self::TabAccent,
+            "scrollbar_track" => Self::ScrollbarTrack,
+            "scrollbar_thumb" => Self::ScrollbarThumb,
+            "scrollbar_thumb_active" => Self::ScrollbarThumbActive,
+            "search_match_bg" => Self::SearchMatchBg,
+            "search_current_match_bg" => Self::SearchCurrentMatchBg,
+            "search_current_match_border" => Self::SearchCurrentMatchBorder,
+            "overlay_bg" => Self::OverlayBg,
+            "overlay_border" => Self::OverlayBorder,
+            "overlay_input_bg" => Self::OverlayInputBg,
+            "overlay_item_selected_bg" => Self::OverlayItemSelectedBg,
+            "overlay_match_fg" => Self::OverlayMatchFg,
+            "error_fg" => Self::ErrorFg,
+            "diagnostic_error" => Self::DiagnosticError,
+            "diagnostic_warning" => Self::DiagnosticWarning,
+            "diagnostic_info" => Self::DiagnosticInfo,
+            "diagnostic_hint" => Self::DiagnosticHint,
+            "inlay_hint_fg" => Self::InlayHintFg,
+            "inlay_hint_bg" => Self::InlayHintBg,
+            "hover_code_bg" => Self::HoverCodeBg,
+            "signature_active_param_fg" => Self::SignatureActiveParamFg,
+            _ => return None,
         })
     }
 }
@@ -659,6 +764,65 @@ impl Theme {
         {
             self.syntax_styles[id as usize] = style;
         }
+    }
+
+    /// Constrói um [`Theme`] a partir de uma base (`"dark"` ou `"light"`) e uma lista de
+    /// overrides declarativos `(role_name, "#RRGGBB" | "#RRGGBBAA")`.
+    #[must_use]
+    pub fn from_declarative<S1: AsRef<str>, S2: AsRef<str>>(
+        base_is_light: bool,
+        overrides: &[(S1, S2)],
+    ) -> Self {
+        let mut theme = if base_is_light {
+            Self::light()
+        } else {
+            Self::dark()
+        };
+        for (role_name, hex) in overrides {
+            if let (Some(role), Some(color)) = (
+                ThemeRole::from_name(role_name.as_ref()),
+                Rgba8::from_hex_str(hex.as_ref()),
+            ) {
+                let mut current = theme.style(role);
+                if matches!(
+                    role,
+                    ThemeRole::EditorBg
+                        | ThemeRole::SelectionBg
+                        | ThemeRole::GutterBg
+                        | ThemeRole::ActiveLineBg
+                        | ThemeRole::PaneDivider
+                        | ThemeRole::StatusBarBg
+                        | ThemeRole::PreeditBg
+                        | ThemeRole::TabBarBg
+                        | ThemeRole::TabActiveBg
+                        | ThemeRole::ScrollbarTrack
+                        | ThemeRole::ScrollbarThumb
+                        | ThemeRole::ScrollbarThumbActive
+                        | ThemeRole::SearchMatchBg
+                        | ThemeRole::SearchCurrentMatchBg
+                        | ThemeRole::OverlayBg
+                        | ThemeRole::OverlayInputBg
+                        | ThemeRole::OverlayItemSelectedBg
+                        | ThemeRole::InlayHintBg
+                        | ThemeRole::HoverCodeBg
+                ) {
+                    current.bg = Some(color);
+                    if matches!(
+                        role,
+                        ThemeRole::PaneDivider
+                            | ThemeRole::ScrollbarTrack
+                            | ThemeRole::ScrollbarThumb
+                            | ThemeRole::ScrollbarThumbActive
+                    ) {
+                        current.fg = color;
+                    }
+                } else {
+                    current.fg = color;
+                }
+                theme.set_style(role, current);
+            }
+        }
+        theme
     }
 }
 

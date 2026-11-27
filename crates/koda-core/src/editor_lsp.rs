@@ -1385,6 +1385,23 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
+        // Defesa em profundidade: impede que qualquer CodeAction oriundo de servidor LSP
+        // solicite comandos privilegiados de Workspace Trust ou instalação de extensões.
+        if crate::trust::is_privileged_command_id(&action.title)
+            || action.raw_action_json.as_deref().is_some_and(|raw| {
+                raw.contains("workspace.trust")
+                    || raw.contains("workspace.untrust")
+                    || raw.contains(":workspace-trust")
+                    || raw.contains(":workspace-untrust")
+                    || raw.contains("extensions.install")
+                    || raw.contains("plugin.install")
+            })
+        {
+            self.status_notice = Some(CompactString::const_new(
+                "Blocked privileged command from LSP response",
+            ));
+            return;
+        }
         if let Some(edit) = action.edit {
             self.begin_workspace_edit(edit, measurer, effects);
         } else if let Some(raw_action_json) = action.raw_action_json {

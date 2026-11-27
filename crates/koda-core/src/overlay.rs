@@ -522,7 +522,22 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "lsp.references", label: "LSP: Find References", shortcut: "Shift+F12" },
     CommandSpec { id: "lsp.code_action", label: "LSP: Code Actions / Quick Fix", shortcut: "Ctrl+." },
     CommandSpec { id: "lsp.rename", label: "LSP: Rename Symbol", shortcut: "F2" },
+    CommandSpec { id: "workspace.trust", label: "Workspace: Trust (:workspace-trust)", shortcut: "" },
+    CommandSpec { id: "workspace.untrust", label: "Workspace: Untrust (:workspace-untrust)", shortcut: "" },
 ];
+
+/// Especificação dinâmica de um comando registrado declarativamente por uma extensão.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredCommand {
+    /// Identificador canônico do comando.
+    pub id: CompactString,
+    /// Rótulo legível exibido na Command Palette.
+    pub title: CompactString,
+    /// Dica opcional de atalho de teclado.
+    pub shortcut: CompactString,
+    /// Quando `true`, exige `TrustState::Trusted` para execução.
+    pub requires_trusted_workspace: bool,
+}
 
 /// Estado de um seletor modal (`Command Palette` ou `Quick Open`).
 #[derive(Debug, Clone)]

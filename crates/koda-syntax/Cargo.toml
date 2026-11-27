@@ -21,6 +21,7 @@ lang-json = ["dep:tree-sitter-json"]
 compact_str = "0.8"
 koda-text = { path = "../koda-text" }
 libloading = { version = "0.9", optional = true }
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
 tree-sitter = "0.27.2"
 tree-sitter-json = { version = "0.24", optional = true }
 tree-sitter-language = "0.1"

@@ -14,6 +14,7 @@ use koda_core::{
     CompletionOverlayFrame, FindReplaceOverlayFrame, HoverCardFrame, MiniInputVisual, OverlayFrame,
     PaneRenderFrame, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, Rgba8,
     SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, Tier2IndexingState,
+    TrustState,
 };
 use koda_text::VisualSpanKind;
 
@@ -1412,20 +1413,50 @@ impl SceneBuilder {
         let left_clip_w = (right_x - STATUS_BAR_PADDING_X_PX - status.rect.x).max(0.0);
         if left_clip_w > 0.0 {
             let left_clip = Rect::new(status.rect.x, status.rect.y, left_clip_w, status.rect.height);
+            let mut cursor_x = status.rect.x + STATUS_BAR_PADDING_X_PX;
+
+            // Indicador visual de Workspace Trust (`[⚠ Restricted]` / `[⚠ Stale Config]`),
+            // destacado em `warning_fg` ou `error_fg` no mesmo Pass 2 (zero draw call extra).
+            if let Some(badge) = status.trust_state.status_badge() {
+                let badge_color = match status.trust_state {
+                    TrustState::StaleConfig => status.error_fg,
+                    TrustState::Restricted | TrustState::Trusted => status.warning_fg,
+                };
+                let badge_w = text.shape_into(badge, style_key, &mut self.shaped_scratch);
+                self.emit_shaped_glyphs(
+                    cursor_x,
+                    baseline_y,
+                    badge_color,
+                    left_clip,
+                    text,
+                    subpixel_lcd,
+                    true,
+                );
+                cursor_x += badge_w + 12.0;
+            }
+
             let left_w = text.shape_into(&self.scratch_left, style_key, &mut self.shaped_scratch);
-            self.emit_shaped_glyphs(
-                status.rect.x + STATUS_BAR_PADDING_X_PX,
-                baseline_y,
-                status.style.fg,
-                left_clip,
-                text,
-                subpixel_lcd,
-                true,
-            );
+            if cursor_x < left_clip.right() {
+                let doc_clip = Rect::new(
+                    cursor_x,
+                    status.rect.y,
+                    (left_clip.right() - cursor_x).max(0.0),
+                    status.rect.height,
+                );
+                self.emit_shaped_glyphs(
+                    cursor_x,
+                    baseline_y,
+                    status.style.fg,
+                    doc_clip,
+                    text,
+                    subpixel_lcd,
+                    true,
+                );
+            }
 
             // Diagnóstico de erro em `config.toml` destacado em `status.error_fg`.
             if let Some(ref cfg_err) = status.config_error {
-                let err_x = status.rect.x + STATUS_BAR_PADDING_X_PX + left_w + 16.0;
+                let err_x = cursor_x + left_w + 16.0;
                 if err_x < left_clip.right() {
                     let err_clip = Rect::new(
                         err_x,

@@ -4,6 +4,7 @@ members = [
     "crates/koda-text",
     "crates/koda-syntax",
     "crates/koda-lsp",
+    "crates/koda-plugin",
     "crates/koda-core",
     "crates/koda-render",
     "crates/koda-app",

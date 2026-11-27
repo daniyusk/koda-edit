@@ -12,12 +12,13 @@ Este arquivo define as regras obrigatórias para qualquer engenheiro humano ou a
 - **Zero dependências desnecessárias:** cada nova dependência no `Cargo.toml` deve justificar seu custo de compilação, superfície de segurança e tamanho binário. Prefira `core`/`std` quando suficiente.
 - **Privacy-first por construção:** zero telemetria, zero chamadas de rede silenciosas, zero coleta de métricas externas.
 - **Separação estrita de camadas (sem acoplamento reverso):**
-  - `crates/koda-text` é uma *Text Engine* puramente headless. Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional ou LSP dentro de `koda-text`.
+  - `crates/koda-text` é uma *Text Engine* puramente headless. Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional, LSP ou runtimes de plugins (`wasmi`/`wasmtime`) dentro de `koda-text`.
   - `crates/koda-syntax` é o motor headless de análise e destaque sintático incremental construído exclusivamente sobre `koda-text`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async dentro de `koda-syntax`.
   - `crates/koda-lsp` é o cliente headless do protocolo LSP 3.17/3.18 construído sobre `koda-text`, operando sobre `std::thread` dedicadas e `crossbeam-channel`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async (`tokio`/`smol`) dentro de `koda-lsp`.
-  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI, `koda-lsp`, `serde_json`, `url` ou runtimes async dentro de `koda-core`.
+  - `crates/koda-plugin` é o ecossistema headless de extensões declarativas (`plugin.toml` via `toml-spanner` sem `serde`), plugins programáveis sandboxed (`wasmi 2.0.3` com ABI `koda_env` ou *out-of-process* persistente via `stdio`), *Workspace Trust* fail-closed, `CapabilityGuard` e pipeline de formatação (`imara-diff 0.2.0`), construído sobre `koda-text` (e reutilizando supervisão/isolamento de processos da Fase 4). Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app`, `wasmi_wasi`, `wasmtime` ou runtimes async (`tokio`/`smol`) dentro de `koda-plugin`.
+  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI, `koda-lsp`, `koda-plugin`, `wasmi`, `wasmtime`, `imara-diff`, `serde_json`, `url` ou runtimes async dentro de `koda-core`.
   - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, traduzindo `koda_core::RenderFrame` em instâncias GPU sem conhecer o loop de eventos (`ApplicationHandler`) nem mutar o estado de sessão de `koda-core`.
-  - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core`, ao `koda-render`, ao `koda-syntax` e ao `koda-lsp`.
+  - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core`, ao `koda-render`, ao `koda-syntax`, ao `koda-lsp` e ao `koda-plugin`.
 
 ---
 
@@ -175,7 +176,47 @@ Qualquer alteração na Fase 4 que quebre um dos 5 invariantes abaixo deve ser r
 
 ---
 
-## 6. Disciplina de `unsafe` e Qualidade de Código
+## 6. Invariantes Inegociáveis da Fase 5 (`koda-plugin`, Segurança Sandboxed e Pipeline de Formatação)
+
+Qualquer alteração na Fase 5 que quebre um dos 6 invariantes abaixo deve ser rejeitada imediatamente:
+
+1. **Arquitetura Híbrida Declarativa + Sandboxed:**
+   - Extensões declarativas (temas, *keymaps*, *snippets*, pacotes de linguagem com `.dll`/`.so` + `.scm` e modo `highlights_only`, definições LSP e formatters CLI) são carregadas via `plugin.toml` (`toml-spanner` sem `serde`) com **zero execução de código**.
+   - Plugins programáveis executam exclusivamente em workers `std::thread` (fora da thread principal) sob **`wasmi 2.0.3`** com ABI própria **`koda_env`** (estritamente sem `wasmi_wasi` e sem `wasmtime` JIT no build padrão) ou em modo *out-of-process* persistente via `stdio` (reutilizando o supervisor e isolamento de processos da Fase 4).
+   - `koda-text` e `koda-core` **jamais** podem depender de `koda-plugin`, `wasmi`, `wasmtime`, `imara-diff` ou runtimes async (`tokio`/`smol`); toda interação com o núcleo síncrono cruza a fronteira exclusivamente via `CoreEffect` / `WorkerEvent` + `WakeHandle`.
+
+2. **Proteção de Memória Wasm e Tier 2:**
+   - Jamais expor `get_all_text()` ou `get_line()` sem teto aos plugins.
+   - Toda leitura de buffer pelos plugins deve usar exclusivamente `read_range(start, max_bytes <= 64 KiB)` com orçamento máximo de **4 MiB por invocação** e **bypass do LRU Page Cache** em arquivos Tier 2 (> 64 MiB).
+   - Reciclar `wasmi::Store`s para evitar retenção permanente de RAM pelo *high-water mark* da memória linear Wasm.
+   - Aplicar obrigatoriamente `set_fuel` (orçamento determinístico de execução) e `StoreLimits` com teto de **16 MiB**.
+
+3. **Isolamento na `MarkTree` sem Inflar `SpanEntry`:**
+   - Manter obrigatoriamente a asserção de tamanho em tempo de compilação:
+     ```rust
+     const _: () = assert!(core::mem::size_of::<SpanEntry>() == 16);
+     ```
+   - Alocar os **24 bits livres (`8..=31`)** da `child_layer_mask` da `MarkTree` para `PluginId` via `PluginLayerAllocator`, permitindo isolamento estrito por plugin e limpeza cirúrgica em $O(\log M + K/B)$.
+
+4. **Workspace Trust Fail-Closed:**
+   - Todo diretório desconhecido abre obrigatoriamente em `TrustState::Restricted`.
+   - Configurações locais do repositório (`.koda/`), executáveis locais e plugins `privileged` exigem aprovação explícita do usuário (`:workspace-trust`) com pinagem criptográfica **SHA-256** persistida em `$DATA_DIR/koda/workspace_trust/<sha256>.toml`.
+   - Se qualquer arquivo sob `.koda/` mudar em disco em relação ao digest pinado, a sessão transita imediatamente para `TrustState::StaleConfig`, bloqueando novas execuções até nova aprovação explícita.
+
+5. **CapabilityGuard Estrito (Deny-by-Default):**
+   - Modelo estritamente *deny-by-default* para todas as capacidades de plugins e formatters.
+   - Proibido invocar shells intermediários (`sh -c`, `cmd /C`, `powershell -Command`).
+   - *Allowlist* obrigatória para `exec_commands` (bloqueando explicitamente `.bat`/`.cmd` no Windows).
+   - Validação obrigatória anti-symlink, anti-`..` (*path traversal*) e bloqueio incondicional de escrita em `.git/**` (exigindo `cap-primitives >= 3.4.6` se utilizar `cap-std`).
+   - `network = false` por padrão.
+
+6. **Formatação com Diff em Dois Estágios:**
+   - Nunca substituir o buffer inteiro ao aplicar a saída de formatters CLI, plugins ou servidores LSP preguiçosos que devolvem o documento completo.
+   - Aplicar obrigatoriamente **`imara-diff 0.2.0`** (**Histogram por linhas** + **refinamento intra-hunk Myers**) para sintetizar um `ChangeSet` mínimo e atômico, preservando cursor, seleções, `MarkTree` e histórico invertível de Undo/Redo.
+
+---
+
+## 7. Disciplina de `unsafe` e Qualidade de Código
 
 - `unsafe_op_in_unsafe_fn` e `clippy::undocumented_unsafe_blocks` estão configurados como **`deny`** no workspace.
 - Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/`, wrappers de I/O posicional, carregamento FFI via `libloading` em `koda-syntax` ou isolamento de processos filho via `process_group`/Job Object em `koda-lsp`) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
@@ -184,13 +225,13 @@ Qualquer alteração na Fase 4 que quebre um dos 5 invariantes abaixo deve ser r
 
 ---
 
-## 7. Anti-Patterns Proibidos
+## 8. Anti-Patterns Proibidos
 
 - `enum Node { Internal(InternalNode), Leaf(LeafNode) }` — viola o Invariante 2 de `koda-text`.
 - `memmap2` ou `mmap` retornando `&[u8]` no core — viola o Invariante 3 de `koda-text`.
 - `line_to_string()` / `collect::<String>()` sobre uma linha lógica sem recorte de viewport — viola o Invariante 5 de `koda-text`.
 - `Vec<Arc<Rope>>` como pilha de Undo/Redo — viola o Invariante 6 de `koda-text`.
-- Dependências de `winit`, `wgpu`, `tokio`, GUI toolkits ou protocolos LSP dentro de `crates/koda-text` — viola o desacoplamento headless.
+- Dependências de `winit`, `wgpu`, `tokio`, GUI toolkits, protocolos LSP ou runtimes de plugins dentro de `crates/koda-text` — viola o desacoplamento headless.
 - Dependências de `winit`, `wgpu`, `skrifa`, `crossterm`, `tokio` ou `async-std` dentro de `crates/koda-core` — viola o Invariante 1 da Fase 2.
 - Inicializar `wgpu` sem `MemoryHints::Manual` (4–8 MiB), com `desired_maximum_frame_latency > 1` ou com features `gles`/`webgpu` no build desktop padrão — viola o Invariante 2 da Fase 2.
 - Texturas MSAA intermediárias, draw calls adicionais fora de `QuadInstance` + `GlyphInstance` ou renderização GPU acoplada fora de `SurfaceBackend` — viola o Invariante 3 da Fase 2.
@@ -208,11 +249,17 @@ Qualquer alteração na Fase 4 que quebre um dos 5 invariantes abaixo deve ser r
 - Executar binários configurados pelo repositório sem portão de Workspace Trust, deixar processos filhos fora de `process_group(0)`/Job Object ou encerrar servidores apenas com `SIGKILL`/`kill_on_drop` sem `shutdown` → `exit` → sinal gracioso → `waitpid` — viola o Invariante 3 da Fase 4.
 - Enviar `contentChanges` múltiplos fora da ordem decrescente de offset, despachar requisição interativa sem barreira causal de `didChange`, aceitar respostas sem validar `(doc_id, lsp_version, generation)` ou enviar `didOpen`/`didChange` para documentos acima de `max_lsp_bytes`/`max_lsp_line_bytes` — viola o Invariante 4 da Fase 4.
 - Armazenar diagnósticos/inlays fora da `MarkTree`, quebrar a virtualização 2D com `InlayMap` ou adicionar textura/draw call extra para undercurls em vez do SDF senoidal no Pass 1 (`QuadInstance` 32 B) — viola o Invariante 5 da Fase 4.
+- Adicionar `koda-plugin`, `wasmi`, `wasmtime` ou `imara-diff` em `koda-text` ou `koda-core`, embarcar `wasmi_wasi` ou `wasmtime` JIT no build padrão, usar `serde` para parsear `plugin.toml` ou executar plugins na thread principal — viola o Invariante 1 da Fase 5.
+- Expor `get_all_text()` ou `get_line()` sem teto aos plugins, ler arquivos Tier 2 passando pelo LRU Page Cache interativo, omitir `set_fuel`/`StoreLimits` (16 MiB) ou reter `wasmi::Store` sem reciclagem após picos de memória linear — viola o Invariante 2 da Fase 5.
+- Aumentar `size_of::<SpanEntry>()` acima de 16 bytes ou misturar marcas de plugins nas camadas reservadas do núcleo (`0..=7`) sem alocação via `PluginLayerAllocator` nos bits `8..=31` — viola o Invariante 3 da Fase 5.
+- Abrir diretórios desconhecidos como confiáveis por padrão, executar `.koda/` ou plugins `privileged` sem aprovação explícita (`:workspace-trust`) e pinagem SHA-256 em `$DATA_DIR/koda/workspace_trust/<sha256>.toml`, ou ignorar mutações em disco de `.koda/` sem transitar para `TrustState::StaleConfig` — viola o Invariante 4 da Fase 5.
+- Invocar shells (`sh -c`, `cmd /C`), executar comandos fora da allowlist `exec_commands`, permitir `.bat`/`.cmd` no Windows, omitir validação anti-symlink/anti-`..`, permitir escrita em `.git/**`, usar `cap-primitives < 3.4.6` com `cap-std` ou habilitar `network = true` por padrão — viola o Invariante 5 da Fase 5.
+- Substituir o buffer inteiro ao aplicar a saída de formatters CLI, plugins ou LSPs preguiçosos sem passar pelo diff em dois estágios com `imara-diff 0.2.0` (Histogram por linhas + refinamento intra-hunk Myers) — viola o Invariante 6 da Fase 5.
 - `unwrap()` ou `expect()` em caminhos alcançáveis por entrada de usuário ou falhas de I/O.
 
 ---
 
-## 8. Skills e Validação Obrigatória
+## 9. Skills e Validação Obrigatória
 
 Consulte as skills instaladas em `.agents/skills/` para diretrizes idiomáticas de Rust, performance, segurança de memória, revisão de código, Clean Code, filosofia de design de software e SOLID.
 

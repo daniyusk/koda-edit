@@ -1,0 +1,15 @@
+[package]
+name = "koda-git"
+description = "Headless, fail-closed Git integration, hunk indexing and ephemeral blame cache for koda-edit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+imara-diff = { workspace = true }
+koda-text = { path = "../koda-text" }

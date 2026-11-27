@@ -12,13 +12,14 @@ Este arquivo define as regras obrigatórias para qualquer engenheiro humano ou a
 - **Zero dependências desnecessárias:** cada nova dependência no `Cargo.toml` deve justificar seu custo de compilação, superfície de segurança e tamanho binário. Prefira `core`/`std` quando suficiente.
 - **Privacy-first por construção:** zero telemetria, zero chamadas de rede silenciosas, zero coleta de métricas externas.
 - **Separação estrita de camadas (sem acoplamento reverso):**
-  - `crates/koda-text` é uma *Text Engine* puramente headless. Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional, LSP ou runtimes de plugins (`wasmi`/`wasmtime`) dentro de `koda-text`.
+  - `crates/koda-text` é uma *Text Engine* puramente headless (incluindo `MarkTree` e `FoldMap` no `DisplayMap`). Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional, LSP, Git ou runtimes de plugins (`wasmi`/`wasmtime`) dentro de `koda-text`.
   - `crates/koda-syntax` é o motor headless de análise e destaque sintático incremental construído exclusivamente sobre `koda-text`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async dentro de `koda-syntax`.
   - `crates/koda-lsp` é o cliente headless do protocolo LSP 3.17/3.18 construído sobre `koda-text`, operando sobre `std::thread` dedicadas e `crossbeam-channel`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async (`tokio`/`smol`) dentro de `koda-lsp`.
   - `crates/koda-plugin` é o ecossistema headless de extensões declarativas (`plugin.toml` via `toml-spanner` sem `serde`), plugins programáveis sandboxed (`wasmi 2.0.3` com ABI `koda_env` ou *out-of-process* persistente via `stdio`), *Workspace Trust* fail-closed, `CapabilityGuard` e pipeline de formatação (`imara-diff 0.2.0`), construído sobre `koda-text` (e reutilizando supervisão/isolamento de processos da Fase 4). Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app`, `wasmi_wasi`, `wasmtime` ou runtimes async (`tokio`/`smol`) dentro de `koda-plugin`.
-  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI, `koda-lsp`, `koda-plugin`, `wasmi`, `wasmtime`, `imara-diff`, `serde_json`, `url` ou runtimes async dentro de `koda-core`.
+  - `crates/koda-git` é o subsistema headless de integração Git segura (*fail-closed* em modo restrito, execução endurecida de `git` em modo confiável, `GitHunkIndex` dedicado via `imara-diff` e cache LRU efêmero de blame), construído exclusivamente sobre `koda-text` e `imara-diff` em workers `std::thread`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app`, `libgit2`/`git2`, `gix` ou runtimes async (`tokio`/`smol`) dentro de `koda-git`.
+  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI, `koda-lsp`, `koda-plugin`, `koda-git`, `wasmi`, `wasmtime`, `imara-diff`, `serde_json`, `url`, `notify`, `ignore`, `trash` ou runtimes async dentro de `koda-core`.
   - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, traduzindo `koda_core::RenderFrame` em instâncias GPU sem conhecer o loop de eventos (`ApplicationHandler`) nem mutar o estado de sessão de `koda-core`.
-  - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core`, ao `koda-render`, ao `koda-syntax`, ao `koda-lsp` e ao `koda-plugin`.
+  - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core`, ao `koda-render`, ao `koda-syntax`, ao `koda-lsp`, ao `koda-plugin`, ao `koda-git` e às primitivas de SO (`notify`, `ignore`, `trash`).
 
 ---
 
@@ -216,7 +217,60 @@ Qualquer alteração na Fase 5 que quebre um dos 6 invariantes abaixo deve ser r
 
 ---
 
-## 7. Disciplina de `unsafe` e Qualidade de Código
+## 7. Invariantes Inegociáveis da Fase 6A (`koda-git`, `FoldMap` e Explorador de Arquivos Virtualizado)
+
+Qualquer alteração na Fase 6A que quebre um dos 4 invariantes abaixo deve ser rejeitada imediatamente:
+
+1. **Git Fail-Closed em Modo Restrito (`koda-git`):**
+   - Em `TrustState::Restricted` ou `TrustState::StaleConfig`, é **estritamente proibido** executar o binário `git` ou ler `.git/config`; permitir exclusivamente leitura passiva de `.git/HEAD` em Rust puro (para exibição segura de branch/commit na barra de status).
+   - Em `TrustState::Trusted`, endurecer obrigatoriamente todo comando `git` com:
+     - `--no-optional-locks`
+     - `--no-pager`
+     - `-c core.fsmonitor=false`
+     - `-c core.hooksPath=/dev/null`
+     - `-c diff.autoRefreshIndex=false`
+     - `-c safe.bareRepository=explicit`
+     - `-c protocol.allow=never`
+     - `-c hook.post-index-change.enabled=false`
+     - `--no-ext-diff`
+     - `--no-textconv`
+   - **Nunca** passar `--filters` ao `git cat-file` (impedindo execução arbitrária de filtros *clean*/*smudge* do repositório).
+   - Toda operação Git executa fora da thread principal em workers `std::thread` e cruza a fronteira com `koda-core` exclusivamente via `CoreEffect` / `WorkerEvent` + `WakeHandle`.
+
+2. **`GitHunkIndex` Fora da `MarkTree` e Guarda `O(1)` Tier 2:**
+   - As camadas `0..=7` da `MarkTree` estão totalmente ocupadas (`0..=3` diagnósticos LSP, `4` InlayHint, `5` Snippet, `6` Fold, `7` Bookmark) e as camadas `8..=31` pertencem exclusivamente aos plugins via `PluginLayerAllocator`.
+   - Nunca armazenar hunks de diff Git nem anotações de blame na `MarkTree`.
+   - Armazenar hunks de diff em um **`GitHunkIndex`** dedicado e dados de blame em cache LRU efêmero, com contrato de tamanho obrigatório em tempo de compilação:
+     ```rust
+     const _: () = assert!(core::mem::size_of::<GitHunk>() == 16);
+     ```
+   - Proteger todo diff e blame pelo portão $O(1)$ de `TextSummary`: `summary.bytes <= max_git_diff_bytes` (padrão **4 MiB**) **e** `summary.longest_row_bytes <= 32 KiB`, contornando arquivos Tier 2 e linhas minificadas.
+
+3. **`FoldMap` Dual-Layer Após `InlayMap` (`koda-text` / `koda-core`):**
+   - Persistir dobras autoritativas (potencialmente aninhadas) na **camada 6** da `MarkTree` com gravidade explícita (`Bias::Right` no início / `Bias::Left` no fim).
+   - Projetar intervalos disjuntos achatados em `FoldSnapshot` com contrato de tamanho obrigatório em tempo de compilação:
+     ```rust
+     const _: () = assert!(core::mem::size_of::<MergedFold>() == 48);
+     ```
+   - Posicionar `FoldMap` estritamente **entre `InlayMap` e `TabMap`** no pipeline do `DisplayMap` (`BufferSnapshot -> InlayMap -> FoldMap -> TabMap -> WrapMap -> Viewport2D`), garantindo *fast-path* pass-through em $O(1)$ quando `F == 0` ou em arquivos Tier 2.
+   - Auto-abrir quaisquer folds envolventes antes de comitar edições internas ou concluir saltos de navegação, e executar movimentação vertical de cursores estritamente em `DisplayPoint`.
+
+4. **File Tree Preguiçoso (`FileTreeState`) e `SidebarDock` Ortogonal à BSP:**
+   - Nunca carregar recursivamente o diretório inteiro na abertura nem auto-expandir symlinks; ao expandir um symlink sob demanda, rastrear `(dev, ino)` contra ciclos infinitos.
+   - Utilizar arena preguiçosa com `TreeNode` usando `CompactString` e contrato de tamanho obrigatório em tempo de compilação:
+     ```rust
+     const _: () = assert!(core::mem::size_of::<TreeNode>() == 48);
+     ```
+   - Projetar linhas visíveis em `visible_rows: Vec<NodeId>` para fatiamento de viewport em $O(1)$.
+   - File watching por plataforma com **`notify 9.0.0`**:
+     - **Linux:** `RecursiveMode::NonRecursive` exclusivamente em pastas expandidas, com `unwatch()` imediato ao recolher.
+     - **macOS / Windows:** um único watch `RecursiveMode::Recursive` na raiz do workspace filtrado em memória.
+   - Manter `SidebarDock` estritamente **ortogonal a `PaneNode`** dentro de `LayoutRoot` e renderizá-lo integralmente nos mesmos **2 draw calls instanciados** (`QuadInstance` 32 B + `GlyphInstance` 32 B).
+   - Usar `trash` (`5.2`) exclusivamente em `koda-app` para exclusão segura na lixeira do SO.
+
+---
+
+## 8. Disciplina de `unsafe` e Qualidade de Código
 
 - `unsafe_op_in_unsafe_fn` e `clippy::undocumented_unsafe_blocks` estão configurados como **`deny`** no workspace.
 - Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/`, wrappers de I/O posicional, carregamento FFI via `libloading` em `koda-syntax` ou isolamento de processos filho via `process_group`/Job Object em `koda-lsp`) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
@@ -225,7 +279,7 @@ Qualquer alteração na Fase 5 que quebre um dos 6 invariantes abaixo deve ser r
 
 ---
 
-## 8. Anti-Patterns Proibidos
+## 9. Anti-Patterns Proibidos
 
 - `enum Node { Internal(InternalNode), Leaf(LeafNode) }` — viola o Invariante 2 de `koda-text`.
 - `memmap2` ou `mmap` retornando `&[u8]` no core — viola o Invariante 3 de `koda-text`.
@@ -255,11 +309,15 @@ Qualquer alteração na Fase 5 que quebre um dos 6 invariantes abaixo deve ser r
 - Abrir diretórios desconhecidos como confiáveis por padrão, executar `.koda/` ou plugins `privileged` sem aprovação explícita (`:workspace-trust`) e pinagem SHA-256 em `$DATA_DIR/koda/workspace_trust/<sha256>.toml`, ou ignorar mutações em disco de `.koda/` sem transitar para `TrustState::StaleConfig` — viola o Invariante 4 da Fase 5.
 - Invocar shells (`sh -c`, `cmd /C`), executar comandos fora da allowlist `exec_commands`, permitir `.bat`/`.cmd` no Windows, omitir validação anti-symlink/anti-`..`, permitir escrita em `.git/**`, usar `cap-primitives < 3.4.6` com `cap-std` ou habilitar `network = true` por padrão — viola o Invariante 5 da Fase 5.
 - Substituir o buffer inteiro ao aplicar a saída de formatters CLI, plugins ou LSPs preguiçosos sem passar pelo diff em dois estágios com `imara-diff 0.2.0` (Histogram por linhas + refinamento intra-hunk Myers) — viola o Invariante 6 da Fase 5.
+- Executar o binário `git` ou ler `.git/config` em `TrustState::Restricted` / `StaleConfig`, omitir qualquer flag de hardening obrigatória em comandos `git` (`--no-optional-locks`, `--no-pager`, `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`, `-c diff.autoRefreshIndex=false`, `-c safe.bareRepository=explicit`, `-c protocol.allow=never`, `-c hook.post-index-change.enabled=false`, `--no-ext-diff`, `--no-textconv`), ou passar `--filters` ao `git cat-file` — viola o Invariante 1 da Fase 6A.
+- Adicionar `koda-git`, `trash`, `notify`, `ignore`, `libgit2`/`git2` ou `gix` em `koda-core`, ou persistir hunks de diff Git / blame na `MarkTree`, aumentar `size_of::<GitHunk>()` acima de 16 bytes ou executar diff/blame sem o portão $O(1)$ de `TextSummary` (`<= 4 MiB`, `longest_row_bytes <= 32 KiB`) — viola o Invariante 2 da Fase 6A.
+- Posicionar `FoldMap` fora do intervalo entre `InlayMap` e `TabMap` no `DisplayMap`, aumentar `size_of::<MergedFold>()` acima de 48 bytes, omitir o fast-path $O(1)$ para `F == 0` / Tier 2, permitir edições ou saltos de navegação dentro de folds fechados sem auto-abertura, ou mover cursores verticalmente em linhas lógicas em vez de `DisplayPoint` — viola o Invariante 3 da Fase 6A.
+- Varrer recursivamente todo o diretório do workspace na abertura do File Tree, auto-expandir symlinks ou omitir rastreamento de ciclos por `(dev, ino)`, aumentar `size_of::<TreeNode>()` acima de 48 bytes, usar `RecursiveMode::Recursive` no Linux com `notify 9.0.0` (ou omitir `unwatch()` ao recolher pastas no Linux), acoplar `SidebarDock` como folha da árvore BSP `PaneNode`, ou adicionar draw calls GPU extras para a sidebar — viola o Invariante 4 da Fase 6A.
 - `unwrap()` ou `expect()` em caminhos alcançáveis por entrada de usuário ou falhas de I/O.
 
 ---
 
-## 9. Skills e Validação Obrigatória
+## 10. Skills e Validação Obrigatória
 
 Consulte as skills instaladas em `.agents/skills/` para diretrizes idiomáticas de Rust, performance, segurança de memória, revisão de código, Clean Code, filosofia de design de software e SOLID.
 

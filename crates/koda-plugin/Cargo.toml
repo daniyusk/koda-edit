@@ -18,7 +18,7 @@ script-luau = ["dep:mlua"]
 [dependencies]
 compact_str = "0.8"
 crossbeam-channel = "0.5"
-imara-diff = "0.2.0"
+imara-diff = { workspace = true }
 koda-lsp = { path = "../koda-lsp" }
 koda-text = { path = "../koda-text" }
 memchr = "2.8"

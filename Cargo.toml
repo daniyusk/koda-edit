@@ -5,10 +5,17 @@ members = [
     "crates/koda-syntax",
     "crates/koda-lsp",
     "crates/koda-plugin",
+    "crates/koda-git",
     "crates/koda-core",
     "crates/koda-render",
     "crates/koda-app",
 ]
+
+[workspace.dependencies]
+ignore = "0.4.35"
+imara-diff = "0.2.0"
+notify = "9.0.0"
+trash = "5.2"
 
 [workspace.package]
 version = "0.1.0"

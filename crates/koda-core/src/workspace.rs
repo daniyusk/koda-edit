@@ -659,7 +659,11 @@ impl Workspace {
         changes: Option<&ChangeSet>,
         events: &[TextEditEvent],
     ) {
-        let Some(buffer_clone) = self.documents.get(doc_id).map(|d| d.buffer().clone()) else {
+        let Some((buffer_clone, marks_clone)) = self
+            .documents
+            .get(doc_id)
+            .map(|d| (d.buffer().clone(), d.marks().clone()))
+        else {
             return;
         };
 
@@ -675,13 +679,20 @@ impl Workspace {
                 }
             }
             view.sync_snapshot(&buffer_clone, events);
+            view.sync_inlay_marks(marks_clone.clone());
         }
     }
 
     /// Reinicia o `DisplayMap` e garante seleções válidas em todas as views de
     /// `doc_id` (ex.: após reload completo do disco ou `Replace All` em lote).
     pub fn reset_views_for_document(&mut self, doc_id: DocumentId) {
-        let Some(buffer_clone) = self.documents.get(doc_id).map(|d| d.buffer().clone()) else {
+        let Some((buffer_clone, marks_clone, labels_clone)) = self.documents.get(doc_id).map(|d| {
+            (
+                d.buffer().clone(),
+                d.marks().clone(),
+                d.inlays().shared_labels(),
+            )
+        }) else {
             return;
         };
         for (_, view) in self.views.iter_mut() {
@@ -690,7 +701,48 @@ impl Workspace {
             }
             view.clamp_selections_to_buffer(&buffer_clone);
             view.reset_snapshot(&buffer_clone);
+            view.sync_inlays(
+                marks_clone.clone(),
+                labels_clone.clone(),
+                koda_text::DEFAULT_INLAY_MAX_BYTES,
+                koda_text::DEFAULT_INLAY_MAX_LINE_BYTES,
+            );
         }
+    }
+
+    /// Sincroniza a camada `InlayMap` em todas as views abertas de `doc_id` em $O(1)$ (`Arc` clone).
+    pub fn sync_inlays_for_document(
+        &mut self,
+        doc_id: DocumentId,
+        max_bytes: usize,
+        max_line_bytes: usize,
+    ) {
+        let Some((marks_clone, labels_clone)) = self
+            .documents
+            .get(doc_id)
+            .map(|d| (d.marks().clone(), d.inlays().shared_labels()))
+        else {
+            return;
+        };
+        for (_, view) in self.views.iter_mut() {
+            if view.doc_id() == doc_id {
+                view.sync_inlays(
+                    marks_clone.clone(),
+                    labels_clone.clone(),
+                    max_bytes,
+                    max_line_bytes,
+                );
+            }
+        }
+    }
+
+    /// Procura um documento aberto cujo caminho em disco coincide com `path`.
+    pub fn find_document_by_path(&self, path: &Path) -> Option<DocumentId> {
+        self.documents.iter().find_map(|(id, doc)| {
+            doc.path()
+                .is_some_and(|p| paths_match(p, path))
+                .then_some(id)
+        })
     }
 
     /// Atualiza `tab_size` e `wrap_mode` em todas as views abertas (ex.: hot-reload de config).

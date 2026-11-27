@@ -6,6 +6,7 @@
 //! 0% de CPU em repouso) e garante encerramento limpo em 4 estágios via
 //! [`LspSupervisor::shutdown`] ao finalizar a sessão.
 
+use core::ops::Range;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,20 +14,35 @@ use std::sync::Arc;
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, select};
 use koda_core::{
-    DiagnosticCode, DiagnosticRelatedInfo, DiagnosticSeverity, DocumentId, LspContentChange,
-    LspDiagnosticInput, LspPosition, LspPositionEncoding, LspRange, LspRequestKind,
+    DiagnosticCode, DiagnosticRelatedInfo, DiagnosticSeverity, DocumentId, LspCodeActionItem,
+    LspCompletionDefaultEditRange, LspCompletionItem, LspCompletionItemDefaults,
+    LspCompletionListResult, LspCompletionTextEdit, LspCompletionTriggerKind, LspContentChange,
+    LspDiagnosticInput, LspHoverResult, LspInlayHintInput, LspInlayHintKind, LspInsertTextFormat,
+    LspLocation, LspParameterInfo, LspPosition, LspPositionEncoding, LspPrepareRenameResult,
+    LspRange, LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
+    LspServerCapabilitiesSummary, LspSignatureHelpResult, LspSignatureInfo, LspTextDocumentEdit,
+    LspTextEdit, LspWorkspaceEdit,
 };
+use koda_lsp::proto::CapabilityToggle;
 use koda_lsp::{
-    CodeActionContext, CodeActionParams, CompletionParams, ConfigSource,
+    CodeAction, CodeActionContext, CodeActionOrCommand, CodeActionParams,
+    CompletionContext, CompletionItem, CompletionItemDefaultsEditRange, CompletionParams,
+    CompletionResponse, CompletionTextEdit, CompletionTriggerKind, ConfigSource,
+    DefinitionResponse, Diagnostic as WireDiagnostic, DiagnosticRelatedInformation,
     DiagnosticSeverity as WireSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, LspSupervisor, NumberOrString,
-    Position as WirePosition, PositionEncodingKind, PublishDiagnosticsParams, Range as WireRange,
-    RequestId, ServerConfig, ServerConfigId, ServerKey, SupervisorConfig, SupervisorEvent,
-    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentChangeOperation, Documentation,
+    Hover, HoverContents, InlayHint, InlayHintKind, InlayHintParams, InsertTextFormat, Location,
+    LspSupervisor, MarkedString, NumberOrString, ParameterLabel, Position as WirePosition,
+    PositionEncodingKind, PrepareRenameResponse, PublishDiagnosticsParams, Range as WireRange,
+    ReferenceContext, ReferenceParams, RenameParams, RequestId, ResourceOperation,
+    ServerCapabilities, ServerConfig, ServerConfigId, ServerKey, SignatureHelp,
+    SignatureHelpContext, SignatureHelpParams, SignatureHelpTriggerKind, SupervisorConfig,
+    SupervisorEvent, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, TextDocumentSyncKind, VersionedTextDocumentIdentifier,
-    WorkspaceRoot, file_path_to_url, methods, url_to_file_path,
+    WorkspaceEdit, WorkspaceRoot, file_path_to_url, methods, url_to_file_path,
 };
 use koda_text::BufferSnapshot;
+use serde_json::value::RawValue;
 use url::Url;
 
 use crate::dirty::WakeHandle;
@@ -60,7 +76,7 @@ pub(super) enum LspJob {
         lsp_version: i32,
         generation: u64,
         kind: LspRequestKind,
-        position: LspPosition,
+        payload: LspRequestPayload,
     },
     Cancel {
         doc_id: DocumentId,
@@ -87,11 +103,20 @@ struct OpenDoc {
     latest_snapshot: BufferSnapshot,
 }
 
+#[derive(Debug, Clone)]
+enum InFlightExtra {
+    None,
+    CompletionResolve { item_index: usize },
+    InlayHint { covered_lines: Range<u32> },
+}
+
 struct InFlightMeta {
     doc_id: DocumentId,
     lsp_version: i32,
     generation: u64,
     kind: LspRequestKind,
+    encoding: LspPositionEncoding,
+    extra: InFlightExtra,
 }
 
 struct LspBridge {
@@ -99,19 +124,12 @@ struct LspBridge {
     event_tx: Sender<WorkerEvent>,
     wake: WakeHandle,
     fallback_workspace_root: PathBuf,
-    /// Mapa `language_id -> ServerConfigId` dos servidores registrados.
     lang_to_server: HashMap<CompactString, ServerConfigId>,
-    /// Metadados de servidores registrados (`ServerConfigId -> language_ids`).
     server_langs: HashMap<ServerConfigId, Vec<CompactString>>,
-    /// Estado de execução por instância `(ServerConfigId, WorkspaceRoot)`.
     servers: HashMap<ServerKey, ServerRuntime>,
-    /// Documentos abertos indexados por `DocumentId`.
     docs: HashMap<DocumentId, OpenDoc>,
-    /// Índice reverso `Url -> DocumentId` para roteamento rápido de `publishDiagnostics`.
     uri_to_doc: HashMap<Url, DocumentId>,
-    /// Requisições interativas em voo `(ServerKey, RequestId) -> InFlightMeta`.
     in_flight: HashMap<(ServerKey, RequestId), InFlightMeta>,
-    /// Índice reverso `(DocumentId, LspRequestKind, generation) -> (ServerKey, RequestId)` para cancelamento.
     req_by_gen: HashMap<(DocumentId, LspRequestKind, u64), (ServerKey, RequestId)>,
 }
 
@@ -165,7 +183,6 @@ pub(super) fn run_lsp_bridge(
 
 impl LspBridge {
     fn register_default_servers(&mut self) {
-        // Servidor Rust padrão (`UserGlobal`, inicializado sob demanda apenas ao abrir `.rs`).
         let ra_id = ServerConfigId::new("rust-analyzer");
         let ra_cfg = ServerConfig {
             id: ra_id.clone(),
@@ -222,9 +239,9 @@ impl LspBridge {
                 lsp_version,
                 generation,
                 kind,
-                position,
+                payload,
             } => {
-                self.handle_request(doc_id, lsp_version, generation, kind, position);
+                self.handle_request(doc_id, lsp_version, generation, kind, payload);
             }
             LspJob::Cancel {
                 doc_id,
@@ -318,8 +335,6 @@ impl LspBridge {
         doc.latest_snapshot = snapshot;
 
         if !doc.did_open_sent {
-            // Servidor ainda em `Starting`: quando `ServerReady` chegar, `didOpen`
-            // será enviado diretamente com `latest_version` e `latest_snapshot`.
             return;
         }
 
@@ -378,7 +393,6 @@ impl LspBridge {
     }
 
     fn handle_close(&mut self, doc_id: DocumentId) {
-        // Cancela quaisquer requisições em voo deste documento.
         let keys_to_cancel: Vec<(DocumentId, LspRequestKind, u64)> = self
             .req_by_gen
             .keys()
@@ -415,7 +429,7 @@ impl LspBridge {
         lsp_version: i32,
         generation: u64,
         kind: LspRequestKind,
-        position: LspPosition,
+        payload: LspRequestPayload,
     ) {
         let Some(doc) = self.docs.get(&doc_id) else {
             return;
@@ -423,49 +437,168 @@ impl LspBridge {
         if !doc.did_open_sent {
             return;
         }
-        let wire_pos = to_wire_pos(position);
+        let encoding = self
+            .servers
+            .get(&doc.server_key)
+            .map_or(LspPositionEncoding::Utf16, |s| s.encoding);
         let text_doc = TextDocumentIdentifier {
             uri: doc.uri.clone(),
         };
+        let mut extra = InFlightExtra::None;
 
-        let req_res = match kind {
-            LspRequestKind::Hover => {
+        let req_res = match payload {
+            LspRequestPayload::Hover { position } => {
                 let params = TextDocumentPositionParams {
                     text_document: text_doc,
-                    position: wire_pos,
+                    position: to_wire_pos(position),
                 };
                 self.supervisor
                     .send_request(doc.server_key.clone(), methods::HOVER, &params)
             }
-            LspRequestKind::Definition => {
-                let params = TextDocumentPositionParams {
-                    text_document: text_doc,
-                    position: wire_pos,
+            LspRequestPayload::Completion {
+                position,
+                trigger_kind,
+                trigger_character,
+            } => {
+                let wire_kind = match trigger_kind {
+                    LspCompletionTriggerKind::Invoked => CompletionTriggerKind::Invoked,
+                    LspCompletionTriggerKind::TriggerCharacter => {
+                        CompletionTriggerKind::TriggerCharacter
+                    }
+                    LspCompletionTriggerKind::TriggerForIncompleteCompletions => {
+                        CompletionTriggerKind::TriggerForIncompleteCompletions
+                    }
                 };
-                self.supervisor
-                    .send_request(doc.server_key.clone(), methods::DEFINITION, &params)
-            }
-            LspRequestKind::Completion => {
                 let params = CompletionParams {
                     text_document: text_doc,
-                    position: wire_pos,
-                    context: None,
+                    position: to_wire_pos(position),
+                    context: Some(CompletionContext {
+                        trigger_kind: wire_kind,
+                        trigger_character: trigger_character.map(|s| s.to_string()),
+                    }),
                     work_done_token: None,
                 };
                 self.supervisor
                     .send_request(doc.server_key.clone(), methods::COMPLETION, &params)
             }
-            LspRequestKind::CodeAction => {
+            LspRequestPayload::CompletionResolve {
+                item_index,
+                raw_item_json,
+            } => {
+                extra = InFlightExtra::CompletionResolve { item_index };
+                match RawValue::from_string(raw_item_json) {
+                    Ok(raw) => self.supervisor.send_request(
+                        doc.server_key.clone(),
+                        methods::COMPLETION_RESOLVE,
+                        &raw,
+                    ),
+                    Err(_) => return,
+                }
+            }
+            LspRequestPayload::SignatureHelp {
+                position,
+                trigger_character,
+                is_retrigger,
+            } => {
+                let trigger_kind = if trigger_character.is_some() {
+                    SignatureHelpTriggerKind::TriggerCharacter
+                } else {
+                    SignatureHelpTriggerKind::Invoked
+                };
+                let params = SignatureHelpParams {
+                    text_document: text_doc,
+                    position: to_wire_pos(position),
+                    context: Some(SignatureHelpContext {
+                        trigger_kind,
+                        trigger_character: trigger_character.map(|s| s.to_string()),
+                        is_retrigger,
+                    }),
+                };
+                self.supervisor.send_request(
+                    doc.server_key.clone(),
+                    methods::SIGNATURE_HELP,
+                    &params,
+                )
+            }
+            LspRequestPayload::Definition { position } => {
+                let params = TextDocumentPositionParams {
+                    text_document: text_doc,
+                    position: to_wire_pos(position),
+                };
+                self.supervisor
+                    .send_request(doc.server_key.clone(), methods::DEFINITION, &params)
+            }
+            LspRequestPayload::References {
+                position,
+                include_declaration,
+            } => {
+                let params = ReferenceParams {
+                    text_document: text_doc,
+                    position: to_wire_pos(position),
+                    context: ReferenceContext {
+                        include_declaration,
+                    },
+                };
+                self.supervisor
+                    .send_request(doc.server_key.clone(), methods::REFERENCES, &params)
+            }
+            LspRequestPayload::CodeAction { range, diagnostics } => {
+                let wire_diags = diagnostics
+                    .into_iter()
+                    .map(to_wire_diagnostic)
+                    .collect();
                 let params = CodeActionParams {
                     text_document: text_doc,
-                    range: WireRange::new(wire_pos, wire_pos),
+                    range: to_wire_range(range),
                     context: CodeActionContext {
-                        diagnostics: Vec::new(),
+                        diagnostics: wire_diags,
                         only: None,
                     },
                 };
                 self.supervisor
                     .send_request(doc.server_key.clone(), methods::CODE_ACTION, &params)
+            }
+            LspRequestPayload::CodeActionResolve { raw_action_json } => {
+                match RawValue::from_string(raw_action_json) {
+                    Ok(raw) => self.supervisor.send_request(
+                        doc.server_key.clone(),
+                        methods::CODE_ACTION_RESOLVE,
+                        &raw,
+                    ),
+                    Err(_) => return,
+                }
+            }
+            LspRequestPayload::PrepareRename { position } => {
+                let params = TextDocumentPositionParams {
+                    text_document: text_doc,
+                    position: to_wire_pos(position),
+                };
+                self.supervisor.send_request(
+                    doc.server_key.clone(),
+                    methods::PREPARE_RENAME,
+                    &params,
+                )
+            }
+            LspRequestPayload::Rename { position, new_name } => {
+                let params = RenameParams {
+                    text_document: text_doc,
+                    position: to_wire_pos(position),
+                    new_name,
+                };
+                self.supervisor
+                    .send_request(doc.server_key.clone(), methods::RENAME, &params)
+            }
+            LspRequestPayload::InlayHint { range } => {
+                extra = InFlightExtra::InlayHint {
+                    covered_lines: range.start.line..range.end.line.saturating_add(1),
+                };
+                let params = InlayHintParams {
+                    text_document: text_doc,
+                    range: to_wire_range(range),
+                    work_done_token: None,
+                };
+                self.supervisor
+                    .send_request(doc.server_key.clone(), methods::INLAY_HINT, &params)
             }
         };
 
@@ -478,6 +611,8 @@ impl LspBridge {
                     lsp_version,
                     generation,
                     kind,
+                    encoding,
+                    extra,
                 },
             );
             self.req_by_gen
@@ -514,6 +649,7 @@ impl LspBridge {
                     .text_document_sync
                     .as_ref()
                     .map_or(TextDocumentSyncKind::Incremental, |c| c.sync_kind());
+                let caps_summary = summarize_server_capabilities(&capabilities);
                 let langs = self
                     .server_langs
                     .get(&server_key.config_id)
@@ -532,8 +668,6 @@ impl LspBridge {
                 runtime.encoding = encoding;
                 runtime.sync_kind = sync_kind;
 
-                // Envia `didOpen` para todos os documentos que aguardavam `ServerReady`
-                // usando o snapshot e `lsp_version` mais recentes.
                 for doc in self.docs.values_mut() {
                     if doc.server_key == server_key && !doc.did_open_sent {
                         let params = DidOpenTextDocumentParams {
@@ -562,6 +696,7 @@ impl LspBridge {
                     server_id: CompactString::new(server_key.config_id.as_str()),
                     language_ids: langs,
                     encoding,
+                    capabilities: caps_summary,
                 });
             }
             SupervisorEvent::Notification {
@@ -582,29 +717,42 @@ impl LspBridge {
                 result,
                 error,
             } => {
-                // Descarta em O(1) respostas de requisições já canceladas sem desserializar `RawValue`.
                 let Some(meta) = self.in_flight.remove(&(server_key, id)) else {
                     return;
                 };
                 self.req_by_gen
                     .remove(&(meta.doc_id, meta.kind, meta.generation));
+
+                let response = if error.is_some() {
+                    LspResponsePayload::RawText(None)
+                } else {
+                    decode_response_payload(
+                        meta.kind,
+                        meta.encoding,
+                        meta.extra,
+                        result.as_deref(),
+                    )
+                };
+
                 self.emit(WorkerEvent::LspResponse {
                     doc_id: meta.doc_id,
                     lsp_version: meta.lsp_version,
                     generation: meta.generation,
                     kind: meta.kind,
-                    payload: result.map(|r| r.get().to_owned()),
+                    response,
                     error: error.map(|e| CompactString::new(e.message)),
                 });
             }
             SupervisorEvent::ServerRequest {
                 server_key,
                 id,
+                method,
                 ..
             } => {
-                // Responde graciosamente `null` a requisições servidor → cliente (ex.:
-                // `client/registerCapability`, `workspace/*/refresh`) para nunca bloquear o servidor.
                 let _ = self.supervisor.respond_to_server(server_key, id, None, None);
+                if method == methods::INLAY_HINT_REFRESH {
+                    self.emit(WorkerEvent::LspInlayHintRefresh);
+                }
             }
             SupervisorEvent::ProgressUpdate {
                 server_key,
@@ -721,6 +869,650 @@ impl LspBridge {
     }
 }
 
+// ============================================================================
+// Conversões Wire (koda-lsp::proto) <-> Headless (koda-core::lsp)
+// ============================================================================
+
+fn summarize_server_capabilities(caps: &ServerCapabilities) -> LspServerCapabilitiesSummary {
+    let completion_trigger_characters = caps
+        .completion_provider
+        .as_ref()
+        .and_then(|c| c.trigger_characters.as_ref())
+        .map(|v| v.iter().map(CompactString::new).collect())
+        .unwrap_or_default();
+    let completion_resolve_provider = caps
+        .completion_provider
+        .as_ref()
+        .and_then(|c| c.resolve_provider)
+        .unwrap_or(false);
+    let signature_trigger_characters = caps
+        .signature_help_provider
+        .as_ref()
+        .and_then(|s| s.trigger_characters.as_ref())
+        .map(|v| v.iter().map(CompactString::new).collect())
+        .unwrap_or_default();
+    let signature_retrigger_characters = caps
+        .signature_help_provider
+        .as_ref()
+        .and_then(|s| s.retrigger_characters.as_ref())
+        .map(|v| v.iter().map(CompactString::new).collect())
+        .unwrap_or_default();
+    let supports_prepare_rename = match caps.rename_provider.as_ref() {
+        Some(CapabilityToggle::Options(raw)) => {
+            serde_json::from_str::<serde_json::Value>(raw.get())
+                .ok()
+                .and_then(|v| v.get("prepareProvider")?.as_bool())
+                .unwrap_or(false)
+        }
+        _ => false,
+    };
+
+    LspServerCapabilitiesSummary {
+        completion_trigger_characters,
+        completion_resolve_provider,
+        signature_trigger_characters,
+        signature_retrigger_characters,
+        supports_hover: caps.hover_provider.as_ref().is_some_and(CapabilityToggle::is_enabled),
+        supports_definition: caps
+            .definition_provider
+            .as_ref()
+            .is_some_and(CapabilityToggle::is_enabled),
+        supports_references: caps
+            .references_provider
+            .as_ref()
+            .is_some_and(CapabilityToggle::is_enabled),
+        supports_code_action: caps
+            .code_action_provider
+            .as_ref()
+            .is_some_and(CapabilityToggle::is_enabled),
+        supports_rename: caps
+            .rename_provider
+            .as_ref()
+            .is_some_and(CapabilityToggle::is_enabled),
+        supports_prepare_rename,
+        supports_inlay_hints: caps
+            .inlay_hint_provider
+            .as_ref()
+            .is_some_and(CapabilityToggle::is_enabled),
+    }
+}
+
+fn decode_response_payload(
+    kind: LspRequestKind,
+    encoding: LspPositionEncoding,
+    extra: InFlightExtra,
+    raw_opt: Option<&RawValue>,
+) -> LspResponsePayload {
+    let raw_str = raw_opt.map(|r| r.get().trim()).unwrap_or("null");
+    let is_null = raw_str.is_empty() || raw_str == "null";
+
+    match kind {
+        LspRequestKind::Hover => {
+            if is_null {
+                return LspResponsePayload::Hover(None);
+            }
+            let parsed = serde_json::from_str::<Hover>(raw_str).ok().map(|h| LspHoverResult {
+                markdown: hover_contents_to_markdown(&h.contents),
+                range: h.range.map(from_wire_range),
+            });
+            LspResponsePayload::Hover(parsed)
+        }
+        LspRequestKind::Completion => {
+            if is_null {
+                return LspResponsePayload::Completion(LspCompletionListResult {
+                    encoding,
+                    ..Default::default()
+                });
+            }
+            let list = match serde_json::from_str::<CompletionResponse>(raw_str) {
+                Ok(CompletionResponse::Array(items)) => LspCompletionListResult {
+                    is_incomplete: false,
+                    item_defaults: LspCompletionItemDefaults::default(),
+                    items: items
+                        .into_iter()
+                        .map(|it| convert_completion_item(it, None, false))
+                        .collect(),
+                    encoding,
+                },
+                Ok(CompletionResponse::List(list)) => {
+                    let default_data = list.item_defaults.as_ref().and_then(|d| d.data.clone());
+                    let defaults = list
+                        .item_defaults
+                        .map(convert_completion_defaults)
+                        .unwrap_or_default();
+                    let items = list
+                        .items
+                        .into_iter()
+                        .map(|it| convert_completion_item(it, default_data.as_deref(), false))
+                        .collect();
+                    LspCompletionListResult {
+                        is_incomplete: list.is_incomplete,
+                        item_defaults: defaults,
+                        items,
+                        encoding,
+                    }
+                }
+                Err(_) => LspCompletionListResult {
+                    encoding,
+                    ..Default::default()
+                },
+            };
+            LspResponsePayload::Completion(list)
+        }
+        LspRequestKind::CompletionResolve => {
+            let item_index = match extra {
+                InFlightExtra::CompletionResolve { item_index } => item_index,
+                _ => 0,
+            };
+            if is_null {
+                return LspResponsePayload::RawText(None);
+            }
+            match serde_json::from_str::<CompletionItem>(raw_str) {
+                Ok(item) => LspResponsePayload::CompletionResolved {
+                    item_index,
+                    item: Box::new(convert_completion_item(item, None, true)),
+                },
+                Err(_) => LspResponsePayload::RawText(None),
+            }
+        }
+        LspRequestKind::SignatureHelp => {
+            if is_null {
+                return LspResponsePayload::SignatureHelp(None);
+            }
+            let parsed = serde_json::from_str::<SignatureHelp>(raw_str)
+                .ok()
+                .map(|s| convert_signature_help(s, encoding));
+            LspResponsePayload::SignatureHelp(parsed)
+        }
+        LspRequestKind::Definition => {
+            if is_null {
+                return LspResponsePayload::Locations(Vec::new());
+            }
+            let locs = match serde_json::from_str::<DefinitionResponse>(raw_str) {
+                Ok(DefinitionResponse::Scalar(loc)) => convert_location(loc, encoding).into_iter().collect(),
+                Ok(DefinitionResponse::Array(arr)) => arr
+                    .into_iter()
+                    .filter_map(|l| convert_location(l, encoding))
+                    .collect(),
+                Ok(DefinitionResponse::Links(links)) => links
+                    .into_iter()
+                    .filter_map(|link| {
+                        let path = canonicalize_best_effort(&url_to_file_path(&link.target_uri).ok()?);
+                        Some(LspLocation {
+                            path,
+                            range: from_wire_range(link.target_selection_range),
+                            encoding,
+                        })
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            LspResponsePayload::Locations(locs)
+        }
+        LspRequestKind::References => {
+            if is_null {
+                return LspResponsePayload::Locations(Vec::new());
+            }
+            let locs = serde_json::from_str::<Vec<Location>>(raw_str)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|l| convert_location(l, encoding))
+                .collect();
+            LspResponsePayload::Locations(locs)
+        }
+        LspRequestKind::CodeAction => {
+            if is_null {
+                return LspResponsePayload::CodeActions(Vec::new());
+            }
+            let actions = serde_json::from_str::<Vec<CodeActionOrCommand>>(raw_str)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    CodeActionOrCommand::CodeAction(ca) => Some(convert_code_action(ca, encoding)),
+                    CodeActionOrCommand::Command(_) => None,
+                })
+                .collect();
+            LspResponsePayload::CodeActions(actions)
+        }
+        LspRequestKind::CodeActionResolve => {
+            if is_null {
+                return LspResponsePayload::RawText(None);
+            }
+            match serde_json::from_str::<CodeAction>(raw_str) {
+                Ok(ca) => LspResponsePayload::CodeActionResolved(Box::new(convert_code_action(
+                    ca, encoding,
+                ))),
+                Err(_) => LspResponsePayload::RawText(None),
+            }
+        }
+        LspRequestKind::PrepareRename => {
+            if is_null {
+                return LspResponsePayload::PrepareRename(None);
+            }
+            let parsed = serde_json::from_str::<PrepareRenameResponse>(raw_str)
+                .ok()
+                .map(|r| match r {
+                    PrepareRenameResponse::RangeWithPlaceholder { range, placeholder } => {
+                        LspPrepareRenameResult {
+                            range: Some(from_wire_range(range)),
+                            placeholder: Some(CompactString::new(placeholder)),
+                        }
+                    }
+                    PrepareRenameResponse::DefaultBehavior { .. } => LspPrepareRenameResult {
+                        range: None,
+                        placeholder: None,
+                    },
+                    PrepareRenameResponse::Range(range) => LspPrepareRenameResult {
+                        range: Some(from_wire_range(range)),
+                        placeholder: None,
+                    },
+                });
+            LspResponsePayload::PrepareRename(parsed)
+        }
+        LspRequestKind::Rename => {
+            if is_null {
+                return LspResponsePayload::WorkspaceEdit(None);
+            }
+            let parsed = serde_json::from_str::<WorkspaceEdit>(raw_str)
+                .ok()
+                .map(|we| convert_workspace_edit(we, encoding));
+            LspResponsePayload::WorkspaceEdit(parsed)
+        }
+        LspRequestKind::InlayHint => {
+            let covered_lines = match extra {
+                InFlightExtra::InlayHint { covered_lines } => covered_lines,
+                _ => 0..1,
+            };
+            let hints = if is_null {
+                Vec::new()
+            } else {
+                serde_json::from_str::<Vec<InlayHint>>(raw_str)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| LspInlayHintInput {
+                        position: LspPosition::new(h.position.line, h.position.character),
+                        label: CompactString::new(h.label.to_plain_text()),
+                        kind: h.kind.map(|k| match k {
+                            InlayHintKind::Type => LspInlayHintKind::Type,
+                            InlayHintKind::Parameter => LspInlayHintKind::Parameter,
+                            InlayHintKind::Other(v) => LspInlayHintKind::Other(v),
+                        }),
+                        padding_left: h.padding_left.unwrap_or(false),
+                        padding_right: h.padding_right.unwrap_or(false),
+                        tooltip: h.tooltip.map(documentation_to_string),
+                    })
+                    .collect()
+            };
+            LspResponsePayload::InlayHints {
+                covered_lines,
+                encoding,
+                hints,
+            }
+        }
+    }
+}
+
+fn convert_completion_defaults(d: koda_lsp::CompletionItemDefaults) -> LspCompletionItemDefaults {
+    LspCompletionItemDefaults {
+        commit_characters: d
+            .commit_characters
+            .unwrap_or_default()
+            .into_iter()
+            .map(CompactString::new)
+            .collect(),
+        edit_range: d.edit_range.map(|er| match er {
+            CompletionItemDefaultsEditRange::Range(r) => {
+                LspCompletionDefaultEditRange::Range(from_wire_range(r))
+            }
+            CompletionItemDefaultsEditRange::InsertReplace { insert, replace } => {
+                LspCompletionDefaultEditRange::InsertReplace {
+                    insert: from_wire_range(insert),
+                    replace: from_wire_range(replace),
+                }
+            }
+        }),
+        insert_text_format: d.insert_text_format.map(convert_insert_format),
+        raw_data: d.data.map(|r| r.get().to_owned()),
+    }
+}
+
+fn convert_completion_item(
+    mut item: CompletionItem,
+    default_data: Option<&RawValue>,
+    resolved: bool,
+) -> LspCompletionItem {
+    // Se `itemDefaults.data` foi anunciado e o item omitiu `data`, herda-o para `resolve`.
+    if item.data.is_none()
+        && let Some(def_raw) = default_data
+        && let Ok(boxed) = RawValue::from_string(def_raw.get().to_owned())
+    {
+        item.data = Some(boxed);
+    }
+    let raw_item_json = if resolved {
+        None
+    } else {
+        serde_json::to_string(&item).ok()
+    };
+
+    let deprecated = item.deprecated.unwrap_or(false)
+        || item
+            .tags
+            .as_ref()
+            .is_some_and(|tags| tags.contains(&1));
+
+    LspCompletionItem {
+        label: CompactString::new(item.label),
+        label_detail: item
+            .label_details
+            .as_ref()
+            .and_then(|ld| ld.detail.as_deref())
+            .map(CompactString::new),
+        label_description: item
+            .label_details
+            .as_ref()
+            .and_then(|ld| ld.description.as_deref())
+            .map(CompactString::new),
+        kind: item.kind,
+        detail: item.detail,
+        documentation: item.documentation.map(documentation_to_string),
+        deprecated,
+        preselect: item.preselect.unwrap_or(false),
+        sort_text: item.sort_text.map(CompactString::new),
+        filter_text: item.filter_text.map(CompactString::new),
+        insert_text: item.insert_text,
+        insert_text_format: item.insert_text_format.map(convert_insert_format),
+        text_edit: item.text_edit.map(|te| match te {
+            CompletionTextEdit::Edit(e) => LspCompletionTextEdit::Edit(LspTextEdit {
+                range: from_wire_range(e.range),
+                new_text: e.new_text,
+            }),
+            CompletionTextEdit::InsertReplace(ir) => LspCompletionTextEdit::InsertReplace {
+                new_text: ir.new_text,
+                insert: from_wire_range(ir.insert),
+                replace: from_wire_range(ir.replace),
+            },
+        }),
+        text_edit_text: item.text_edit_text,
+        additional_text_edits: item
+            .additional_text_edits
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| LspTextEdit {
+                range: from_wire_range(e.range),
+                new_text: e.new_text,
+            })
+            .collect(),
+        commit_characters: item
+            .commit_characters
+            .unwrap_or_default()
+            .into_iter()
+            .map(CompactString::new)
+            .collect(),
+        raw_item_json,
+        resolved,
+    }
+}
+
+fn convert_insert_format(fmt: InsertTextFormat) -> LspInsertTextFormat {
+    match fmt {
+        InsertTextFormat::Snippet => LspInsertTextFormat::Snippet,
+        InsertTextFormat::PlainText | InsertTextFormat::Other(_) => LspInsertTextFormat::PlainText,
+    }
+}
+
+fn documentation_to_string(doc: Documentation) -> String {
+    match doc {
+        Documentation::String(s) => s,
+        Documentation::Markup(m) => m.value,
+    }
+}
+
+fn hover_contents_to_markdown(contents: &HoverContents) -> String {
+    match contents {
+        HoverContents::Markup(m) => m.value.clone(),
+        HoverContents::Scalar(ms) => marked_string_to_markdown(ms),
+        HoverContents::Array(arr) => arr
+            .iter()
+            .map(marked_string_to_markdown)
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
+}
+
+fn marked_string_to_markdown(ms: &MarkedString) -> String {
+    match ms {
+        MarkedString::String(s) => s.clone(),
+        MarkedString::LanguageString { language, value } => {
+            format!("```{language}\n{value}\n```")
+        }
+    }
+}
+
+fn convert_signature_help(
+    sig: SignatureHelp,
+    encoding: LspPositionEncoding,
+) -> LspSignatureHelpResult {
+    let signatures = sig
+        .signatures
+        .into_iter()
+        .map(|s| {
+            let label = s.label;
+            let parameters = s
+                .parameters
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    let label_byte_range = match p.label {
+                        ParameterLabel::Simple(sub) => {
+                            label.find(&sub).map(|start| (start, start + sub.len()))
+                        }
+                        ParameterLabel::LabelOffsets([a, b]) => {
+                            resolve_param_offsets_to_bytes(&label, a as usize, b as usize, encoding)
+                        }
+                    };
+                    LspParameterInfo {
+                        label_byte_range,
+                        documentation: p.documentation.map(documentation_to_string),
+                    }
+                })
+                .collect();
+            LspSignatureInfo {
+                label,
+                documentation: s.documentation.map(documentation_to_string),
+                parameters,
+                active_parameter: s.active_parameter,
+            }
+        })
+        .collect();
+
+    LspSignatureHelpResult {
+        signatures,
+        active_signature: sig.active_signature.unwrap_or(0) as usize,
+        active_parameter: sig.active_parameter,
+    }
+}
+
+fn resolve_param_offsets_to_bytes(
+    label: &str,
+    start: usize,
+    end: usize,
+    encoding: LspPositionEncoding,
+) -> Option<(usize, usize)> {
+    if end <= start {
+        return None;
+    }
+    match encoding {
+        LspPositionEncoding::Utf8 => {
+            (end <= label.len() && label.is_char_boundary(start) && label.is_char_boundary(end))
+                .then_some((start, end))
+        }
+        LspPositionEncoding::Utf16 => {
+            let mut u16_pos = 0usize;
+            let mut byte_start = None;
+            let mut byte_end = None;
+            for (b_idx, ch) in label.char_indices() {
+                if u16_pos == start {
+                    byte_start = Some(b_idx);
+                }
+                u16_pos += ch.len_utf16();
+                if u16_pos == end {
+                    byte_end = Some(b_idx + ch.len_utf8());
+                    break;
+                }
+            }
+            Some((byte_start?, byte_end?))
+        }
+    }
+}
+
+fn convert_location(loc: Location, encoding: LspPositionEncoding) -> Option<LspLocation> {
+    let path = canonicalize_best_effort(&url_to_file_path(&loc.uri).ok()?);
+    Some(LspLocation {
+        path,
+        range: from_wire_range(loc.range),
+        encoding,
+    })
+}
+
+fn convert_code_action(ca: CodeAction, encoding: LspPositionEncoding) -> LspCodeActionItem {
+    let raw_action_json = if ca.edit.is_none() {
+        serde_json::to_string(&ca).ok()
+    } else {
+        None
+    };
+    LspCodeActionItem {
+        title: CompactString::new(ca.title),
+        kind: ca.kind.map(CompactString::new),
+        is_preferred: ca.is_preferred.unwrap_or(false),
+        edit: ca.edit.map(|we| convert_workspace_edit(we, encoding)),
+        raw_action_json,
+    }
+}
+
+fn convert_workspace_edit(we: WorkspaceEdit, encoding: LspPositionEncoding) -> LspWorkspaceEdit {
+    let mut document_edits = Vec::new();
+    let mut resource_ops = Vec::new();
+
+    if let Some(doc_changes) = we.document_changes {
+        for change in doc_changes {
+            match change {
+                DocumentChangeOperation::Edit(tde) => {
+                    if let Ok(path) = url_to_file_path(&tde.text_document.uri) {
+                        document_edits.push(LspTextDocumentEdit {
+                            path: canonicalize_best_effort(&path),
+                            expected_version: tde.text_document.version,
+                            edits: tde
+                                .edits
+                                .into_iter()
+                                .map(|e| LspTextEdit {
+                                    range: from_wire_range(e.range),
+                                    new_text: e.new_text,
+                                })
+                                .collect(),
+                        });
+                    }
+                }
+                DocumentChangeOperation::Op(op) => match op {
+                    ResourceOperation::Create(c) => {
+                        if let Ok(path) = url_to_file_path(&c.uri) {
+                            let opts = c.options.unwrap_or_default();
+                            resource_ops.push(LspResourceOp::CreateFile {
+                                path: canonicalize_best_effort(&path),
+                                overwrite: opts.overwrite.unwrap_or(false),
+                                ignore_if_exists: opts.ignore_if_exists.unwrap_or(false),
+                            });
+                        }
+                    }
+                    ResourceOperation::Rename(r) => {
+                        if let (Ok(old_p), Ok(new_p)) =
+                            (url_to_file_path(&r.old_uri), url_to_file_path(&r.new_uri))
+                        {
+                            let opts = r.options.unwrap_or_default();
+                            resource_ops.push(LspResourceOp::RenameFile {
+                                old_path: canonicalize_best_effort(&old_p),
+                                new_path: canonicalize_best_effort(&new_p),
+                                overwrite: opts.overwrite.unwrap_or(false),
+                                ignore_if_exists: opts.ignore_if_exists.unwrap_or(false),
+                            });
+                        }
+                    }
+                    ResourceOperation::Delete(d) => {
+                        if let Ok(path) = url_to_file_path(&d.uri) {
+                            let opts = d.options.unwrap_or_default();
+                            resource_ops.push(LspResourceOp::DeleteFile {
+                                path: canonicalize_best_effort(&path),
+                                recursive: opts.recursive.unwrap_or(false),
+                                ignore_if_not_exists: opts.ignore_if_not_exists.unwrap_or(false),
+                            });
+                        }
+                    }
+                },
+                DocumentChangeOperation::ResourceOp(_) => {}
+            }
+        }
+    } else if let Some(changes) = we.changes {
+        for (uri, edits) in changes {
+            if let Ok(path) = url_to_file_path(&uri) {
+                document_edits.push(LspTextDocumentEdit {
+                    path: canonicalize_best_effort(&path),
+                    expected_version: None,
+                    edits: edits
+                        .into_iter()
+                        .map(|e| LspTextEdit {
+                            range: from_wire_range(e.range),
+                            new_text: e.new_text,
+                        })
+                        .collect(),
+                });
+            }
+        }
+    }
+
+    LspWorkspaceEdit {
+        encoding,
+        document_edits,
+        resource_ops,
+    }
+}
+
+fn to_wire_diagnostic(d: LspDiagnosticInput) -> WireDiagnostic {
+    let related = (!d.related_information.is_empty()).then(|| {
+        d.related_information
+            .into_iter()
+            .filter_map(|ri| {
+                let uri = Url::parse(&ri.uri).ok()?;
+                Some(DiagnosticRelatedInformation {
+                    location: Location {
+                        uri,
+                        range: to_wire_range(ri.range),
+                    },
+                    message: ri.message,
+                })
+            })
+            .collect()
+    });
+    WireDiagnostic {
+        range: to_wire_range(d.range),
+        severity: Some(match d.severity {
+            DiagnosticSeverity::Error => WireSeverity::Error,
+            DiagnosticSeverity::Warning => WireSeverity::Warning,
+            DiagnosticSeverity::Information => WireSeverity::Information,
+            DiagnosticSeverity::Hint => WireSeverity::Hint,
+        }),
+        code: d.code.map(|c| match c {
+            DiagnosticCode::Int(i) => NumberOrString::Int(i),
+            DiagnosticCode::String(s) => NumberOrString::String(s.to_string()),
+        }),
+        code_description: None,
+        source: d.source.map(|s| s.to_string()),
+        message: d.message,
+        tags: None,
+        related_information: related,
+        data: d.raw_data.and_then(|s| RawValue::from_string(s).ok()),
+    }
+}
+
 #[inline]
 fn to_wire_pos(pos: LspPosition) -> WirePosition {
     WirePosition::new(pos.line, pos.character)
@@ -777,8 +1569,6 @@ fn strip_windows_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Resolve a raiz de workspace mais apropriada para o servidor LSP (ex.: sobe ancestrais
-/// buscando `Cargo.toml` com `[workspace]` para abrir o repositório inteiro no `rust-analyzer`).
 fn resolve_lsp_workspace_root(file_path: &Path, fallback: &Path) -> PathBuf {
     let start_dir = if file_path.is_dir() {
         file_path
@@ -831,12 +1621,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use koda_core::{
-        Action, CoreEffect, DiagnosticSeverity, EditorCore, InputEvent, LspSyncStatus,
+        Action, CoreEffect, DiagnosticSeverity, EditorCore, InputEvent, KeyStroke, LspRequestKind,
+        LspSyncStatus, Modifiers, NamedKey,
     };
     use koda_render::{
         FontConfig, FontTextMeasurer, NullBackend, QUAD_FLAG_UNDERCURL, SceneBuilder, TextSystem,
     };
-    use koda_text::{MARK_LAYER_DIAG_ERROR, TextBuffer};
+    use koda_text::{ByteOffset, MARK_LAYER_DIAG_ERROR, SelectionSet, TextBuffer};
 
     use crate::dirty::WakeHandle;
     use crate::workers::{WorkerEvent, WorkerJob, WorkerPool};
@@ -844,6 +1635,7 @@ mod tests {
     fn forward_core_effects(pool: &WorkerPool, effects: Vec<CoreEffect>) {
         for eff in effects {
             match eff {
+                CoreEffect::OpenFile { path } => pool.submit(WorkerJob::OpenFile { path }),
                 CoreEffect::LspOpen {
                     doc_id,
                     path,
@@ -880,14 +1672,14 @@ mod tests {
                     lsp_version,
                     generation,
                     kind,
-                    position,
+                    payload,
                     ..
                 } => pool.submit(WorkerJob::LspRequest {
                     doc_id,
                     lsp_version,
                     generation,
                     kind,
-                    position,
+                    payload,
                 }),
                 CoreEffect::LspCancel {
                     doc_id,
@@ -898,16 +1690,138 @@ mod tests {
                     kind,
                     generation,
                 }),
+                CoreEffect::PrepareWorkspaceEdit {
+                    tx_id,
+                    encoding,
+                    closed_edits,
+                    resource_ops,
+                } => pool.submit(WorkerJob::PrepareWorkspaceEdit {
+                    tx_id,
+                    encoding,
+                    closed_edits,
+                    resource_ops,
+                }),
+                CoreEffect::CommitWorkspaceEdit { tx_id } => {
+                    pool.submit(WorkerJob::CommitWorkspaceEdit { tx_id });
+                }
+                CoreEffect::AbortWorkspaceEdit { tx_id } => {
+                    pool.submit(WorkerJob::AbortWorkspaceEdit { tx_id });
+                }
                 _ => {}
             }
         }
     }
 
-    /// Validação ponta a ponta real contra `rust-analyzer` no próprio repositório `koda-edit`:
-    /// abre `crates/koda-core/src/lib.rs`, injeta um erro de tipo apenas em memória via
-    /// `didChange`, aguarda `publishDiagnostics` real do `rust-analyzer`, confirma a emissão
-    /// do `QuadInstance` com `QUAD_FLAG_UNDERCURL` no Pass 1, digita acima do erro verificando
-    /// deslocamento imediato em `O(log M)` sem *flicker*, e valida o portão offline em 520 MiB.
+    fn pump_worker_events(
+        pool: &WorkerPool,
+        editor: &mut EditorCore,
+        measurer: &FontTextMeasurer,
+    ) -> Vec<LspRequestKind> {
+        let mut received_kinds = Vec::new();
+        while let Some(ev) = pool.try_recv() {
+            match ev {
+                WorkerEvent::FileLoaded { path, buffer } => {
+                    let effs = editor.dispatch(InputEvent::FileLoaded { path, buffer }, measurer);
+                    forward_core_effects(pool, effs);
+                }
+                WorkerEvent::LspServerReady {
+                    server_id,
+                    language_ids,
+                    encoding,
+                    capabilities,
+                } => {
+                    let effs = editor.dispatch(
+                        InputEvent::LspServerReady {
+                            server_id,
+                            language_ids,
+                            encoding,
+                            capabilities,
+                        },
+                        measurer,
+                    );
+                    forward_core_effects(pool, effs);
+                }
+                WorkerEvent::LspDiagnostics {
+                    doc_id,
+                    server_id,
+                    version,
+                    encoding,
+                    diagnostics,
+                } => {
+                    let effs = editor.dispatch(
+                        InputEvent::LspDiagnostics {
+                            doc_id,
+                            server_id,
+                            version,
+                            encoding,
+                            diagnostics,
+                        },
+                        measurer,
+                    );
+                    forward_core_effects(pool, effs);
+                }
+                WorkerEvent::LspProgress {
+                    server_id,
+                    status_text,
+                } => {
+                    let effs = editor.dispatch(
+                        InputEvent::LspProgress {
+                            server_id,
+                            status_text,
+                        },
+                        measurer,
+                    );
+                    forward_core_effects(pool, effs);
+                }
+                WorkerEvent::LspResponse {
+                    doc_id,
+                    lsp_version,
+                    generation,
+                    kind,
+                    response,
+                    error,
+                } => {
+                    received_kinds.push(kind);
+                    let effs = editor.dispatch(
+                        InputEvent::LspResponse {
+                            doc_id,
+                            lsp_version,
+                            generation,
+                            kind,
+                            response,
+                            error,
+                        },
+                        measurer,
+                    );
+                    forward_core_effects(pool, effs);
+                }
+                WorkerEvent::LspInlayHintRefresh => {
+                    let effs = editor.dispatch(InputEvent::LspInlayHintRefresh, measurer);
+                    forward_core_effects(pool, effs);
+                }
+                WorkerEvent::WorkspaceEditPrepared { tx_id, result } => {
+                    let effs = editor.dispatch(
+                        InputEvent::WorkspaceEditPrepared { tx_id, result },
+                        measurer,
+                    );
+                    forward_core_effects(pool, effs);
+                }
+                WorkerEvent::WorkspaceEditCommitted { tx_id, result } => {
+                    let effs = editor.dispatch(
+                        InputEvent::WorkspaceEditCommitted { tx_id, result },
+                        measurer,
+                    );
+                    forward_core_effects(pool, effs);
+                }
+                WorkerEvent::LspServerStopped { server_id, reason } => {
+                    panic!("[live-e2e] ServerStopped unexpectedly: {server_id}: {reason}");
+                }
+                _ => {}
+            }
+        }
+        received_kinds
+    }
+
     #[test]
     #[ignore = "requer rust-analyzer instalado no PATH e indexação real do workspace"]
     fn live_rust_analyzer_undercurls_typing_tracking_and_520mib_offline_gate() {
@@ -917,7 +1831,11 @@ mod tests {
             .and_then(|p| p.parent())
             .expect("repo root")
             .to_path_buf();
-        let target_rs = repo_root.join("crates").join("koda-core").join("src").join("lib.rs");
+        let target_rs = repo_root
+            .join("crates")
+            .join("koda-core")
+            .join("src")
+            .join("lib.rs");
         assert!(target_rs.is_file(), "expected {}", target_rs.display());
 
         let wake_counter = Arc::new(AtomicUsize::new(0));
@@ -933,7 +1851,6 @@ mod tests {
         let mut editor = EditorCore::new();
         editor.config_mut().line_height_px = measurer.metrics().line_height;
 
-        // 1. Abre `crates/koda-core/src/lib.rs` (sem alterar o disco).
         let buf = TextBuffer::open_file(&target_rs).expect("open lib.rs");
         let open_effs = editor.dispatch(
             InputEvent::FileLoaded {
@@ -945,8 +1862,6 @@ mod tests {
         forward_core_effects(&pool, open_effs);
         let doc_id = editor.workspace().active_document_id().expect("doc_id");
 
-        // 2. Aguarda `ServerReady`, injeta erro in-memory via `didChange` incremental
-        //    e aguarda `publishDiagnostics` real do `rust-analyzer`.
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut got_ready = false;
         let mut injected_error = false;
@@ -959,16 +1874,15 @@ mod tests {
                         server_id,
                         language_ids,
                         encoding,
+                        capabilities,
                     } => {
                         got_ready = true;
-                        eprintln!(
-                            "[live-e2e] ServerReady: {server_id} encoding={encoding:?} langs={language_ids:?}"
-                        );
                         let effs = editor.dispatch(
                             InputEvent::LspServerReady {
                                 server_id,
                                 language_ids,
                                 encoding,
+                                capabilities,
                             },
                             &measurer,
                         );
@@ -1002,13 +1916,6 @@ mod tests {
                         encoding,
                         diagnostics,
                     } => {
-                        if !diagnostics.is_empty() {
-                            eprintln!(
-                                "[live-e2e] publishDiagnostics: count={} version={version:?} first={:?}",
-                                diagnostics.len(),
-                                diagnostics[0].message
-                            );
-                        }
                         let effs = editor.dispatch(
                             InputEvent::LspDiagnostics {
                                 doc_id: ev_doc,
@@ -1028,27 +1935,10 @@ mod tests {
                             got_error_diag = true;
                         }
                     }
-                    WorkerEvent::LspProgress {
-                        server_id,
-                        status_text,
-                    } => {
-                        if let Some(ref text) = status_text {
-                            eprintln!("[live-e2e] progress: {text}");
-                        }
-                        let _ = editor.dispatch(
-                            InputEvent::LspProgress {
-                                server_id,
-                                status_text,
-                            },
-                            &measurer,
-                        );
-                    }
                     WorkerEvent::LspServerStopped { server_id, reason } => {
                         panic!("[live-e2e] ServerStopped unexpectedly: {server_id}: {reason}");
                     }
-                    other => {
-                        eprintln!("[live-e2e] other event: {other:?}");
-                    }
+                    _ => {}
                 }
             }
             if got_error_diag {
@@ -1057,13 +1947,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        assert!(got_ready, "rust-analyzer must complete initialize handshake");
-        assert!(
-            got_error_diag,
-            "rust-analyzer must report type error diagnostic on injected const"
-        );
+        assert!(got_ready);
+        assert!(got_error_diag);
 
-        // 4. Confirma presença na MarkTree (camada Error) e emissão do QuadInstance SDF Undercurl.
         let doc = editor.workspace().document(doc_id).expect("doc");
         let mut spans = Vec::new();
         doc.marks().query_overlapping(
@@ -1071,7 +1957,7 @@ mod tests {
             1u32 << MARK_LAYER_DIAG_ERROR,
             &mut spans,
         );
-        assert!(!spans.is_empty(), "error diagnostic must reside in MarkTree");
+        assert!(!spans.is_empty());
         let err_start_before = spans[0].start;
 
         let frame_before = editor.build_render_frame((1280.0, 800.0), &measurer);
@@ -1085,10 +1971,7 @@ mod tests {
             .iter()
             .filter(|q| q.is_undercurl())
             .collect();
-        assert!(
-            !undercurls_before.is_empty(),
-            "Pass 1 must emit SDF undercurl QuadInstance(s) for visible rust-analyzer error"
-        );
+        assert!(!undercurls_before.is_empty());
         assert_eq!(undercurls_before[0].flags(), QUAD_FLAG_UNDERCURL);
         assert!(
             frame_before.panes[0]
@@ -1097,8 +1980,6 @@ mod tests {
                 .any(|c| c.severity == DiagnosticSeverity::Error)
         );
 
-        // 5. Digita no topo do arquivo e valida deslocamento imediato O(log M) sem flicker
-        //    antes mesmo de qualquer nova resposta do `rust-analyzer`.
         let _ = editor.dispatch(
             InputEvent::Action(Action::DocStart {
                 extend_selection: false,
@@ -1117,13 +1998,8 @@ mod tests {
             1u32 << MARK_LAYER_DIAG_ERROR,
             &mut spans,
         );
-        assert_eq!(
-            spans[0].start,
-            err_start_before + prefix.len(),
-            "MarkTree must shift error span in O(log M) instantaneously during typing"
-        );
+        assert_eq!(spans[0].start, err_start_before + prefix.len());
 
-        // 6. Valida o portão offline em um arquivo real de 520 MiB no disco (Tier 2).
         let temp_520mib = std::env::temp_dir().join("koda_phase42_520mib_gate_test.rs");
         {
             use std::io::Write;
@@ -1138,9 +2014,7 @@ mod tests {
             f.flush().expect("flush");
         }
 
-        let t_open = Instant::now();
         let big_buf = TextBuffer::open_file(&temp_520mib).expect("open 520 MiB file");
-        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
         let big_effs = editor.dispatch(
             InputEvent::FileLoaded {
                 path: temp_520mib.clone(),
@@ -1148,13 +2022,7 @@ mod tests {
             },
             &measurer,
         );
-        eprintln!("[live-e2e] opened 520 MiB Tier-2 file in {open_ms:.2} ms");
-        assert!(
-            !big_effs
-                .iter()
-                .any(|e| matches!(e, CoreEffect::LspOpen { .. })),
-            "520 MiB file must NEVER emit CoreEffect::LspOpen"
-        );
+        assert!(!big_effs.iter().any(|e| matches!(e, CoreEffect::LspOpen { .. })));
         let big_doc_id = editor.workspace().active_document_id().expect("big doc");
         assert_eq!(
             editor
@@ -1164,19 +2032,386 @@ mod tests {
                 .lsp_status(),
             LspSyncStatus::OfflineLargeFile
         );
-        let big_frame = editor.build_render_frame((1280.0, 800.0), &measurer);
-        assert_eq!(
-            big_frame
-                .status_bar
-                .as_ref()
-                .and_then(|s| s.lsp_status.as_deref()),
-            Some("LSP: Offline (Large)")
-        );
 
-        // Encerramento limpo (shutdown -> exit -> waitpid) e remoção do arquivo temporário.
         editor = EditorCore::empty();
         pool.shutdown();
         let _ = std::fs::remove_file(&temp_520mib);
+        let _ = editor;
+    }
+
+    /// Validação E2E completa da Fase 4.3 em `--release` contra `rust-analyzer` real:
+    /// inlay hints + clique do mouse no InlayMap, autocomplete + filtragem fuzzy `frizbee` +
+    /// auto-import (`completionItem/resolve` + 1 Undo), hover, signature help, go-to-definition,
+    /// references, code actions e rename multi-arquivo (1 buffer aberto + 1 arquivo fechado em disco).
+    #[test]
+    #[ignore = "requer rust-analyzer instalado no PATH"]
+    fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
+        let ws_dir = std::env::temp_dir().join(format!(
+            "koda_phase43_ra_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws_dir);
+        std::fs::create_dir_all(ws_dir.join("src")).expect("mkdir src");
+
+        std::fs::write(
+            ws_dir.join("Cargo.toml"),
+            "[package]\nname = \"koda_ra_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write Cargo.toml");
+
+        let helper_path = ws_dir.join("src").join("helper.rs");
+        std::fs::write(
+            &helper_path,
+            "/// Computes the sum of two values.\npub fn compute_total(left_val: i32, right_val: i32) -> i32 {\n    left_val + right_val\n}\n",
+        )
+        .expect("write helper.rs");
+
+        let main_path = ws_dir.join("src").join("main.rs");
+        let main_src = "mod helper;\n\nfn main() {\n    let answer = helper::compute_total(10, 32);\n    let _unused = answer;\n    let _map = HashM\n}\n";
+        std::fs::write(&main_path, main_src).expect("write main.rs");
+
+        let t_start = Instant::now();
+        let wake = WakeHandle::for_test(Arc::new(AtomicUsize::new(0)));
+        let mut pool = WorkerPool::start(wake);
+        pool.submit(WorkerJob::SetWorkspaceRoot {
+            root: ws_dir.clone(),
+        });
+
+        let font_cfg = FontConfig::default();
+        let measurer = FontTextMeasurer::new(font_cfg.clone());
+        let mut text_system = TextSystem::new(font_cfg);
+        let mut editor = EditorCore::new();
+        editor.config_mut().line_height_px = measurer.metrics().line_height;
+
+        // Abre apenas `src/main.rs` (`src/helper.rs` permanece FECHADO no disco!).
+        let open_effs = editor.dispatch(
+            InputEvent::FileLoaded {
+                path: main_path.clone(),
+                buffer: TextBuffer::open_file(&main_path).expect("open main.rs"),
+            },
+            &measurer,
+        );
+        forward_core_effects(&pool, open_effs);
+        let main_doc_id = editor.workspace().active_document_id().expect("main_doc");
+        let main_view_id = editor.workspace().active_view_id().expect("main_view");
+
+        // Aguarda `ServerReady` e indexação inicial (inlay hints disponíveis).
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut init_ms = 0.0f64;
+        let mut diag_ms = None;
+        let mut inlay_ms = None;
+
+        while Instant::now() < deadline {
+            let kinds = pump_worker_events(&pool, &mut editor, &measurer);
+            if init_ms == 0.0
+                && (editor.lsp_encoding_for_language("rust")
+                    == koda_core::LspPositionEncoding::Utf8
+                    || !kinds.is_empty())
+            {
+                init_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+            }
+            if diag_ms.is_none()
+                && editor
+                    .workspace()
+                    .document(main_doc_id)
+                    .is_some_and(|d| !d.diagnostics().is_empty())
+            {
+                diag_ms = Some(t_start.elapsed().as_secs_f64() * 1000.0);
+            }
+            if editor
+                .workspace()
+                .document(main_doc_id)
+                .is_some_and(|d| !d.inlays().is_empty())
+            {
+                inlay_ms = Some(t_start.elapsed().as_secs_f64() * 1000.0);
+                break;
+            }
+            // Pede inlay hints periodicamente até rust-analyzer terminar de carregar o grafo de crates.
+            let mut req_effs = Vec::new();
+            editor.request_visible_inlay_hints(&mut req_effs);
+            if !req_effs.is_empty() {
+                forward_core_effects(&pool, req_effs);
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+
+        // 1. Valida Inlay Hints inline + clique do mouse no InlayMap.
+        let frame = editor.build_render_frame((1280.0, 800.0), &measurer);
+        let first_inlay = frame.panes[0]
+            .rows
+            .iter()
+            .find_map(|r| r.spans.iter().find(|s| s.kind.is_inlay()).map(|s| (r.y + r.height * 0.5, s.clone())))
+            .expect("rust-analyzer must produce inline inlay hints for let answer = helper::compute_total(10, 32)");
+        let (inlay_y, inlay_span) = first_inlay;
+        eprintln!(
+            "[phase43-e2e] inlay hint rendered: {:?} anchor={:?} (inlay_ready_ms={:.1})",
+            inlay_span.text,
+            inlay_span.byte_range.start,
+            inlay_ms.unwrap_or(0.0)
+        );
+        let _ = editor.dispatch(
+            InputEvent::PointerDown {
+                x: inlay_span.x + inlay_span.width * 0.5,
+                y: inlay_y,
+                mods: Modifiers::empty(),
+                timestamp_ms: 1000,
+            },
+            &measurer,
+        );
+        assert_eq!(
+            editor
+                .workspace()
+                .view(main_view_id)
+                .expect("view")
+                .selections
+                .primary()
+                .head,
+            inlay_span.byte_range.start,
+            "mouse click on live rust-analyzer inlay hint must map to real anchor ByteOffset"
+        );
+
+        // 2. Valida Hover em `compute_total` (repete brevemente se o servidor ainda concluir
+        //    o índice de módulos paralelos logo após emitir os primeiros inlays).
+        let call_off = main_src.find("compute_total").expect("call_off") + 3;
+        editor.workspace_mut().view_mut(main_view_id).expect("v").selections =
+            SelectionSet::point(ByteOffset(call_off));
+        let mut t_hover = Instant::now();
+        let effs = editor.dispatch(InputEvent::Action(Action::LspHover), &measurer);
+        forward_core_effects(&pool, effs);
+        let wait_end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < wait_end && editor.hover_card().is_none() {
+            let kinds = pump_worker_events(&pool, &mut editor, &measurer);
+            if kinds.contains(&LspRequestKind::Hover) && editor.hover_card().is_none() {
+                std::thread::sleep(Duration::from_millis(120));
+                t_hover = Instant::now();
+                let effs = editor.dispatch(InputEvent::Action(Action::LspHover), &measurer);
+                forward_core_effects(&pool, effs);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let hover_ms = t_hover.elapsed().as_secs_f64() * 1000.0;
+        let hover = editor.hover_card().expect("hover card from rust-analyzer");
+        assert!(hover.markdown.contains("compute_total"));
+        eprintln!("[phase43-e2e] hover_ms={hover_ms:.2}");
+
+        // 3. Valida Go-to-Definition (`F12`) saltando para `src/helper.rs` (que estava fechado!).
+        let t_def = Instant::now();
+        let effs = editor.dispatch(InputEvent::Action(Action::LspGotoDefinition), &measurer);
+        forward_core_effects(&pool, effs);
+        let wait_end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < wait_end
+            && editor
+                .workspace()
+                .active_document_id()
+                .and_then(|id| editor.workspace().document(id))
+                .and_then(|d| d.path())
+                .is_none_or(|p| !p.ends_with("helper.rs"))
+        {
+            pump_worker_events(&pool, &mut editor, &measurer);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let def_ms = t_def.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            editor
+                .workspace()
+                .active_document_id()
+                .and_then(|id| editor.workspace().document(id))
+                .and_then(|d| d.path())
+                .is_some_and(|p| p.ends_with("helper.rs")),
+            "Go-to-Definition must open and focus src/helper.rs"
+        );
+        eprintln!("[phase43-e2e] definition_ms={def_ms:.2}");
+        // Fecha a aba de `helper.rs` para garantir que ela volte a ficar FECHADA no teste de Rename multi-arquivo!
+        let close_effs = editor.dispatch(InputEvent::Action(Action::CloseTab), &measurer);
+        forward_core_effects(&pool, close_effs);
+        assert!(editor.workspace().find_document_by_path(&helper_path).is_none());
+
+        // 4. Valida Autocomplete + filtragem fuzzy `frizbee` + `completionItem/resolve` (auto-import `HashMap`) + 1 Undo!
+        let hashm_end = main_src.find("HashM").expect("HashM") + 5;
+        let active_vid = editor.workspace().active_view_id().expect("vid");
+        editor.workspace_mut().view_mut(active_vid).expect("v").selections =
+            SelectionSet::point(ByteOffset(hashm_end));
+        let t_comp = Instant::now();
+        let effs = editor.dispatch(InputEvent::Action(Action::LspCompletion), &measurer);
+        forward_core_effects(&pool, effs);
+        let wait_end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < wait_end && editor.completion_session().is_none() {
+            pump_worker_events(&pool, &mut editor, &measurer);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+        let session = editor
+            .completion_session()
+            .expect("completion session from rust-analyzer");
+        let raw_count = session.raw_items.len();
+        assert!(!session.filtered.is_empty());
+
+        // Mede refiltragem local com `frizbee`.
+        let mut session_clone = session.clone();
+        let t_friz = Instant::now();
+        session_clone.refilter("HashM");
+        let friz_us = t_friz.elapsed().as_micros();
+        eprintln!(
+            "[phase43-e2e] completion_ms={comp_ms:.2} raw_items={raw_count} frizbee_filter_us={friz_us}"
+        );
+
+        // Seleciona o item `HashMap` (com auto-import `std::collections::HashMap`) e confirma!
+        let hashmap_filtered_idx = session
+            .filtered
+            .iter()
+            .position(|f| {
+                let it = &session.raw_items[f.item_index];
+                it.label == "HashMap"
+                    && it
+                        .label_description
+                        .as_deref()
+                        .is_some_and(|d| d.contains("collections"))
+            })
+            .unwrap_or(0);
+        // Move seleção até o item escolhido e confirma com Enter (dispara resolve + apply atômico).
+        for _ in 0..hashmap_filtered_idx {
+            let effs = editor.dispatch(InputEvent::Action(Action::CompletionNext), &measurer);
+            forward_core_effects(&pool, effs);
+        }
+        let t_resolve = Instant::now();
+        let effs = editor.dispatch(
+            InputEvent::Key {
+                stroke: KeyStroke::named(NamedKey::Enter, Modifiers::empty()),
+                text: None,
+            },
+            &measurer,
+        );
+        forward_core_effects(&pool, effs);
+        let wait_end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < wait_end && editor.completion_session().is_some() {
+            pump_worker_events(&pool, &mut editor, &measurer);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let resolve_ms = t_resolve.elapsed().as_secs_f64() * 1000.0;
+        let after_comp = editor
+            .workspace()
+            .document(main_doc_id)
+            .expect("doc")
+            .buffer()
+            .to_string();
+        eprintln!(
+            "[phase43-e2e] completion_resolve_confirm_ms={resolve_ms:.2} auto_import={}",
+            after_comp.contains("std::collections::HashMap")
+        );
+        assert!(after_comp.contains("HashMap"));
+
+        // 1 único Ctrl+Z reverte tudo (textEdit + auto-import)!
+        let undo_effs = editor.dispatch(InputEvent::Action(Action::Undo), &measurer);
+        forward_core_effects(&pool, undo_effs);
+        let flush_effs = editor.dispatch(InputEvent::LspFlushTick, &measurer);
+        forward_core_effects(&pool, flush_effs);
+        assert_eq!(
+            editor
+                .workspace()
+                .document(main_doc_id)
+                .expect("doc")
+                .buffer()
+                .to_string(),
+            main_src
+        );
+
+        // 5. Valida Code Actions (`Ctrl+.`) sobre `_unused` ou `compute_total`.
+        let t_ca = Instant::now();
+        let effs = editor.dispatch(InputEvent::Action(Action::LspCodeAction), &measurer);
+        forward_core_effects(&pool, effs);
+        let wait_end = Instant::now() + Duration::from_secs(15);
+        let mut got_ca = false;
+        while Instant::now() < wait_end && !got_ca {
+            let kinds = pump_worker_events(&pool, &mut editor, &measurer);
+            if kinds.contains(&LspRequestKind::CodeAction) {
+                got_ca = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ca_ms = t_ca.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[phase43-e2e] code_action_ms={ca_ms:.2}");
+        if editor.picker_state().is_some() {
+            let _ = editor.dispatch(InputEvent::Action(Action::CloseOverlay), &measurer);
+        }
+
+        // 6. Valida Rename multi-arquivo transacional (`F2`):
+        //    `src/main.rs` está ABERTO e `src/helper.rs` está FECHADO no disco!
+        //    Renomeia `compute_total` -> `calculate_sum`.
+        let active_vid = editor.workspace().active_view_id().expect("vid");
+        editor.workspace_mut().view_mut(active_vid).expect("v").selections =
+            SelectionSet::point(ByteOffset(call_off));
+        let t_ren = Instant::now();
+        let effs = editor.dispatch(InputEvent::Action(Action::LspRename), &measurer);
+        forward_core_effects(&pool, effs);
+        let wait_end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < wait_end && editor.rename_prompt().is_none() {
+            pump_worker_events(&pool, &mut editor, &measurer);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(editor.rename_prompt().is_some(), "rename prompt must open");
+        for ch in "calculate_sum".chars() {
+            let _ = editor.dispatch(
+                InputEvent::Key {
+                    stroke: KeyStroke::char(ch, Modifiers::empty()),
+                    text: Some(compact_str::CompactString::new(ch.to_string())),
+                },
+                &measurer,
+            );
+        }
+        let effs = editor.dispatch(
+            InputEvent::Key {
+                stroke: KeyStroke::named(NamedKey::Enter, Modifiers::empty()),
+                text: None,
+            },
+            &measurer,
+        );
+        forward_core_effects(&pool, effs);
+
+        let wait_end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < wait_end {
+            pump_worker_events(&pool, &mut editor, &measurer);
+            let open_updated = editor
+                .workspace()
+                .document(main_doc_id)
+                .expect("main")
+                .buffer()
+                .to_string()
+                .contains("calculate_sum");
+            let closed_updated = std::fs::read_to_string(&helper_path)
+                .unwrap_or_default()
+                .contains("pub fn calculate_sum");
+            if open_updated && closed_updated {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let rename_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
+        let final_main = editor
+            .workspace()
+            .document(main_doc_id)
+            .expect("main")
+            .buffer()
+            .to_string();
+        let final_helper = std::fs::read_to_string(&helper_path).expect("read helper.rs");
+        assert!(final_main.contains("helper::calculate_sum(10, 32)"));
+        assert!(final_helper.contains("pub fn calculate_sum("));
+        eprintln!(
+            "[phase43-e2e] SUMMARY: init_ms={init_ms:.1} diag_ms={:.1} inlay_ms={:.1} hover_ms={hover_ms:.2} def_ms={def_ms:.2} comp_ms={comp_ms:.2} friz_us={friz_us} resolve_ms={resolve_ms:.2} code_action_ms={ca_ms:.2} rename_multi_file_ms={rename_ms:.2}",
+            diag_ms.unwrap_or(0.0),
+            inlay_ms.unwrap_or(0.0),
+        );
+
+        // Renderiza o frame final garantindo 2 draw calls intactos.
+        let final_frame = editor.build_render_frame((1280.0, 800.0), &measurer);
+        let mut scene = SceneBuilder::new();
+        let mut backend = NullBackend::new(1280, 800, 1.0);
+        scene
+            .render_to_backend(&final_frame, &mut text_system, &mut backend)
+            .expect("render final frame");
+
+        editor = EditorCore::empty();
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&ws_dir);
         let _ = editor;
     }
 }

@@ -12,7 +12,10 @@ use koda_text::{BufferSnapshot, TextEditEvent};
 
 use crate::arena::DocumentId;
 use crate::config::EditorConfig;
-use crate::lsp::{LspContentChange, LspPosition, LspRequestKind};
+use crate::lsp::{
+    LspContentChange, LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp,
+    LspTextDocumentEdit,
+};
 use crate::overlay::PickerKind;
 use crate::render_frame::Rect;
 
@@ -204,10 +207,10 @@ pub enum CoreEffect {
         lsp_version: i32,
         /// Geração monotônica para validação `(doc_id, lsp_version, generation)` e cancelamento.
         generation: u64,
-        /// Categoria da requisição interativa (`Hover`, `Completion`, `Definition`, `CodeAction`).
+        /// Categoria da requisição interativa (`Hover`, `Completion`, `Definition`, `CodeAction`, etc.).
         kind: LspRequestKind,
-        /// Posição do cursor na codificação negociada (`utf-8` ou `utf-16`).
-        position: LspPosition,
+        /// Carga tipada da requisição (sem acoplamento a `serde_json`).
+        payload: LspRequestPayload,
     },
     /// Solicita cancelamento cooperativo (`$/cancelRequest`) de uma requisição interativa invalidada.
     LspCancel {
@@ -224,5 +227,30 @@ pub enum CoreEffect {
         active: bool,
         /// Atraso alvo em milissegundos (ex.: `50`).
         delay_ms: u32,
+    },
+    /// **Estágio 1 do `WorkspaceEdit` transacional:** prepara arquivos fechados em
+    /// arquivos temporários irmãos (aplicando substituições do fim para o início) e
+    /// valida pré-condições de `CreateFile` / `RenameFile` / `DeleteFile` no worker OS.
+    PrepareWorkspaceEdit {
+        /// Identificador único da transação de `WorkspaceEdit`.
+        tx_id: u64,
+        /// Codificação de coluna usada nas faixas de `closed_edits`.
+        encoding: LspPositionEncoding,
+        /// Edições em arquivos atualmente fechados no workspace.
+        closed_edits: Vec<LspTextDocumentEdit>,
+        /// Operações estruturais (`CreateFile`, `RenameFile`, `DeleteFile`).
+        resource_ops: Vec<LspResourceOp>,
+    },
+    /// **Estágio 2 do `WorkspaceEdit` transacional:** promove atomicamente todos os
+    /// arquivos temporários irmãos via `rename` e executa as operações estruturais
+    /// após o `koda-core` ter comitado os `ChangeSet`s nos buffers abertos.
+    CommitWorkspaceEdit {
+        /// Identificador da transação previamente preparada.
+        tx_id: u64,
+    },
+    /// Aborta uma transação preparada removendo todos os arquivos temporários irmãos.
+    AbortWorkspaceEdit {
+        /// Identificador da transação a descartar.
+        tx_id: u64,
     },
 }

@@ -64,6 +64,13 @@ pub enum HitTarget {
     },
     /// Item da lista do Picker (índice absoluto em `PickerState::items`).
     PickerItem(usize),
+    /// Item da lista do popup de Autocomplete LSP (índice absoluto em `CompletionSession::filtered`).
+    CompletionItem(usize),
+    /// Campo de entrada do prompt inline de Rename (`F2`).
+    RenameInput {
+        /// Retângulo interno de texto do campo.
+        text_rect: Rect,
+    },
     /// Área neutra de um painel de overlay (consome clique sem repassar ao editor).
     OverlayPanel,
     /// Clique fora do Picker modal (fecha o picker).
@@ -227,6 +234,10 @@ impl HitPaneRows {
 
         for span in &row.spans {
             if doc_x <= span.doc_x_end {
+                if span.kind.is_inlay() {
+                    // Inlay Hint virtual mapeia qualquer clique diretamente para o `ByteOffset` real da âncora.
+                    return Some((row.logical_row, span.byte_range.start));
+                }
                 if span.kind == VisualSpanKind::Tab {
                     let mid = (span.doc_x_start + span.doc_x_end) * 0.5;
                     let off = if doc_x < mid {

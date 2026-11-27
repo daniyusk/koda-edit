@@ -248,13 +248,21 @@ pub enum ThemeRole {
     DiagnosticInfo,
     /// Cor de *undercurl* e indicador de diagnóstico LSP `Hint`.
     DiagnosticHint,
+    /// Cor do texto de *Inlay Hints* inline (tipos e nomes de parâmetros).
+    InlayHintFg,
+    /// Cor de fundo da pílula SDF de *Inlay Hints* inline.
+    InlayHintBg,
+    /// Cor de fundo de blocos de código dentro de cartões flutuantes `Hover`.
+    HoverCodeBg,
+    /// Cor de destaque do parâmetro ativo no cartão `SignatureHelp`.
+    SignatureActiveParamFg,
     /// Papel de destaque sintático indexado por `u16` (alinhado a [`syntax_role`]).
     Syntax(u16),
 }
 
 impl ThemeRole {
     /// Quantidade de papéis fixos de interface.
-    pub const UI_COUNT: usize = 37;
+    pub const UI_COUNT: usize = 41;
 
     /// Quantidade total de papéis (UI + sintaxe) suportados pelo [`Theme`].
     pub const COUNT: usize = Self::UI_COUNT + syntax_role::COUNT;
@@ -299,6 +307,10 @@ impl ThemeRole {
             Self::DiagnosticWarning => 34,
             Self::DiagnosticInfo => 35,
             Self::DiagnosticHint => 36,
+            Self::InlayHintFg => 37,
+            Self::InlayHintBg => 38,
+            Self::HoverCodeBg => 39,
+            Self::SignatureActiveParamFg => 40,
             Self::Syntax(_) => return None,
         })
     }
@@ -360,6 +372,10 @@ impl Theme {
         let diag_warning = Rgba8::from_hex_rgb(0xFBBF24);
         let diag_info = Rgba8::from_hex_rgb(0x60A5FA);
         let diag_hint = Rgba8::from_hex_rgb(0x94A3B8);
+        let inlay_fg = Rgba8::from_hex_rgb(0x8B98AB);
+        let inlay_bg = Rgba8::rgba(0x2A, 0x31, 0x40, 0xCC);
+        let hover_code_bg = Rgba8::from_hex_rgb(0x13161D);
+        let sig_active_fg = Rgba8::from_hex_rgb(0x93C5FD);
 
         // Paleta sintática escura (inspirada em One Dark / Tokyo Night, alto contraste em #16181D).
         let syn_comment = Rgba8::from_hex_rgb(0x6E7B8F);
@@ -426,6 +442,10 @@ impl Theme {
                 Style::fg(diag_warning),                                                  // DiagnosticWarning
                 Style::fg(diag_info),                                                     // DiagnosticInfo
                 Style::fg(diag_hint),                                                     // DiagnosticHint
+                Style::fg_bg(inlay_fg, inlay_bg).with_attrs(StyleAttrs::ITALIC),          // InlayHintFg
+                Style::fg_bg(inlay_fg, inlay_bg),                                         // InlayHintBg
+                Style::fg_bg(editor_fg, hover_code_bg),                                   // HoverCodeBg
+                Style::fg(sig_active_fg).with_attrs(StyleAttrs::BOLD),                    // SignatureActiveParamFg
             ],
             syntax_styles: [
                 Style::fg(editor_fg),                                                     // 0: Plain
@@ -499,6 +519,10 @@ impl Theme {
         let diag_warning = Rgba8::from_hex_rgb(0xD97706);
         let diag_info = Rgba8::from_hex_rgb(0x2563EB);
         let diag_hint = Rgba8::from_hex_rgb(0x64748B);
+        let inlay_fg = Rgba8::from_hex_rgb(0x64748B);
+        let inlay_bg = Rgba8::rgba(0xE2, 0xE8, 0xF0, 0xCC);
+        let hover_code_bg = Rgba8::from_hex_rgb(0xF1F5F9);
+        let sig_active_fg = Rgba8::from_hex_rgb(0x1D4ED8);
 
         // Paleta sintática clara de alto contraste em #FAFBFD.
         let syn_comment = Rgba8::from_hex_rgb(0x64748B);
@@ -565,6 +589,10 @@ impl Theme {
                 Style::fg(diag_warning),
                 Style::fg(diag_info),
                 Style::fg(diag_hint),
+                Style::fg_bg(inlay_fg, inlay_bg).with_attrs(StyleAttrs::ITALIC),
+                Style::fg_bg(inlay_fg, inlay_bg),
+                Style::fg_bg(editor_fg, hover_code_bg),
+                Style::fg(sig_active_fg).with_attrs(StyleAttrs::BOLD),
             ],
             syntax_styles: [
                 Style::fg(editor_fg),

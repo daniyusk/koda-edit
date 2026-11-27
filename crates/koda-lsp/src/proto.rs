@@ -58,10 +58,18 @@ pub mod methods {
     pub const REFERENCES: &str = "textDocument/references";
     /// Requisição de ações de código / *quick fixes*.
     pub const CODE_ACTION: &str = "textDocument/codeAction";
+    /// Requisição de resolução preguiçosa de `CodeAction`.
+    pub const CODE_ACTION_RESOLVE: &str = "codeAction/resolve";
+    /// Requisição de pré-validação de renomeação simbólica.
+    pub const PREPARE_RENAME: &str = "textDocument/prepareRename";
     /// Requisição de renomeação simbólica.
     pub const RENAME: &str = "textDocument/rename";
     /// Requisição de *inlay hints* em uma faixa de linhas.
     pub const INLAY_HINT: &str = "textDocument/inlayHint";
+    /// Requisição de resolução preguiçosa de `InlayHint`.
+    pub const INLAY_HINT_RESOLVE: &str = "inlayHint/resolve";
+    /// Requisição servidor → cliente solicitando atualização dos *inlay hints*.
+    pub const INLAY_HINT_REFRESH: &str = "workspace/inlayHint/refresh";
 }
 
 /// Converte um caminho de arquivo local para [`Url`] `file://` de forma determinística
@@ -714,6 +722,15 @@ pub struct TextDocumentClientCapabilities {
     pub publish_diagnostics: Option<PublishDiagnosticsClientCapabilities>,
 }
 
+/// Capacidades de atualização de *inlay hints* no workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHintWorkspaceClientCapabilities {
+    /// Suporte à requisição servidor → cliente `workspace/inlayHint/refresh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_support: Option<bool>,
+}
+
 /// Capacidades de workspace do cliente.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -724,6 +741,9 @@ pub struct WorkspaceClientCapabilities {
     /// Suporte a `workspaceFolders`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_folders: Option<bool>,
+    /// Suporte a `workspace/inlayHint/refresh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inlay_hint: Option<InlayHintWorkspaceClientCapabilities>,
 }
 
 /// Capacidades de aplicação de `WorkspaceEdit`.
@@ -733,6 +753,9 @@ pub struct WorkspaceEditClientCapabilities {
     /// Suporte a `documentChanges`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_changes: Option<bool>,
+    /// Operações estruturais suportadas (`["create", "rename", "delete"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_operations: Option<Vec<String>>,
 }
 
 /// Raiz das capacidades do cliente anunciadas em [`InitializeParams`].
@@ -763,8 +786,16 @@ impl ClientCapabilities {
             workspace: Some(WorkspaceClientCapabilities {
                 workspace_edit: Some(WorkspaceEditClientCapabilities {
                     document_changes: Some(true),
+                    resource_operations: Some(vec![
+                        "create".to_owned(),
+                        "rename".to_owned(),
+                        "delete".to_owned(),
+                    ]),
                 }),
                 workspace_folders: Some(true),
+                inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
+                    refresh_support: Some(true),
+                }),
             }),
             text_document: Some(TextDocumentClientCapabilities {
                 synchronization: Some(TextDocumentSyncClientCapabilities {
@@ -1738,6 +1769,67 @@ pub struct SignatureInformation {
     pub active_parameter: Option<u32>,
 }
 
+/// Motivo de disparo da requisição `textDocument/signatureHelp` (`1 = Invoked`, `2 = TriggerCharacter`, `3 = ContentChange`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignatureHelpTriggerKind {
+    /// Disparado manualmente (`1`).
+    Invoked,
+    /// Disparado por caractere gatilho (`2`).
+    TriggerCharacter,
+    /// Disparado por edição do conteúdo enquanto ativo (`3`).
+    ContentChange,
+}
+
+impl Serialize for SignatureHelpTriggerKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let code: u8 = match self {
+            Self::Invoked => 1,
+            Self::TriggerCharacter => 2,
+            Self::ContentChange => 3,
+        };
+        serializer.serialize_u8(code)
+    }
+}
+
+impl<'de> Deserialize<'de> for SignatureHelpTriggerKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match u8::deserialize(deserializer)? {
+            1 => Ok(Self::Invoked),
+            2 => Ok(Self::TriggerCharacter),
+            3 => Ok(Self::ContentChange),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown SignatureHelpTriggerKind {other}"
+            ))),
+        }
+    }
+}
+
+/// Contexto opcional enviado em `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelpContext {
+    /// Motivo do disparo.
+    pub trigger_kind: SignatureHelpTriggerKind,
+    /// Caractere gatilho quando aplicável.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_character: Option<String>,
+    /// Indica se o popup de assinatura já estava ativo (re-disparo).
+    pub is_retrigger: bool,
+}
+
+/// Parâmetros da requisição `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelpParams {
+    /// Documento alvo.
+    pub text_document: TextDocumentIdentifier,
+    /// Posição do cursor.
+    pub position: Position,
+    /// Contexto opcional de disparo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<SignatureHelpContext>,
+}
+
 /// Resultado da requisição `textDocument/signatureHelp`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1794,24 +1886,111 @@ pub struct TextDocumentEdit {
     pub edits: Vec<TextEdit>,
 }
 
+/// Opções da operação estrutural `CreateFile` em `WorkspaceEdit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFileOptions {
+    /// Sobrescreve arquivo existente se `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overwrite: Option<bool>,
+    /// Ignora silenciosamente se o arquivo já existir (tem precedência menor que `overwrite`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_if_exists: Option<bool>,
+}
+
+/// Operação estrutural de criação de arquivo em [`WorkspaceEdit::document_changes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFile {
+    /// URI do arquivo a criar.
+    pub uri: Url,
+    /// Opções de criação.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<CreateFileOptions>,
+}
+
+/// Opções da operação estrutural `RenameFile` em `WorkspaceEdit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameFileOptions {
+    /// Sobrescreve o destino se já existir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overwrite: Option<bool>,
+    /// Ignora silenciosamente se o destino já existir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_if_exists: Option<bool>,
+}
+
+/// Operação estrutural de renomeação/movimentação de arquivo em [`WorkspaceEdit::document_changes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameFile {
+    /// URI de origem.
+    pub old_uri: Url,
+    /// URI de destino.
+    pub new_uri: Url,
+    /// Opções de renomeação.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<RenameFileOptions>,
+}
+
+/// Opções da operação estrutural `DeleteFile` em `WorkspaceEdit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFileOptions {
+    /// Remove diretórios recursivamente quando `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recursive: Option<bool>,
+    /// Ignora silenciosamente se o caminho não existir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_if_not_exists: Option<bool>,
+}
+
+/// Operação estrutural de remoção de arquivo/diretório em [`WorkspaceEdit::document_changes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFile {
+    /// URI do arquivo ou diretório a remover.
+    pub uri: Url,
+    /// Opções de remoção.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<DeleteFileOptions>,
+}
+
+/// Operação estrutural tipada (`kind: "create" | "rename" | "delete"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ResourceOperation {
+    /// Criação de arquivo (`"create"`).
+    Create(CreateFile),
+    /// Renomeação/movimentação de arquivo (`"rename"`).
+    Rename(RenameFile),
+    /// Remoção de arquivo ou diretório (`"delete"`).
+    Delete(DeleteFile),
+}
+
 /// Operação individual em [`WorkspaceEdit::document_changes`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum DocumentChangeOperation {
     /// Conjunto de edições textuais em um documento.
     Edit(TextDocumentEdit),
-    /// Operação de recurso (`create`/`rename`/`delete` de arquivo) preservada em JSON bruto.
+    /// Operação estrutural tipada (`create` / `rename` / `delete`).
+    Op(ResourceOperation),
+    /// Operação futura desconhecida preservada em JSON bruto.
     ResourceOp(Box<RawValue>),
 }
 
 impl<'de> Deserialize<'de> for DocumentChangeOperation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        if let Ok(edit) = serde_json::from_str::<TextDocumentEdit>(raw.get()) {
-            Ok(Self::Edit(edit))
-        } else {
-            Ok(Self::ResourceOp(raw))
+        if let Ok(op) = serde_json::from_str::<ResourceOperation>(raw.get()) {
+            return Ok(Self::Op(op));
         }
+        if let Ok(edit) = serde_json::from_str::<TextDocumentEdit>(raw.get()) {
+            return Ok(Self::Edit(edit));
+        }
+        Ok(Self::ResourceOp(raw))
     }
 }
 
@@ -1895,6 +2074,27 @@ impl<'de> Deserialize<'de> for CodeActionOrCommand {
             .map(Self::Command)
             .map_err(serde::de::Error::custom)
     }
+}
+
+/// Resposta da requisição `textDocument/prepareRename`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PrepareRenameResponse {
+    /// Intervalo + texto inicial sugerido (`{ range, placeholder }`).
+    RangeWithPlaceholder {
+        /// Faixa do identificador renomeável.
+        range: Range,
+        /// Nome atual sugerido no prompt.
+        placeholder: String,
+    },
+    /// Comportamento padrão do cliente (`{ defaultBehavior: true }`).
+    DefaultBehavior {
+        /// Indica que o cliente deve inferir o identificador sob o cursor.
+        #[serde(rename = "defaultBehavior")]
+        default_behavior: bool,
+    },
+    /// Apenas a faixa do identificador renomeável (`Range`).
+    Range(Range),
 }
 
 /// Parâmetros da requisição `textDocument/rename`.

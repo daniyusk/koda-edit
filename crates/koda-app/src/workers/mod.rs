@@ -13,6 +13,7 @@ mod lsp_worker;
 mod picker;
 mod search_worker;
 mod syntax_worker;
+mod workspace_edit_worker;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -24,8 +25,9 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use koda_core::{
-    ConfigDiagnostic, DocumentId, EditorConfig, LspContentChange, LspDiagnosticInput, LspPosition,
-    LspPositionEncoding, LspRequestKind, PickerItem, PickerKind, SyntaxMode,
+    ConfigDiagnostic, DocumentId, EditorConfig, LspContentChange, LspDiagnosticInput,
+    LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
+    LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, SyntaxMode,
     parse_editor_config_toml,
 };
 use koda_syntax::ParsedTree;
@@ -37,6 +39,7 @@ use lsp_worker::{LspJob, run_lsp_bridge};
 use picker::{PickerJob, run_picker_worker};
 use search_worker::{SearchJob, run_search_worker};
 use syntax_worker::{SyntaxJob, run_syntax_worker};
+use workspace_edit_worker::{WorkspaceEditJob, run_workspace_edit_worker};
 
 /// Quantidade de threads dedicadas a I/O de abertura e salvamento.
 const IO_WORKER_COUNT: usize = 2;
@@ -232,8 +235,8 @@ pub enum WorkerJob {
         generation: u64,
         /// Categoria da requisição.
         kind: LspRequestKind,
-        /// Posição do cursor na codificação negociada.
-        position: LspPosition,
+        /// Carga tipada da requisição.
+        payload: LspRequestPayload,
     },
     /// Cancela uma requisição interativa em voo (`$/cancelRequest`).
     LspCancel {
@@ -243,6 +246,27 @@ pub enum WorkerJob {
         kind: LspRequestKind,
         /// Geração a cancelar.
         generation: u64,
+    },
+    /// Estágio 1 do `WorkspaceEdit` transacional (arquivos fechados + validação estrutural).
+    PrepareWorkspaceEdit {
+        /// Identificador único da transação.
+        tx_id: u64,
+        /// Codificação de coluna dos intervalos.
+        encoding: LspPositionEncoding,
+        /// Edições em arquivos fechados.
+        closed_edits: Vec<LspTextDocumentEdit>,
+        /// Operações estruturais (`CreateFile`/`RenameFile`/`DeleteFile`).
+        resource_ops: Vec<LspResourceOp>,
+    },
+    /// Estágio 2 do `WorkspaceEdit` transacional (promoção atômica em disco).
+    CommitWorkspaceEdit {
+        /// Identificador da transação preparada.
+        tx_id: u64,
+    },
+    /// Aborta uma transação preparada limpando arquivos temporários irmãos.
+    AbortWorkspaceEdit {
+        /// Identificador da transação a abortar.
+        tx_id: u64,
     },
 }
 
@@ -372,6 +396,8 @@ pub enum WorkerEvent {
         language_ids: Vec<CompactString>,
         /// Codificação de coluna negociada (`Utf8` ou `Utf16`).
         encoding: LspPositionEncoding,
+        /// Capacidades sumarizadas do servidor.
+        capabilities: LspServerCapabilitiesSummary,
     },
     /// Diagnósticos publicados por um servidor LSP (`publishDiagnostics`).
     LspDiagnostics {
@@ -410,10 +436,26 @@ pub enum WorkerEvent {
         generation: u64,
         /// Categoria da requisição.
         kind: LspRequestKind,
-        /// Payload JSON bruto opcional.
-        payload: Option<String>,
+        /// Resposta tipada já desserializada pelo bridge LSP.
+        response: LspResponsePayload,
         /// Erro JSON-RPC opcional.
         error: Option<CompactString>,
+    },
+    /// Solicitação servidor → cliente `workspace/inlayHint/refresh`.
+    LspInlayHintRefresh,
+    /// Resposta do Estágio 1 de `WorkspaceEdit` em disco.
+    WorkspaceEditPrepared {
+        /// Identificador da transação.
+        tx_id: u64,
+        /// Resultado da preparação dos arquivos temporários irmãos.
+        result: Result<(), CompactString>,
+    },
+    /// Resposta do Estágio 2 de `WorkspaceEdit` em disco.
+    WorkspaceEditCommitted {
+        /// Identificador da transação.
+        tx_id: u64,
+        /// Total de arquivos promovidos + operações estruturais, ou erro.
+        result: Result<usize, CompactString>,
     },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
@@ -451,6 +493,7 @@ pub struct WorkerPool {
     picker_tx: Option<Sender<PickerJob>>,
     syntax_tx: Option<Sender<SyntaxJob>>,
     lsp_tx: Option<Sender<LspJob>>,
+    ws_edit_tx: Option<Sender<WorkspaceEditJob>>,
     active_search_gen: Arc<AtomicU64>,
     active_picker_gen: Arc<AtomicU64>,
     syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
@@ -461,6 +504,7 @@ pub struct WorkerPool {
     picker_thread: Option<JoinHandle<()>>,
     syntax_thread: Option<JoinHandle<()>>,
     lsp_thread: Option<JoinHandle<()>>,
+    ws_edit_thread: Option<JoinHandle<()>>,
     self_saves: SelfSaveMap,
 }
 
@@ -473,6 +517,7 @@ impl WorkerPool {
         let (picker_tx, picker_rx) = unbounded::<PickerJob>();
         let (syntax_tx, syntax_rx) = unbounded::<SyntaxJob>();
         let (lsp_tx, lsp_rx) = unbounded::<LspJob>();
+        let (ws_edit_tx, ws_edit_rx) = unbounded::<WorkspaceEditJob>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
@@ -522,6 +567,16 @@ impl WorkerPool {
             .spawn(move || run_lsp_bridge(lsp_rx, lsp_event_tx, lsp_wake))
             .ok();
 
+        let ws_edit_event_tx = event_tx.clone();
+        let ws_edit_wake = wake.clone();
+        let ws_edit_saves = Arc::clone(&self_saves);
+        let ws_edit_thread = thread::Builder::new()
+            .name("koda-ws-edit-worker".to_owned())
+            .spawn(move || {
+                run_workspace_edit_worker(ws_edit_rx, ws_edit_event_tx, ws_edit_wake, ws_edit_saves)
+            })
+            .ok();
+
         let picker_self_tx = picker_tx.clone();
         let picker_event_tx = event_tx;
         let picker_wake = wake;
@@ -546,6 +601,7 @@ impl WorkerPool {
             picker_tx: Some(picker_tx),
             syntax_tx: Some(syntax_tx),
             lsp_tx: Some(lsp_tx),
+            ws_edit_tx: Some(ws_edit_tx),
             active_search_gen,
             active_picker_gen,
             syntax_cancels: Mutex::new(HashMap::new()),
@@ -556,6 +612,7 @@ impl WorkerPool {
             picker_thread,
             syntax_thread,
             lsp_thread,
+            ws_edit_thread,
             self_saves,
         }
     }
@@ -755,7 +812,7 @@ impl WorkerPool {
                 lsp_version,
                 generation,
                 kind,
-                position,
+                payload,
             } => {
                 if let Some(ref tx) = self.lsp_tx {
                     let _ = tx.send(LspJob::Request {
@@ -763,7 +820,7 @@ impl WorkerPool {
                         lsp_version,
                         generation,
                         kind,
-                        position,
+                        payload,
                     });
                 }
             }
@@ -778,6 +835,31 @@ impl WorkerPool {
                         kind,
                         generation,
                     });
+                }
+            }
+            WorkerJob::PrepareWorkspaceEdit {
+                tx_id,
+                encoding,
+                closed_edits,
+                resource_ops,
+            } => {
+                if let Some(ref tx) = self.ws_edit_tx {
+                    let _ = tx.send(WorkspaceEditJob::Prepare {
+                        tx_id,
+                        encoding,
+                        closed_edits,
+                        resource_ops,
+                    });
+                }
+            }
+            WorkerJob::CommitWorkspaceEdit { tx_id } => {
+                if let Some(ref tx) = self.ws_edit_tx {
+                    let _ = tx.send(WorkspaceEditJob::Commit { tx_id });
+                }
+            }
+            WorkerJob::AbortWorkspaceEdit { tx_id } => {
+                if let Some(ref tx) = self.ws_edit_tx {
+                    let _ = tx.send(WorkspaceEditJob::Abort { tx_id });
                 }
             }
             other => {
@@ -818,6 +900,9 @@ impl WorkerPool {
         if let Some(tx) = self.lsp_tx.take() {
             let _ = tx.send(LspJob::Shutdown);
         }
+        if let Some(tx) = self.ws_edit_tx.take() {
+            let _ = tx.send(WorkspaceEditJob::Shutdown);
+        }
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
         }
@@ -834,6 +919,9 @@ impl WorkerPool {
             let _ = handle.join();
         }
         if let Some(handle) = self.lsp_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.ws_edit_thread.take() {
             let _ = handle.join();
         }
         if let Ok(mut map) = self.self_saves.lock() {

@@ -11,8 +11,9 @@
 use core::fmt::Write;
 
 use koda_core::{
-    FindReplaceOverlayFrame, MiniInputVisual, OverlayFrame, PaneRenderFrame, PickerOverlayFrame,
-    Rect, RenderFrame, Rgba8, StatusBarFrame, StyleAttrs, TabBarFrame, Tier2IndexingState,
+    CompletionOverlayFrame, FindReplaceOverlayFrame, HoverCardFrame, MiniInputVisual, OverlayFrame,
+    PaneRenderFrame, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, Rgba8,
+    SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, Tier2IndexingState,
 };
 use koda_text::VisualSpanKind;
 
@@ -166,7 +167,7 @@ impl SceneBuilder {
             self.emit_status_bar(status, frame.divider_color, text, subpixel_lcd);
         }
 
-        // 5. Overlays flutuantes (Find/Replace, Command Palette, Quick Open).
+        // 5. Overlays flutuantes (Find/Replace, Picker, Completion, Hover, SignatureHelp, Rename).
         for overlay in &frame.overlays {
             match overlay {
                 OverlayFrame::FindReplace(f) => {
@@ -174,6 +175,18 @@ impl SceneBuilder {
                 }
                 OverlayFrame::Picker(p) => {
                     self.emit_picker_overlay(p, text, subpixel_lcd);
+                }
+                OverlayFrame::Completion(c) => {
+                    self.emit_completion_overlay(c, text, subpixel_lcd);
+                }
+                OverlayFrame::Hover(h) => {
+                    self.emit_hover_card(h, text, subpixel_lcd);
+                }
+                OverlayFrame::SignatureHelp(s) => {
+                    self.emit_signature_help_card(s, text, subpixel_lcd);
+                }
+                OverlayFrame::Rename(r) => {
+                    self.emit_rename_overlay(r, text, subpixel_lcd);
                 }
             }
         }
@@ -469,18 +482,32 @@ impl SceneBuilder {
             for span in &row.spans {
                 if let Some(span_bg) = span.style.bg
                     && span_bg != pane.background
-                    && let Some(clipped) = clip_rect(
-                        Rect::new(span.x, row.y, span.width, row.height),
-                        pane.text_rect,
-                    )
                 {
-                    self.quads.push(QuadInstance::solid(
-                        clipped.x,
-                        clipped.y,
-                        clipped.width,
-                        clipped.height,
-                        span_bg,
-                    ));
+                    let bg_rect = if span.kind.is_inlay() {
+                        Rect::new(span.x, row.y + 1.0, span.width, (row.height - 2.0).max(2.0))
+                    } else {
+                        Rect::new(span.x, row.y, span.width, row.height)
+                    };
+                    if let Some(clipped) = clip_rect(bg_rect, pane.text_rect) {
+                        if span.kind.is_inlay() {
+                            self.quads.push(QuadInstance::rounded(
+                                clipped.x,
+                                clipped.y,
+                                clipped.width,
+                                clipped.height,
+                                span_bg,
+                                3.0,
+                            ));
+                        } else {
+                            self.quads.push(QuadInstance::solid(
+                                clipped.x,
+                                clipped.y,
+                                clipped.width,
+                                clipped.height,
+                                span_bg,
+                            ));
+                        }
+                    }
                 }
 
                 let fg = apply_dim(span.style.fg, span.style.attrs);
@@ -823,58 +850,392 @@ impl SceneBuilder {
                     false,
                 );
             } else {
-                // Segmenta o rótulo em runs contínuos (normal vs match destacado em `match_fg`).
-                let mut pen_x = label_clip.x;
-                let mut run_start = 0usize;
-                let mut run_matched = false;
-                let mut has_run = false;
+                self.emit_fuzzy_highlighted_label(
+                    &item.label,
+                    &item.match_indices,
+                    label_clip.x,
+                    baseline_y,
+                    item.fg,
+                    item.match_fg,
+                    label_clip,
+                    text,
+                    subpixel_lcd,
+                );
+            }
+        }
+    }
 
-                for (char_idx, (byte_idx, ch)) in item.label.char_indices().enumerate() {
-                    let is_match = item.match_indices.binary_search(&(char_idx as u32)).is_ok();
-                    if !has_run {
-                        run_start = byte_idx;
-                        run_matched = is_match;
-                        has_run = true;
-                    } else if is_match != run_matched {
-                        let slice = &item.label[run_start..byte_idx];
-                        let style = FontStyleKey {
-                            bold: run_matched,
-                            italic: false,
-                        };
-                        let adv = text.shape_into(slice, style, &mut self.shaped_scratch);
-                        self.emit_shaped_glyphs(
-                            pen_x,
-                            baseline_y,
-                            if run_matched { item.match_fg } else { item.fg },
-                            label_clip,
-                            text,
-                            subpixel_lcd,
-                            false,
-                        );
-                        pen_x += adv;
-                        run_start = byte_idx;
-                        run_matched = is_match;
-                    }
-                    let _ = ch;
-                }
-                if has_run && run_start < item.label.len() {
-                    let slice = &item.label[run_start..];
-                    let style = FontStyleKey {
-                        bold: run_matched,
-                        italic: false,
-                    };
-                    text.shape_into(slice, style, &mut self.shaped_scratch);
+    fn emit_completion_overlay(
+        &mut self,
+        comp: &CompletionOverlayFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        self.quads.push(QuadInstance::bordered(
+            [comp.bounds.x, comp.bounds.y, comp.bounds.width, comp.bounds.height],
+            comp.bg,
+            comp.border_color,
+            1.0,
+            OVERLAY_CORNER_RADIUS_PX,
+        ));
+
+        let metrics = text.metrics();
+        let badge_col_w = (metrics.cell_width * 5.2).max(38.0).round();
+
+        for item in &comp.items {
+            if let Some(bg) = item.bg {
+                self.quads.push(QuadInstance::rounded(
+                    item.rect.x,
+                    item.rect.y,
+                    item.rect.width,
+                    item.rect.height,
+                    bg,
+                    CONTROL_CORNER_RADIUS_PX,
+                ));
+            }
+            let baseline_y = compute_baseline_y(
+                item.rect.y,
+                item.rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+
+            // Badge de categoria à esquerda (`fn`, `strc`, `mod`, ...).
+            let badge_clip = Rect::new(item.rect.x + 6.0, item.rect.y, badge_col_w, item.rect.height);
+            text.shape_into(&item.kind_badge, FontStyleKey::default(), &mut self.shaped_scratch);
+            self.emit_shaped_glyphs(
+                badge_clip.x,
+                baseline_y,
+                item.badge_fg,
+                badge_clip,
+                text,
+                subpixel_lcd,
+                false,
+            );
+
+            // Detalhe secundário alinhado à direita (assinatura / auto-import).
+            let mut label_right = item.rect.right() - 8.0;
+            if let Some(ref detail) = item.detail
+                && !detail.is_empty()
+            {
+                let dw = text.shape_into(detail, FontStyleKey::default(), &mut self.shaped_scratch);
+                let dx = (item.rect.right() - 8.0 - dw).max(item.rect.x + badge_col_w + 16.0);
+                self.emit_shaped_glyphs(
+                    dx,
+                    baseline_y,
+                    item.detail_fg,
+                    item.rect,
+                    text,
+                    subpixel_lcd,
+                    false,
+                );
+                label_right = (dx - 8.0).max(item.rect.x + badge_col_w + 10.0);
+            }
+
+            let label_x = item.rect.x + badge_col_w + 10.0;
+            let label_clip = Rect::new(
+                label_x,
+                item.rect.y,
+                (label_right - label_x).max(0.0),
+                item.rect.height,
+            );
+            if !label_clip.is_empty() {
+                if item.match_indices.is_empty() {
+                    text.shape_into(&item.label, FontStyleKey::default(), &mut self.shaped_scratch);
                     self.emit_shaped_glyphs(
-                        pen_x,
+                        label_clip.x,
                         baseline_y,
-                        if run_matched { item.match_fg } else { item.fg },
+                        item.fg,
                         label_clip,
                         text,
                         subpixel_lcd,
                         false,
                     );
+                } else {
+                    self.emit_fuzzy_highlighted_label(
+                        &item.label,
+                        &item.match_indices,
+                        label_clip.x,
+                        baseline_y,
+                        item.fg,
+                        item.match_fg,
+                        label_clip,
+                        text,
+                        subpixel_lcd,
+                    );
                 }
             }
+        }
+
+        if let (Some(footer_text), Some(footer_rect)) = (&comp.footer_detail, comp.footer_rect) {
+            self.quads.push(QuadInstance::solid(
+                comp.bounds.x + 6.0,
+                footer_rect.y - 1.0,
+                (comp.bounds.width - 12.0).max(0.0),
+                1.0,
+                comp.border_color,
+            ));
+            let baseline_y = compute_baseline_y(
+                footer_rect.y,
+                footer_rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+            text.shape_into(footer_text, FontStyleKey::default(), &mut self.shaped_scratch);
+            self.emit_shaped_glyphs(
+                footer_rect.x + 6.0,
+                baseline_y,
+                comp.footer_fg,
+                footer_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+    }
+
+    fn emit_hover_card(
+        &mut self,
+        hover: &HoverCardFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        self.quads.push(QuadInstance::bordered(
+            [hover.bounds.x, hover.bounds.y, hover.bounds.width, hover.bounds.height],
+            hover.bg,
+            hover.border_color,
+            1.0,
+            OVERLAY_CORNER_RADIUS_PX,
+        ));
+
+        let metrics = text.metrics();
+        for line in &hover.lines {
+            if line.is_code {
+                self.quads.push(QuadInstance::rounded(
+                    line.rect.x - 2.0,
+                    line.rect.y,
+                    line.rect.width + 4.0,
+                    line.rect.height,
+                    hover.code_bg,
+                    2.0,
+                ));
+            }
+            if line.text.is_empty() {
+                continue;
+            }
+            let baseline_y = compute_baseline_y(
+                line.rect.y,
+                line.rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+            text.shape_into(&line.text, FontStyleKey::default(), &mut self.shaped_scratch);
+            self.emit_shaped_glyphs(
+                line.rect.x,
+                baseline_y,
+                line.fg,
+                line.rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+    }
+
+    fn emit_signature_help_card(
+        &mut self,
+        sig: &SignatureHelpCardFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        self.quads.push(QuadInstance::bordered(
+            [sig.bounds.x, sig.bounds.y, sig.bounds.width, sig.bounds.height],
+            sig.bg,
+            sig.border_color,
+            1.0,
+            OVERLAY_CORNER_RADIUS_PX,
+        ));
+
+        let metrics = text.metrics();
+        let sig_baseline = compute_baseline_y(
+            sig.signature_rect.y,
+            sig.signature_rect.height,
+            metrics.ascent,
+            metrics.descent,
+        );
+
+        if let Some((a, b)) = sig.active_param_byte_range
+            && a < b
+            && b <= sig.signature_label.len()
+            && sig.signature_label.is_char_boundary(a)
+            && sig.signature_label.is_char_boundary(b)
+        {
+            let mut pen_x = sig.signature_rect.x;
+            let segments = [
+                (&sig.signature_label[..a], sig.fg, false),
+                (&sig.signature_label[a..b], sig.active_param_fg, true),
+                (&sig.signature_label[b..], sig.fg, false),
+            ];
+            for (seg, color, bold) in segments {
+                if seg.is_empty() {
+                    continue;
+                }
+                let adv = text.shape_into(
+                    seg,
+                    FontStyleKey { bold, italic: false },
+                    &mut self.shaped_scratch,
+                );
+                self.emit_shaped_glyphs(
+                    pen_x,
+                    sig_baseline,
+                    color,
+                    sig.signature_rect,
+                    text,
+                    subpixel_lcd,
+                    false,
+                );
+                pen_x += adv;
+            }
+        } else if !sig.signature_label.is_empty() {
+            text.shape_into(
+                &sig.signature_label,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
+            );
+            self.emit_shaped_glyphs(
+                sig.signature_rect.x,
+                sig_baseline,
+                sig.fg,
+                sig.signature_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+
+        if let (Some(doc_line), Some(doc_rect)) = (&sig.doc_line, sig.doc_rect)
+            && !doc_line.is_empty()
+        {
+            let doc_baseline = compute_baseline_y(
+                doc_rect.y,
+                doc_rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+            text.shape_into(doc_line, FontStyleKey::default(), &mut self.shaped_scratch);
+            self.emit_shaped_glyphs(
+                doc_rect.x,
+                doc_baseline,
+                sig.doc_fg,
+                doc_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+    }
+
+    fn emit_rename_overlay(
+        &mut self,
+        rename: &RenameOverlayFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        self.quads.push(QuadInstance::bordered(
+            [
+                rename.bounds.x,
+                rename.bounds.y,
+                rename.bounds.width,
+                rename.bounds.height,
+            ],
+            rename.bg,
+            rename.border_color,
+            1.0,
+            OVERLAY_CORNER_RADIUS_PX,
+        ));
+
+        let metrics = text.metrics();
+        let baseline_y = compute_baseline_y(
+            rename.title_rect.y,
+            rename.title_rect.height,
+            metrics.ascent,
+            metrics.descent,
+        );
+        text.shape_into(&rename.title, FontStyleKey::default(), &mut self.shaped_scratch);
+        self.emit_shaped_glyphs(
+            rename.title_rect.x,
+            baseline_y,
+            rename.title_fg,
+            rename.title_rect,
+            text,
+            subpixel_lcd,
+            false,
+        );
+
+        self.emit_mini_input(&rename.input, text, subpixel_lcd);
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn emit_fuzzy_highlighted_label(
+        &mut self,
+        label: &str,
+        match_indices: &[u32],
+        start_x: f32,
+        baseline_y: f32,
+        fg: Rgba8,
+        match_fg: Rgba8,
+        clip: Rect,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        let mut pen_x = start_x;
+        let mut run_start = 0usize;
+        let mut run_matched = false;
+        let mut has_run = false;
+
+        for (char_idx, (byte_idx, _)) in label.char_indices().enumerate() {
+            let is_match = match_indices.binary_search(&(char_idx as u32)).is_ok();
+            if !has_run {
+                run_start = byte_idx;
+                run_matched = is_match;
+                has_run = true;
+            } else if is_match != run_matched {
+                let slice = &label[run_start..byte_idx];
+                let style = FontStyleKey {
+                    bold: run_matched,
+                    italic: false,
+                };
+                let adv = text.shape_into(slice, style, &mut self.shaped_scratch);
+                self.emit_shaped_glyphs(
+                    pen_x,
+                    baseline_y,
+                    if run_matched { match_fg } else { fg },
+                    clip,
+                    text,
+                    subpixel_lcd,
+                    false,
+                );
+                pen_x += adv;
+                run_start = byte_idx;
+                run_matched = is_match;
+            }
+        }
+        if has_run && run_start < label.len() {
+            let slice = &label[run_start..];
+            let style = FontStyleKey {
+                bold: run_matched,
+                italic: false,
+            };
+            text.shape_into(slice, style, &mut self.shaped_scratch);
+            self.emit_shaped_glyphs(
+                pen_x,
+                baseline_y,
+                if run_matched { match_fg } else { fg },
+                clip,
+                text,
+                subpixel_lcd,
+                false,
+            );
         }
     }
 

@@ -348,13 +348,143 @@ pub struct PickerOverlayFrame {
     pub items: Vec<PickerItemVisual>,
 }
 
+/// Item individual visível no popup de autocomplete LSP.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionItemVisual {
+    /// Índice na lista filtrada (`CompletionSession::filtered`).
+    pub filtered_index: usize,
+    /// Retângulo da linha no popup.
+    pub rect: Rect,
+    /// Rótulo principal do símbolo.
+    pub label: CompactString,
+    /// Sigla curta da categoria LSP (ex.: `"fn"`, `"struct"`, `"mod"`, `"var"`).
+    pub kind_badge: CompactString,
+    /// Detalhe secundário alinhado à direita (assinatura ou caminho de auto-import).
+    pub detail: Option<CompactString>,
+    /// Índices de caractere (0-based ordenados) destacados em `match_fg`.
+    pub match_indices: Vec<u32>,
+    /// Indica se este item está selecionado.
+    pub is_selected: bool,
+    /// Cor de fundo quando selecionado.
+    pub bg: Option<Rgba8>,
+    /// Cor do texto principal.
+    pub fg: Rgba8,
+    /// Cor de destaque dos caracteres casados pelo `frizbee`.
+    pub match_fg: Rgba8,
+    /// Cor da sigla de categoria.
+    pub badge_fg: Rgba8,
+    /// Cor do detalhe secundário.
+    pub detail_fg: Rgba8,
+}
+
+/// Projeção visual do popup de autocomplete LSP ancorado sob/sobre o cursor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionOverlayFrame {
+    /// Retângulo externo opaco (usado para oclusão de glifos no Pass 2).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do painel.
+    pub bg: Rgba8,
+    /// Cor da borda SDF.
+    pub border_color: Rgba8,
+    /// Itens visíveis recortados à janela do popup.
+    pub items: Vec<CompletionItemVisual>,
+    /// Linha de resumo/documentação do item selecionado no rodapé do popup, se houver.
+    pub footer_detail: Option<CompactString>,
+    /// Retângulo reservado ao rodapé de detalhe.
+    pub footer_rect: Option<Rect>,
+    /// Cor do texto do rodapé.
+    pub footer_fg: Rgba8,
+}
+
+/// Linha textual formatada dentro de um cartão flutuante [`HoverCardFrame`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoverLineVisual {
+    /// Texto da linha já recortado/quebrado à largura do cartão.
+    pub text: CompactString,
+    /// Retângulo da linha.
+    pub rect: Rect,
+    /// Indica bloco de código (recebe fundo `code_bg`).
+    pub is_code: bool,
+    /// Cor do texto.
+    pub fg: Rgba8,
+}
+
+/// Cartão flutuante leve para `textDocument/hover` (`Ctrl+K Ctrl+I` ou mouse dwell).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoverCardFrame {
+    /// Retângulo externo opaco (usado para oclusão de glifos no Pass 2).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do cartão.
+    pub bg: Rgba8,
+    /// Cor da borda SDF do cartão.
+    pub border_color: Rgba8,
+    /// Cor de fundo para linhas dentro de blocos de código.
+    pub code_bg: Rgba8,
+    /// Linhas formatadas do conteúdo do hover.
+    pub lines: Vec<HoverLineVisual>,
+}
+
+/// Cartão flutuante leve para `textDocument/signatureHelp` destacando `activeParameter`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignatureHelpCardFrame {
+    /// Retângulo externo opaco (usado para oclusão de glifos no Pass 2).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do cartão.
+    pub bg: Rgba8,
+    /// Cor da borda SDF do cartão.
+    pub border_color: Rgba8,
+    /// Texto completo da assinatura ativa.
+    pub signature_label: CompactString,
+    /// Retângulo da linha da assinatura.
+    pub signature_rect: Rect,
+    /// Faixa de bytes `(start, end)` do parâmetro ativo dentro de `signature_label`.
+    pub active_param_byte_range: Option<(usize, usize)>,
+    /// Cor padrão do texto da assinatura.
+    pub fg: Rgba8,
+    /// Cor de destaque do parâmetro ativo (`ThemeRole::SignatureActiveParamFg`).
+    pub active_param_fg: Rgba8,
+    /// Linha opcional de documentação do parâmetro/assinatura.
+    pub doc_line: Option<CompactString>,
+    /// Retângulo da documentação opcional.
+    pub doc_rect: Option<Rect>,
+    /// Cor da documentação secundária.
+    pub doc_fg: Rgba8,
+}
+
+/// Prompt inline leve para renomeação semântica multi-arquivo (`F2`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenameOverlayFrame {
+    /// Retângulo externo opaco do prompt.
+    pub bounds: Rect,
+    /// Cor de fundo opaca.
+    pub bg: Rgba8,
+    /// Cor da borda SDF.
+    pub border_color: Rgba8,
+    /// Rótulo curto de cabeçalho (`"Rename Symbol (Enter / Esc)"`).
+    pub title: CompactString,
+    /// Retângulo do título.
+    pub title_rect: Rect,
+    /// Cor do título.
+    pub title_fg: Rgba8,
+    /// Campo de entrada do novo nome.
+    pub input: MiniInputVisual,
+}
+
 /// Quadro visual de um overlay flutuante exportado em [`RenderFrame::overlays`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayFrame {
     /// Barra flutuante de Find / Replace.
     FindReplace(FindReplaceOverlayFrame),
-    /// Modal de Command Palette ou Quick Open.
+    /// Modal de Command Palette, Quick Open, Locations ou Code Actions.
     Picker(PickerOverlayFrame),
+    /// Popup flutuante de Autocomplete LSP.
+    Completion(CompletionOverlayFrame),
+    /// Cartão flutuante de documentação `Hover`.
+    Hover(HoverCardFrame),
+    /// Cartão flutuante de `SignatureHelp`.
+    SignatureHelp(SignatureHelpCardFrame),
+    /// Prompt inline de `Rename` (`F2`).
+    Rename(RenameOverlayFrame),
 }
 
 impl OverlayFrame {
@@ -364,6 +494,10 @@ impl OverlayFrame {
         match self {
             Self::FindReplace(f) => f.bounds,
             Self::Picker(p) => p.bounds,
+            Self::Completion(c) => c.bounds,
+            Self::Hover(h) => h.bounds,
+            Self::SignatureHelp(s) => s.bounds,
+            Self::Rename(r) => r.bounds,
         }
     }
 }

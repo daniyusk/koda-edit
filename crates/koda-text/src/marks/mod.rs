@@ -66,6 +66,19 @@ pub const MARK_DIAG_LAYERS_MASK: u32 = (1 << MARK_LAYER_DIAG_ERROR)
     | (1 << MARK_LAYER_DIAG_INFO)
     | (1 << MARK_LAYER_DIAG_HINT);
 
+/// Camada reservada na [`MarkTree`] para *Inlay Hints* virtuais inline
+/// (marcadores pontuais com `len == 0` e gravidade [`Bias::Left`]/[`Bias::Right`]).
+pub const MARK_LAYER_LSP_INLAYS: u8 = 4;
+
+/// Máscara de 1 bit selecionando exclusivamente a camada de *Inlay Hints* LSP.
+pub const MARK_INLAY_LAYER_MASK: u32 = 1 << MARK_LAYER_LSP_INLAYS;
+
+/// Camada temporária reservada na [`MarkTree`] para *tab-stops* de snippets ativos.
+pub const MARK_LAYER_SNIPPET_TABSTOPS: u8 = 5;
+
+/// Máscara de 1 bit selecionando exclusivamente a camada temporária de *tab-stops* de snippets.
+pub const MARK_SNIPPET_LAYER_MASK: u32 = 1 << MARK_LAYER_SNIPPET_TABSTOPS;
+
 const ID_MASK: u32 = MARK_MAX_ID;
 const START_BIAS_BIT: u32 = 1 << 24;
 const END_BIAS_BIT: u32 = 1 << 25;
@@ -1218,6 +1231,15 @@ impl MarkTree {
             return;
         }
         query_root(&self.root, 0, &range, layer_mask, out);
+    }
+
+    /// Coleta em `out` todas as marcas **ativas** pertencentes a `layer_id` em toda a árvore,
+    /// podando subárvores em $O(1)$ via `child_layer_mask`.
+    pub fn query_layer(&self, layer_id: u8, out: &mut Vec<ResolvedSpan>) {
+        if (layer_id as usize) >= MARK_LAYER_COUNT {
+            return;
+        }
+        self.query_overlapping(0..usize::MAX, 1u32 << layer_id, out);
     }
 
     /// Verifica todos os invariantes estruturais internos da B+ Tree

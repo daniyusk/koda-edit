@@ -407,10 +407,32 @@ pub enum Action {
     LspHover,
     /// Solicita sugestões de autocompletar (`textDocument/completion`).
     LspCompletion,
+    /// Solicita ajuda de assinatura de função (`textDocument/signatureHelp`).
+    LspSignatureHelp,
     /// Solicita navegação para definição (`textDocument/definition`).
     LspGotoDefinition,
+    /// Solicita todas as referências do símbolo (`textDocument/references`).
+    LspReferences,
     /// Solicita ações de código / *quick fixes* (`textDocument/codeAction`).
     LspCodeAction,
+    /// Inicia renomeação semântica multi-arquivo (`F2`, `textDocument/rename`).
+    LspRename,
+
+    // --- Navegação de Autocomplete e Snippets (Etapa 4.3) ---
+    /// Move para o próximo item no popup de completion (`ArrowDown`).
+    CompletionNext,
+    /// Move para o item anterior no popup de completion (`ArrowUp`).
+    CompletionPrev,
+    /// Confirma o item selecionado no popup de completion (`Enter` / `Tab`).
+    CompletionConfirm,
+    /// Fecha o popup de completion (`Escape`).
+    CompletionDismiss,
+    /// Salta para o próximo tab-stop de um snippet ativo (`Tab`).
+    SnippetNextTabStop,
+    /// Recua para o tab-stop anterior de um snippet ativo (`Shift+Tab`).
+    SnippetPrevTabStop,
+    /// Encerra a sessão de snippet ativo (`Escape`).
+    SnippetExit,
 
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).

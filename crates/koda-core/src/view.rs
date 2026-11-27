@@ -9,8 +9,8 @@ use std::io;
 
 use compact_str::CompactString;
 use koda_text::{
-    Assoc, ChangeSet, DisplayMap, DisplayPoint, SelectionSet, TextBuffer, TextEditEvent,
-    TextMeasurer, Viewport2D, ViewportSpec, WrapMode,
+    Assoc, ChangeSet, DisplayMap, DisplayPoint, MarkTree, SelectionSet, SharedInlayLabels,
+    TextBuffer, TextEditEvent, TextMeasurer, Viewport2D, ViewportSpec, WrapMode,
 };
 
 use crate::arena::{DocumentId, ViewId};
@@ -137,6 +137,28 @@ impl View {
     #[inline]
     pub fn syntax_cache_mut(&mut self) -> &mut ViewportHighlightCache {
         &mut self.syntax_cache
+    }
+
+    /// Sincroniza a camada opcional [`koda_text::InlayMap`] desta view em $O(1)$ (`Arc` clone).
+    #[inline]
+    pub fn sync_inlays(
+        &mut self,
+        marks: MarkTree,
+        labels: SharedInlayLabels,
+        max_bytes: usize,
+        max_line_bytes: usize,
+    ) {
+        let enabled = !labels.is_empty();
+        let inlay_map = self.display_map.inlay_map_mut();
+        inlay_map.set_limits(max_bytes, max_line_bytes);
+        inlay_map.sync_inlays(marks, labels);
+        inlay_map.set_enabled(enabled);
+    }
+
+    /// Atualiza apenas o snapshot da [`MarkTree`] na camada [`koda_text::InlayMap`] após edições.
+    #[inline]
+    pub fn sync_inlay_marks(&mut self, marks: MarkTree) {
+        self.display_map.inlay_map_mut().sync_marks(marks);
     }
 
     /// Sincroniza o [`DisplayMap`] desta view em `O(1)` (`Arc` clone) com

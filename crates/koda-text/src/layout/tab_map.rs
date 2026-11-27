@@ -7,14 +7,15 @@ use compact_str::CompactString;
 use memchr::memchr;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::marks::{Bias, MarkId};
 use crate::tree::ByteOffset;
 
 use super::measurer::TextMeasurer;
 
 /// Classificação de um trecho visual em uma linha renderizável.
 ///
-/// Marcado como `#[non_exhaustive]` para suportar futuros `InlayMap` e
-/// `FoldMap` sem quebrar consumidores externos nem introduzir overhead atual.
+/// Marcado como `#[non_exhaustive]` para suportar `InlayMap` e futuro
+/// `FoldMap` sem quebrar consumidores externos nem introduzir overhead.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VisualSpanKind {
@@ -22,6 +23,22 @@ pub enum VisualSpanKind {
     Text,
     /// Expansão horizontal de um caractere `\t` até a próxima parada de tabulação.
     Tab,
+    /// Texto virtual inline projetado pelo [`super::InlayMap`] com `byte_range`
+    /// pontual (`start == end`) na âncora real do buffer.
+    Inlay {
+        /// Identificador estável da marca âncora na [`crate::MarkTree`].
+        id: MarkId,
+        /// Gravidade semântica (`Bias::Left` pós-expressão/tipo; `Bias::Right` pré-argumento/parâmetro).
+        bias: Bias,
+    },
+}
+
+impl VisualSpanKind {
+    /// Retorna `true` se este span representa texto virtual de um *Inlay Hint*.
+    #[inline]
+    pub const fn is_inlay(self) -> bool {
+        matches!(self, Self::Inlay { .. })
+    }
 }
 
 /// Trecho horizontal posicionado dentro de uma linha visual do [`super::Viewport2D`].
@@ -279,7 +296,7 @@ pub(crate) fn recycle_spans_into_pool(
 }
 
 #[inline]
-fn push_recycled_span(
+pub(crate) fn push_recycled_span(
     out_spans: &mut Vec<VisualSpan>,
     span_pool: &mut Vec<VisualSpan>,
     kind: VisualSpanKind,
@@ -310,7 +327,11 @@ fn push_recycled_span(
 /// Mede um segmento sem `\t`, delegando ao [`TextMeasurer::fit_prefix`] (para
 /// aproveitar o *fast-path* ASCII de `MonospaceMeasurer` e shapers proporcionais).
 #[inline]
-fn measure_text_segment<M: TextMeasurer>(seg: &str, start_x: f32, measurer: &M) -> (f32, usize) {
+pub(crate) fn measure_text_segment<M: TextMeasurer>(
+    seg: &str,
+    start_x: f32,
+    measurer: &M,
+) -> (f32, usize) {
     let (_, width) = measurer.fit_prefix(seg, start_x, f32::INFINITY);
     let g_count = if seg.is_ascii() {
         seg.len()

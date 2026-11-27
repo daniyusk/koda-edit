@@ -22,7 +22,9 @@ use koda_text::{
 
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
 use crate::arena::{DocumentId, PaneId, ViewId};
+use crate::completion::CompletionSession;
 use crate::config::{ConfigDiagnostic, EditorConfig, ThemePreset};
+use crate::editor_lsp::PendingWorkspaceEditTx;
 use crate::effect::CoreEffect;
 use crate::hit_test::{
     ClickTracker, DragState, HitLayout, HitPaneRows, HitRow, HitSpan, HitTarget, OverlayButtonId,
@@ -31,17 +33,22 @@ use crate::hit_test::{
 use crate::input::{ImeEvent, InputEvent};
 use crate::keymap::{ContextFlags, EditorMode, FocusTarget, KeyContext, KeyResolution, KeyResolver};
 use crate::lsp::{
-    DiagnosticCounts, DiagnosticSeverity, LSP_FLUSH_DEBOUNCE_MS, LspPositionEncoding,
-    LspRequestKind, LspSyncStatus, detect_lsp_language_id, extract_pre_edit_lsp_events,
-    lsp_position_from_offset, snapshot_to_full_lsp_change, text_edits_to_lsp_changes,
+    DiagnosticCounts, DiagnosticSeverity, LSP_FLUSH_DEBOUNCE_MS, LspCodeActionItem, LspLocation,
+    LspPosition, LspPositionEncoding, LspRequestKind, LspServerCapabilitiesSummary, LspSyncStatus,
+    detect_lsp_language_id, extract_pre_edit_lsp_events, snapshot_to_full_lsp_change,
+    text_edits_to_lsp_changes,
 };
-use crate::overlay::{ActiveOverlay, FindField, FindReplaceState, MiniInput, PickerKind, PickerState};
+use crate::overlay::{
+    ActiveOverlay, FindField, FindReplaceState, HoverCardState, MiniInput, PickerItem, PickerKind,
+    PickerState, RenamePromptState, SignatureHelpState,
+};
 use crate::render_frame::{
     CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame, ImePreeditVisual,
     MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
     PickerOverlayFrame, Rect, RenderFrame, RenderRow, RenderSpan, ScrollbarVisual,
     SearchHighlightRect, SelectionRect, StatusBarFrame, TabBarFrame, TabItemVisual,
 };
+use crate::snippet::SnippetSession;
 use crate::syntax::{HighlightSpan, SyntaxHighlighter, SyntaxMode};
 use crate::theme::{Rgba8, Style, Theme, ThemeRole};
 use crate::workspace::{PaneLayout, SplitAxis, Workspace};
@@ -57,7 +64,7 @@ const AUTO_SCROLL_INTERVAL_MS: u32 = 16;
 const MIN_SCROLLBAR_THUMB_PX: f32 = 24.0;
 
 /// Quantidade máxima de itens visíveis retornados com `MatchIndices` pelo Picker.
-const MAX_PICKER_VISIBLE_INDICES: usize = 50;
+pub(crate) const MAX_PICKER_VISIBLE_INDICES: usize = 50;
 
 #[derive(Debug, Clone)]
 enum PendingLspPayload {
@@ -76,9 +83,9 @@ struct PendingLspBatch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ActiveLspRequest {
-    lsp_version: i32,
-    generation: u64,
+pub(crate) struct ActiveLspRequest {
+    pub(crate) lsp_version: i32,
+    pub(crate) generation: u64,
 }
 
 /// Resposta LSP interativa aceita após validação estrita de `(doc_id, lsp_version, generation)`.
@@ -99,32 +106,54 @@ pub struct AcceptedLspResponse {
 /// Orquestrador síncrono e headless do editor `koda-edit`.
 #[derive(Debug)]
 pub struct EditorCore {
-    workspace: Workspace,
+    pub(crate) workspace: Workspace,
     key_resolver: KeyResolver,
-    theme: Theme,
-    config: Arc<EditorConfig>,
-    mode: EditorMode,
-    focus: FocusTarget,
+    pub(crate) theme: Theme,
+    pub(crate) config: Arc<EditorConfig>,
+    pub(crate) mode: EditorMode,
+    pub(crate) focus: FocusTarget,
     viewport_px: (f32, f32),
     last_dynamic_action: Option<CompactString>,
 
-    hit_layout: HitLayout,
+    pub(crate) hit_layout: HitLayout,
     click_tracker: ClickTracker,
-    drag_state: Option<DragState>,
+    pub(crate) drag_state: Option<DragState>,
 
     find_state: FindReplaceState,
-    picker_state: Option<PickerState>,
-    active_overlay: Option<ActiveOverlay>,
-    picker_generation: u64,
+    pub(crate) picker_state: Option<PickerState>,
+    pub(crate) active_overlay: Option<ActiveOverlay>,
+    pub(crate) picker_generation: u64,
     config_diagnostics: Vec<ConfigDiagnostic>,
 
-    lsp_encodings: HashMap<CompactString, LspPositionEncoding>,
+    pub(crate) lsp_encodings: HashMap<CompactString, LspPositionEncoding>,
+    pub(crate) lsp_capabilities: HashMap<CompactString, LspServerCapabilitiesSummary>,
     lsp_pending_changes: HashMap<DocumentId, Vec<PendingLspBatch>>,
     lsp_flush_scheduled: bool,
-    lsp_request_gen: u64,
-    lsp_active_requests: HashMap<(DocumentId, LspRequestKind), ActiveLspRequest>,
+    pub(crate) lsp_request_gen: u64,
+    pub(crate) lsp_active_requests: HashMap<(DocumentId, LspRequestKind), ActiveLspRequest>,
     lsp_progress: HashMap<CompactString, CompactString>,
-    last_lsp_response: Option<AcceptedLspResponse>,
+    pub(crate) last_lsp_response: Option<AcceptedLspResponse>,
+
+    pub(crate) completion_session: Option<CompletionSession>,
+    pub(crate) snippet_session: Option<SnippetSession>,
+    pub(crate) hover_card: Option<HoverCardState>,
+    pub(crate) signature_help: Option<SignatureHelpState>,
+    pub(crate) rename_prompt: Option<RenamePromptState>,
+
+    pub(crate) pending_completion_anchor: Option<(DocumentId, ViewId, ByteOffset)>,
+    pub(crate) pending_hover_anchor: Option<(DocumentId, ViewId, ByteOffset)>,
+    pub(crate) pending_signature_anchor: Option<(DocumentId, ViewId, ByteOffset)>,
+    pub(crate) pending_rename_anchor: Option<(DocumentId, ViewId, ByteOffset, LspPosition)>,
+    pub(crate) pending_navigation: Option<(PathBuf, LspPosition, LspPositionEncoding)>,
+
+    pub(crate) lsp_picker_locations: Vec<LspLocation>,
+    pub(crate) lsp_picker_actions: Vec<LspCodeActionItem>,
+    pub(crate) lsp_picker_code_action_doc: Option<DocumentId>,
+    pub(crate) lsp_picker_source_items: Vec<PickerItem>,
+
+    pub(crate) ws_edit_tx_gen: u64,
+    pub(crate) pending_workspace_edit: Option<PendingWorkspaceEditTx>,
+    pub(crate) status_notice: Option<CompactString>,
 }
 
 impl Default for EditorCore {
@@ -165,12 +194,30 @@ impl EditorCore {
             picker_generation: 0,
             config_diagnostics: Vec::new(),
             lsp_encodings: HashMap::new(),
+            lsp_capabilities: HashMap::new(),
             lsp_pending_changes: HashMap::new(),
             lsp_flush_scheduled: false,
             lsp_request_gen: 0,
             lsp_active_requests: HashMap::new(),
             lsp_progress: HashMap::new(),
             last_lsp_response: None,
+            completion_session: None,
+            snippet_session: None,
+            hover_card: None,
+            signature_help: None,
+            rename_prompt: None,
+            pending_completion_anchor: None,
+            pending_hover_anchor: None,
+            pending_signature_anchor: None,
+            pending_rename_anchor: None,
+            pending_navigation: None,
+            lsp_picker_locations: Vec::new(),
+            lsp_picker_actions: Vec::new(),
+            lsp_picker_code_action_doc: None,
+            lsp_picker_source_items: Vec::new(),
+            ws_edit_tx_gen: 0,
+            pending_workspace_edit: None,
+            status_notice: None,
         }
     }
 
@@ -310,6 +357,12 @@ impl EditorCore {
         if self.key_resolver.has_pending_chord() {
             flags |= ContextFlags::CHORD_PENDING;
         }
+        if self.snippet_session.is_some() {
+            flags |= ContextFlags::SNIPPET_ACTIVE;
+        }
+        if self.completion_session.is_some() {
+            flags |= ContextFlags::COMPLETION_ACTIVE;
+        }
 
         if let Some(view_id) = self.workspace.active_view_id()
             && let Some(view) = self.workspace.view(view_id)
@@ -396,6 +449,9 @@ impl EditorCore {
             InputEvent::PointerUp { .. } => {
                 self.handle_pointer_up(&mut effects);
             }
+            InputEvent::PointerHoverDwell { x, y } => {
+                self.handle_pointer_hover_dwell(x, y, measurer, &mut effects);
+            }
             InputEvent::AutoScrollTick { dt_ms } => {
                 self.handle_auto_scroll_tick(dt_ms, measurer, &mut effects);
             }
@@ -444,6 +500,8 @@ impl EditorCore {
                 }
                 self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
                 self.maybe_open_document_lsp(doc_id, &mut effects);
+                self.apply_pending_navigation_if_matches(doc_id, &path, measurer);
+                self.request_visible_inlay_hints(&mut effects);
                 if self.find_state.open {
                     self.trigger_find_search(&mut effects);
                 }
@@ -636,10 +694,13 @@ impl EditorCore {
             InputEvent::LspServerReady {
                 language_ids,
                 encoding,
+                capabilities,
                 ..
             } => {
                 for lang in &language_ids {
                     self.lsp_encodings.insert(lang.clone(), encoding);
+                    self.lsp_capabilities
+                        .insert(lang.clone(), capabilities.clone());
                 }
                 let doc_ids: Vec<DocumentId> = self
                     .workspace
@@ -656,6 +717,7 @@ impl EditorCore {
                 for doc_id in doc_ids {
                     self.flush_pending_lsp_changes(doc_id, &mut effects);
                 }
+                self.request_visible_inlay_hints(&mut effects);
             }
             InputEvent::LspDiagnostics {
                 doc_id,
@@ -679,10 +741,56 @@ impl EditorCore {
                 }
                 _ => {
                     self.lsp_progress.remove(&server_id);
+                    // Ao concluir indexação em background, revalida inlays visíveis caso o
+                    // cache anterior tenha chegado vazio durante o aquecimento do servidor.
+                    if let Some(doc_id) = self.workspace.active_document_id()
+                        && let Some(doc) = self.workspace.document_mut(doc_id)
+                        && doc.inlays().is_empty()
+                    {
+                        doc.invalidate_inlays_coverage();
+                    }
+                    self.request_visible_inlay_hints(&mut effects);
                 }
             },
             InputEvent::LspServerStopped { server_id, .. } => {
                 self.lsp_progress.remove(&server_id);
+                self.dismiss_transient_lsp_popups(&mut effects);
+                let doc_ids: Vec<DocumentId> = self
+                    .workspace
+                    .documents()
+                    .iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                let max_b = self.config.max_lsp_bytes;
+                let max_l = self.config.max_lsp_line_bytes;
+                for doc_id in doc_ids {
+                    if let Some(doc) = self.workspace.document_mut(doc_id) {
+                        doc.clear_diagnostics_for_server(&server_id);
+                        doc.clear_all_inlays();
+                    }
+                    self.workspace.sync_inlays_for_document(doc_id, max_b, max_l);
+                }
+            }
+            InputEvent::LspResponse {
+                doc_id,
+                lsp_version,
+                generation,
+                kind,
+                response,
+                error,
+            } => {
+                self.handle_lsp_response(
+                    doc_id,
+                    lsp_version,
+                    generation,
+                    kind,
+                    response,
+                    error,
+                    measurer,
+                    &mut effects,
+                );
+            }
+            InputEvent::LspInlayHintRefresh => {
                 let doc_ids: Vec<DocumentId> = self
                     .workspace
                     .documents()
@@ -691,42 +799,26 @@ impl EditorCore {
                     .collect();
                 for doc_id in doc_ids {
                     if let Some(doc) = self.workspace.document_mut(doc_id) {
-                        doc.clear_diagnostics_for_server(&server_id);
+                        doc.invalidate_inlays_coverage();
                     }
                 }
+                self.request_visible_inlay_hints(&mut effects);
             }
-            InputEvent::LspResponse {
-                doc_id,
-                lsp_version,
-                generation,
-                kind,
-                payload,
-                error,
-            } => {
-                // Validação rigorosa da tripla `(doc_id, lsp_version, generation)`.
-                let matches_active = self
-                    .lsp_active_requests
-                    .get(&(doc_id, kind))
-                    .is_some_and(|req| {
-                        req.generation == generation && req.lsp_version == lsp_version
-                    });
-                let matches_doc = self
-                    .workspace
-                    .document(doc_id)
-                    .is_some_and(|doc| doc.lsp_version() == lsp_version);
-                if matches_active && matches_doc {
-                    self.lsp_active_requests.remove(&(doc_id, kind));
-                    if error.is_none() {
-                        self.last_lsp_response = Some(AcceptedLspResponse {
-                            doc_id,
-                            lsp_version,
-                            generation,
-                            kind,
-                            payload,
-                        });
-                    }
+            InputEvent::WorkspaceEditPrepared { tx_id, result } => {
+                self.handle_workspace_edit_prepared(tx_id, result, measurer, &mut effects);
+            }
+            InputEvent::WorkspaceEditCommitted { result, .. } => match result {
+                Ok(n) => {
+                    self.status_notice = Some(CompactString::new(format!(
+                        "WorkspaceEdit committed ({n} file op(s))"
+                    )));
                 }
-            }
+                Err(err) => {
+                    self.status_notice = Some(CompactString::new(format!(
+                        "WorkspaceEdit commit error: {err}"
+                    )));
+                }
+            },
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
                 if self.config.word_wrap {
@@ -851,14 +943,30 @@ impl EditorCore {
         match action {
             Action::InsertText(text) => {
                 self.insert_str_at_active_view(&text, measurer, effects);
+                if let Some(view_id) = self.workspace.active_view_id()
+                    && let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id)
+                {
+                    self.on_text_inserted_lsp_intel(doc_id, view_id, &text, effects);
+                }
             }
             Action::Backspace => {
                 self.apply_edit_tx(Transaction::delete_backward, measurer, effects);
+                if let Some(view_id) = self.workspace.active_view_id()
+                    && let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id)
+                {
+                    self.on_backspace_or_delete_lsp_intel(doc_id, view_id, effects);
+                }
             }
             Action::Delete => {
                 self.apply_edit_tx(Transaction::delete_forward, measurer, effects);
+                if let Some(view_id) = self.workspace.active_view_id()
+                    && let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id)
+                {
+                    self.on_backspace_or_delete_lsp_intel(doc_id, view_id, effects);
+                }
             }
             Action::Newline => {
+                self.dismiss_transient_lsp_popups(effects);
                 let newline = self
                     .workspace
                     .active_document_id()
@@ -867,49 +975,73 @@ impl EditorCore {
                 self.insert_str_at_active_view(newline, measurer, effects);
             }
             Action::Undo => {
+                self.dismiss_transient_lsp_popups(effects);
+                self.exit_snippet_session();
                 self.apply_undo_redo(true, measurer, effects);
             }
             Action::Redo => {
+                self.dismiss_transient_lsp_popups(effects);
+                self.exit_snippet_session();
                 self.apply_undo_redo(false, measurer, effects);
             }
             Action::MoveLeft { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_horizontal(MoveHorizKind::GraphemeLeft, extend_selection, measurer);
+                self.validate_snippet_cursor_after_move();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::MoveRight { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_horizontal(MoveHorizKind::GraphemeRight, extend_selection, measurer);
+                self.validate_snippet_cursor_after_move();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::WordLeft { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_horizontal(MoveHorizKind::WordLeft, extend_selection, measurer);
+                self.validate_snippet_cursor_after_move();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::WordRight { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_horizontal(MoveHorizKind::WordRight, extend_selection, measurer);
+                self.validate_snippet_cursor_after_move();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::LineStart { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_horizontal(MoveHorizKind::LineStart, extend_selection, measurer);
+                self.validate_snippet_cursor_after_move();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::LineEnd { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_horizontal(MoveHorizKind::LineEnd, extend_selection, measurer);
+                self.validate_snippet_cursor_after_move();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::DocStart { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_horizontal(MoveHorizKind::DocStart, extend_selection, measurer);
+                self.exit_snippet_session();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::DocEnd { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_horizontal(MoveHorizKind::DocEnd, extend_selection, measurer);
+                self.exit_snippet_session();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::MoveUp { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_vertical(-1, extend_selection, measurer);
+                self.validate_snippet_cursor_after_move();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::MoveDown { extend_selection } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.move_vertical(1, extend_selection, measurer);
+                self.validate_snippet_cursor_after_move();
                 self.cancel_active_doc_lsp_requests(effects);
             }
             Action::SelectAll => {
@@ -1113,11 +1245,41 @@ impl EditorCore {
             Action::LspCompletion => {
                 self.request_lsp_interactive(LspRequestKind::Completion, effects);
             }
+            Action::LspSignatureHelp => {
+                self.request_lsp_interactive(LspRequestKind::SignatureHelp, effects);
+            }
             Action::LspGotoDefinition => {
                 self.request_lsp_interactive(LspRequestKind::Definition, effects);
             }
+            Action::LspReferences => {
+                self.request_lsp_interactive(LspRequestKind::References, effects);
+            }
             Action::LspCodeAction => {
                 self.request_lsp_interactive(LspRequestKind::CodeAction, effects);
+            }
+            Action::LspRename => {
+                self.request_lsp_interactive(LspRequestKind::PrepareRename, effects);
+            }
+            Action::CompletionNext => {
+                self.move_completion_selection(1, effects);
+            }
+            Action::CompletionPrev => {
+                self.move_completion_selection(-1, effects);
+            }
+            Action::CompletionConfirm => {
+                self.confirm_completion(measurer, effects);
+            }
+            Action::CompletionDismiss => {
+                self.dismiss_completion(effects);
+            }
+            Action::SnippetNextTabStop => {
+                self.step_snippet_tabstop(true, measurer);
+            }
+            Action::SnippetPrevTabStop => {
+                self.step_snippet_tabstop(false, measurer);
+            }
+            Action::SnippetExit => {
+                self.exit_snippet_session();
             }
             Action::Dynamic(name) => {
                 self.last_dynamic_action = Some(name);
@@ -1179,6 +1341,12 @@ impl EditorCore {
                 self.active_overlay = None;
                 self.focus = FocusTarget::Editor;
                 effects.push(CoreEffect::CancelSearch { generation });
+            }
+            Some(ActiveOverlay::Rename) => {
+                self.rename_prompt = None;
+                self.active_overlay = None;
+                self.focus = FocusTarget::Editor;
+                self.mode = EditorMode::Normal;
             }
             None => {
                 if self.find_state.open {
@@ -1423,6 +1591,20 @@ impl EditorCore {
             Some(ActiveOverlay::FindReplace) => {
                 self.handle_find_key(stroke, text, measurer, effects);
             }
+            Some(ActiveOverlay::Rename) => {
+                let ctrl = stroke.mods.contains(Modifiers::CTRL);
+                let alt = stroke.mods.contains(Modifiers::ALT);
+                if stroke.normalized_key() == CoreKey::Named(NamedKey::Enter) && !ctrl && !alt {
+                    self.confirm_rename_prompt(effects);
+                    return;
+                }
+                if let Some(ref mut prompt) = self.rename_prompt {
+                    let (_, clipboard_eff) = apply_mini_input_key(&mut prompt.input, stroke, text);
+                    if let Some(eff) = clipboard_eff {
+                        effects.push(eff);
+                    }
+                }
+            }
             None => {}
         }
     }
@@ -1484,6 +1666,10 @@ impl EditorCore {
             picker.scroll_offset = 0;
             let kind = picker.kind;
             let query = picker.input.text().to_owned();
+            if matches!(kind, PickerKind::LspLocations | PickerKind::CodeActions) {
+                self.refilter_local_lsp_picker();
+                return;
+            }
             if kind == PickerKind::CommandPalette && query.is_empty() {
                 let all = PickerState::all_builtin_command_items();
                 let count = all.len();
@@ -1579,6 +1765,10 @@ impl EditorCore {
     fn paste_into_active_overlay(&mut self, text: &str, effects: &mut Vec<CoreEffect>) {
         match self.active_overlay {
             Some(ActiveOverlay::Picker) => {
+                let local_kind = self
+                    .picker_state
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.kind, PickerKind::LspLocations | PickerKind::CodeActions));
                 if let Some(ref mut picker) = self.picker_state
                     && picker.input.insert_str(text)
                 {
@@ -1587,18 +1777,27 @@ impl EditorCore {
                     picker.generation = generation;
                     picker.selected_index = 0;
                     picker.scroll_offset = 0;
-                    effects.push(CoreEffect::FilterPicker {
-                        generation,
-                        kind: picker.kind,
-                        query: picker.input.text().to_owned(),
-                        max_visible: MAX_PICKER_VISIBLE_INDICES,
-                    });
+                    if local_kind {
+                        self.refilter_local_lsp_picker();
+                    } else {
+                        effects.push(CoreEffect::FilterPicker {
+                            generation,
+                            kind: picker.kind,
+                            query: picker.input.text().to_owned(),
+                            max_visible: MAX_PICKER_VISIBLE_INDICES,
+                        });
+                    }
                 }
             }
             Some(ActiveOverlay::FindReplace) => {
                 let is_query = self.find_state.focused_field == FindField::Query;
                 if self.find_state.active_input_mut().insert_str(text) && is_query {
                     self.trigger_find_search(effects);
+                }
+            }
+            Some(ActiveOverlay::Rename) => {
+                if let Some(ref mut prompt) = self.rename_prompt {
+                    prompt.input.insert_str(text);
                 }
             }
             None => {}
@@ -1609,6 +1808,7 @@ impl EditorCore {
         match self.active_overlay {
             Some(ActiveOverlay::Picker) => self.picker_state.as_mut().map(|p| &mut p.input),
             Some(ActiveOverlay::FindReplace) => Some(self.find_state.active_input_mut()),
+            Some(ActiveOverlay::Rename) => self.rename_prompt.as_mut().map(|p| &mut p.input),
             None => None,
         }
     }
@@ -1639,6 +1839,10 @@ impl EditorCore {
                 if let Some(action) = command_id_to_action(item.id.as_str()) {
                     self.execute_action(action, measurer, effects);
                 }
+            }
+            PickerKind::LspLocations | PickerKind::CodeActions => {
+                let id = item.id.clone();
+                self.confirm_lsp_picker_item(picker.kind, id.as_str(), measurer, effects);
             }
         }
     }
@@ -1718,6 +1922,22 @@ impl EditorCore {
                     picker.selected_index = idx;
                 }
                 self.confirm_picker_selection(measurer, effects);
+            }
+            HitTarget::CompletionItem(idx) => {
+                self.click_tracker.reset();
+                if let Some(ref mut session) = self.completion_session
+                    && idx < session.filtered.len()
+                {
+                    session.selected_index = idx;
+                }
+                self.confirm_completion(measurer, effects);
+            }
+            HitTarget::RenameInput { text_rect } => {
+                self.click_tracker.reset();
+                if let Some(ref mut prompt) = self.rename_prompt {
+                    let off = measurer.hit_test_x(prompt.input.text(), text_rect.x, x);
+                    prompt.input.set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
+                }
             }
             HitTarget::OverlayPanel => {
                 self.click_tracker.reset();
@@ -1845,6 +2065,7 @@ impl EditorCore {
             HitTarget::TextArea {
                 pane_id, view_id, ..
             } => {
+                self.dismiss_transient_lsp_popups(effects);
                 self.focus_editor_from_click();
                 self.workspace.set_active_pane(pane_id);
 
@@ -1943,6 +2164,7 @@ impl EditorCore {
                     last_pos: (x, y),
                     auto_scroll_active: false,
                 });
+                self.validate_snippet_cursor_after_move();
             }
         }
     }
@@ -2856,6 +3078,7 @@ impl EditorCore {
 
         let editor_fg_style = self.theme.style(ThemeRole::EditorFg);
         let tab_style = self.theme.style(ThemeRole::TabIndicatorFg);
+        let inlay_style = self.theme.style(ThemeRole::InlayHintFg);
         let selection_color = self.theme.bg_or_fg(ThemeRole::SelectionBg);
         let search_match_bg = self.theme.bg_or_fg(ThemeRole::SearchMatchBg);
         let search_cur_bg = self.theme.bg_or_fg(ThemeRole::SearchCurrentMatchBg);
@@ -2978,6 +3201,7 @@ impl EditorCore {
                     scroll_x,
                     editor_fg_style,
                     tab_style,
+                    inlay_style,
                     theme,
                     measurer,
                     &mut spans,
@@ -3242,6 +3466,8 @@ impl EditorCore {
         {
             overlays.push(OverlayFrame::Picker(picker_overlay));
         }
+
+        self.push_lsp_overlays(workspace_rect, measurer, &mut overlays);
 
         overlays
     }
@@ -3536,7 +3762,7 @@ impl EditorCore {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn build_mini_input_visual(
+    pub(crate) fn build_mini_input_visual(
         &self,
         input: &MiniInput,
         box_rect: Rect,
@@ -3612,7 +3838,9 @@ impl EditorCore {
         {
             let head = view.selections.primary().head;
             let pt = doc.buffer().try_byte_to_point(head).unwrap_or_default();
-            let lsp_status = if doc.lsp_status() == LspSyncStatus::OfflineLargeFile {
+            let lsp_status = if let Some(ref notice) = self.status_notice {
+                Some(notice.clone())
+            } else if doc.lsp_status() == LspSyncStatus::OfflineLargeFile {
                 Some(CompactString::const_new("LSP: Offline (Large)"))
             } else {
                 active_lsp_progress
@@ -3668,7 +3896,7 @@ impl EditorCore {
         }
     }
 
-    fn split_pane_tab_bar_rect(&self, pane_rect: Rect) -> (Option<Rect>, Rect) {
+    pub(crate) fn split_pane_tab_bar_rect(&self, pane_rect: Rect) -> (Option<Rect>, Rect) {
         let tb_h = self.config.tab_bar_height_px.max(0.0);
         if tb_h > 0.0 && pane_rect.height > tb_h + 10.0 {
             (
@@ -3685,7 +3913,7 @@ impl EditorCore {
         }
     }
 
-    fn pane_sub_rects(
+    pub(crate) fn pane_sub_rects(
         &self,
         content_rect: Rect,
         total_logical_lines: u32,
@@ -3721,7 +3949,7 @@ impl EditorCore {
         (gutter_rect, text_rect, scrollbar_rect)
     }
 
-    fn count_views_for_document(&self, doc_id: DocumentId) -> usize {
+    pub(crate) fn count_views_for_document(&self, doc_id: DocumentId) -> usize {
         self.workspace
             .views()
             .iter()
@@ -3729,7 +3957,7 @@ impl EditorCore {
             .count()
     }
 
-    fn emit_update_syntax(
+    pub(crate) fn emit_update_syntax(
         &self,
         doc_id: DocumentId,
         edits: Vec<TextEditEvent>,
@@ -3849,7 +4077,7 @@ impl EditorCore {
         });
     }
 
-    fn on_document_edited_lsp(
+    pub(crate) fn on_document_edited_lsp(
         &mut self,
         doc_id: DocumentId,
         before_buf: &TextBuffer,
@@ -4060,73 +4288,6 @@ impl EditorCore {
         }
     }
 
-    /// Dispara uma requisição interativa (`Hover`, `Completion`, `Definition`, `CodeAction`)
-    /// impondo a **barreira causal (*flush-before-request*)** obrigatória:
-    /// 1. Descarrega todos os `CoreEffect::LspDidChange` pendentes do documento.
-    /// 2. Cancela qualquer requisição anterior da mesma `(doc_id, kind)` via `CoreEffect::LspCancel`.
-    /// 3. Atribui nova `generation: u64` monotônica e emite `CoreEffect::LspRequest`.
-    fn request_lsp_interactive(&mut self, kind: LspRequestKind, effects: &mut Vec<CoreEffect>) {
-        let Some(view_id) = self.workspace.active_view_id() else {
-            return;
-        };
-        let Some((doc_id, head)) = self
-            .workspace
-            .view(view_id)
-            .map(|v| (v.doc_id(), v.selections.primary().head))
-        else {
-            return;
-        };
-
-        let is_open = self
-            .workspace
-            .document(doc_id)
-            .is_some_and(|d| d.lsp_status() == LspSyncStatus::Open);
-        if !is_open {
-            return;
-        }
-
-        // 1. Barreira causal: descarrega `didChange` pendentes ANTES da requisição.
-        self.flush_pending_lsp_changes(doc_id, effects);
-
-        // 2. Cancela requisição anterior pendente da mesma categoria neste documento.
-        if let Some(prev) = self.lsp_active_requests.remove(&(doc_id, kind)) {
-            effects.push(CoreEffect::LspCancel {
-                doc_id,
-                kind,
-                generation: prev.generation,
-            });
-        }
-
-        let Some((path, lsp_version, position)) = self.workspace.document(doc_id).and_then(|doc| {
-            let path = doc.path()?.to_path_buf();
-            let lang = detect_lsp_language_id(&path)?;
-            let enc = self.lsp_encoding_for_language(lang);
-            let pos = lsp_position_from_offset(doc.buffer(), head, enc);
-            Some((path, doc.lsp_version(), pos))
-        }) else {
-            return;
-        };
-
-        // 3. Atribui geração monotônica e registra para validação `(doc_id, lsp_version, generation)`.
-        self.lsp_request_gen = self.lsp_request_gen.saturating_add(1);
-        let generation = self.lsp_request_gen;
-        self.lsp_active_requests.insert(
-            (doc_id, kind),
-            ActiveLspRequest {
-                lsp_version,
-                generation,
-            },
-        );
-        effects.push(CoreEffect::LspRequest {
-            doc_id,
-            path,
-            lsp_version,
-            generation,
-            kind,
-            position,
-        });
-    }
-
     fn cancel_active_doc_lsp_requests(&mut self, effects: &mut Vec<CoreEffect>) {
         if let Some(doc_id) = self.workspace.active_document_id() {
             self.cancel_lsp_requests_for_doc(doc_id, effects);
@@ -4179,12 +4340,15 @@ fn emit_highlighted_render_spans(
     scroll_x: f32,
     editor_fg_style: Style,
     tab_style: Style,
+    inlay_style: Style,
     theme: &Theme,
     measurer: &dyn TextMeasurer,
     out: &mut Vec<RenderSpan>,
 ) {
-    if span.kind == VisualSpanKind::Tab || span.text.is_empty() || syntax_spans.is_empty() {
-        let style = if span.kind == VisualSpanKind::Tab {
+    if span.kind.is_inlay() || span.kind == VisualSpanKind::Tab || span.text.is_empty() || syntax_spans.is_empty() {
+        let style = if span.kind.is_inlay() {
+            inlay_style
+        } else if span.kind == VisualSpanKind::Tab {
             tab_style
         } else {
             editor_fg_style
@@ -4524,6 +4688,13 @@ fn command_id_to_action(id: &str) -> Option<Action> {
         "view.toggle_word_wrap" => Action::ToggleWordWrap,
         "theme.dark" => Action::SetTheme(ThemePreset::Dark),
         "theme.light" => Action::SetTheme(ThemePreset::Light),
+        "lsp.hover" => Action::LspHover,
+        "lsp.completion" => Action::LspCompletion,
+        "lsp.signature_help" => Action::LspSignatureHelp,
+        "lsp.definition" => Action::LspGotoDefinition,
+        "lsp.references" => Action::LspReferences,
+        "lsp.code_action" => Action::LspCodeAction,
+        "lsp.rename" => Action::LspRename,
         _ => return None,
     })
 }
@@ -4590,20 +4761,20 @@ fn compute_row_selection_rect(
         if clamped_from < vrow.byte_range.start {
             scroll_x
         } else {
-            vrow.x_start
+            offset_to_x_in_visible_row(vrow, clamped_from, false, measurer)
         }
     } else {
-        offset_to_x_in_visible_row(vrow, clamped_from, measurer)
+        offset_to_x_in_visible_row(vrow, clamped_from, false, measurer)
     };
 
     let mut x_end_doc = if clamped_to >= vrow.byte_range.end {
         if clamped_to > vrow.byte_range.end {
             scroll_x + text_rect.width
         } else {
-            vrow.x_end
+            offset_to_x_in_visible_row(vrow, clamped_to, true, measurer)
         }
     } else {
-        offset_to_x_in_visible_row(vrow, clamped_to, measurer)
+        offset_to_x_in_visible_row(vrow, clamped_to, true, measurer)
     };
 
     if crosses_newline && clamped_to == vrow.byte_range.end {
@@ -4656,7 +4827,7 @@ fn compute_row_diagnostic_rect(
     if pos < vrow.byte_range.start || pos > vrow.byte_range.end {
         return None;
     }
-    let x_doc = offset_to_x_in_visible_row(vrow, pos, measurer);
+    let x_doc = offset_to_x_in_visible_row(vrow, pos, false, measurer);
     let left = (x_doc - scroll_x).clamp(0.0, text_rect.width);
     let right = (x_doc + cell_w - scroll_x).clamp(0.0, text_rect.width);
     if right <= left {
@@ -4668,10 +4839,21 @@ fn compute_row_diagnostic_rect(
 fn offset_to_x_in_visible_row(
     vrow: &VisualRow,
     target: ByteOffset,
+    is_end: bool,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
+    let mut last_real_end: Option<f32> = None;
     for span in &vrow.spans {
+        if span.kind.is_inlay() {
+            continue;
+        }
         if target <= span.byte_range.start {
+            if is_end
+                && let Some(prev_end) = last_real_end
+                && target < span.byte_range.start
+            {
+                return prev_end;
+            }
             return span.x_start;
         }
         if target < span.byte_range.end {
@@ -4686,10 +4868,15 @@ fn offset_to_x_in_visible_row(
             return span.x_start;
         }
         if target == span.byte_range.end {
-            return span.x_end;
+            if is_end {
+                return span.x_end;
+            }
+            last_real_end = Some(span.x_end);
+            continue;
         }
+        last_real_end = Some(span.x_end);
     }
-    vrow.x_end
+    last_real_end.unwrap_or(vrow.x_end)
 }
 
 const _: fn(&EditorCore) -> Option<PaneId> = |core| core.workspace().active_pane();

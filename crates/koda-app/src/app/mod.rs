@@ -66,6 +66,9 @@ const BASE_PANE_DIVIDER_PX: f32 = 2.0;
 /// Largura base do cursor em pixels lógicos.
 const BASE_CURSOR_WIDTH_PX: f32 = 2.0;
 
+/// Tempo de pausa do ponteiro do mouse (*hover dwell*) antes de disparar `textDocument/hover`.
+const HOVER_DWELL_DURATION: Duration = Duration::from_millis(450);
+
 /// Opções de inicialização do binário `koda`.
 #[derive(Debug, Clone)]
 pub struct LaunchOptions {
@@ -264,6 +267,7 @@ pub struct KodaApp {
     auto_scroll_next: Option<Instant>,
     auto_scroll_interval: Duration,
     lsp_flush_due: Option<Instant>,
+    hover_dwell_due: Option<Instant>,
 
     modifiers: Modifiers,
     cursor_pos_px: (f32, f32),
@@ -380,6 +384,7 @@ impl KodaApp {
             auto_scroll_next: None,
             auto_scroll_interval: Duration::from_millis(16),
             lsp_flush_due: None,
+            hover_dwell_due: None,
             modifiers: Modifiers::empty(),
             cursor_pos_px: (0.0, 0.0),
             left_button_down: false,
@@ -638,7 +643,7 @@ impl KodaApp {
                     lsp_version,
                     generation,
                     kind,
-                    position,
+                    payload,
                     ..
                 } => {
                     self.workers.submit(WorkerJob::LspRequest {
@@ -646,7 +651,7 @@ impl KodaApp {
                         lsp_version,
                         generation,
                         kind,
-                        position,
+                        payload,
                     });
                 }
                 CoreEffect::LspCancel {
@@ -667,6 +672,25 @@ impl KodaApp {
                     } else {
                         self.lsp_flush_due = None;
                     }
+                }
+                CoreEffect::PrepareWorkspaceEdit {
+                    tx_id,
+                    encoding,
+                    closed_edits,
+                    resource_ops,
+                } => {
+                    self.workers.submit(WorkerJob::PrepareWorkspaceEdit {
+                        tx_id,
+                        encoding,
+                        closed_edits,
+                        resource_ops,
+                    });
+                }
+                CoreEffect::CommitWorkspaceEdit { tx_id } => {
+                    self.workers.submit(WorkerJob::CommitWorkspaceEdit { tx_id });
+                }
+                CoreEffect::AbortWorkspaceEdit { tx_id } => {
+                    self.workers.submit(WorkerJob::AbortWorkspaceEdit { tx_id });
                 }
             }
         }
@@ -913,12 +937,14 @@ impl KodaApp {
                     server_id,
                     language_ids,
                     encoding,
+                    capabilities,
                 } => {
                     self.dispatch_core_event(
                         InputEvent::LspServerReady {
                             server_id,
                             language_ids,
                             encoding,
+                            capabilities,
                         },
                         DirtyFlags::CONTENT,
                     );
@@ -964,7 +990,7 @@ impl KodaApp {
                     lsp_version,
                     generation,
                     kind,
-                    payload,
+                    response,
                     error,
                 } => {
                     self.dispatch_core_event(
@@ -973,9 +999,27 @@ impl KodaApp {
                             lsp_version,
                             generation,
                             kind,
-                            payload,
+                            response,
                             error,
                         },
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT | DirtyFlags::SELECTION,
+                    );
+                }
+                WorkerEvent::LspInlayHintRefresh => {
+                    self.dispatch_core_event(
+                        InputEvent::LspInlayHintRefresh,
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+                    );
+                }
+                WorkerEvent::WorkspaceEditPrepared { tx_id, result } => {
+                    self.dispatch_core_event(
+                        InputEvent::WorkspaceEditPrepared { tx_id, result },
+                        DirtyFlags::CONTENT | DirtyFlags::SELECTION | DirtyFlags::LAYOUT,
+                    );
+                }
+                WorkerEvent::WorkspaceEditCommitted { tx_id, result } => {
+                    self.dispatch_core_event(
+                        InputEvent::WorkspaceEditCommitted { tx_id, result },
                         DirtyFlags::CONTENT,
                     );
                 }
@@ -1192,6 +1236,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 if occluded {
                     self.scroller.cancel();
                     self.auto_scroll_next = None;
+                    self.hover_dwell_due = None;
                     self.redraw_in_flight = false;
                 } else {
                     self.dirty |= DirtyFlags::RESIZE | DirtyFlags::CONTENT;
@@ -1229,6 +1274,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let Some(input_event) = translate_keyboard_event(&event, self.modifiers) {
+                    self.hover_dwell_due = None;
                     self.blink.on_activity(now);
                     self.dispatch_core_event(
                         input_event,
@@ -1255,6 +1301,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos_px = (position.x as f32, position.y as f32);
                 if self.left_button_down {
+                    self.hover_dwell_due = None;
                     self.blink.on_activity(now);
                     self.dispatch_core_event(
                         InputEvent::PointerDrag {
@@ -1263,10 +1310,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         },
                         DirtyFlags::SELECTION | DirtyFlags::CURSOR | DirtyFlags::LAYOUT,
                     );
+                } else if self.focused && !self.occluded {
+                    // Timer one-shot de 450 ms para `Hover` por pausa do mouse (retorna a Wait após disparar).
+                    self.hover_dwell_due = Some(now + HOVER_DWELL_DURATION);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
+                    self.hover_dwell_due = None;
                     match state {
                         ElementState::Pressed => {
                             self.left_button_down = !self.modifiers.contains(Modifiers::ALT);
@@ -1356,6 +1407,23 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         {
             self.lsp_flush_due = None;
             self.dispatch_core_event(InputEvent::LspFlushTick, DirtyFlags::empty());
+            let mut inlay_effs = Vec::new();
+            self.editor.request_visible_inlay_hints(&mut inlay_effs);
+            if !inlay_effs.is_empty() {
+                self.execute_effects(inlay_effs);
+            }
+        }
+
+        // 0b. Hover por pausa do mouse (*dwell* one-shot — retorna a `ControlFlow::Wait` imediatamente).
+        if let Some(due) = self.hover_dwell_due
+            && now >= due
+        {
+            self.hover_dwell_due = None;
+            let (hx, hy) = self.cursor_pos_px;
+            self.dispatch_core_event(
+                InputEvent::PointerHoverDwell { x: hx, y: hy },
+                DirtyFlags::CONTENT,
+            );
         }
 
         // 1. Passo periódico de auto-scroll durante drag fora da viewport.
@@ -1399,6 +1467,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             self.sync_window_title();
         }
 
+        // 4b. Solicita Inlay Hints visíveis sob demanda quando o viewport mudou (scroll/resize/open).
+        if self.dirty.contains(DirtyFlags::LAYOUT) {
+            let mut inlay_effs = Vec::new();
+            self.editor.request_visible_inlay_hints(&mut inlay_effs);
+            if !inlay_effs.is_empty() {
+                self.execute_effects(inlay_effs);
+            }
+        }
+
         // 5. Emite no máximo UM único `request_redraw()` coalescido para todo o lote.
         if !self.dirty.is_empty()
             && !self.redraw_in_flight
@@ -1420,8 +1497,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             .flatten();
         let auto_due = self.auto_scroll_next;
         let lsp_due = self.lsp_flush_due;
+        let hover_due = self.hover_dwell_due;
 
-        let next_due = [scroll_due, blink_due, auto_due, lsp_due]
+        let next_due = [scroll_due, blink_due, auto_due, lsp_due, hover_due]
             .into_iter()
             .flatten()
             .min();

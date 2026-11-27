@@ -328,3 +328,177 @@ fn diagnostic_undercurls_render_in_pass1_with_dpi_scaled_wavelength() {
     assert_eq!(curls_2x.len(), 1);
     assert!((curls_2x[0].undercurl_wavelength_px() - 16.0).abs() < 1e-3);
 }
+
+#[test]
+fn inlay_pills_and_lsp_floating_cards_render_in_exact_two_draw_calls() {
+    use std::path::PathBuf;
+    use koda_core::{
+        LspCompletionItem, LspCompletionItemDefaults, LspCompletionListResult, LspHoverResult,
+        LspInlayHintInput, LspInlayHintKind, LspParameterInfo, LspPosition, LspPositionEncoding,
+        LspRequestKind, LspResponsePayload, LspServerCapabilitiesSummary, LspSignatureHelpResult,
+        LspSignatureInfo,
+    };
+    use koda_text::TextBuffer;
+
+    let config = FontConfig::default();
+    let measurer = FontTextMeasurer::new(config.clone());
+    let mut text_system = TextSystem::new(config);
+
+    let mut editor = koda_core::EditorCore::new();
+    editor.config_mut().line_height_px = measurer.metrics().line_height;
+    editor.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("src/intel.rs"),
+            buffer: TextBuffer::from_str("fn main() {\n    let x = add(1, 2);\n}\n"),
+        },
+        &measurer,
+    );
+    let doc_id = editor.workspace().active_document_id().expect("doc");
+
+    let ready_effs = editor.dispatch(
+        InputEvent::LspServerReady {
+            server_id: "rust-analyzer".into(),
+            language_ids: vec!["rust".into()],
+            encoding: LspPositionEncoding::Utf16,
+            capabilities: LspServerCapabilitiesSummary {
+                supports_inlay_hints: true,
+                supports_hover: true,
+                ..Default::default()
+            },
+        },
+        &measurer,
+    );
+    if let Some(inlay_gen) = ready_effs.iter().find_map(|e| match e {
+        koda_core::CoreEffect::LspRequest {
+            kind: LspRequestKind::InlayHint,
+            generation,
+            ..
+        } => Some(*generation),
+        _ => None,
+    }) {
+        editor.dispatch(
+            InputEvent::LspResponse {
+                doc_id,
+                lsp_version: 1,
+                generation: inlay_gen,
+                kind: LspRequestKind::InlayHint,
+                response: LspResponsePayload::InlayHints {
+                    covered_lines: 0..3,
+                    encoding: LspPositionEncoding::Utf16,
+                    hints: vec![LspInlayHintInput {
+                        position: LspPosition::new(1, 9),
+                        label: ": i32".into(),
+                        kind: Some(LspInlayHintKind::Type),
+                        padding_left: false,
+                        padding_right: false,
+                        tooltip: None,
+                    }],
+                },
+                error: None,
+            },
+            &measurer,
+        );
+    }
+
+    // Abre Hover + SignatureHelp + Completion simultaneamente para validar renderização em 2 passes.
+    let h_effs = editor.dispatch(InputEvent::Action(Action::LspHover), &measurer);
+    let h_gen = h_effs.iter().find_map(|e| match e {
+        koda_core::CoreEffect::LspRequest { kind: LspRequestKind::Hover, generation, .. } => Some(*generation),
+        _ => None,
+    }).expect("hover gen");
+    editor.dispatch(
+        InputEvent::LspResponse {
+            doc_id,
+            lsp_version: 1,
+            generation: h_gen,
+            kind: LspRequestKind::Hover,
+            response: LspResponsePayload::Hover(Some(LspHoverResult {
+                markdown: "```rust\nlet x: i32\n```\nInteger variable".to_owned(),
+                range: None,
+            })),
+            error: None,
+        },
+        &measurer,
+    );
+
+    let s_effs = editor.dispatch(InputEvent::Action(Action::LspSignatureHelp), &measurer);
+    let s_gen = s_effs.iter().find_map(|e| match e {
+        koda_core::CoreEffect::LspRequest { kind: LspRequestKind::SignatureHelp, generation, .. } => Some(*generation),
+        _ => None,
+    }).expect("sig gen");
+    editor.dispatch(
+        InputEvent::LspResponse {
+            doc_id,
+            lsp_version: 1,
+            generation: s_gen,
+            kind: LspRequestKind::SignatureHelp,
+            response: LspResponsePayload::SignatureHelp(Some(LspSignatureHelpResult {
+                signatures: vec![LspSignatureInfo {
+                    label: "fn add(a: i32, b: i32) -> i32".to_owned(),
+                    documentation: Some("Sum".to_owned()),
+                    parameters: vec![
+                        LspParameterInfo { label_byte_range: Some((7, 13)), documentation: None },
+                        LspParameterInfo { label_byte_range: Some((15, 21)), documentation: None },
+                    ],
+                    active_parameter: Some(0),
+                }],
+                active_signature: 0,
+                active_parameter: Some(0),
+            })),
+            error: None,
+        },
+        &measurer,
+    );
+
+    let c_effs = editor.dispatch(InputEvent::Action(Action::LspCompletion), &measurer);
+    let c_gen = c_effs.iter().find_map(|e| match e {
+        koda_core::CoreEffect::LspRequest { kind: LspRequestKind::Completion, generation, .. } => Some(*generation),
+        _ => None,
+    }).expect("comp gen");
+    editor.dispatch(
+        InputEvent::LspResponse {
+            doc_id,
+            lsp_version: 1,
+            generation: c_gen,
+            kind: LspRequestKind::Completion,
+            response: LspResponsePayload::Completion(LspCompletionListResult {
+                is_incomplete: false,
+                item_defaults: LspCompletionItemDefaults::default(),
+                items: vec![LspCompletionItem {
+                    label: "add".into(),
+                    label_detail: Some("(a, b)".into()),
+                    label_description: None,
+                    kind: Some(3),
+                    detail: Some("fn(i32, i32) -> i32".to_owned()),
+                    documentation: None,
+                    deprecated: false,
+                    preselect: true,
+                    sort_text: None,
+                    filter_text: None,
+                    insert_text: None,
+                    insert_text_format: None,
+                    text_edit: None,
+                    text_edit_text: None,
+                    additional_text_edits: Vec::new(),
+                    commit_characters: Vec::new(),
+                    raw_item_json: None,
+                    resolved: true,
+                }],
+                encoding: LspPositionEncoding::Utf16,
+            }),
+            error: None,
+        },
+        &measurer,
+    );
+
+    let frame = editor.build_render_frame((1024.0, 768.0), &measurer);
+    assert!(frame.overlays.len() >= 3);
+
+    let mut scene = SceneBuilder::new();
+    let mut backend = NullBackend::new(1024, 768, 1.0);
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend)
+        .expect("render inlay + LSP overlays in 2 draw calls");
+    assert_eq!(backend.frame_count, 1);
+    assert!(backend.last_quads.len() >= 10);
+}

@@ -30,7 +30,11 @@ bitflags! {
         /// Há um prefixo de *chord* pendente no [`KeyResolver`].
         const CHORD_PENDING = 1 << 4;
         /// Documento ativo possui alterações não salvas.
-        const MODIFIED      = 1 << 5;
+        const MODIFIED          = 1 << 5;
+        /// Sessão de tab-stops de snippet ativa (`Tab` / `Shift+Tab` / `Escape`).
+        const SNIPPET_ACTIVE    = 1 << 6;
+        /// Popup de autocomplete LSP visível (`ArrowDown` / `ArrowUp` / `Enter` / `Tab` / `Escape`).
+        const COMPLETION_ACTIVE = 1 << 7;
     }
 }
 
@@ -531,11 +535,68 @@ impl KeyResolver {
 
         // Inteligência LSP (Fase 4)
         r.bind(KeyStroke::named(NamedKey::Space, ctrl), Action::LspCompletion);
+        r.bind(
+            KeyStroke::named(NamedKey::Space, ctrl_shift),
+            Action::LspSignatureHelp,
+        );
         r.bind(KeyStroke::named(NamedKey::F(12), none), Action::LspGotoDefinition);
+        r.bind(KeyStroke::named(NamedKey::F(12), shift), Action::LspReferences);
+        r.bind(KeyStroke::named(NamedKey::F(2), none), Action::LspRename);
         r.bind(KeyStroke::char('.', ctrl), Action::LspCodeAction);
         r.bind_chord(
             &[KeyStroke::char('k', ctrl), KeyStroke::char('i', ctrl)],
             Action::LspHover,
+        );
+
+        // Contexto SnippetActive (Tab / Shift+Tab / Escape — tem precedência sobre inserção de Tab)
+        let snippet_ctx = ContextMatcher::always()
+            .require_flags(ContextFlags::SNIPPET_ACTIVE)
+            .forbid_flags(ContextFlags::COMPLETION_ACTIVE)
+            .in_focus(FocusTarget::Editor);
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Tab, none),
+            snippet_ctx,
+            Action::SnippetNextTabStop,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Tab, shift),
+            snippet_ctx,
+            Action::SnippetPrevTabStop,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Escape, none),
+            snippet_ctx,
+            Action::SnippetExit,
+        );
+
+        // Contexto CompletionActive (registrado por último para maior precedência no popup)
+        let completion_ctx = ContextMatcher::always()
+            .require_flags(ContextFlags::COMPLETION_ACTIVE)
+            .in_focus(FocusTarget::Editor);
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::ArrowDown, none),
+            completion_ctx,
+            Action::CompletionNext,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::ArrowUp, none),
+            completion_ctx,
+            Action::CompletionPrev,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Enter, none),
+            completion_ctx,
+            Action::CompletionConfirm,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Tab, none),
+            completion_ctx,
+            Action::CompletionConfirm,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Escape, none),
+            completion_ctx,
+            Action::CompletionDismiss,
         );
 
         r

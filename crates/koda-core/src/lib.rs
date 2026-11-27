@@ -16,9 +16,11 @@
 
 pub mod action;
 pub mod arena;
+pub mod completion;
 pub mod config;
 pub mod document;
 pub mod editor;
+mod editor_lsp;
 pub mod effect;
 pub mod hit_test;
 pub mod input;
@@ -26,6 +28,7 @@ pub mod keymap;
 pub mod lsp;
 pub mod overlay;
 pub mod render_frame;
+pub mod snippet;
 pub mod syntax;
 pub mod theme;
 pub mod view;
@@ -33,6 +36,11 @@ pub mod workspace;
 
 pub use action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey, PhysicalCode};
 pub use arena::{Arena, ArenaKey, BspNodeId, DocumentId, PaneId, ViewId};
+pub use completion::{
+    CompletionApplyPlan, CompletionSession, FilteredCompletion, MAX_COMPLETION_VISIBLE_ROWS,
+    build_completion_changeset, completion_anchor_before_cursor, detect_completion_trigger,
+    extract_completion_prefix,
+};
 pub use config::{
     ConfigDiagnostic, ConfigParseOutcome, EditorConfig, ThemePreset, default_config_toml_template,
     parse_editor_config_toml, span_to_line_col,
@@ -52,22 +60,31 @@ pub use keymap::{
 };
 pub use lsp::{
     DiagnosticCode, DiagnosticCounts, DiagnosticPayload, DiagnosticRelatedInfo, DiagnosticSeverity,
-    DiagnosticStore, LSP_FLUSH_DEBOUNCE_MS, LspContentChange, LspDiagnosticInput, LspPosition,
-    LspPositionEncoding, LspRange, LspRequestKind, LspRevisionEntry, LspRevisionRing,
-    LspSyncStatus, MAX_INCREMENTAL_LSP_HUNKS, MAX_RECENT_LSP_REVISIONS, detect_lsp_language_id,
+    DiagnosticStore, InlayHintPayload, InlayHintStore, LSP_FLUSH_DEBOUNCE_MS, LspCodeActionItem,
+    LspCompletionDefaultEditRange, LspCompletionItem, LspCompletionItemDefaults,
+    LspCompletionListResult, LspCompletionTextEdit, LspCompletionTriggerKind, LspContentChange,
+    LspDiagnosticInput, LspHoverResult, LspInlayHintInput, LspInlayHintKind, LspInsertTextFormat,
+    LspLocation, LspParameterInfo, LspPosition, LspPositionEncoding, LspPrepareRenameResult,
+    LspRange, LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
+    LspRevisionEntry, LspRevisionRing, LspServerCapabilitiesSummary, LspSignatureHelpResult,
+    LspSignatureInfo, LspSyncStatus, LspTextDocumentEdit, LspTextEdit, LspWorkspaceEdit,
+    MAX_INCREMENTAL_LSP_HUNKS, MAX_RECENT_LSP_REVISIONS, detect_lsp_language_id,
     extract_pre_edit_lsp_events, lsp_position_from_offset, lsp_position_to_byte,
     lsp_range_to_byte_range, snapshot_to_full_lsp_change, text_edits_to_lsp_changes,
 };
 pub use overlay::{
-    ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FindField, FindReplaceState,
-    MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem, PickerKind, PickerState,
+    ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FindField, FindReplaceState, HoverCardState,
+    MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem, PickerKind, PickerState, RenamePromptState,
+    SignatureHelpState, filter_picker_items_local,
 };
 pub use render_frame::{
-    CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame, ImePreeditVisual,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
-    PickerOverlayFrame, Rect, RenderFrame, RenderRow, RenderSpan, ScrollbarVisual,
-    SearchHighlightRect, SelectionRect, StatusBarFrame, TabBarFrame, TabItemVisual,
+    CompletionItemVisual, CompletionOverlayFrame, CursorVisual, DiagnosticUndercurlRect,
+    FindReplaceOverlayFrame, HoverCardFrame, HoverLineVisual, ImePreeditVisual, MiniInputVisual,
+    OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect,
+    RenderFrame, RenderRow, RenderSpan, RenameOverlayFrame, ScrollbarVisual, SearchHighlightRect,
+    SelectionRect, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TabItemVisual,
 };
+pub use snippet::{ParsedSnippet, ParsedTabStopGroup, SnippetSession, parse_snippet};
 pub use syntax::{
     HighlightSpan, SyntaxHighlighter, SyntaxMode, ViewportHighlightCache, shift_highlight_spans,
 };

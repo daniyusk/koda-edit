@@ -13,7 +13,10 @@ use koda_text::{ChangeSet, MatchSpan, TextBuffer};
 use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::DocumentId;
 use crate::config::{ConfigDiagnostic, EditorConfig};
-use crate::lsp::{LspDiagnosticInput, LspPositionEncoding, LspRequestKind};
+use crate::lsp::{
+    LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspResponsePayload,
+    LspServerCapabilitiesSummary,
+};
 use crate::overlay::{PickerItem, PickerKind};
 use crate::syntax::SyntaxMode;
 
@@ -83,6 +86,13 @@ pub enum InputEvent {
         /// Coordenada horizontal em pixels.
         x: f32,
         /// Coordenada vertical em pixels.
+        y: f32,
+    },
+    /// Pausa do ponteiro do mouse (*dwell* ~450 ms) sobre a área de texto para disparar `Hover`.
+    PointerHoverDwell {
+        /// Coordenada horizontal em pixels no viewport.
+        x: f32,
+        /// Coordenada vertical em pixels no viewport.
         y: f32,
     },
     /// Passo periódico disparado pelo host (`ControlFlow::WaitUntil`) enquanto um
@@ -202,6 +212,8 @@ pub enum InputEvent {
         language_ids: Vec<CompactString>,
         /// Codificação de coluna efetivamente negociada (`Utf8` ou `Utf16`).
         encoding: LspPositionEncoding,
+        /// Resumo das capacidades anunciadas pelo servidor (gatilhos, inlay hints, rename, etc.).
+        capabilities: LspServerCapabilitiesSummary,
     },
     /// Lote de diagnósticos publicados por um servidor LSP (`textDocument/publishDiagnostics`).
     LspDiagnostics {
@@ -240,10 +252,26 @@ pub enum InputEvent {
         generation: u64,
         /// Categoria da requisição.
         kind: LspRequestKind,
-        /// Resumo/payload textual retornado pelo servidor, se houver.
-        payload: Option<String>,
+        /// Carga tipada retornada pelo servidor.
+        response: LspResponsePayload,
         /// Erro JSON-RPC reportado, se houver.
         error: Option<CompactString>,
+    },
+    /// Solicitação servidor → cliente (`workspace/inlayHint/refresh`) para recarregar inlays visíveis.
+    LspInlayHintRefresh,
+    /// Resposta do worker OS ao Estágio 1 ([`crate::CoreEffect::PrepareWorkspaceEdit`]).
+    WorkspaceEditPrepared {
+        /// Identificador da transação de `WorkspaceEdit`.
+        tx_id: u64,
+        /// `Ok(())` se todos os arquivos fechados e pré-condições foram preparados; `Err(msg)` em falha.
+        result: Result<(), CompactString>,
+    },
+    /// Confirmação do worker OS após o Estágio 2 ([`crate::CoreEffect::CommitWorkspaceEdit`]).
+    WorkspaceEditCommitted {
+        /// Identificador da transação concluída.
+        tx_id: u64,
+        /// Quantidade de arquivos fechados promovidos + ops estruturais, ou erro de commit.
+        result: Result<usize, CompactString>,
     },
     /// Redimensionamento do viewport da janela em pixels.
     Resize {

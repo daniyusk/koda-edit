@@ -5,19 +5,21 @@
 //! metadados de arquivo em disco, convenção de fim de linha, contador monotônico
 //! de revisão, estado de modificação e progresso de indexação Tier 2.
 
+use core::ops::Range;
 use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use koda_text::{
-    BufferSnapshot, BulkApplyResult, ChangeSet, EditError, History, IndexingProgress, MarkTree,
-    RevisionId, SelectionSet, TextBuffer, Transaction, TransactionResult, UndoRedoOutcome,
-    apply_bulk_changeset,
+    BufferSnapshot, BulkApplyResult, ChangeSet, EditError, History, IndexingProgress,
+    MARK_LAYER_SNIPPET_TABSTOPS, MarkTree, RevisionId, SelectionSet, TextBuffer, Transaction,
+    TransactionResult, UndoRedoOutcome, apply_bulk_changeset,
 };
 
 use crate::arena::DocumentId;
 use crate::lsp::{
-    DiagnosticPayload, DiagnosticStore, LspDiagnosticInput, LspPositionEncoding, LspRevisionEntry,
-    LspRevisionRing, LspSyncStatus,
+    DiagnosticPayload, DiagnosticStore, InlayHintPayload, InlayHintStore, LspDiagnosticInput,
+    LspInlayHintInput, LspPositionEncoding, LspRevisionEntry, LspRevisionRing, LspSyncStatus,
+    lsp_position_to_byte,
 };
 use crate::syntax::SyntaxMode;
 
@@ -110,6 +112,7 @@ pub struct Document {
     history: History,
     marks: MarkTree,
     diagnostics: DiagnosticStore,
+    inlays: InlayHintStore,
     path: Option<PathBuf>,
     line_ending: LineEnding,
     revision: u64,
@@ -143,6 +146,7 @@ impl Document {
             history: History::default(),
             marks: MarkTree::new(),
             diagnostics: DiagnosticStore::new(),
+            inlays: InlayHintStore::new(),
             path,
             line_ending,
             revision: 0,
@@ -180,10 +184,28 @@ impl Document {
         &self.marks
     }
 
+    /// Referência mutável à [`MarkTree`] (ex.: gerenciamento de camadas temporárias de snippet).
+    #[inline]
+    pub fn marks_mut(&mut self) -> &mut MarkTree {
+        &mut self.marks
+    }
+
     /// Referência somente-leitura à arena externa de diagnósticos indexada por `MarkId`.
     #[inline]
     pub const fn diagnostics(&self) -> &DiagnosticStore {
         &self.diagnostics
+    }
+
+    /// Referência somente-leitura à arena externa de *Inlay Hints* indexada por `MarkId`.
+    #[inline]
+    pub const fn inlays(&self) -> &InlayHintStore {
+        &self.inlays
+    }
+
+    /// Referência somente-leitura ao anel curto de revisões LSP para projeção de faixas.
+    #[inline]
+    pub const fn lsp_revisions(&self) -> &LspRevisionRing {
+        &self.lsp_revisions
     }
 
     /// Versão monotônica LSP (`i32`) incrementada a cada mutação confirmada do documento.
@@ -198,13 +220,14 @@ impl Document {
         self.lsp_status
     }
 
-    /// Atualiza o estado LSP do documento, limpando diagnósticos e anel de revisões
+    /// Atualiza o estado LSP do documento, limpando diagnósticos, inlays e anel de revisões
     /// caso deixe de estar aberto no servidor.
     pub fn set_lsp_status(&mut self, status: LspSyncStatus) {
         self.lsp_status = status;
         if status != LspSyncStatus::Open {
             self.lsp_revisions.clear();
             self.diagnostics.clear_all(&mut self.marks);
+            self.inlays.clear_all(&mut self.marks);
         }
     }
 
@@ -291,6 +314,63 @@ impl Document {
         self.diagnostics.clear_all(&mut self.marks);
     }
 
+    /// Substitui atomicamente os *Inlay Hints* da camada `MARK_LAYER_LSP_INLAYS` na
+    /// [`MarkTree`] usando marcadores pontuais (`len = 0`) com `Bias::Left` (tipo) ou
+    /// `Bias::Right` (parâmetro).
+    pub fn apply_lsp_inlay_hints(
+        &mut self,
+        covered_lines: Range<u32>,
+        lsp_version: i32,
+        encoding: LspPositionEncoding,
+        hints: Vec<LspInlayHintInput>,
+    ) -> bool {
+        if lsp_version != self.lsp_version {
+            return false;
+        }
+        let mut resolved = Vec::with_capacity(hints.len());
+        for hint in hints {
+            if hint.label.is_empty() {
+                continue;
+            }
+            let byte_offset = lsp_position_to_byte(&self.buffer, hint.position, encoding).0;
+            let mut display_label = CompactString::default();
+            if hint.padding_left && !hint.label.starts_with(' ') {
+                display_label.push(' ');
+            }
+            display_label.push_str(&hint.label);
+            if hint.padding_right && !hint.label.ends_with(' ') {
+                display_label.push(' ');
+            }
+            resolved.push((
+                byte_offset,
+                InlayHintPayload {
+                    label: display_label,
+                    kind: hint.kind,
+                    tooltip: hint.tooltip,
+                },
+            ));
+        }
+        self.inlays
+            .replace_all(&mut self.marks, covered_lines, lsp_version, resolved);
+        true
+    }
+
+    /// Remove todos os *Inlay Hints* ativos deste documento.
+    pub fn clear_all_inlays(&mut self) {
+        self.inlays.clear_all(&mut self.marks);
+    }
+
+    /// Invalida a cobertura em cache de *Inlay Hints*, forçando nova consulta ao servidor.
+    #[inline]
+    pub fn invalidate_inlays_coverage(&mut self) {
+        self.inlays.invalidate_coverage();
+    }
+
+    /// Remove todos os marcadores temporários da camada de tab-stops de snippet.
+    pub fn clear_snippet_tabstops(&mut self) {
+        self.marks.remove_layer(MARK_LAYER_SNIPPET_TABSTOPS);
+    }
+
     /// Caminho opcional em disco associado ao documento.
     #[inline]
     pub fn path(&self) -> Option<&Path> {
@@ -373,6 +453,7 @@ impl Document {
 
         let result = tx.apply(&mut self.buffer, selection, Some(&mut self.history))?;
         if !is_noop {
+            self.inlays.invalidate_coverage();
             if let Some(cs) = track_cs {
                 self.marks.apply_changeset(&cs);
                 let prev_lsp_ver = self.lsp_version;
@@ -408,6 +489,7 @@ impl Document {
 
         let outcome = self.history.undo(&mut self.buffer)?;
         if let Some(ref out) = outcome {
+            self.inlays.invalidate_coverage();
             *selection = out.selection.clone();
             let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
@@ -442,6 +524,7 @@ impl Document {
 
         let outcome = self.history.redo(&mut self.buffer)?;
         if let Some(ref out) = outcome {
+            self.inlays.invalidate_coverage();
             *selection = out.selection.clone();
             let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
@@ -483,6 +566,8 @@ impl Document {
         self.buffer = buffer;
         self.history = History::default();
         self.diagnostics.clear_all(&mut self.marks);
+        self.inlays.clear_all(&mut self.marks);
+        self.marks.remove_layer(MARK_LAYER_SNIPPET_TABSTOPS);
         self.lsp_revisions.clear();
         self.revision = self.revision.saturating_add(1);
         self.lsp_version = self.lsp_version.saturating_add(1);
@@ -508,6 +593,7 @@ impl Document {
             Some(&mut self.marks),
         )?;
         if result.hunks_applied > 0 {
+            self.inlays.invalidate_coverage();
             let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
             self.lsp_version = self.lsp_version.saturating_add(1);
@@ -533,6 +619,8 @@ impl Document {
         self.buffer = buffer;
         self.history = History::default();
         self.diagnostics.clear_all(&mut self.marks);
+        self.inlays.clear_all(&mut self.marks);
+        self.marks.remove_layer(MARK_LAYER_SNIPPET_TABSTOPS);
         self.lsp_revisions.clear();
         self.revision = self.revision.saturating_add(1);
         self.lsp_version = self.lsp_version.saturating_add(1);

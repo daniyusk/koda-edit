@@ -17,13 +17,14 @@
 
 use core::ops::Range;
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_text::{
     Assoc, Bias, BufferSnapshot, ByteOffset, ChangeSet, MARK_LAYER_DIAG_ERROR,
-    MARK_LAYER_DIAG_HINT, MARK_LAYER_DIAG_INFO, MARK_LAYER_DIAG_WARNING, MarkId, MarkTree,
-    Operation, Point, PointUtf16, TextBuffer, TextEditEvent,
+    MARK_LAYER_DIAG_HINT, MARK_LAYER_DIAG_INFO, MARK_LAYER_DIAG_WARNING, MARK_LAYER_LSP_INLAYS,
+    MarkId, MarkTree, Operation, Point, PointUtf16, SharedInlayLabels, TextBuffer, TextEditEvent,
 };
 
 /// Quantidade máxima de revisões LSP recentes retidas para projeção de diagnósticos
@@ -121,10 +122,582 @@ pub enum LspRequestKind {
     Hover,
     /// `textDocument/completion`.
     Completion,
+    /// `completionItem/resolve`.
+    CompletionResolve,
+    /// `textDocument/signatureHelp`.
+    SignatureHelp,
     /// `textDocument/definition`.
     Definition,
+    /// `textDocument/references`.
+    References,
     /// `textDocument/codeAction`.
     CodeAction,
+    /// `codeAction/resolve`.
+    CodeActionResolve,
+    /// `textDocument/prepareRename`.
+    PrepareRename,
+    /// `textDocument/rename`.
+    Rename,
+    /// `textDocument/inlayHint`.
+    InlayHint,
+}
+
+/// Resumo headless das capacidades anunciadas pelo servidor no handshake `initialize`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LspServerCapabilitiesSummary {
+    /// Caracteres que disparam completion automaticamente (ex.: `"."`, `":"`).
+    pub completion_trigger_characters: Vec<CompactString>,
+    /// Indica suporte a `completionItem/resolve`.
+    pub completion_resolve_provider: bool,
+    /// Caracteres que disparam `signatureHelp` (ex.: `"("`, `","`).
+    pub signature_trigger_characters: Vec<CompactString>,
+    /// Caracteres que reatualizam `signatureHelp`.
+    pub signature_retrigger_characters: Vec<CompactString>,
+    /// Servidor suporta `textDocument/hover`.
+    pub supports_hover: bool,
+    /// Servidor suporta `textDocument/definition`.
+    pub supports_definition: bool,
+    /// Servidor suporta `textDocument/references`.
+    pub supports_references: bool,
+    /// Servidor suporta `textDocument/codeAction`.
+    pub supports_code_action: bool,
+    /// Servidor suporta `textDocument/rename`.
+    pub supports_rename: bool,
+    /// Servidor suporta `textDocument/prepareRename`.
+    pub supports_prepare_rename: bool,
+    /// Servidor suporta `textDocument/inlayHint`.
+    pub supports_inlay_hints: bool,
+}
+
+/// Motivo de disparo de `textDocument/completion`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LspCompletionTriggerKind {
+    /// Disparado manualmente (`Ctrl+Space`) ou por digitação.
+    #[default]
+    Invoked,
+    /// Disparado por caractere gatilho anunciado pelo servidor.
+    TriggerCharacter,
+    /// Re-disparo em paralelo para lista marcada `isIncomplete == true`.
+    TriggerForIncompleteCompletions,
+}
+
+/// Formato do texto inserido por um item de completion (`PlainText` ou `Snippet`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LspInsertTextFormat {
+    /// Texto literal (`1`).
+    #[default]
+    PlainText,
+    /// Snippet LSP com tab-stops (`2`).
+    Snippet,
+}
+
+/// Edição textual elementar em coordenadas LSP (espelho puro de `TextEdit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextEdit {
+    /// Faixa a substituir na codificação negociada com o servidor.
+    pub range: LspRange,
+    /// Novo texto substituto UTF-8.
+    pub new_text: String,
+}
+
+/// Edição primária de um item de completion (`TextEdit` simples ou `InsertReplaceEdit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspCompletionTextEdit {
+    /// Faixa única de substituição.
+    Edit(LspTextEdit),
+    /// Faixas separadas para modo inserção vs. substituição.
+    InsertReplace {
+        /// Novo texto substituto.
+        new_text: String,
+        /// Faixa aplicada em modo inserção.
+        insert: LspRange,
+        /// Faixa aplicada em modo substituição.
+        replace: LspRange,
+    },
+}
+
+/// Faixa padrão compartilhada em `CompletionList.itemDefaults.editRange`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspCompletionDefaultEditRange {
+    /// Faixa única compartilhada.
+    Range(LspRange),
+    /// Faixas distintas de inserção e substituição.
+    InsertReplace {
+        /// Faixa em modo inserção.
+        insert: LspRange,
+        /// Faixa em modo substituição.
+        replace: LspRange,
+    },
+}
+
+/// Valores padrão compartilhados pelos itens de um `CompletionList` (LSP 3.17 `itemDefaults`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LspCompletionItemDefaults {
+    /// Caracteres de commit padrão.
+    pub commit_characters: Vec<CompactString>,
+    /// Faixa de edição padrão.
+    pub edit_range: Option<LspCompletionDefaultEditRange>,
+    /// Formato de inserção padrão (`PlainText` ou `Snippet`).
+    pub insert_text_format: Option<LspInsertTextFormat>,
+    /// JSON bruto opaco padrão de `data` (passado de volta ao bridge no resolve).
+    pub raw_data: Option<String>,
+}
+
+/// Item individual de completion traduzido para `koda-core` (zero `serde_json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCompletionItem {
+    /// Rótulo principal exibido no popup.
+    pub label: CompactString,
+    /// Detalhe de assinatura ao lado do rótulo (`labelDetails.detail`).
+    pub label_detail: Option<CompactString>,
+    /// Descrição secundária (`labelDetails.description`, ex.: caminho do import).
+    pub label_description: Option<CompactString>,
+    /// Categoria LSP (`1..=25`).
+    pub kind: Option<u8>,
+    /// Detalhe de tipo/assinatura.
+    pub detail: Option<String>,
+    /// Documentação textual já normalizada.
+    pub documentation: Option<String>,
+    /// Indica símbolo depreciado.
+    pub deprecated: bool,
+    /// Indica pré-seleção recomendada pelo servidor.
+    pub preselect: bool,
+    /// Chave alternativa de ordenação.
+    pub sort_text: Option<CompactString>,
+    /// Chave alternativa usada pelo filtro fuzzy `frizbee`.
+    pub filter_text: Option<CompactString>,
+    /// Texto inserido quando `text_edit` não está presente.
+    pub insert_text: Option<String>,
+    /// Formato do texto (`PlainText` ou `Snippet`).
+    pub insert_text_format: Option<LspInsertTextFormat>,
+    /// Edição primária explícita (`TextEdit` ou `InsertReplaceEdit`).
+    pub text_edit: Option<LspCompletionTextEdit>,
+    /// Texto associado a `itemDefaults.editRange`.
+    pub text_edit_text: Option<String>,
+    /// Edições auxiliares aplicadas atomicamente no mesmo `ChangeSet` (ex.: auto-imports).
+    pub additional_text_edits: Vec<LspTextEdit>,
+    /// Caracteres de commit deste item.
+    pub commit_characters: Vec<CompactString>,
+    /// Representação JSON bruta preservada de forma opaca para `completionItem/resolve`.
+    pub raw_item_json: Option<String>,
+    /// Indica se este item já foi resolvido via `completionItem/resolve`.
+    pub resolved: bool,
+}
+
+/// Lista de completion normalizada recebida de `textDocument/completion`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LspCompletionListResult {
+    /// Indica que digitação adicional deve disparar nova consulta em paralelo.
+    pub is_incomplete: bool,
+    /// Padrões compartilhados `itemDefaults`.
+    pub item_defaults: LspCompletionItemDefaults,
+    /// Itens sugeridos pelo servidor.
+    pub items: Vec<LspCompletionItem>,
+    /// Codificação de coluna usada nas faixas dos itens.
+    pub encoding: LspPositionEncoding,
+}
+
+/// Conteúdo normalizado retornado por `textDocument/hover`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspHoverResult {
+    /// Corpo markdown ou texto plano retornado pelo servidor.
+    pub markdown: String,
+    /// Faixa opcional do símbolo destacado sob o cursor.
+    pub range: Option<LspRange>,
+}
+
+/// Metadado de parâmetro em [`LspSignatureInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspParameterInfo {
+    /// Faixa de bytes `(start, end)` dentro de [`LspSignatureInfo::label`], já resolvida.
+    pub label_byte_range: Option<(usize, usize)>,
+    /// Documentação opcional do parâmetro.
+    pub documentation: Option<String>,
+}
+
+/// Assinatura individual retornada em `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSignatureInfo {
+    /// Texto completo da assinatura (ex.: `fn foo(a: i32, b: &str)`).
+    pub label: String,
+    /// Documentação resumida da assinatura.
+    pub documentation: Option<String>,
+    /// Lista ordenada de parâmetros.
+    pub parameters: Vec<LspParameterInfo>,
+    /// Índice do parâmetro ativo específico desta sobrecarga.
+    pub active_parameter: Option<u32>,
+}
+
+/// Resultado normalizado de `textDocument/signatureHelp`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LspSignatureHelpResult {
+    /// Assinaturas candidatas.
+    pub signatures: Vec<LspSignatureInfo>,
+    /// Índice da assinatura ativa.
+    pub active_signature: usize,
+    /// Índice global do parâmetro ativo.
+    pub active_parameter: Option<u32>,
+}
+
+/// Localização resolvida em disco (`path` + `range`), usada por `definition` e `references`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspLocation {
+    /// Caminho local do arquivo destino.
+    pub path: PathBuf,
+    /// Intervalo do símbolo alvo.
+    pub range: LspRange,
+    /// Codificação de coluna das posições em `range`.
+    pub encoding: LspPositionEncoding,
+}
+
+/// Edições textuais direcionadas a um documento específico em [`LspWorkspaceEdit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextDocumentEdit {
+    /// Caminho local do arquivo alvo.
+    pub path: PathBuf,
+    /// Versão esperada de `OptionalVersionedTextDocumentIdentifier`, se fornecida.
+    pub expected_version: Option<i32>,
+    /// Edições textuais a aplicar neste documento.
+    pub edits: Vec<LspTextEdit>,
+}
+
+/// Operação estrutural de arquivo pertencente a um [`LspWorkspaceEdit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspResourceOp {
+    /// Cria um novo arquivo vazio (ou sobrescreve se `overwrite == true`).
+    CreateFile {
+        /// Caminho do arquivo a criar.
+        path: PathBuf,
+        /// Permite sobrescrever arquivo existente.
+        overwrite: bool,
+        /// Ignora silenciosamente se o arquivo já existir.
+        ignore_if_exists: bool,
+    },
+    /// Renomeia/move um arquivo no disco.
+    RenameFile {
+        /// Caminho de origem.
+        old_path: PathBuf,
+        /// Caminho de destino.
+        new_path: PathBuf,
+        /// Permite sobrescrever o destino se existir.
+        overwrite: bool,
+        /// Ignora silenciosamente se o destino existir.
+        ignore_if_exists: bool,
+    },
+    /// Remove um arquivo ou diretório.
+    DeleteFile {
+        /// Caminho a remover.
+        path: PathBuf,
+        /// Permite remoção recursiva de diretórios.
+        recursive: bool,
+        /// Ignora silenciosamente se o alvo não existir.
+        ignore_if_not_exists: bool,
+    },
+}
+
+/// Edição multi-arquivo normalizada retornada por `rename` ou `codeAction`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LspWorkspaceEdit {
+    /// Codificação de coluna usada em todos os `LspRange`s desta edição.
+    pub encoding: LspPositionEncoding,
+    /// Edições textuais agrupadas/ordenadas por documento.
+    pub document_edits: Vec<LspTextDocumentEdit>,
+    /// Operações estruturais (`CreateFile`, `RenameFile`, `DeleteFile`).
+    pub resource_ops: Vec<LspResourceOp>,
+}
+
+/// Ação de código (*quick fix* / refatoração) retornada por `textDocument/codeAction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCodeActionItem {
+    /// Título legível exibido no picker.
+    pub title: CompactString,
+    /// Categoria semântica (ex.: `"quickfix"`, `"refactor"`).
+    pub kind: Option<CompactString>,
+    /// Indica ação preferencial recomendada pelo servidor.
+    pub is_preferred: bool,
+    /// Edição de workspace pronta para aplicação, se já resolvida.
+    pub edit: Option<LspWorkspaceEdit>,
+    /// JSON bruto opaco do `CodeAction` para `codeAction/resolve` sob demanda.
+    pub raw_action_json: Option<String>,
+}
+
+/// Resultado de `textDocument/prepareRename`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspPrepareRenameResult {
+    /// Faixa do identificador renomeável (quando informada).
+    pub range: Option<LspRange>,
+    /// Nome inicial sugerido para o prompt de rename.
+    pub placeholder: Option<CompactString>,
+}
+
+/// Categoria semântica de um *Inlay Hint* (`Type` -> `Bias::Left`, `Parameter` -> `Bias::Right`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LspInlayHintKind {
+    /// Anotação de tipo inferido após expressão (`Bias::Left`).
+    Type,
+    /// Nome de parâmetro antes de argumento (`Bias::Right`).
+    Parameter,
+    /// Categoria genérica/customizada (`Bias::Left`).
+    Other(u8),
+}
+
+impl LspInlayHintKind {
+    /// Retorna a gravidade canônica na [`MarkTree`] para esta categoria de hint.
+    #[inline]
+    pub const fn mark_bias(self) -> Bias {
+        match self {
+            Self::Parameter => Bias::Right,
+            Self::Type | Self::Other(_) => Bias::Left,
+        }
+    }
+}
+
+/// Dica virtual inline recebida de `textDocument/inlayHint` antes da resolução para `ByteOffset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspInlayHintInput {
+    /// Posição âncora em coordenadas LSP.
+    pub position: LspPosition,
+    /// Rótulo textual consolidado.
+    pub label: CompactString,
+    /// Categoria semântica (`Type` ou `Parameter`).
+    pub kind: Option<LspInlayHintKind>,
+    /// Solicita espaçamento visual à esquerda.
+    pub padding_left: bool,
+    /// Solicita espaçamento visual à direita.
+    pub padding_right: bool,
+    /// Tooltip opcional.
+    pub tooltip: Option<String>,
+}
+
+/// Metadados armazenados na arena externa [`InlayHintStore`] indexada por [`MarkId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlayHintPayload {
+    /// Texto efetivamente exibido no `InlayMap` (já com padding aplicado).
+    pub label: CompactString,
+    /// Categoria semântica (`Type` ou `Parameter`).
+    pub kind: Option<LspInlayHintKind>,
+    /// Tooltip opcional.
+    pub tooltip: Option<String>,
+}
+
+/// Arena externa de *Inlay Hints* acoplada à camada [`MARK_LAYER_LSP_INLAYS`] da [`MarkTree`].
+///
+/// Mantém um `Arc<HashMap<MarkId, CompactString>>` compartilhado em $O(1)$ com o
+/// [`koda_text::InlayMap`] de todas as views abertas do documento.
+#[derive(Debug, Default, Clone)]
+pub struct InlayHintStore {
+    payloads: HashMap<MarkId, InlayHintPayload>,
+    labels_arc: SharedInlayLabels,
+    covered_lines: Option<Range<u32>>,
+    covered_lsp_version: i32,
+}
+
+impl InlayHintStore {
+    /// Cria uma arena vazia de inlays.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Quantidade de inlays ativos armazenados.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.payloads.len()
+    }
+
+    /// Indica se não há nenhum inlay ativo.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.payloads.is_empty()
+    }
+
+    /// Consulta os metadados completos de um inlay em $O(1)$ amortizado.
+    #[inline]
+    pub fn get(&self, id: MarkId) -> Option<&InlayHintPayload> {
+        self.payloads.get(&id)
+    }
+
+    /// Clona em $O(1)$ o `Arc` de rótulos consumido pelo [`koda_text::InlayMap`].
+    #[inline]
+    pub fn shared_labels(&self) -> SharedInlayLabels {
+        Arc::clone(&self.labels_arc)
+    }
+
+    /// Indica se a faixa de linhas `visible_lines` já está coberta na revisão `lsp_version`.
+    #[inline]
+    pub fn covers(&self, lsp_version: i32, visible_lines: &Range<u32>) -> bool {
+        self.covered_lsp_version == lsp_version
+            && self.covered_lines.as_ref().is_some_and(|cov| {
+                visible_lines.start >= cov.start && visible_lines.end <= cov.end
+            })
+    }
+
+    /// Invalida a marcação de cobertura (ex.: após edição ou mudança de config).
+    #[inline]
+    pub fn invalidate_coverage(&mut self) {
+        self.covered_lines = None;
+    }
+
+    /// Remove todos os inlays da camada [`MARK_LAYER_LSP_INLAYS`] e da arena.
+    pub fn clear_all(&mut self, marks: &mut MarkTree) {
+        if self.payloads.is_empty() && self.covered_lines.is_none() {
+            return;
+        }
+        marks.remove_layer(MARK_LAYER_LSP_INLAYS);
+        self.payloads.clear();
+        self.labels_arc = Arc::new(HashMap::new());
+        self.covered_lines = None;
+        self.covered_lsp_version = 0;
+    }
+
+    /// Substitui atomicamente os inlays ativos inserindo cada dica como marcador
+    /// pontual (`len == 0`) em [`MARK_LAYER_LSP_INLAYS`] com `Bias::Left` (tipo) ou
+    /// `Bias::Right` (parâmetro).
+    pub fn replace_all(
+        &mut self,
+        marks: &mut MarkTree,
+        covered_lines: Range<u32>,
+        lsp_version: i32,
+        items: Vec<(usize, InlayHintPayload)>,
+    ) {
+        marks.remove_layer(MARK_LAYER_LSP_INLAYS);
+        self.payloads.clear();
+
+        let mut labels_map = HashMap::with_capacity(items.len());
+        for (byte_offset, payload) in items {
+            if payload.label.is_empty() {
+                continue;
+            }
+            let bias = payload
+                .kind
+                .map_or(Bias::Left, LspInlayHintKind::mark_bias);
+            if let Ok(mark_id) =
+                marks.insert(byte_offset..byte_offset, MARK_LAYER_LSP_INLAYS, bias, bias)
+            {
+                labels_map.insert(mark_id, payload.label.clone());
+                self.payloads.insert(mark_id, payload);
+            }
+        }
+
+        self.labels_arc = Arc::new(labels_map);
+        self.covered_lines = Some(covered_lines);
+        self.covered_lsp_version = lsp_version;
+    }
+}
+
+/// Carga útil de requisição enviada via [`crate::CoreEffect::LspRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspRequestPayload {
+    /// `textDocument/hover` na posição informada.
+    Hover {
+        /// Posição do cursor ou do ponteiro em dwell.
+        position: LspPosition,
+    },
+    /// `textDocument/completion` com contexto opcional de gatilho.
+    Completion {
+        /// Posição do cursor.
+        position: LspPosition,
+        /// Motivo do disparo (`Invoked`, `TriggerCharacter`, `TriggerForIncompleteCompletions`).
+        trigger_kind: LspCompletionTriggerKind,
+        /// Caractere gatilho quando `trigger_kind == TriggerCharacter`.
+        trigger_character: Option<CompactString>,
+    },
+    /// `completionItem/resolve` com o JSON opaco do item selecionado.
+    CompletionResolve {
+        /// Índice estável do item na `CompletionSession`.
+        item_index: usize,
+        /// JSON bruto do `CompletionItem` a resolver.
+        raw_item_json: String,
+    },
+    /// `textDocument/signatureHelp`.
+    SignatureHelp {
+        /// Posição do cursor.
+        position: LspPosition,
+        /// Caractere gatilho opcional (`"("`, `","`).
+        trigger_character: Option<CompactString>,
+        /// Indica re-disparo com popup já aberto.
+        is_retrigger: bool,
+    },
+    /// `textDocument/definition`.
+    Definition {
+        /// Posição do símbolo.
+        position: LspPosition,
+    },
+    /// `textDocument/references`.
+    References {
+        /// Posição do símbolo.
+        position: LspPosition,
+        /// Inclui a declaração nos resultados.
+        include_declaration: bool,
+    },
+    /// `textDocument/codeAction` com diagnósticos sobrepostos à faixa selecionada.
+    CodeAction {
+        /// Faixa selecionada ou ponto do cursor.
+        range: LspRange,
+        /// Diagnósticos locais sobrepostos a `range`.
+        diagnostics: Vec<LspDiagnosticInput>,
+    },
+    /// `codeAction/resolve` com o JSON opaco da ação escolhida.
+    CodeActionResolve {
+        /// JSON bruto do `CodeAction`.
+        raw_action_json: String,
+    },
+    /// `textDocument/prepareRename`.
+    PrepareRename {
+        /// Posição do símbolo.
+        position: LspPosition,
+    },
+    /// `textDocument/rename`.
+    Rename {
+        /// Posição do símbolo.
+        position: LspPosition,
+        /// Novo nome informado pelo usuário.
+        new_name: String,
+    },
+    /// `textDocument/inlayHint` restrito à faixa visível + overscan.
+    InlayHint {
+        /// Intervalo de linhas visíveis em coordenadas LSP.
+        range: LspRange,
+    },
+}
+
+/// Resposta tipada entregue pelo bridge LSP em [`crate::InputEvent::LspResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspResponsePayload {
+    /// Resultado de `textDocument/hover`.
+    Hover(Option<LspHoverResult>),
+    /// Resultado de `textDocument/completion`.
+    Completion(LspCompletionListResult),
+    /// Resultado de `completionItem/resolve`.
+    CompletionResolved {
+        /// Índice original na `CompletionSession`.
+        item_index: usize,
+        /// Item resolvido contendo `detail`, `documentation` e `additional_text_edits`.
+        item: Box<LspCompletionItem>,
+    },
+    /// Resultado de `textDocument/signatureHelp`.
+    SignatureHelp(Option<LspSignatureHelpResult>),
+    /// Localizações retornadas por `definition` ou `references`.
+    Locations(Vec<LspLocation>),
+    /// Ações retornadas por `textDocument/codeAction`.
+    CodeActions(Vec<LspCodeActionItem>),
+    /// Ação resolvida por `codeAction/resolve`.
+    CodeActionResolved(Box<LspCodeActionItem>),
+    /// Pré-validação de `textDocument/prepareRename`.
+    PrepareRename(Option<LspPrepareRenameResult>),
+    /// Edição multi-arquivo retornada por `textDocument/rename`.
+    WorkspaceEdit(Option<LspWorkspaceEdit>),
+    /// Inlay hints retornados por `textDocument/inlayHint`.
+    InlayHints {
+        /// Faixa de linhas solicitada (0-based inclusiva no início, exclusiva no fim).
+        covered_lines: Range<u32>,
+        /// Codificação usada nas posições de `hints`.
+        encoding: LspPositionEncoding,
+        /// Hints retornados pelo servidor.
+        hints: Vec<LspInlayHintInput>,
+    },
+    /// Resposta textual genérica (mantém compatibilidade com testes headless simples).
+    RawText(Option<String>),
 }
 
 /// Estado de elegibilidade e sincronização LSP de um [`crate::Document`].

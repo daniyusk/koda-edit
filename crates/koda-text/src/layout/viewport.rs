@@ -11,6 +11,7 @@ use std::io;
 use crate::edit::TextEditEvent;
 use crate::tree::{ByteOffset, Point, TextBuffer, TextSummary};
 
+use super::inlay_map::InlayMap;
 use super::measurer::TextMeasurer;
 use super::tab_map::{TabMap, VisualSpan, recycle_spans_into_pool};
 use super::wrap_map::{
@@ -183,12 +184,8 @@ pub struct Viewport2D {
 #[derive(Debug, Default, Clone, Copy)]
 struct FoldStage;
 
-/// Ponto de extensão zero-overhead reservado para o futuro `InlayMap`.
-#[derive(Debug, Default, Clone, Copy)]
-struct InlayStage;
-
 /// Pipeline headless de projeção 2D:
-/// `BufferSnapshot -> [FoldStage] -> [InlayStage] -> TabMap -> WrapMap -> Viewport2D`.
+/// `BufferSnapshot -> [FoldStage] -> InlayMap -> TabMap -> WrapMap -> Viewport2D`.
 ///
 /// Nenhuma operação deste pipeline materializa uma linha lógica inteira sem
 /// limite horizontal. Mantém buffers internos reutilizáveis para que
@@ -197,7 +194,7 @@ struct InlayStage;
 pub struct DisplayMap {
     snapshot: BufferSnapshot,
     _fold_stage: FoldStage,
-    _inlay_stage: InlayStage,
+    inlay_map: InlayMap,
     tab_map: TabMap,
     wrap_map: WrapMap,
     scratch: String,
@@ -219,7 +216,7 @@ impl DisplayMap {
         Self {
             snapshot: BufferSnapshot::from_buffer(buffer, 0),
             _fold_stage: FoldStage,
-            _inlay_stage: InlayStage,
+            inlay_map: InlayMap::new(),
             tab_map: TabMap::new(tab_size),
             wrap_map: WrapMap::new(wrap_mode),
             scratch: String::new(),
@@ -233,6 +230,18 @@ impl DisplayMap {
     #[inline]
     pub const fn snapshot(&self) -> &BufferSnapshot {
         &self.snapshot
+    }
+
+    /// Retorna referência somente-leitura à camada [`InlayMap`] do pipeline.
+    #[inline]
+    pub const fn inlay_map(&self) -> &InlayMap {
+        &self.inlay_map
+    }
+
+    /// Retorna referência mutável à camada [`InlayMap`] do pipeline.
+    #[inline]
+    pub fn inlay_map_mut(&mut self) -> &mut InlayMap {
+        &mut self.inlay_map
     }
 
     /// Retorna referência ao [`TabMap`] do pipeline.
@@ -392,7 +401,9 @@ impl DisplayMap {
         metrics: &mut ViewportMetrics,
     ) -> io::Result<()> {
         let buf = self.snapshot.buffer();
+        let summary = self.snapshot.summary();
         let tab_map = self.tab_map;
+        let inlay_map = &mut self.inlay_map;
         let scratch = &mut self.scratch;
         let row_pool = &mut self.row_pool;
         let span_pool = &mut self.span_pool;
@@ -419,16 +430,31 @@ impl DisplayMap {
                 metrics.bytes_extracted += scratch.len();
 
                 let mut visual_row = Self::take_recycled_row(row_pool);
-                let clipped = tab_map.clip_bounded_slice_into(
-                    scratch,
-                    line_range.start,
-                    0.0,
-                    clip_start_x,
-                    clip_end_x,
-                    measurer,
-                    &mut visual_row.spans,
-                    span_pool,
-                );
+                let clipped = if inlay_map.is_active_for(summary, line_len)
+                    && inlay_map.query_line_inlays(line_range.clone())
+                {
+                    inlay_map.project_nowrap_line_into(
+                        scratch,
+                        line_range.start,
+                        clip_start_x,
+                        clip_end_x,
+                        tab_map,
+                        measurer,
+                        &mut visual_row.spans,
+                        span_pool,
+                    )
+                } else {
+                    tab_map.clip_bounded_slice_into(
+                        scratch,
+                        line_range.start,
+                        0.0,
+                        clip_start_x,
+                        clip_end_x,
+                        measurer,
+                        &mut visual_row.spans,
+                        span_pool,
+                    )
+                };
                 metrics.graphemes_measured += clipped.graphemes_measured;
                 visual_row.logical_row = row;
                 visual_row.wrap_subrow = 0;
@@ -472,7 +498,9 @@ impl DisplayMap {
         metrics: &mut ViewportMetrics,
     ) -> io::Result<()> {
         let buf = self.snapshot.buffer();
+        let summary = self.snapshot.summary();
         let tab_map = self.tab_map;
+        let inlay_map = &mut self.inlay_map;
         let wrap_map = &mut self.wrap_map;
         let scratch = &mut self.scratch;
         let subrow_scratch = &mut self.subrow_scratch;
@@ -487,6 +515,30 @@ impl DisplayMap {
         while row < total_logical_lines && rows.len() < max_rows {
             let line_range = buf.try_line_byte_range(row)?;
             let line_len = line_range.end.0 - line_range.start.0;
+
+            if inlay_map.is_active_for(summary, line_len)
+                && inlay_map.query_line_inlays(line_range.clone())
+            {
+                scratch.clear();
+                buf.try_extract_bounded_str(line_range.clone(), scratch)?;
+                metrics.bytes_extracted += scratch.len();
+                let measured = inlay_map.project_wrapped_line_into(
+                    row,
+                    scratch,
+                    line_range.start,
+                    wrap_width,
+                    skip_subrows,
+                    max_rows,
+                    measurer,
+                    rows,
+                    row_pool,
+                    span_pool,
+                );
+                metrics.graphemes_measured += measured;
+                skip_subrows = 0;
+                row = row.saturating_add(1);
+                continue;
+            }
 
             match WrapMap::regime_for_line_bytes(line_len) {
                 WrapRegime::Exact => {
@@ -615,14 +667,30 @@ impl DisplayMap {
         measurer: &M,
     ) -> io::Result<DisplayPoint> {
         let buf = self.snapshot.buffer();
+        let summary = self.snapshot.summary();
         let clamped = ByteOffset(offset.0.min(buf.len()));
         let aligned = buf.try_floor_char_boundary(clamped)?;
         let point = buf.try_byte_to_point(aligned)?;
         let line_range = buf.try_line_byte_range(point.row)?;
+        let line_len = line_range.end.0 - line_range.start.0;
         let col_bytes = aligned.0.saturating_sub(line_range.start.0);
 
         match self.wrap_map.mode() {
             WrapMode::None => {
+                if self.inlay_map.is_active_for(summary, line_len)
+                    && self.inlay_map.query_line_inlays(line_range.clone())
+                {
+                    self.scratch.clear();
+                    buf.try_extract_bounded_str(line_range.clone(), &mut self.scratch)?;
+                    let x = self.inlay_map.buffer_to_display_x(
+                        &self.scratch,
+                        line_range.start,
+                        aligned,
+                        self.tab_map,
+                        measurer,
+                    );
+                    return Ok(DisplayPoint::new(point.row, 0, x));
+                }
                 if col_bytes <= COMPACT_LINE_THRESHOLD_BYTES {
                     self.scratch.clear();
                     buf.try_extract_bounded_str(line_range.start..aligned, &mut self.scratch)?;
@@ -637,7 +705,20 @@ impl DisplayMap {
                 }
             }
             WrapMode::Width(wrap_width) if wrap_width.is_finite() && wrap_width > 0.0 => {
-                let line_len = line_range.end.0 - line_range.start.0;
+                if self.inlay_map.is_active_for(summary, line_len)
+                    && self.inlay_map.query_line_inlays(line_range.clone())
+                {
+                    self.scratch.clear();
+                    buf.try_extract_bounded_str(line_range.clone(), &mut self.scratch)?;
+                    return Ok(self.inlay_map.buffer_to_display_wrapped(
+                        point.row,
+                        &self.scratch,
+                        line_range.start,
+                        aligned,
+                        wrap_width,
+                        measurer,
+                    ));
+                }
                 let scratch = &mut self.scratch;
                 let subrow_scratch = &mut self.subrow_scratch;
                 if line_len <= EXACT_WRAP_MAX_LINE_BYTES {
@@ -689,17 +770,31 @@ impl DisplayMap {
         measurer: &M,
     ) -> io::Result<ByteOffset> {
         let buf = self.snapshot.buffer();
+        let summary = self.snapshot.summary();
         let total_lines = buf.line_count();
         if total_lines == 0 {
             return Ok(ByteOffset::ZERO);
         }
         let row = point.logical_row.min(total_lines - 1);
         let line_range = buf.try_line_byte_range(row)?;
+        let line_len = line_range.end.0 - line_range.start.0;
         let target_x = point.x.max(0.0);
 
         match self.wrap_map.mode() {
             WrapMode::None => {
-                let line_len = line_range.end.0 - line_range.start.0;
+                if self.inlay_map.is_active_for(summary, line_len)
+                    && self.inlay_map.query_line_inlays(line_range.clone())
+                {
+                    self.scratch.clear();
+                    buf.try_extract_bounded_str(line_range.clone(), &mut self.scratch)?;
+                    return Ok(self.inlay_map.display_x_to_buffer(
+                        &self.scratch,
+                        line_range.start,
+                        target_x,
+                        self.tab_map,
+                        measurer,
+                    ));
+                }
                 if line_len <= COMPACT_LINE_THRESHOLD_BYTES {
                     self.scratch.clear();
                     buf.try_extract_bounded_str(line_range.clone(), &mut self.scratch)?;
@@ -717,7 +812,19 @@ impl DisplayMap {
                 }
             }
             WrapMode::Width(wrap_width) if wrap_width.is_finite() && wrap_width > 0.0 => {
-                let line_len = line_range.end.0 - line_range.start.0;
+                if self.inlay_map.is_active_for(summary, line_len)
+                    && self.inlay_map.query_line_inlays(line_range.clone())
+                {
+                    self.scratch.clear();
+                    buf.try_extract_bounded_str(line_range.clone(), &mut self.scratch)?;
+                    return Ok(self.inlay_map.display_to_buffer_wrapped(
+                        DisplayPoint::new(row, point.wrap_subrow, target_x),
+                        &self.scratch,
+                        line_range.start,
+                        wrap_width,
+                        measurer,
+                    ));
+                }
                 let scratch = &mut self.scratch;
                 let subrow_scratch = &mut self.subrow_scratch;
                 let subrow_range = if line_len <= EXACT_WRAP_MAX_LINE_BYTES {

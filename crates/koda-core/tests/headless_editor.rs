@@ -1025,7 +1025,7 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
             lsp_version: 5,
             generation: hover_gen,
             kind: LspRequestKind::Hover,
-            payload: Some("stale".to_owned()),
+            response: koda_core::LspResponsePayload::RawText(Some("stale".to_owned())),
             error: None,
         },
         &measurer,
@@ -1051,7 +1051,9 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
             lsp_version: 5,
             generation: def_gen,
             kind: LspRequestKind::Definition,
-            payload: Some("{\"uri\":\"file:///src/lib.rs\"}".to_owned()),
+            response: koda_core::LspResponsePayload::RawText(Some(
+                "{\"uri\":\"file:///src/lib.rs\"}".to_owned(),
+            )),
             error: None,
         },
         &measurer,
@@ -1243,4 +1245,522 @@ fn lsp_diagnostics_marktree_four_layers_revision_projection_and_undercurl_frame(
         err_after.rect.y > prev_err_y,
         "error undercurl must shift down in O(log M) as lines are inserted above"
     );
+}
+
+#[test]
+fn phase4_inlay_hints_inline_projection_and_mouse_click_anchor_hit_test() {
+    use koda_core::{
+        LspInlayHintInput, LspInlayHintKind, LspPosition, LspPositionEncoding, LspRequestKind,
+        LspResponsePayload, LspServerCapabilitiesSummary,
+    };
+
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("src/inlay.rs"),
+            buffer: TextBuffer::from_str("let total = compute(42);\n"),
+        },
+        &measurer,
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+
+    // Servidor anuncia suporte a inlay hints -> dispara `textDocument/inlayHint`.
+    let ready_effs = core.dispatch(
+        InputEvent::LspServerReady {
+            server_id: CompactString::const_new("rust-analyzer"),
+            language_ids: vec![CompactString::const_new("rust")],
+            encoding: LspPositionEncoding::Utf16,
+            capabilities: LspServerCapabilitiesSummary {
+                supports_inlay_hints: true,
+                ..Default::default()
+            },
+        },
+        &measurer,
+    );
+    let inlay_gen = ready_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::LspRequest {
+                kind: LspRequestKind::InlayHint,
+                generation,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("LspServerReady must request visible inlay hints");
+
+    // Entrega 1 hint de tipo (`Bias::Left` após `total`) e 1 hint de parâmetro (`Bias::Right` antes de `42`).
+    core.dispatch(
+        InputEvent::LspResponse {
+            doc_id,
+            lsp_version: 1,
+            generation: inlay_gen,
+            kind: LspRequestKind::InlayHint,
+            response: LspResponsePayload::InlayHints {
+                covered_lines: 0..1,
+                encoding: LspPositionEncoding::Utf16,
+                hints: vec![
+                    LspInlayHintInput {
+                        position: LspPosition::new(0, 9), // após "let total"
+                        label: CompactString::const_new(": usize"),
+                        kind: Some(LspInlayHintKind::Type),
+                        padding_left: false,
+                        padding_right: false,
+                        tooltip: None,
+                    },
+                    LspInlayHintInput {
+                        position: LspPosition::new(0, 20), // antes de "42"
+                        label: CompactString::const_new("n:"),
+                        kind: Some(LspInlayHintKind::Parameter),
+                        padding_left: false,
+                        padding_right: true,
+                        tooltip: None,
+                    },
+                ],
+            },
+            error: None,
+        },
+        &measurer,
+    );
+
+    let frame = core.build_render_frame((900.0, 400.0), &measurer);
+    let row0 = &frame.panes[0].rows[0];
+    let inlay_spans: Vec<_> = row0.spans.iter().filter(|s| s.kind.is_inlay()).collect();
+    assert_eq!(inlay_spans.len(), 2);
+    assert_eq!(inlay_spans[0].text, ": usize");
+    assert_eq!(inlay_spans[0].byte_range, ByteOffset(9)..ByteOffset(9));
+    assert_eq!(inlay_spans[1].text, "n: ");
+    assert_eq!(inlay_spans[1].byte_range, ByteOffset(20)..ByteOffset(20));
+
+    // Clicar bem no meio do inlay `: usize` deve posicionar o cursor no `ByteOffset(9)` real!
+    let click_x = inlay_spans[0].x + inlay_spans[0].width * 0.5;
+    let click_y = row0.y + row0.height * 0.5;
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: click_x,
+            y: click_y,
+            mods: Modifiers::empty(),
+            timestamp_ms: 100,
+        },
+        &measurer,
+    );
+    let view_id = core.workspace().active_view_id().expect("view");
+    let cursor = core.workspace().view(view_id).expect("view").selections.primary().head;
+    assert_eq!(
+        cursor,
+        ByteOffset(9),
+        "clicking inside virtual inlay hint must land on real anchor ByteOffset(9)"
+    );
+}
+
+#[test]
+fn phase4_completion_snippets_hover_signature_definition_and_transactional_workspace_edit() {
+    use koda_core::{
+        ContextFlags, LspCompletionItem, LspCompletionItemDefaults, LspCompletionListResult,
+        LspCompletionTextEdit, LspHoverResult, LspInsertTextFormat, LspLocation, LspParameterInfo,
+        LspPosition, LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResponsePayload,
+        LspServerCapabilitiesSummary, LspSignatureHelpResult, LspSignatureInfo,
+        LspTextDocumentEdit, LspTextEdit, LspWorkspaceEdit, OverlayFrame,
+    };
+
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+
+    let path_a = PathBuf::from("src/a.rs");
+    let path_b = PathBuf::from("src/b.rs");
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: path_a.clone(),
+            buffer: TextBuffer::from_str("fn main() {\n    let x = vec;\n}\n"),
+        },
+        &measurer,
+    );
+    let doc_a = core.workspace().active_document_id().expect("doc_a");
+
+    // 1. Servidor pronto com gatilhos `.`, `:`, `(` e resolve provider.
+    core.dispatch(
+        InputEvent::LspServerReady {
+            server_id: CompactString::const_new("rust-analyzer"),
+            language_ids: vec![CompactString::const_new("rust")],
+            encoding: LspPositionEncoding::Utf16,
+            capabilities: LspServerCapabilitiesSummary {
+                completion_trigger_characters: vec![
+                    CompactString::const_new("."),
+                    CompactString::const_new(":"),
+                ],
+                completion_resolve_provider: true,
+                signature_trigger_characters: vec![CompactString::const_new("(")],
+                signature_retrigger_characters: vec![CompactString::const_new(",")],
+                supports_hover: true,
+                supports_definition: true,
+                supports_references: true,
+                supports_code_action: true,
+                supports_rename: true,
+                supports_prepare_rename: false,
+                supports_inlay_hints: false,
+            },
+        },
+        &measurer,
+    );
+
+    // 2. Completion + Snippet + Auto-Import + `Tab` / `Shift+Tab` + Undo em 1 passo.
+    let comp_effs = core.dispatch(InputEvent::Action(Action::LspCompletion), &measurer);
+    let comp_gen = comp_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::LspRequest {
+                kind: LspRequestKind::Completion,
+                generation,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("completion req");
+
+    let item = LspCompletionItem {
+        label: CompactString::const_new("HashMap::with_capacity"),
+        label_detail: Some(CompactString::const_new("(cap)")),
+        label_description: Some(CompactString::const_new("use std::collections::HashMap")),
+        kind: Some(3),
+        detail: None,
+        documentation: None,
+        deprecated: false,
+        preselect: true,
+        sort_text: None,
+        filter_text: None,
+        insert_text: None,
+        insert_text_format: Some(LspInsertTextFormat::Snippet),
+        text_edit: Some(LspCompletionTextEdit::Edit(LspTextEdit {
+            range: koda_core::LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+            new_text: "HashMap::with_capacity(${1:8}, ${2:0})$0".to_owned(),
+        })),
+        text_edit_text: None,
+        additional_text_edits: Vec::new(),
+        commit_characters: Vec::new(),
+        raw_item_json: Some("{\"label\":\"HashMap::with_capacity\"}".to_owned()),
+        resolved: false,
+    };
+
+    let resolve_effs = core.dispatch(
+        InputEvent::LspResponse {
+            doc_id: doc_a,
+            lsp_version: 1,
+            generation: comp_gen,
+            kind: LspRequestKind::Completion,
+            response: LspResponsePayload::Completion(LspCompletionListResult {
+                is_incomplete: false,
+                item_defaults: LspCompletionItemDefaults::default(),
+                items: vec![item.clone()],
+                encoding: LspPositionEncoding::Utf16,
+            }),
+            error: None,
+        },
+        &measurer,
+    );
+    assert!(core.key_context().flags.contains(ContextFlags::COMPLETION_ACTIVE));
+    let res_gen = resolve_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::LspRequest {
+                kind: LspRequestKind::CompletionResolve,
+                generation,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("lazy completionItem/resolve dispatched");
+
+    let mut resolved_item = item;
+    resolved_item.resolved = true;
+    resolved_item.additional_text_edits.push(LspTextEdit {
+        range: koda_core::LspRange::new(LspPosition::new(3, 0), LspPosition::new(3, 0)),
+        new_text: "// auto-import\n".to_owned(),
+    });
+    core.dispatch(
+        InputEvent::LspResponse {
+            doc_id: doc_a,
+            lsp_version: 1,
+            generation: res_gen,
+            kind: LspRequestKind::CompletionResolve,
+            response: LspResponsePayload::CompletionResolved {
+                item_index: 0,
+                item: Box::new(resolved_item),
+            },
+            error: None,
+        },
+        &measurer,
+    );
+
+    // Enter confirma completion -> ativa SNIPPET_ACTIVE no 1º tab-stop (`8`).
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::Enter, Modifiers::empty()),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(core.key_context().flags.contains(ContextFlags::SNIPPET_ACTIVE));
+    let view_a = core.workspace().active_view_id().expect("view_a");
+    let sel1 = core.workspace().view(view_a).expect("v").selections.primary();
+    let txt = core.workspace().document(doc_a).expect("d").buffer().to_string();
+    assert_eq!(&txt[sel1.from().0..sel1.to().0], "8");
+    assert!(txt.contains("// auto-import\n"));
+
+    // Tab avança para o 2º tab-stop (`0`).
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::Tab, Modifiers::empty()),
+            text: None,
+        },
+        &measurer,
+    );
+    let sel2 = core.workspace().view(view_a).expect("v").selections.primary();
+    assert_eq!(&txt[sel2.from().0..sel2.to().0], "0");
+
+    // 1 único Ctrl+Z reverte textEdit + additionalTextEdits de uma só vez!
+    core.dispatch(InputEvent::Action(Action::Undo), &measurer);
+    assert_eq!(
+        core.workspace().document(doc_a).expect("d").buffer().to_string(),
+        "fn main() {\n    let x = vec;\n}\n"
+    );
+
+    // 3. Hover + SignatureHelp geram OverlayFrames leves.
+    let hover_effs = core.dispatch(InputEvent::Action(Action::LspHover), &measurer);
+    let h_gen = hover_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::LspRequest {
+                kind: LspRequestKind::Hover,
+                generation,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("hover req");
+    let cur_v = core.workspace().document(doc_a).expect("d").lsp_version();
+    core.dispatch(
+        InputEvent::LspResponse {
+            doc_id: doc_a,
+            lsp_version: cur_v,
+            generation: h_gen,
+            kind: LspRequestKind::Hover,
+            response: LspResponsePayload::Hover(Some(LspHoverResult {
+                markdown: "```rust\nfn main()\n```\nEntry point".to_owned(),
+                range: None,
+            })),
+            error: None,
+        },
+        &measurer,
+    );
+    let sig_effs = core.dispatch(InputEvent::Action(Action::LspSignatureHelp), &measurer);
+    let s_gen = sig_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::LspRequest {
+                kind: LspRequestKind::SignatureHelp,
+                generation,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("sig req");
+    core.dispatch(
+        InputEvent::LspResponse {
+            doc_id: doc_a,
+            lsp_version: cur_v,
+            generation: s_gen,
+            kind: LspRequestKind::SignatureHelp,
+            response: LspResponsePayload::SignatureHelp(Some(LspSignatureHelpResult {
+                signatures: vec![LspSignatureInfo {
+                    label: "fn add(a: i32, b: i32) -> i32".to_owned(),
+                    documentation: Some("Adds two integers".to_owned()),
+                    parameters: vec![
+                        LspParameterInfo {
+                            label_byte_range: Some((7, 13)),
+                            documentation: None,
+                        },
+                        LspParameterInfo {
+                            label_byte_range: Some((15, 21)),
+                            documentation: None,
+                        },
+                    ],
+                    active_parameter: Some(1),
+                }],
+                active_signature: 0,
+                active_parameter: Some(1),
+            })),
+            error: None,
+        },
+        &measurer,
+    );
+    let frame = core.build_render_frame((900.0, 500.0), &measurer);
+    assert!(frame.overlays.iter().any(|o| matches!(o, OverlayFrame::Hover(_))));
+    assert!(frame.overlays.iter().any(|o| matches!(
+        o,
+        OverlayFrame::SignatureHelp(s) if s.active_param_byte_range == Some((15, 21))
+    )));
+
+    // 4. Multi-location References abre PickerState filtrável via frizbee.
+    let ref_effs = core.dispatch(InputEvent::Action(Action::LspReferences), &measurer);
+    let r_gen = ref_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::LspRequest {
+                kind: LspRequestKind::References,
+                generation,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("refs req");
+    core.dispatch(
+        InputEvent::LspResponse {
+            doc_id: doc_a,
+            lsp_version: cur_v,
+            generation: r_gen,
+            kind: LspRequestKind::References,
+            response: LspResponsePayload::Locations(vec![
+                LspLocation {
+                    path: path_a.clone(),
+                    range: koda_core::LspRange::new(LspPosition::new(1, 4), LspPosition::new(1, 5)),
+                    encoding: LspPositionEncoding::Utf16,
+                },
+                LspLocation {
+                    path: path_b.clone(),
+                    range: koda_core::LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 3)),
+                    encoding: LspPositionEncoding::Utf16,
+                },
+            ]),
+            error: None,
+        },
+        &measurer,
+    );
+    assert_eq!(
+        core.picker_state().expect("locations picker").items.len(),
+        2
+    );
+    core.dispatch(InputEvent::Action(Action::CloseOverlay), &measurer);
+
+    // 5. WorkspaceEdit transacional: conflito de versão aborta com 0 mutações!
+    let mut bad_effs = Vec::new();
+    core.begin_workspace_edit(
+        LspWorkspaceEdit {
+            encoding: LspPositionEncoding::Utf16,
+            document_edits: vec![LspTextDocumentEdit {
+                path: path_a.clone(),
+                expected_version: Some(cur_v + 99), // conflito!
+                edits: vec![LspTextEdit {
+                    range: koda_core::LspRange::new(LspPosition::new(0, 3), LspPosition::new(0, 7)),
+                    new_text: "entry".to_owned(),
+                }],
+            }],
+            resource_ops: Vec::new(),
+        },
+        &measurer,
+        &mut bad_effs,
+    );
+    assert!(bad_effs.is_empty());
+    assert_eq!(
+        core.workspace().document(doc_a).expect("d").buffer().to_string(),
+        "fn main() {\n    let x = vec;\n}\n",
+        "version mismatch must abort cleanly with 0 mutations"
+    );
+
+    // 6. WorkspaceEdit em 2 estágios (1 aberto + 1 fechado): só muta após WorkspaceEditPrepared(Ok).
+    let mut tx_effs = Vec::new();
+    core.begin_workspace_edit(
+        LspWorkspaceEdit {
+            encoding: LspPositionEncoding::Utf16,
+            document_edits: vec![
+                LspTextDocumentEdit {
+                    path: path_a.clone(),
+                    expected_version: Some(cur_v),
+                    edits: vec![LspTextEdit {
+                        range: koda_core::LspRange::new(
+                            LspPosition::new(0, 3),
+                            LspPosition::new(0, 7),
+                        ),
+                        new_text: "entry".to_owned(),
+                    }],
+                },
+                LspTextDocumentEdit {
+                    path: path_b.clone(),
+                    expected_version: None,
+                    edits: vec![LspTextEdit {
+                        range: koda_core::LspRange::new(
+                            LspPosition::new(0, 0),
+                            LspPosition::new(0, 4),
+                        ),
+                        new_text: "entry".to_owned(),
+                    }],
+                },
+            ],
+            resource_ops: Vec::new(),
+        },
+        &measurer,
+        &mut tx_effs,
+    );
+    let tx_id = tx_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::PrepareWorkspaceEdit {
+                tx_id,
+                closed_edits,
+                ..
+            } if closed_edits.len() == 1 => Some(*tx_id),
+            _ => None,
+        })
+        .expect("must emit PrepareWorkspaceEdit for closed file");
+
+    // Enquanto Estágio 1 não concluir, buffer aberto NÃO pode ter sido mutado!
+    assert!(
+        core.workspace()
+            .document(doc_a)
+            .expect("d")
+            .buffer()
+            .to_string()
+            .contains("fn main()")
+    );
+
+    // Estágio 2: worker confirma preparação -> core comita buffer aberto e emite CommitWorkspaceEdit.
+    let commit_effs = core.dispatch(
+        InputEvent::WorkspaceEditPrepared {
+            tx_id,
+            result: Ok(()),
+        },
+        &measurer,
+    );
+    assert!(commit_effs.iter().any(|e| matches!(
+        e,
+        CoreEffect::CommitWorkspaceEdit { tx_id: id } if *id == tx_id
+    )));
+    assert!(
+        core.workspace()
+            .document(doc_a)
+            .expect("d")
+            .buffer()
+            .to_string()
+            .contains("fn entry()")
+    );
+
+    // Verifica que Rename (F2) envia `LspRequestPayload::Rename` após Enter no prompt inline.
+    let _ = core.dispatch(InputEvent::Action(Action::LspRename), &measurer);
+    assert!(core.rename_prompt().is_some());
+    let rename_effs = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::Enter, Modifiers::empty()),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(rename_effs.iter().any(|e| matches!(
+        e,
+        CoreEffect::LspRequest {
+            kind: LspRequestKind::Rename,
+            payload: LspRequestPayload::Rename { .. },
+            ..
+        }
+    )));
 }

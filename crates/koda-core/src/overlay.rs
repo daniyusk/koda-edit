@@ -6,9 +6,11 @@
 //! (Invariante 1 da Fase 3).
 
 use compact_str::CompactString;
+use frizbee::{Config as FrizbeeConfig, Matcher};
 use koda_text::{ByteOffset, MatchSpan, SearchCancel, SearchOptions, SearchQuery, TextBuffer};
 
-use crate::arena::DocumentId;
+use crate::arena::{DocumentId, ViewId};
+use crate::lsp::{LspPosition, LspSignatureHelpResult};
 
 /// Máximo de ocorrências coletadas sincronamente no viewport visível para feedback
 /// instantâneo (0 ms) enquanto a varredura completa roda em background.
@@ -462,6 +464,10 @@ pub enum PickerKind {
     CommandPalette,
     /// Abertura rápida de arquivos do workspace (`Ctrl+P`).
     QuickOpen,
+    /// Múltiplos destinos retornados por `Go-to-Definition` (`F12`) ou `References` (`Shift+F12`).
+    LspLocations,
+    /// Lista de ações de código / *quick fixes* retornadas por `Code Actions` (`Ctrl+.`).
+    CodeActions,
 }
 
 /// Item exibível em um [`PickerState`] com índices de destaque *fuzzy*.
@@ -509,6 +515,13 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "view.toggle_word_wrap", label: "View: Toggle Word Wrap", shortcut: "Alt+Z" },
     CommandSpec { id: "theme.dark", label: "Theme: Switch to Dark", shortcut: "" },
     CommandSpec { id: "theme.light", label: "Theme: Switch to Light", shortcut: "" },
+    CommandSpec { id: "lsp.hover", label: "LSP: Show Hover", shortcut: "Ctrl+K Ctrl+I" },
+    CommandSpec { id: "lsp.completion", label: "LSP: Trigger Autocomplete", shortcut: "Ctrl+Space" },
+    CommandSpec { id: "lsp.signature_help", label: "LSP: Signature Help", shortcut: "Ctrl+Shift+Space" },
+    CommandSpec { id: "lsp.definition", label: "LSP: Go to Definition", shortcut: "F12" },
+    CommandSpec { id: "lsp.references", label: "LSP: Find References", shortcut: "Shift+F12" },
+    CommandSpec { id: "lsp.code_action", label: "LSP: Code Actions / Quick Fix", shortcut: "Ctrl+." },
+    CommandSpec { id: "lsp.rename", label: "LSP: Rename Symbol", shortcut: "F2" },
 ];
 
 /// Estado de um seletor modal (`Command Palette` ou `Quick Open`).
@@ -541,10 +554,14 @@ impl PickerState {
         let placeholder = match kind {
             PickerKind::CommandPalette => "> Type a command...",
             PickerKind::QuickOpen => "Go to file...",
+            PickerKind::LspLocations => "Filter locations...",
+            PickerKind::CodeActions => "Filter code actions...",
         };
         let items = match kind {
             PickerKind::CommandPalette => Self::all_builtin_command_items(),
-            PickerKind::QuickOpen => Vec::new(),
+            PickerKind::QuickOpen | PickerKind::LspLocations | PickerKind::CodeActions => {
+                Vec::new()
+            }
         };
         let total_candidates = items.len();
         Self {
@@ -620,13 +637,94 @@ impl PickerState {
     }
 }
 
+/// Filtra uma lista local de [`PickerItem`] usando `frizbee` em 2 estágios
+/// (usado pelos pickers síncronos `LspLocations` e `CodeActions`).
+pub fn filter_picker_items_local(
+    candidates: &[PickerItem],
+    query: &str,
+    max_visible: usize,
+) -> Vec<PickerItem> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return candidates.iter().take(max_visible).cloned().collect();
+    }
+    let haystacks: Vec<&str> = candidates.iter().map(|c| c.label.as_str()).collect();
+    let mut matcher = Matcher::from_query(trimmed, &FrizbeeConfig::default());
+    let stage1 = matcher.match_list(&haystacks);
+    let top_indices: Vec<usize> = stage1
+        .into_iter()
+        .take(max_visible)
+        .map(|m| m.index as usize)
+        .collect();
+    let top_labels: Vec<&str> = top_indices.iter().map(|&i| haystacks[i]).collect();
+    let stage2 = matcher.match_list_indices(&top_labels);
+
+    stage2
+        .into_iter()
+        .filter_map(|m| {
+            let orig_idx = *top_indices.get(m.index as usize)?;
+            let mut item = candidates.get(orig_idx)?.clone();
+            let mut idxs = m.indices;
+            idxs.sort_unstable();
+            idxs.dedup();
+            let max_chars = item.label.chars().count() as u32;
+            idxs.retain(|&i| i < max_chars);
+            item.match_indices = idxs;
+            Some(item)
+        })
+        .collect()
+}
+
+/// Estado do prompt inline de renomeação semântica (`F2`).
+#[derive(Debug, Clone)]
+pub struct RenamePromptState {
+    /// Documento onde o rename foi iniciado.
+    pub doc_id: DocumentId,
+    /// View ativa onde o prompt está ancorado.
+    pub view_id: ViewId,
+    /// Posição LSP do símbolo alvo enviada em `textDocument/rename`.
+    pub lsp_position: LspPosition,
+    /// Offset âncora em bytes no buffer para posicionamento do prompt.
+    pub anchor_offset: ByteOffset,
+    /// Campo de texto editável para o novo identificador.
+    pub input: MiniInput,
+}
+
+/// Estado do cartão flutuante de documentação `Hover` (`Ctrl+K Ctrl+I` ou mouse dwell).
+#[derive(Debug, Clone)]
+pub struct HoverCardState {
+    /// Documento de origem.
+    pub doc_id: DocumentId,
+    /// View onde o cartão está ancorado.
+    pub view_id: ViewId,
+    /// Offset âncora no buffer (usado para posicionar o cartão acima/abaixo do símbolo).
+    pub anchor_offset: ByteOffset,
+    /// Conteúdo textual/markdown formatado em linhas.
+    pub markdown: String,
+}
+
+/// Estado do cartão flutuante de ajuda de assinatura (`SignatureHelp`).
+#[derive(Debug, Clone)]
+pub struct SignatureHelpState {
+    /// Documento de origem.
+    pub doc_id: DocumentId,
+    /// View onde o cartão está ancorado.
+    pub view_id: ViewId,
+    /// Offset âncora no buffer.
+    pub anchor_offset: ByteOffset,
+    /// Dados normalizados de assinaturas e parâmetro ativo.
+    pub data: LspSignatureHelpResult,
+}
+
 /// Overlay modal atualmente com foco de teclado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActiveOverlay {
     /// Barra flutuante de Find / Replace.
     FindReplace,
-    /// Modal de Command Palette ou Quick Open.
+    /// Modal de Command Palette, Quick Open, Locations ou Code Actions.
     Picker,
+    /// Prompt inline de renomeação de símbolo (`F2`).
+    Rename,
 }
 
 #[cfg(test)]

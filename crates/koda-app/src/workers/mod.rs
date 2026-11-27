@@ -17,7 +17,7 @@ mod search_worker;
 mod syntax_worker;
 mod workspace_edit_worker;
 
-pub use plugin_worker::RegisteredWasmPlugin;
+pub use plugin_worker::RegisteredPlugin;
 
 use core::ops::Range;
 use std::collections::{HashMap, HashSet};
@@ -365,10 +365,10 @@ pub enum WorkerJob {
         /// Preferência por espaços (`FormattingOptions.insertSpaces`).
         insert_spaces: bool,
     },
-    /// Registra os plugins Wasm descobertos no catálogo dentro do `koda-plugin-worker`.
-    RegisterWasmPlugins {
-        /// Lista de plugins Wasm prontos para execução sandboxed.
-        plugins: Vec<RegisteredWasmPlugin>,
+    /// Registra os plugins programáveis (`wasm`, `stdio`, `luau`) no `koda-plugin-worker`.
+    RegisterPlugins {
+        /// Lista de plugins programáveis prontos para execução fora da thread principal.
+        plugins: Vec<RegisteredPlugin>,
     },
     /// Executa um comando em plugin Wasm sandboxed fora da thread principal.
     InvokePluginCommand {
@@ -1171,7 +1171,7 @@ impl WorkerPool {
                     });
                 }
             }
-            WorkerJob::RegisterWasmPlugins { plugins } => {
+            WorkerJob::RegisterPlugins { plugins } => {
                 if let Some(ref tx) = self.plugin_tx {
                     let _ = tx.send(PluginJob::RegisterPlugins(plugins));
                 }

@@ -123,6 +123,10 @@ pub struct PluginMeta {
     pub runtime: PluginRuntime,
     /// Caminho relativo do ponto de entrada (obrigatório quando `runtime != None`).
     pub entry: Option<PathBuf>,
+    /// Argumentos explícitos opcionais para plugins `runtime = "stdio"` (sem shell intermediário).
+    pub args: Vec<String>,
+    /// Protocolo de transporte opcional para `runtime = "stdio"` (`"jsonrpc"` padrão ou `"msgpack"`).
+    pub protocol: Option<CompactString>,
     /// Digest SHA-256 hexadecimal (64 caracteres) opcional do artefato `entry`.
     pub sha256: Option<CompactString>,
 }
@@ -885,6 +889,8 @@ fn parse_plugin_section(
     let mut license: Option<CompactString> = None;
     let mut runtime = PluginRuntime::None;
     let mut entry: Option<PathBuf> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut protocol: Option<CompactString> = None;
     let mut sha256: Option<CompactString> = None;
 
     for (key, item) in table {
@@ -981,6 +987,44 @@ fn parse_plugin_section(
                     diagnostics,
                 ),
             },
+            "args" => {
+                let raw = parse_string_array(source, item, "plugin.args", false, diagnostics);
+                for arg in raw {
+                    if arg.contains('\0') {
+                        push_err(
+                            source,
+                            item.span(),
+                            "plugin.args entries must not contain NUL bytes",
+                            diagnostics,
+                        );
+                    } else {
+                        args.push(arg.into_string());
+                    }
+                }
+            }
+            "protocol" => match item.as_str() {
+                Some(s) => {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if norm == "jsonrpc" || norm == "msgpack" {
+                        protocol = Some(CompactString::new(norm));
+                    } else {
+                        push_err(
+                            source,
+                            item.span(),
+                            &format!(
+                                "invalid plugin.protocol '{s}' (expected \"jsonrpc\" or \"msgpack\")"
+                            ),
+                            diagnostics,
+                        );
+                    }
+                }
+                None => push_err(
+                    source,
+                    item.span(),
+                    "plugin.protocol must be a string",
+                    diagnostics,
+                ),
+            },
             "sha256" => match item.as_str() {
                 Some(s) if is_valid_sha256_hex(s) => {
                     sha256 = Some(CompactString::new(s.to_ascii_lowercase()));
@@ -1042,6 +1086,8 @@ fn parse_plugin_section(
         license,
         runtime,
         entry,
+        args,
+        protocol,
         sha256,
     })
 }

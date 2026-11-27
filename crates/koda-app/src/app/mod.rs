@@ -42,7 +42,7 @@ use crate::dirty::{CursorBlinkState, DirtyFlags, WakeHandle, WakeUp};
 use crate::input::{
     SmoothScroller, translate_ime_event, translate_keyboard_event, translate_modifiers,
 };
-use crate::workers::{RegisteredWasmPlugin, WorkerEvent, WorkerJob, WorkerPool};
+use crate::workers::{RegisteredPlugin, WorkerEvent, WorkerJob, WorkerPool};
 
 /// Largura inicial da janela em pixels lógicos.
 const INITIAL_WINDOW_WIDTH: f64 = 1280.0;
@@ -1318,27 +1318,33 @@ impl KodaApp {
         merged_formatters.merge_from(&catalog.formatters);
         self.formatters = merged_formatters;
 
-        // 4.5. Registra plugins programáveis Wasm no `koda-plugin-worker` com `PluginId(1..)` determinístico.
-        let mut wasm_plugins = Vec::new();
+        // 4.5. Registra plugins programáveis (`wasm`, `stdio`, `luau`) no `koda-plugin-worker`
+        // com `PluginId(1..)` determinístico para isolamento na `MarkTree`.
+        let mut registered_plugins = Vec::new();
         let mut next_plugin_num: u16 = 1;
         for ext in &catalog.extensions {
-            if ext.manifest.plugin.runtime == PluginRuntime::Wasm
-                && let Some(ref rel_entry) = ext.manifest.plugin.entry
+            if matches!(
+                ext.manifest.plugin.runtime,
+                PluginRuntime::Wasm | PluginRuntime::Stdio | PluginRuntime::Luau
+            ) && let Some(ref rel_entry) = ext.manifest.plugin.entry
             {
                 let numeric_id = PluginId(next_plugin_num);
                 next_plugin_num = next_plugin_num.saturating_add(1).max(1);
-                wasm_plugins.push(RegisteredWasmPlugin {
+                registered_plugins.push(RegisteredPlugin {
                     numeric_id,
                     plugin_id: ext.manifest.plugin.id.clone(),
-                    wasm_path: ext.root_dir.join(rel_entry),
+                    runtime: ext.manifest.plugin.runtime,
+                    entry_path: ext.root_dir.join(rel_entry),
+                    args: ext.manifest.plugin.args.clone(),
+                    stdio_protocol: ext.manifest.plugin.protocol.clone(),
                     expected_sha256: ext.manifest.plugin.sha256.clone(),
                     capabilities: ext.manifest.capabilities.clone(),
                     origin: ext.origin,
                 });
             }
         }
-        self.workers.submit(WorkerJob::RegisterWasmPlugins {
-            plugins: wasm_plugins,
+        self.workers.submit(WorkerJob::RegisterPlugins {
+            plugins: registered_plugins,
         });
 
         // 5. Registra temas, keymaps, snippets e comandos declarativos no `koda-core` e Command Palette.

@@ -1,6 +1,11 @@
-//! Worker OS dedicado (`koda-plugin-worker`) executando plugins WebAssembly sandboxed
-//! sobre `wasmi 2.0.3` fora da thread principal, com reciclagem periódica de `Store`s
-//! ociosos via `recv_timeout` e entrega de [`WorkerEvent::PluginResult`] via `WakeHandle`.
+//! Worker OS dedicado (`koda-plugin-worker`) executando plugins programáveis fora da
+//! thread principal:
+//! - WebAssembly sandboxed sobre `wasmi 2.0.3` (ABI `koda_env`);
+//! - *Out-of-process* persistentes sobre `stdio` (`StdioBackend`, JSON-RPC / MessagePack opt-in);
+//! - Scripting rápido Luau sandboxed (`LuauPluginRuntime`, atrás da feature opt-in `script-luau`).
+//!
+//! Realiza varredura periódica de reciclagem de ociosidade via `recv_timeout` e entrega
+//! [`WorkerEvent::PluginResult`] via `WakeHandle`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,26 +15,36 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use koda_core::{DocumentId, PluginMarkBatch};
+#[cfg(feature = "script-luau")]
+use koda_plugin::{LuauCommandRequest, LuauPluginRuntime};
 use koda_plugin::{
-    ExtensionOrigin, PluginCapabilities, WasmCommandRequest, WasmPluginRuntime, WorkspaceTrustState,
+    ExtensionOrigin, PluginCapabilities, PluginRuntime, StdioBackend, StdioCommandRequest,
+    StdioProtocol, WasmCommandRequest, WasmPluginRuntime, WorkspaceTrustState,
 };
 use koda_text::{BufferSnapshot, PluginId};
 
 use crate::dirty::WakeHandle;
 use crate::workers::WorkerEvent;
 
-/// Intervalo de varredura para reciclagem de `wasmi::Store`s ociosos no worker.
+/// Intervalo de varredura para reciclagem de `Store`s, processos `stdio` e VMs Luau ociosos.
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Registro de um plugin Wasm carregado pronto para invocação no `koda-plugin-worker`.
+/// Registro de um plugin programável (`wasm`, `stdio` ou `luau`) pronto para invocação
+/// no `koda-plugin-worker`.
 #[derive(Debug, Clone)]
-pub struct RegisteredWasmPlugin {
+pub struct RegisteredPlugin {
     /// Identificador numérico estável (`1..=65535`) para isolamento na `MarkTree`.
     pub numeric_id: PluginId,
     /// Identificador textual do manifesto (`[plugin].id`).
     pub plugin_id: CompactString,
-    /// Caminho absoluto do arquivo `.wasm` resolvido.
-    pub wasm_path: PathBuf,
+    /// Runtime de execução declarado no manifesto (`Wasm`, `Stdio` ou `Luau`).
+    pub runtime: PluginRuntime,
+    /// Caminho absoluto do artefato de entrada (`.wasm`, executável `stdio` ou script `.luau`).
+    pub entry_path: PathBuf,
+    /// Argumentos explícitos opcionais para plugins `runtime = "stdio"`.
+    pub args: Vec<String>,
+    /// Protocolo opcional de transporte para `runtime = "stdio"` (`"jsonrpc"` ou `"msgpack"`).
+    pub stdio_protocol: Option<CompactString>,
     /// Digest SHA-256 hexadecimal opcional pinado no manifesto.
     pub expected_sha256: Option<CompactString>,
     /// Capacidades e limites declarados em `[capabilities]`.
@@ -38,7 +53,7 @@ pub struct RegisteredWasmPlugin {
     pub origin: ExtensionOrigin,
 }
 
-/// Parâmetros de invocação de um comando de plugin Wasm enfileirados no worker.
+/// Parâmetros de invocação de um comando de plugin enfileirados no worker.
 #[derive(Debug)]
 pub(super) struct PluginInvokeTask {
     pub plugin_id: CompactString,
@@ -54,11 +69,11 @@ pub(super) struct PluginInvokeTask {
 /// Trabalho enfileirado no `koda-plugin-worker`.
 #[derive(Debug)]
 pub(super) enum PluginJob {
-    /// Atualiza o catálogo de plugins Wasm ativos (descartando stores de plugins removidos).
-    RegisterPlugins(Vec<RegisteredWasmPlugin>),
-    /// Executa um comando em um plugin Wasm sandboxed.
+    /// Atualiza o catálogo de plugins programáveis ativos (reciclando/encerrando removidos).
+    RegisterPlugins(Vec<RegisteredPlugin>),
+    /// Executa um comando em um plugin sandboxed ou `stdio` persistente.
     Invoke(Box<PluginInvokeTask>),
-    /// Encerra a thread worker ordenadamente.
+    /// Encerra a thread worker e todos os processos `stdio` persistentes ordenadamente.
     Shutdown,
 }
 
@@ -68,14 +83,24 @@ pub(super) fn run_plugin_worker(
     event_tx: Sender<WorkerEvent>,
     wake: WakeHandle,
 ) {
-    let mut runtime = WasmPluginRuntime::new();
-    let mut plugins: HashMap<CompactString, RegisteredWasmPlugin> = HashMap::new();
+    let mut wasm_runtime = WasmPluginRuntime::new();
+    let mut stdio_backend = StdioBackend::new();
+    #[cfg(feature = "script-luau")]
+    let mut luau_runtime = LuauPluginRuntime::new();
+    let mut plugins: HashMap<CompactString, RegisteredPlugin> = HashMap::new();
 
     loop {
         match rx.recv_timeout(IDLE_SWEEP_INTERVAL) {
-            Ok(PluginJob::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(PluginJob::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                stdio_backend.shutdown_all();
+                break;
+            }
             Err(RecvTimeoutError::Timeout) => {
-                runtime.recycle_idle_stores(Instant::now());
+                let now = Instant::now();
+                wasm_runtime.recycle_idle_stores(now);
+                stdio_backend.recycle_idle(now);
+                #[cfg(feature = "script-luau")]
+                luau_runtime.recycle_idle_vms(now);
             }
             Ok(PluginJob::RegisterPlugins(list)) => {
                 let mut next_map = HashMap::with_capacity(list.len());
@@ -84,7 +109,10 @@ pub(super) fn run_plugin_worker(
                 }
                 for old_id in plugins.keys() {
                     if !next_map.contains_key(old_id) {
-                        runtime.evict_plugin_stores(old_id.as_str());
+                        wasm_runtime.evict_plugin_stores(old_id.as_str());
+                        stdio_backend.evict_plugin(old_id.as_str());
+                        #[cfg(feature = "script-luau")]
+                        luau_runtime.evict_plugin_vms(old_id.as_str());
                     }
                 }
                 plugins = next_map;
@@ -102,26 +130,91 @@ pub(super) fn run_plugin_worker(
                 } = *task;
 
                 let Some(entry) = plugins.get(&plugin_id) else {
-                    let _ = event_tx.send(WorkerEvent::PluginResult {
-                        plugin_id: PluginId::CORE,
+                    send_error(
+                        &event_tx,
+                        &wake,
+                        PluginId::CORE,
                         command_id,
                         doc_id,
                         expected_rev,
-                        edits: Vec::new(),
-                        marks: None,
-                        response_message: None,
-                        error: Some(CompactString::new(format!(
-                            "Wasm plugin '{plugin_id}' is not loaded"
-                        ))),
-                    });
-                    wake.wake();
+                        CompactString::new(format!("plugin '{plugin_id}' is not loaded")),
+                    );
                     continue;
                 };
 
-                if entry.origin == ExtensionOrigin::WorkspaceLocal
+                if (entry.origin == ExtensionOrigin::WorkspaceLocal
+                    || entry.capabilities.is_privileged(entry.runtime))
                     && !trust_state.allows_workspace_local_execution()
                 {
-                    let _ = event_tx.send(WorkerEvent::PluginResult {
+                    send_error(
+                        &event_tx,
+                        &wake,
+                        entry.numeric_id,
+                        command_id,
+                        doc_id,
+                        expected_rev,
+                        CompactString::const_new(
+                            "Workspace or privileged plugin blocked until :workspace-trust",
+                        ),
+                    );
+                    continue;
+                }
+
+                let ev = match entry.runtime {
+                    PluginRuntime::Wasm => invoke_wasm(
+                        &mut wasm_runtime,
+                        entry,
+                        command_id,
+                        doc_id,
+                        expected_rev,
+                        workspace_root,
+                        trust_state,
+                        snapshot,
+                        selections,
+                    ),
+                    PluginRuntime::Stdio => invoke_stdio(
+                        &mut stdio_backend,
+                        entry,
+                        command_id,
+                        doc_id,
+                        expected_rev,
+                        workspace_root,
+                        trust_state,
+                        snapshot,
+                        selections,
+                    ),
+                    PluginRuntime::Luau => {
+                        #[cfg(feature = "script-luau")]
+                        {
+                            invoke_luau(
+                                &mut luau_runtime,
+                                entry,
+                                command_id,
+                                doc_id,
+                                expected_rev,
+                                workspace_root,
+                                trust_state,
+                                snapshot,
+                                selections,
+                            )
+                        }
+                        #[cfg(not(feature = "script-luau"))]
+                        {
+                            WorkerEvent::PluginResult {
+                                plugin_id: entry.numeric_id,
+                                command_id,
+                                doc_id,
+                                expected_rev,
+                                edits: Vec::new(),
+                                marks: None,
+                                response_message: None,
+                                error: Some(CompactString::const_new(
+                                    "Luau plugin runtime requires building koda with feature 'script-luau'",
+                                )),
+                            }
+                        }
+                    }
+                    PluginRuntime::None => WorkerEvent::PluginResult {
                         plugin_id: entry.numeric_id,
                         command_id,
                         doc_id,
@@ -130,72 +223,8 @@ pub(super) fn run_plugin_worker(
                         marks: None,
                         response_message: None,
                         error: Some(CompactString::const_new(
-                            "Workspace plugin blocked until :workspace-trust",
+                            "declarative-only extension has no executable runtime",
                         )),
-                    });
-                    wake.wake();
-                    continue;
-                }
-
-                let wasm_bytes = match fs::read(&entry.wasm_path) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        let _ = event_tx.send(WorkerEvent::PluginResult {
-                            plugin_id: entry.numeric_id,
-                            command_id,
-                            doc_id,
-                            expected_rev,
-                            edits: Vec::new(),
-                            marks: None,
-                            response_message: None,
-                            error: Some(CompactString::new(format!(
-                                "failed to read wasm module '{}': {err}",
-                                entry.wasm_path.display()
-                            ))),
-                        });
-                        wake.wake();
-                        continue;
-                    }
-                };
-
-                let req = WasmCommandRequest {
-                    plugin_id: entry.plugin_id.as_str(),
-                    command: command_id.as_str(),
-                    wasm_bytes: &wasm_bytes,
-                    expected_sha256: entry.expected_sha256.as_deref(),
-                    capabilities: entry.capabilities.clone(),
-                    workspace_root: Some(workspace_root),
-                    trust_state,
-                    snapshot,
-                    selections,
-                };
-
-                let ev = match runtime.invoke(req) {
-                    Ok(output) => {
-                        let marks = output.marks_touched.then(|| PluginMarkBatch {
-                            plugin_id: entry.numeric_id,
-                            marks: output.marks,
-                        });
-                        WorkerEvent::PluginResult {
-                            plugin_id: entry.numeric_id,
-                            command_id,
-                            doc_id,
-                            expected_rev,
-                            edits: output.edits,
-                            marks,
-                            response_message: output.response,
-                            error: None,
-                        }
-                    }
-                    Err(err) => WorkerEvent::PluginResult {
-                        plugin_id: entry.numeric_id,
-                        command_id,
-                        doc_id,
-                        expected_rev,
-                        edits: Vec::new(),
-                        marks: None,
-                        response_message: None,
-                        error: Some(CompactString::new(err.to_string())),
                     },
                 };
 
@@ -203,5 +232,246 @@ pub(super) fn run_plugin_worker(
                 wake.wake();
             }
         }
+    }
+}
+
+fn send_error(
+    event_tx: &Sender<WorkerEvent>,
+    wake: &WakeHandle,
+    plugin_id: PluginId,
+    command_id: CompactString,
+    doc_id: DocumentId,
+    expected_rev: u64,
+    error: CompactString,
+) {
+    let _ = event_tx.send(WorkerEvent::PluginResult {
+        plugin_id,
+        command_id,
+        doc_id,
+        expected_rev,
+        edits: Vec::new(),
+        marks: None,
+        response_message: None,
+        error: Some(error),
+    });
+    wake.wake();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_wasm(
+    runtime: &mut WasmPluginRuntime,
+    entry: &RegisteredPlugin,
+    command_id: CompactString,
+    doc_id: DocumentId,
+    expected_rev: u64,
+    workspace_root: PathBuf,
+    trust_state: WorkspaceTrustState,
+    snapshot: BufferSnapshot,
+    selections: Vec<(usize, usize)>,
+) -> WorkerEvent {
+    let wasm_bytes = match fs::read(&entry.entry_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return WorkerEvent::PluginResult {
+                plugin_id: entry.numeric_id,
+                command_id,
+                doc_id,
+                expected_rev,
+                edits: Vec::new(),
+                marks: None,
+                response_message: None,
+                error: Some(CompactString::new(format!(
+                    "failed to read wasm module '{}': {err}",
+                    entry.entry_path.display()
+                ))),
+            };
+        }
+    };
+
+    let req = WasmCommandRequest {
+        plugin_id: entry.plugin_id.as_str(),
+        command: command_id.as_str(),
+        wasm_bytes: &wasm_bytes,
+        expected_sha256: entry.expected_sha256.as_deref(),
+        capabilities: entry.capabilities.clone(),
+        workspace_root: Some(workspace_root),
+        trust_state,
+        snapshot,
+        selections,
+    };
+
+    match runtime.invoke(req) {
+        Ok(output) => {
+            let marks = output.marks_touched.then(|| PluginMarkBatch {
+                plugin_id: entry.numeric_id,
+                marks: output.marks,
+            });
+            WorkerEvent::PluginResult {
+                plugin_id: entry.numeric_id,
+                command_id,
+                doc_id,
+                expected_rev,
+                edits: output.edits,
+                marks,
+                response_message: output.response,
+                error: None,
+            }
+        }
+        Err(err) => WorkerEvent::PluginResult {
+            plugin_id: entry.numeric_id,
+            command_id,
+            doc_id,
+            expected_rev,
+            edits: Vec::new(),
+            marks: None,
+            response_message: None,
+            error: Some(CompactString::new(err.to_string())),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_stdio(
+    backend: &mut StdioBackend,
+    entry: &RegisteredPlugin,
+    command_id: CompactString,
+    doc_id: DocumentId,
+    expected_rev: u64,
+    workspace_root: PathBuf,
+    trust_state: WorkspaceTrustState,
+    snapshot: BufferSnapshot,
+    selections: Vec<(usize, usize)>,
+) -> WorkerEvent {
+    let protocol = match StdioProtocol::from_manifest_str(entry.stdio_protocol.as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            return WorkerEvent::PluginResult {
+                plugin_id: entry.numeric_id,
+                command_id,
+                doc_id,
+                expected_rev,
+                edits: Vec::new(),
+                marks: None,
+                response_message: None,
+                error: Some(CompactString::new(err.to_string())),
+            };
+        }
+    };
+
+    let req = StdioCommandRequest {
+        plugin_id: entry.plugin_id.as_str(),
+        command: command_id.as_str(),
+        program: &entry.entry_path,
+        args: &entry.args,
+        protocol,
+        expected_sha256: entry.expected_sha256.as_deref(),
+        capabilities: entry.capabilities.clone(),
+        workspace_root: Some(workspace_root),
+        trust_state,
+        snapshot,
+        selections,
+    };
+
+    match backend.invoke(req) {
+        Ok(output) => {
+            let marks = output.marks_touched.then(|| PluginMarkBatch {
+                plugin_id: entry.numeric_id,
+                marks: output.marks,
+            });
+            WorkerEvent::PluginResult {
+                plugin_id: entry.numeric_id,
+                command_id,
+                doc_id,
+                expected_rev,
+                edits: output.edits,
+                marks,
+                response_message: output.response,
+                error: None,
+            }
+        }
+        Err(err) => WorkerEvent::PluginResult {
+            plugin_id: entry.numeric_id,
+            command_id,
+            doc_id,
+            expected_rev,
+            edits: Vec::new(),
+            marks: None,
+            response_message: None,
+            error: Some(CompactString::new(err.to_string())),
+        },
+    }
+}
+
+#[cfg(feature = "script-luau")]
+#[allow(clippy::too_many_arguments)]
+fn invoke_luau(
+    runtime: &mut LuauPluginRuntime,
+    entry: &RegisteredPlugin,
+    command_id: CompactString,
+    doc_id: DocumentId,
+    expected_rev: u64,
+    workspace_root: PathBuf,
+    trust_state: WorkspaceTrustState,
+    snapshot: BufferSnapshot,
+    selections: Vec<(usize, usize)>,
+) -> WorkerEvent {
+    let source = match fs::read_to_string(&entry.entry_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return WorkerEvent::PluginResult {
+                plugin_id: entry.numeric_id,
+                command_id,
+                doc_id,
+                expected_rev,
+                edits: Vec::new(),
+                marks: None,
+                response_message: None,
+                error: Some(CompactString::new(format!(
+                    "failed to read luau script '{}': {err}",
+                    entry.entry_path.display()
+                ))),
+            };
+        }
+    };
+
+    let req = LuauCommandRequest {
+        plugin_id: entry.plugin_id.as_str(),
+        command: command_id.as_str(),
+        source: &source,
+        expected_sha256: entry.expected_sha256.as_deref(),
+        capabilities: entry.capabilities.clone(),
+        workspace_root: Some(workspace_root),
+        trust_state,
+        snapshot,
+        selections,
+    };
+
+    match runtime.invoke(req) {
+        Ok(output) => {
+            let marks = output.marks_touched.then(|| PluginMarkBatch {
+                plugin_id: entry.numeric_id,
+                marks: output.marks,
+            });
+            WorkerEvent::PluginResult {
+                plugin_id: entry.numeric_id,
+                command_id,
+                doc_id,
+                expected_rev,
+                edits: output.edits,
+                marks,
+                response_message: output.response,
+                error: None,
+            }
+        }
+        Err(err) => WorkerEvent::PluginResult {
+            plugin_id: entry.numeric_id,
+            command_id,
+            doc_id,
+            expected_rev,
+            edits: Vec::new(),
+            marks: None,
+            response_message: None,
+            error: Some(CompactString::new(err.to_string())),
+        },
     }
 }

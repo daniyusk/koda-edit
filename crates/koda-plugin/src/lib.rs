@@ -28,8 +28,11 @@ use std::path::PathBuf;
 pub mod capability;
 pub mod diff;
 pub mod format;
+#[cfg(feature = "script-luau")]
+pub mod luau;
 pub mod manifest;
 pub mod registry;
+pub mod stdio;
 pub mod trust;
 pub mod wasm;
 
@@ -39,6 +42,16 @@ pub use capability::{
 };
 pub use diff::{
     INTRA_HUNK_REFINE_MAX_BYTES, compute_minimal_edits, edits_to_changeset, filter_edits_to_range,
+};
+#[cfg(feature = "script-luau")]
+pub use luau::{
+    DEFAULT_LUAU_IDLE_TIMEOUT, DEFAULT_LUAU_MEMORY_LIMIT_BYTES, LUAU_RECYCLE_MEMORY_BYTES,
+    LuauCommandOutput, LuauCommandRequest, LuauPluginError, LuauPluginRuntime,
+};
+pub use stdio::{
+    DEFAULT_STDIO_EXIT_GRACE_TIMEOUT, DEFAULT_STDIO_IDLE_TIMEOUT, DEFAULT_STDIO_SHUTDOWN_TIMEOUT,
+    DEFAULT_STDIO_STARTUP_TIMEOUT, MAX_STDIO_PAYLOAD_BYTES, STDIO_PROTOCOL_VERSION, StdioBackend,
+    StdioCommandOutput, StdioCommandRequest, StdioPluginError, StdioProtocol,
 };
 pub use wasm::{
     DEFAULT_MODULE_CACHE_CAPACITY, DEFAULT_STORE_IDLE_TIMEOUT, ERR_CAPABILITY_DENIED,

@@ -21,6 +21,8 @@ dogfood-langs = [
     "koda-syntax/lang-toml",
     "koda-syntax/lang-json",
 ]
+stdio-msgpack = ["koda-plugin/stdio-msgpack"]
+script-luau = ["koda-plugin/script-luau"]
 
 [dependencies]
 bitflags = "2"

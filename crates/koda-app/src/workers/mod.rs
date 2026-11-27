@@ -10,6 +10,7 @@
 //!   debounce de 200 ms + parsing recuperável via `toml-spanner` fora da thread principal.
 
 mod format_worker;
+mod git_worker;
 mod lsp_worker;
 mod picker;
 mod plugin_worker;
@@ -30,11 +31,13 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use koda_core::{
-    ConfigDiagnostic, DocumentId, EditorConfig, FormatTrigger, LspContentChange,
-    LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp,
-    LspResponsePayload, LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind,
-    PluginMarkBatch, SyntaxMode, TrustState, parse_editor_config_toml,
+    ConfigDiagnostic, DocumentId, EditorConfig, FormatTrigger, GitBlameInfo, GitHeadInfo,
+    GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding, LspRequestKind,
+    LspRequestPayload, LspResourceOp, LspResponsePayload, LspServerCapabilitiesSummary,
+    LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch, SyntaxMode, TrustState,
+    parse_editor_config_toml,
 };
+use koda_git::GitTrust;
 use koda_plugin::{
     DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState,
     WorkspaceTrustStore, default_extensions_dir,
@@ -45,6 +48,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::dirty::WakeHandle;
 use format_worker::{FormatJob, FormatRunTask, run_format_worker};
+use git_worker::{GitJob, run_git_worker};
 use lsp_worker::{LspJob, run_lsp_bridge};
 use picker::{PickerJob, run_picker_worker};
 use plugin_worker::{PluginInvokeTask, PluginJob, run_plugin_worker};
@@ -389,6 +393,48 @@ pub enum WorkerJob {
         /// Seleções ativas da view focada como pares `(anchor, head)`.
         selections: Vec<(usize, usize)>,
     },
+    /// Atualiza a política de confiança do `koda-git-worker` (`Restricted` / `Trusted`).
+    GitSetTrust {
+        /// Política de confiança mapeada do `TrustState` do `koda-core`.
+        trust: GitTrust,
+    },
+    /// Calcula/atualiza o [`GitHunkIndex`] de `doc_id` fora da thread principal.
+    GitRefreshDocument {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
+        /// Revisão monotônica associada a `snapshot`.
+        rev: u64,
+        /// Snapshot CoW `O(1)` (`Arc`).
+        snapshot: BufferSnapshot,
+        /// Teto de bytes do documento/blob base (`max_git_diff_bytes`).
+        max_bytes: usize,
+        /// Teto de bytes da maior linha lógica (`max_git_diff_line_bytes`).
+        max_line_bytes: usize,
+        /// Força releitura do blob base `:0:<path>` via `cat-file`.
+        force_reload_base: bool,
+    },
+    /// Libera caches de blob base e blame LRU ao fechar `doc_id`.
+    GitCloseDocument {
+        /// Documento fechado.
+        doc_id: DocumentId,
+    },
+    /// Solicita *inline blame* sob demanda no `koda-git-worker`.
+    GitRequestBlame {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
+        /// Revisão monotônica associada a `snapshot`.
+        rev: u64,
+        /// Snapshot CoW `O(1)` (`Arc`).
+        snapshot: BufferSnapshot,
+        /// Linha lógica 0-based consultada.
+        line_0based: u32,
+    },
+    /// Atualiza o status Git do workspace (`git status --porcelain=v2 -z -unormal`).
+    GitRefreshStatus,
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -641,6 +687,40 @@ pub enum WorkerEvent {
         /// Erro recuperável reportado pelo runtime ou `CapabilityGuard`.
         error: Option<CompactString>,
     },
+    /// Atualização passiva de `.git/HEAD` (funciona mesmo em `Restricted`).
+    GitHeadUpdated {
+        /// Branch ou SHA curto resolvido em Rust puro.
+        head: Option<GitHeadInfo>,
+    },
+    /// Resultado de `git status --porcelain=v2 -z --branch -unormal` com propagação de diretórios.
+    GitStatusUpdated {
+        /// Branch/HEAD reportado no cabeçalho de status.
+        head: Option<GitHeadInfo>,
+        /// Máscaras `GIT_STATUS_*` por arquivo relativo.
+        file_masks: HashMap<PathBuf, u8>,
+        /// Máscaras agregadas (`OR`) por diretório relativo ancestral.
+        dir_masks: HashMap<PathBuf, u8>,
+    },
+    /// Resultado de gutter diffs (`imara-diff 0.2.0`) para `(doc_id, rev)`.
+    GitHunksUpdated {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão monotônica correspondente.
+        rev: u64,
+        /// Novo [`GitHunkIndex`] (ou `None`).
+        index: Option<GitHunkIndex>,
+    },
+    /// Resultado de *inline blame* sob demanda para `(doc_id, rev, line_0based)`.
+    GitBlameReady {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão monotônica correspondente.
+        rev: u64,
+        /// Linha lógica 0-based consultada.
+        line_0based: u32,
+        /// Metadados de blame resolvidos (ou `None`).
+        blame: Option<GitBlameInfo>,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -683,6 +763,7 @@ pub struct WorkerPool {
     ws_edit_tx: Option<Sender<WorkspaceEditJob>>,
     format_tx: Option<Sender<FormatJob>>,
     plugin_tx: Option<Sender<PluginJob>>,
+    git_tx: Option<Sender<GitJob>>,
     active_search_gen: Arc<AtomicU64>,
     active_picker_gen: Arc<AtomicU64>,
     syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
@@ -697,6 +778,7 @@ pub struct WorkerPool {
     ws_edit_thread: Option<JoinHandle<()>>,
     format_thread: Option<JoinHandle<()>>,
     plugin_thread: Option<JoinHandle<()>>,
+    git_thread: Option<JoinHandle<()>>,
     self_saves: SelfSaveMap,
 }
 
@@ -712,6 +794,7 @@ impl WorkerPool {
         let (ws_edit_tx, ws_edit_rx) = unbounded::<WorkspaceEditJob>();
         let (format_tx, format_rx) = unbounded::<FormatJob>();
         let (plugin_tx, plugin_rx) = unbounded::<PluginJob>();
+        let (git_tx, git_rx) = unbounded::<GitJob>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
@@ -785,6 +868,13 @@ impl WorkerPool {
             .spawn(move || run_plugin_worker(plugin_rx, plugin_event_tx, plugin_wake))
             .ok();
 
+        let git_event_tx = event_tx.clone();
+        let git_wake = wake.clone();
+        let git_thread = thread::Builder::new()
+            .name("koda-git-worker".to_owned())
+            .spawn(move || run_git_worker(git_rx, git_event_tx, git_wake))
+            .ok();
+
         let picker_self_tx = picker_tx.clone();
         let picker_event_tx = event_tx;
         let picker_wake = wake;
@@ -812,6 +902,7 @@ impl WorkerPool {
             ws_edit_tx: Some(ws_edit_tx),
             format_tx: Some(format_tx),
             plugin_tx: Some(plugin_tx),
+            git_tx: Some(git_tx),
             active_search_gen,
             active_picker_gen,
             syntax_cancels: Mutex::new(HashMap::new()),
@@ -826,6 +917,7 @@ impl WorkerPool {
             ws_edit_thread,
             format_thread,
             plugin_thread,
+            git_thread,
             self_saves,
         }
     }
@@ -916,6 +1008,9 @@ impl WorkerPool {
                     let _ = tx.send(WatcherCmd::WatchWorkspaceTrust {
                         workspace_root: root.clone(),
                     });
+                }
+                if let Some(ref tx) = self.git_tx {
+                    let _ = tx.send(GitJob::SetWorkspaceRoot { root: root.clone() });
                 }
                 if let Some(ref tx) = self.picker_tx {
                     let _ = tx.send(PickerJob::SetWorkspaceRoot(root));
@@ -1201,6 +1296,59 @@ impl WorkerPool {
                     })));
                 }
             }
+            WorkerJob::GitSetTrust { trust } => {
+                if let Some(ref tx) = self.git_tx {
+                    let _ = tx.send(GitJob::SetTrust { trust });
+                }
+            }
+            WorkerJob::GitRefreshDocument {
+                doc_id,
+                path,
+                rev,
+                snapshot,
+                max_bytes,
+                max_line_bytes,
+                force_reload_base,
+            } => {
+                if let Some(ref tx) = self.git_tx {
+                    let _ = tx.send(GitJob::RefreshDocument {
+                        doc_id,
+                        path,
+                        rev,
+                        snapshot,
+                        max_bytes,
+                        max_line_bytes,
+                        force_reload_base,
+                    });
+                }
+            }
+            WorkerJob::GitCloseDocument { doc_id } => {
+                if let Some(ref tx) = self.git_tx {
+                    let _ = tx.send(GitJob::CloseDocument { doc_id });
+                }
+            }
+            WorkerJob::GitRequestBlame {
+                doc_id,
+                path,
+                rev,
+                snapshot,
+                line_0based,
+            } => {
+                if let Some(ref tx) = self.git_tx {
+                    let _ = tx.send(GitJob::RequestBlame {
+                        doc_id,
+                        path,
+                        rev,
+                        snapshot,
+                        line_0based,
+                    });
+                }
+            }
+            WorkerJob::GitRefreshStatus => {
+                if let Some(ref tx) = self.git_tx {
+                    let _ = tx.send(GitJob::RefreshStatus);
+                }
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -1254,6 +1402,9 @@ impl WorkerPool {
         if let Some(tx) = self.plugin_tx.take() {
             let _ = tx.send(PluginJob::Shutdown);
         }
+        if let Some(tx) = self.git_tx.take() {
+            let _ = tx.send(GitJob::Shutdown);
+        }
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
         }
@@ -1279,6 +1430,9 @@ impl WorkerPool {
             let _ = handle.join();
         }
         if let Some(handle) = self.plugin_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.git_thread.take() {
             let _ = handle.join();
         }
         if let Ok(mut map) = self.self_saves.lock() {

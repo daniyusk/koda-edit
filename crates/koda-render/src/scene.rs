@@ -11,10 +11,10 @@
 use core::fmt::Write;
 
 use koda_core::{
-    CompletionOverlayFrame, FindReplaceOverlayFrame, FoldIndicator, HoverCardFrame,
-    MiniInputVisual, OverlayFrame, PaneRenderFrame, PickerOverlayFrame, Rect, RenameOverlayFrame,
-    RenderFrame, Rgba8, SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame,
-    Tier2IndexingState, TrustState,
+    CompletionOverlayFrame, FindReplaceOverlayFrame, FoldIndicator, GitGutterMarkerKind,
+    HoverCardFrame, MiniInputVisual, OverlayFrame, PaneRenderFrame, PickerOverlayFrame, Rect,
+    RenameOverlayFrame, RenderFrame, Rgba8, SignatureHelpCardFrame, StatusBarFrame, StyleAttrs,
+    TabBarFrame, Tier2IndexingState, TrustState,
 };
 use koda_text::VisualSpanKind;
 
@@ -429,6 +429,31 @@ impl SceneBuilder {
             }
         }
 
+        // 2b. Marcadores de diff Git na calha (barras sólidas Added/Modified + triângulo SDF Deleted).
+        if !pane.git_gutter_markers.is_empty() && !pane.gutter_rect.is_empty() {
+            for marker in &pane.git_gutter_markers {
+                if let Some(clipped) = clip_rect(marker.rect, pane.gutter_rect) {
+                    match marker.kind {
+                        GitGutterMarkerKind::Added | GitGutterMarkerKind::Modified => {
+                            self.quads.push(QuadInstance::solid(
+                                clipped.x,
+                                clipped.y,
+                                clipped.width,
+                                clipped.height,
+                                marker.color,
+                            ));
+                        }
+                        GitGutterMarkerKind::Deleted => {
+                            self.quads.push(QuadInstance::git_delete_triangle(
+                                [clipped.x, clipped.y, clipped.width, clipped.height],
+                                marker.color,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Destaques de busca (`MatchSpan` recortados ao viewport).
         for m in &pane.search_matches {
             if let Some(clipped) = clip_rect(m.rect, pane.text_rect) {
@@ -590,6 +615,26 @@ impl SceneBuilder {
                     true,
                 );
             }
+        }
+
+        // 5b. Anotação esmaecida de *inline blame* Git na linha ativa (Pass 2, zero draw calls extras).
+        if let Some(ref blame) = pane.inline_blame
+            && !blame.text.is_empty()
+        {
+            let baseline_y =
+                compute_baseline_y(blame.y, blame.height, metrics.ascent, metrics.descent);
+            let style_key = FontStyleKey::from_style_attrs(blame.style.attrs);
+            let fg = apply_dim(blame.style.fg, blame.style.attrs);
+            text.shape_into(&blame.text, style_key, &mut self.shaped_scratch);
+            self.emit_shaped_glyphs(
+                blame.x,
+                baseline_y,
+                fg,
+                pane.text_rect,
+                text,
+                subpixel_lcd,
+                true,
+            );
         }
 
         // 6. Sobreposição de composição IME (preedit).
@@ -1366,8 +1411,13 @@ impl SceneBuilder {
         );
         let style_key = FontStyleKey::from_style_attrs(status.style.attrs);
 
-        // Segmento esquerdo: nome do documento + indicador modificado + chord + indexação Tier 2.
+        // Segmento esquerdo: branch Git (passiva) + nome do documento + indicador modificado + chord + indexação Tier 2.
         self.scratch_left.clear();
+        if let Some(ref branch) = status.git_branch
+            && !branch.is_empty()
+        {
+            let _ = write!(self.scratch_left, "[{branch}]  ");
+        }
         self.scratch_left.push_str(&status.document_name);
         if status.is_modified {
             self.scratch_left.push_str(" *");

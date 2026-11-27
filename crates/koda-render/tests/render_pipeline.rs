@@ -502,3 +502,78 @@ fn inlay_pills_and_lsp_floating_cards_render_in_exact_two_draw_calls() {
     assert_eq!(backend.frame_count, 1);
     assert!(backend.last_quads.len() >= 10);
 }
+
+#[test]
+fn scene_builder_renders_git_gutter_bars_sdf_delete_triangle_and_inline_blame_in_two_draw_calls() {
+    use std::sync::Arc;
+
+    let config = FontConfig::default();
+    let measurer = FontTextMeasurer::new(config.clone());
+    let mut text_system = TextSystem::new(config);
+
+    let mut editor = koda_core::EditorCore::new();
+    editor.config_mut().line_height_px = measurer.metrics().line_height;
+    editor.set_trust_state(koda_core::TrustState::Trusted);
+    editor.dispatch(
+        InputEvent::FileLoaded {
+            path: std::path::PathBuf::from("demo.rs"),
+            buffer: koda_text::TextBuffer::from_str("line0\nmodified\nadded\nline3\n"),
+        },
+        &measurer,
+    );
+    let doc_id = editor.workspace().active_document_id().expect("doc");
+    let rev = editor.workspace().document(doc_id).expect("doc").revision();
+    let base = Arc::new(koda_core::BaseBlob::new(
+        "line0\nold1\nline3\nremoved\n".to_owned(),
+    ));
+    let index = koda_core::GitHunkIndex::new(
+        vec![
+            koda_core::GitHunk::new(1, 1, 1, 1), // Modified line 1
+            koda_core::GitHunk::new(2, 0, 2, 1), // Added line 2
+            koda_core::GitHunk::new(3, 1, 4, 0), // Deleted after line 3
+        ],
+        base,
+    );
+    editor.dispatch(
+        InputEvent::GitHunksUpdated {
+            doc_id,
+            rev,
+            index: Some(index),
+        },
+        &measurer,
+    );
+    editor.dispatch(InputEvent::Action(Action::ToggleInlineBlame), &measurer);
+    editor.dispatch(
+        InputEvent::GitBlameReady {
+            doc_id,
+            rev,
+            line_0based: 0,
+            blame: Some(koda_core::GitBlameInfo {
+                short_oid: "363caa5".into(),
+                author: "Daniel".into(),
+                author_time: 1_700_000_000,
+                summary: "feat(koda-git): gutter & blame".into(),
+                is_uncommitted: false,
+            }),
+        },
+        &measurer,
+    );
+
+    let frame = editor.build_render_frame((1024.0, 768.0), &measurer);
+    assert_eq!(frame.panes[0].git_gutter_markers.len(), 3);
+    assert!(frame.panes[0].inline_blame.is_some());
+
+    let mut scene = SceneBuilder::new();
+    let mut backend = NullBackend::new(1024, 768, 1.0);
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend)
+        .expect("render git gutter + inline blame");
+    assert_eq!(backend.frame_count, 1);
+    assert!(
+        backend
+            .last_quads
+            .iter()
+            .any(|q| q.is_git_delete_triangle()),
+        "expected SDF delete triangle quad in Pass 1"
+    );
+}

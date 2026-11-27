@@ -535,6 +535,10 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "editor.fold.level3", label: "Fold: Fold Level 3", shortcut: "Ctrl+K Ctrl+3" },
     CommandSpec { id: "lsp.diagnostic.next", label: "LSP: Next Diagnostic", shortcut: "F8" },
     CommandSpec { id: "lsp.diagnostic.prev", label: "LSP: Previous Diagnostic", shortcut: "Shift+F8" },
+    CommandSpec { id: "git.next_hunk", label: "Git: Next Hunk", shortcut: "Alt+F5" },
+    CommandSpec { id: "git.prev_hunk", label: "Git: Previous Hunk", shortcut: "Shift+Alt+F5" },
+    CommandSpec { id: "git.revert_hunk", label: "Git: Revert Hunk", shortcut: "Ctrl+K Ctrl+R" },
+    CommandSpec { id: "git.toggle_inline_blame", label: "Git: Toggle Inline Blame", shortcut: "Ctrl+K Ctrl+B" },
 ];
 
 /// Especificação dinâmica de um comando registrado declarativamente por uma extensão.

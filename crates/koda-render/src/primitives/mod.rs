@@ -22,6 +22,11 @@ const QUAD_FLAGS_SHIFT: u32 = 16;
 /// alterar o tamanho de 32 bytes nem adicionar draw calls ou texturas.
 pub const QUAD_FLAG_UNDERCURL: u16 = 1 << 0;
 
+/// Flag de [`QuadInstance::border_width_and_flags`] (bit 17) que seleciona o modo
+/// analítico de triângulo SDF apontando para a direita (marcador de deleção Git na
+/// calha) no fragment shader (`quad.wgsl`), mantendo os 32 bytes e os 2 draw calls.
+pub const QUAD_FLAG_GIT_DELETE_TRIANGLE: u16 = 1 << 1;
+
 /// Máscara de bits para o tipo de atlas em `GlyphInstance::atlas_page_and_flags`.
 const ATLAS_KIND_MASK: u32 = 0x0000_0003;
 
@@ -206,6 +211,26 @@ impl QuadInstance {
     pub const fn undercurl_phase_offset_px(self) -> f32 {
         f32::from_bits(self.border_color)
     }
+
+    /// Constrói um triângulo SDF apontando para a direita (Pass 1, 32 bytes) ativando
+    /// [`QUAD_FLAG_GIT_DELETE_TRIANGLE`] nos bits livres de `border_width_and_flags`,
+    /// usado para marcar linhas removidas no Git sem adicionar draw calls nem texturas.
+    #[inline]
+    pub const fn git_delete_triangle(bounds: [f32; 4], color: Rgba8) -> Self {
+        Self {
+            bounds,
+            color: color.to_packed_u32(),
+            border_color: 0,
+            corner_radius: 0.0,
+            border_width_and_flags: (QUAD_FLAG_GIT_DELETE_TRIANGLE as u32) << QUAD_FLAGS_SHIFT,
+        }
+    }
+
+    /// Indica se esta instância utiliza o modo SDF de triângulo de deleção Git.
+    #[inline]
+    pub const fn is_git_delete_triangle(self) -> bool {
+        (self.flags() & QUAD_FLAG_GIT_DELETE_TRIANGLE) != 0
+    }
 }
 
 /// Instância de glifo de 32 bytes submetida no **Draw Call 2** (Pass 2).
@@ -310,5 +335,12 @@ mod tests {
         assert!((curl_1x.border_width_px() - 1.25).abs() < 1e-4);
         assert!((curl_1x.undercurl_phase_offset_px() - 3.5).abs() < 1e-4);
         assert_eq!(bytemuck::bytes_of(&curl_1x).len(), 32);
+
+        let del_tri =
+            QuadInstance::git_delete_triangle([40.0, 12.0, 6.0, 8.0], Rgba8::from_hex_rgb(0xEF4444));
+        assert!(del_tri.is_git_delete_triangle());
+        assert!(!del_tri.is_undercurl());
+        assert_eq!(del_tri.flags(), QUAD_FLAG_GIT_DELETE_TRIANGLE);
+        assert_eq!(bytemuck::bytes_of(&del_tri).len(), 32);
     }
 }

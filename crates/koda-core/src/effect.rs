@@ -331,4 +331,49 @@ pub enum CoreEffect {
         /// Seleções ativas da view focada como pares `(anchor, head)` em bytes UTF-8.
         selections: Vec<(usize, usize)>,
     },
+    /// Solicita ao worker `koda-git` calcular (ou atualizar) o [`crate::GitHunkIndex`]
+    /// de `doc_id` para a revisão `rev`, respeitando o portão `O(1)` de `TextSummary`.
+    GitRefreshDocument {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Caminho absoluto/local do arquivo em disco.
+        path: PathBuf,
+        /// Revisão monotônica associada a `snapshot`.
+        rev: u64,
+        /// Snapshot imutável `O(1)` (`Arc` CoW).
+        snapshot: BufferSnapshot,
+        /// Limite máximo de bytes do documento/blob base (`max_git_diff_bytes`).
+        max_bytes: usize,
+        /// Limite máximo de bytes na maior linha lógica (`max_git_diff_line_bytes`).
+        max_line_bytes: usize,
+        /// Quando `true`, recarrega o blob base `:0:<path>` antes de recalcular o diff.
+        force_reload_base: bool,
+    },
+    /// Notifica o worker `koda-git` que `doc_id` foi fechado (libera cache de blob base e blame LRU).
+    GitCloseDocument {
+        /// Documento fechado.
+        doc_id: DocumentId,
+    },
+    /// Solicita *inline blame* sob demanda para `line_0based` no worker `koda-git`.
+    GitRequestBlame {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
+        /// Revisão monotônica associada a `snapshot`.
+        rev: u64,
+        /// Snapshot imutável `O(1)` (`Arc` CoW).
+        snapshot: BufferSnapshot,
+        /// Linha lógica 0-based consultada.
+        line_0based: u32,
+    },
+    /// Solicita atualização *single-flight* do status Git do workspace (`git status --porcelain=v2 -z`).
+    GitRefreshWorkspaceStatus,
+    /// Ativa ou desativa o timer curto de *debounce* (~200 ms) para recálculo de gutter diffs Git.
+    ScheduleGitDiffDebounce {
+        /// `true` para agendar `InputEvent::GitDiffDebounceTick`; `false` para cancelar.
+        active: bool,
+        /// Atraso alvo em milissegundos (padrão `200`).
+        delay_ms: u32,
+    },
 }

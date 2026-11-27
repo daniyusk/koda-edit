@@ -5,6 +5,7 @@
 //! mantendo o núcleo 100% determinístico e independente de janela.
 
 use core::ops::Range;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::DocumentId;
 use crate::config::{ConfigDiagnostic, EditorConfig};
 use crate::effect::{FormatTrigger, PluginMarkBatch};
+use crate::git::{GitBlameInfo, GitHeadInfo, GitHunkIndex};
 use crate::lsp::{
     LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspResponsePayload,
     LspServerCapabilitiesSummary,
@@ -335,6 +337,42 @@ pub enum InputEvent {
         /// Erro recuperável reportado pelo runtime/guarda (ex.: `OutOfFuel`, `CapabilityDenied`).
         error: Option<CompactString>,
     },
+    /// Atualização passiva do `HEAD` Git lido em Rust puro (funciona mesmo em `Restricted`).
+    GitHeadUpdated {
+        /// Branch ativa ou SHA curto *detached* (`None` fora de repositório Git).
+        head: Option<GitHeadInfo>,
+    },
+    /// Resultado de `git status --porcelain=v2 -z` com máscaras propagadas para diretórios ancestrais.
+    GitStatusUpdated {
+        /// Branch/HEAD reportado nos cabeçalhos do status.
+        head: Option<GitHeadInfo>,
+        /// Máscaras de status (`GIT_STATUS_*`) por arquivo relativo à raiz do repo.
+        file_masks: HashMap<PathBuf, u8>,
+        /// Máscaras agregadas (`OR`) por diretório relativo ancestral.
+        dir_masks: HashMap<PathBuf, u8>,
+    },
+    /// Resultado do cálculo de *gutter diffs* (`imara-diff 0.2.0`) para `(doc_id, rev)`.
+    GitHunksUpdated {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão monotônica correspondente ao cálculo (descarta se obsoleta).
+        rev: u64,
+        /// Novo [`GitHunkIndex`] (ou `None` quando não rastreado, restrito ou acima do limite).
+        index: Option<GitHunkIndex>,
+    },
+    /// Resultado de *inline blame* sob demanda para `(doc_id, rev, line_0based)`.
+    GitBlameReady {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão monotônica do documento no momento da consulta.
+        rev: u64,
+        /// Linha lógica 0-based consultada.
+        line_0based: u32,
+        /// Metadados de blame resolvidos (`None` quando arquivo não rastreado ou indisponível).
+        blame: Option<GitBlameInfo>,
+    },
+    /// Disparo do timer de *debounce* (~200 ms) para recálculo de gutter diffs após edições.
+    GitDiffDebounceTick,
     /// Redimensionamento do viewport da janela em pixels.
     Resize {
         /// Nova largura em pixels.

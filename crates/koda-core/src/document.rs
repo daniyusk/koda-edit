@@ -19,6 +19,7 @@ use koda_text::{
 use crate::arena::DocumentId;
 use crate::effect::PluginMarkBatch;
 use crate::folding::{DocumentFoldState, FoldIndicator};
+use crate::git::{GitBlameInfo, GitHunkIndex};
 use crate::lsp::{
     DiagnosticPayload, DiagnosticStore, InlayHintPayload, InlayHintStore, LspDiagnosticInput,
     LspInlayHintInput, LspPositionEncoding, LspRevisionEntry, LspRevisionRing, LspSyncStatus,
@@ -127,6 +128,8 @@ pub struct Document {
     saved_history_rev: Option<RevisionId>,
     indexing_state: Tier2IndexingState,
     syntax_mode: SyntaxMode,
+    git_hunks: Option<GitHunkIndex>,
+    inline_blame: Option<(u32, GitBlameInfo)>,
 }
 
 impl Document {
@@ -162,6 +165,8 @@ impl Document {
             saved_history_rev: Some(RevisionId::ROOT),
             indexing_state,
             syntax_mode: SyntaxMode::Plain,
+            git_hunks: None,
+            inline_blame: None,
         }
     }
 
@@ -593,6 +598,63 @@ impl Document {
         self.syntax_mode = mode;
     }
 
+    /// Índice de hunks Git deste documento (armazenado fora da `MarkTree`).
+    #[inline]
+    pub fn git_hunks(&self) -> Option<&GitHunkIndex> {
+        self.git_hunks.as_ref()
+    }
+
+    /// Atualiza atomicamente o [`GitHunkIndex`] produzido pelo worker `koda-git`.
+    #[inline]
+    pub fn set_git_hunks(&mut self, index: Option<GitHunkIndex>) {
+        self.git_hunks = index;
+    }
+
+    /// Aplica deslocamento otimista linear ao [`GitHunkIndex`] durante digitação
+    /// (enquanto aguarda recálculo debounced de ~200 ms).
+    #[inline]
+    pub fn apply_git_hunks_optimistic(&mut self, edits: &[koda_text::TextEditEvent]) {
+        if let Some(ref mut index) = self.git_hunks {
+            index.apply_edits_optimistic(edits);
+        }
+        if !edits.is_empty() {
+            self.inline_blame = None;
+        }
+    }
+
+    /// Portão `O(1)` via [`koda_text::TextSummary`] verificando se o documento excede
+    /// os limites de tamanho total ou maior linha lógica para diff/blame Git.
+    #[inline]
+    pub fn exceeds_git_diff_limits(
+        &self,
+        max_git_diff_bytes: usize,
+        max_git_diff_line_bytes: usize,
+    ) -> bool {
+        let summary = self.buffer.summary();
+        summary.bytes > max_git_diff_bytes
+            || (summary.longest_row_bytes as usize) > max_git_diff_line_bytes
+    }
+
+    /// Retorna o *inline blame* atualmente resolvido para `row` (0-based), se coincidir.
+    #[inline]
+    pub fn inline_blame_for_line(&self, row: u32) -> Option<&GitBlameInfo> {
+        self.inline_blame
+            .as_ref()
+            .and_then(|(line, info)| (*line == row).then_some(info))
+    }
+
+    /// Define o *inline blame* resolvido para `row` (0-based).
+    #[inline]
+    pub fn set_inline_blame(&mut self, row: u32, info: Option<GitBlameInfo>) {
+        self.inline_blame = info.map(|b| (row, b));
+    }
+
+    /// Limpa qualquer *inline blame* exibido neste documento.
+    #[inline]
+    pub fn clear_inline_blame(&mut self) {
+        self.inline_blame = None;
+    }
+
     /// Captura um [`BufferSnapshot`] imutável em `O(1)` (`Arc` CoW) marcado com
     /// a revisão atual, pronto para leitura ou gravação fora da thread principal.
     #[inline]
@@ -768,6 +830,8 @@ impl Document {
         self.lsp_version = self.lsp_version.saturating_add(1);
         self.saved_history_rev = Some(RevisionId::ROOT);
         self.modified = false;
+        self.git_hunks = None;
+        self.inline_blame = None;
     }
 
     /// Aplica um [`ChangeSet`] em lote (`Replace All`) em passagem única atômica
@@ -830,6 +894,8 @@ impl Document {
         self.lsp_version = self.lsp_version.saturating_add(1);
         self.saved_history_rev = None;
         self.modified = true;
+        self.git_hunks = None;
+        self.inline_blame = None;
     }
 
     /// Sincroniza na raiz local o progresso mais recente publicado pelo indexador

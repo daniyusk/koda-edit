@@ -25,6 +25,7 @@ use koda_core::{
     SyntaxHighlighter, SyntaxMode, Theme, Tier2IndexingState, TrustState,
     default_config_toml_template,
 };
+use koda_git::GitTrust;
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, PluginRuntime, WorkspaceTrustState};
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, SystemClipboard,
@@ -272,6 +273,7 @@ pub struct KodaApp {
     auto_scroll_next: Option<Instant>,
     auto_scroll_interval: Duration,
     lsp_flush_due: Option<Instant>,
+    git_diff_debounce_due: Option<Instant>,
     hover_dwell_due: Option<Instant>,
 
     modifiers: Modifiers,
@@ -395,6 +397,7 @@ impl KodaApp {
             auto_scroll_next: None,
             auto_scroll_interval: Duration::from_millis(16),
             lsp_flush_due: None,
+            git_diff_debounce_due: None,
             hover_dwell_due: None,
             modifiers: Modifiers::empty(),
             cursor_pos_px: (0.0, 0.0),
@@ -802,6 +805,54 @@ impl KodaApp {
                         snapshot,
                         selections,
                     });
+                }
+                CoreEffect::GitRefreshDocument {
+                    doc_id,
+                    path,
+                    rev,
+                    snapshot,
+                    max_bytes,
+                    max_line_bytes,
+                    force_reload_base,
+                } => {
+                    self.workers.submit(WorkerJob::GitRefreshDocument {
+                        doc_id,
+                        path,
+                        rev,
+                        snapshot,
+                        max_bytes,
+                        max_line_bytes,
+                        force_reload_base,
+                    });
+                }
+                CoreEffect::GitCloseDocument { doc_id } => {
+                    self.workers.submit(WorkerJob::GitCloseDocument { doc_id });
+                }
+                CoreEffect::GitRequestBlame {
+                    doc_id,
+                    path,
+                    rev,
+                    snapshot,
+                    line_0based,
+                } => {
+                    self.workers.submit(WorkerJob::GitRequestBlame {
+                        doc_id,
+                        path,
+                        rev,
+                        snapshot,
+                        line_0based,
+                    });
+                }
+                CoreEffect::GitRefreshWorkspaceStatus => {
+                    self.workers.submit(WorkerJob::GitRefreshStatus);
+                }
+                CoreEffect::ScheduleGitDiffDebounce { active, delay_ms } => {
+                    if active {
+                        let delay = Duration::from_millis(u64::from(delay_ms.clamp(16, 2_000)));
+                        self.git_diff_debounce_due = Some(now + delay);
+                    } else {
+                        self.git_diff_debounce_due = None;
+                    }
                 }
             }
         }
@@ -1241,6 +1292,52 @@ impl KodaApp {
                             | DirtyFlags::LAYOUT,
                     );
                 }
+                WorkerEvent::GitHeadUpdated { head } => {
+                    self.dispatch_core_event(
+                        InputEvent::GitHeadUpdated { head },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::GitStatusUpdated {
+                    head,
+                    file_masks,
+                    dir_masks,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::GitStatusUpdated {
+                            head,
+                            file_masks,
+                            dir_masks,
+                        },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::GitHunksUpdated {
+                    doc_id,
+                    rev,
+                    index,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::GitHunksUpdated { doc_id, rev, index },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::GitBlameReady {
+                    doc_id,
+                    rev,
+                    line_0based,
+                    blame,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::GitBlameReady {
+                            doc_id,
+                            rev,
+                            line_0based,
+                            blame,
+                        },
+                        DirtyFlags::CONTENT,
+                    );
+                }
                 WorkerEvent::IoError {
                     operation,
                     path,
@@ -1272,12 +1369,18 @@ impl KodaApp {
             }
         }
 
-        // 1. Atualiza TrustState no núcleo síncrono, host e supervisor LSP.
+        // 1. Atualiza TrustState no núcleo síncrono, host, worker Git e supervisor LSP.
         self.workspace_trust = match trust_state {
             TrustState::Restricted => WorkspaceTrustState::Restricted,
             TrustState::Trusted => WorkspaceTrustState::Trusted,
             TrustState::StaleConfig => WorkspaceTrustState::StaleConfig,
         };
+        let git_trust = if trust_state.is_trusted() {
+            GitTrust::Trusted
+        } else {
+            GitTrust::Restricted
+        };
+        self.workers.submit(WorkerJob::GitSetTrust { trust: git_trust });
         self.dispatch_core_event(
             InputEvent::WorkspaceTrustChanged { state: trust_state },
             DirtyFlags::CONTENT,
@@ -1788,6 +1891,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
         }
 
+        // 0a. Recálculo debounced (~200 ms) de gutter diffs Git após edições.
+        if let Some(due) = self.git_diff_debounce_due
+            && now >= due
+        {
+            self.git_diff_debounce_due = None;
+            self.dispatch_core_event(InputEvent::GitDiffDebounceTick, DirtyFlags::empty());
+        }
+
         // 0b. Hover por pausa do mouse (*dwell* one-shot — retorna a `ControlFlow::Wait` imediatamente).
         if let Some(due) = self.hover_dwell_due
             && now >= due
@@ -1871,9 +1982,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             .flatten();
         let auto_due = self.auto_scroll_next;
         let lsp_due = self.lsp_flush_due;
+        let git_due = self.git_diff_debounce_due;
         let hover_due = self.hover_dwell_due;
 
-        let next_due = [scroll_due, blink_due, auto_due, lsp_due, hover_due]
+        let next_due = [scroll_due, blink_due, auto_due, lsp_due, git_due, hover_due]
             .into_iter()
             .flatten()
             .min();

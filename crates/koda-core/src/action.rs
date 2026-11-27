@@ -465,6 +465,16 @@ pub enum Action {
         next: bool,
     },
 
+    // --- Integração Git (Etapa 6A.2) ---
+    /// Salta para o próximo hunk Git modificado/adicionado/removido (com auto-unfold).
+    NextHunk,
+    /// Salta para o hunk Git anterior (com auto-unfold).
+    PrevHunk,
+    /// Reverte o hunk Git sob o cursor aplicando um único `ChangeSet` atômico reversível por `Ctrl+Z`.
+    RevertHunk,
+    /// Alterna a exibição sob demanda de *inline blame* esmaecido na linha ativa.
+    ToggleInlineBlame,
+
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).
     Dynamic(CompactString),

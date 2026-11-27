@@ -284,13 +284,21 @@ pub enum ThemeRole {
     FoldPlaceholderBg,
     /// Cor dos indicadores `▾`/`▸` de dobramento na calha (gutter).
     FoldIndicatorFg,
+    /// Cor da barra vertical na calha para linhas adicionadas no Git.
+    GitGutterAdded,
+    /// Cor da barra vertical na calha para linhas modificadas no Git.
+    GitGutterModified,
+    /// Cor do triângulo SDF na calha para linhas removidas no Git.
+    GitGutterDeleted,
+    /// Cor esmaecida do texto de *inline blame* Git na linha ativa.
+    GitInlineBlameFg,
     /// Papel de destaque sintático indexado por `u16` (alinhado a [`syntax_role`]).
     Syntax(u16),
 }
 
 impl ThemeRole {
     /// Quantidade de papéis fixos de interface.
-    pub const UI_COUNT: usize = 44;
+    pub const UI_COUNT: usize = 48;
 
     /// Quantidade total de papéis (UI + sintaxe) suportados pelo [`Theme`].
     pub const COUNT: usize = Self::UI_COUNT + syntax_role::COUNT;
@@ -342,6 +350,10 @@ impl ThemeRole {
             Self::FoldPlaceholderFg => 41,
             Self::FoldPlaceholderBg => 42,
             Self::FoldIndicatorFg => 43,
+            Self::GitGutterAdded => 44,
+            Self::GitGutterModified => 45,
+            Self::GitGutterDeleted => 46,
+            Self::GitInlineBlameFg => 47,
             Self::Syntax(_) => return None,
         })
     }
@@ -428,6 +440,10 @@ impl ThemeRole {
             "fold_placeholder_fg" => Self::FoldPlaceholderFg,
             "fold_placeholder_bg" => Self::FoldPlaceholderBg,
             "fold_indicator_fg" => Self::FoldIndicatorFg,
+            "git_gutter_added" => Self::GitGutterAdded,
+            "git_gutter_modified" => Self::GitGutterModified,
+            "git_gutter_deleted" => Self::GitGutterDeleted,
+            "git_inline_blame_fg" => Self::GitInlineBlameFg,
             _ => return None,
         })
     }
@@ -566,6 +582,10 @@ impl Theme {
                 Style::fg_bg(Rgba8::from_hex_rgb(0x94A3B8), Rgba8::rgba(0x28, 0x33, 0x47, 0xDD)), // FoldPlaceholderFg
                 Style::fg_bg(Rgba8::from_hex_rgb(0x94A3B8), Rgba8::rgba(0x28, 0x33, 0x47, 0xDD)), // FoldPlaceholderBg
                 Style::fg(Rgba8::from_hex_rgb(0x7C899E)),                                 // FoldIndicatorFg
+                Style::fg(Rgba8::from_hex_rgb(0x22C55E)),                                 // GitGutterAdded
+                Style::fg(Rgba8::from_hex_rgb(0x3B82F6)),                                 // GitGutterModified
+                Style::fg(Rgba8::from_hex_rgb(0xEF4444)),                                 // GitGutterDeleted
+                Style::fg(Rgba8::from_hex_rgb(0x64748B)).with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)), // GitInlineBlameFg
             ],
             syntax_styles: [
                 Style::fg(editor_fg),                                                     // 0: Plain
@@ -716,6 +736,10 @@ impl Theme {
                 Style::fg_bg(Rgba8::from_hex_rgb(0x475569), Rgba8::rgba(0xE2, 0xE8, 0xF0, 0xEE)),
                 Style::fg_bg(Rgba8::from_hex_rgb(0x475569), Rgba8::rgba(0xE2, 0xE8, 0xF0, 0xEE)),
                 Style::fg(Rgba8::from_hex_rgb(0x64748B)),
+                Style::fg(Rgba8::from_hex_rgb(0x16A34A)),
+                Style::fg(Rgba8::from_hex_rgb(0x2563EB)),
+                Style::fg(Rgba8::from_hex_rgb(0xDC2626)),
+                Style::fg(Rgba8::from_hex_rgb(0x64748B)).with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)),
             ],
             syntax_styles: [
                 Style::fg(editor_fg),

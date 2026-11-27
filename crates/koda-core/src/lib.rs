@@ -23,6 +23,7 @@ pub mod editor;
 mod editor_lsp;
 pub mod effect;
 pub mod folding;
+pub mod git;
 pub mod hit_test;
 pub mod input;
 pub mod keymap;
@@ -53,6 +54,10 @@ pub use effect::{CoreEffect, FormatTrigger, PluginMarkBatch};
 pub use folding::{
     DocumentFoldState, FoldIndicator, LINE_INDENT_MAX_BYTES, MAX_FOLD_REGIONS,
     compute_indent_fold_ranges, is_off_side_language,
+};
+pub use git::{
+    BaseBlob, DEFAULT_MAX_GIT_DIFF_BYTES, DEFAULT_MAX_GIT_DIFF_LINE_BYTES, GIT_DIFF_DEBOUNCE_MS,
+    GitBlameInfo, GitHeadInfo, GitHunk, GitHunkIndex, GitHunkKind,
 };
 pub use hit_test::{
     ClickTracker, DIVIDER_HIT_SLOP_PX, DragState, HitLayout, HitPaneRows, HitRow, HitSpan,
@@ -85,10 +90,11 @@ pub use overlay::{
 };
 pub use render_frame::{
     CompletionItemVisual, CompletionOverlayFrame, CursorVisual, DiagnosticUndercurlRect,
-    FindReplaceOverlayFrame, HoverCardFrame, HoverLineVisual, ImePreeditVisual, MiniInputVisual,
-    OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect,
-    RenderFrame, RenderRow, RenderSpan, RenameOverlayFrame, ScrollbarVisual, SearchHighlightRect,
-    SelectionRect, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TabItemVisual,
+    FindReplaceOverlayFrame, GitGutterMarkerKind, GitGutterMarkerVisual, HoverCardFrame,
+    HoverLineVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual, OverlayButtonVisual,
+    OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenderFrame,
+    RenderRow, RenderSpan, RenameOverlayFrame, ScrollbarVisual, SearchHighlightRect, SelectionRect,
+    SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TabItemVisual,
 };
 pub use snippet::{
     DeclarativeSnippet, ParsedSnippet, ParsedTabStopGroup, SnippetCatalog, SnippetSession,

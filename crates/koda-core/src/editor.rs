@@ -8,7 +8,7 @@
 //!   scrollbars, destaques de busca e overlays em `O(log N + W_viewport)`.
 
 use core::ops::Range;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,6 +26,7 @@ use crate::completion::CompletionSession;
 use crate::config::{ConfigDiagnostic, EditorConfig, ThemePreset};
 use crate::editor_lsp::PendingWorkspaceEditTx;
 use crate::effect::{CoreEffect, FormatTrigger};
+use crate::git::{GIT_DIFF_DEBOUNCE_MS, GitHeadInfo, GitHunkKind};
 use crate::hit_test::{
     ClickTracker, DragState, HitLayout, HitPaneRows, HitRow, HitSpan, HitTarget, OverlayButtonId,
     SelectionGranularity,
@@ -46,10 +47,11 @@ use crate::overlay::{
     PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
 };
 use crate::render_frame::{
-    CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame, ImePreeditVisual,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
-    PickerOverlayFrame, Rect, RenderFrame, RenderRow, RenderSpan, ScrollbarVisual,
-    SearchHighlightRect, SelectionRect, StatusBarFrame, TabBarFrame, TabItemVisual,
+    CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame, GitGutterMarkerKind,
+    GitGutterMarkerVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual,
+    OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect,
+    RenderFrame, RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect,
+    StatusBarFrame, TabBarFrame, TabItemVisual,
 };
 use crate::snippet::{DeclarativeSnippet, SnippetCatalog, SnippetSession};
 use crate::syntax::{HighlightSpan, SyntaxHighlighter, SyntaxMode};
@@ -172,6 +174,20 @@ pub struct EditorCore {
     format_in_flight: HashMap<DocumentId, u64>,
     /// Salvamento diferido aguardando conclusão do *format-on-save* (`doc_id -> path`).
     pending_save_after_format: HashMap<DocumentId, PathBuf>,
+    /// Estado passivo do `HEAD` Git (exibido na status bar mesmo em `Restricted`).
+    git_head: Option<GitHeadInfo>,
+    /// Máscaras de status Git (`GIT_STATUS_*`) por arquivo relativo.
+    git_file_masks: HashMap<PathBuf, u8>,
+    /// Máscaras agregadas de status Git propagadas para diretórios ancestrais.
+    git_dir_masks: HashMap<PathBuf, u8>,
+    /// Exibe anotação inline esmaecida de `git blame` sob demanda na linha ativa.
+    inline_blame_enabled: bool,
+    /// Documentos editados aguardando recálculo debounced (~200 ms) de gutter diffs.
+    git_dirty_docs: HashSet<DocumentId>,
+    /// Indica se o timer de debounce Git já está agendado no host.
+    git_diff_debounce_scheduled: bool,
+    /// Última tripla `(doc_id, rev, row)` consultada para inline blame (evita duplicatas).
+    last_blame_cursor: Option<(DocumentId, u64, u32)>,
 }
 
 impl Default for EditorCore {
@@ -245,6 +261,13 @@ impl EditorCore {
             extra_language_filenames: HashMap::new(),
             format_in_flight: HashMap::new(),
             pending_save_after_format: HashMap::new(),
+            git_head: None,
+            git_file_masks: HashMap::new(),
+            git_dir_masks: HashMap::new(),
+            inline_blame_enabled: false,
+            git_dirty_docs: HashSet::new(),
+            git_diff_debounce_scheduled: false,
+            last_blame_cursor: None,
         }
     }
 
@@ -311,9 +334,34 @@ impl EditorCore {
         };
         let tab_size = config.tab_size;
         let word_wrap = config.word_wrap;
+        self.inline_blame_enabled = config.git_inline_blame;
         self.config = config;
         self.workspace.apply_view_preferences(tab_size, word_wrap);
         self.config_diagnostics.clear();
+    }
+
+    /// Estado atual do `HEAD` Git lido passivamente (`Branch` ou `Detached`).
+    #[inline]
+    pub fn git_head(&self) -> Option<&GitHeadInfo> {
+        self.git_head.as_ref()
+    }
+
+    /// Mapa de máscaras de status Git por arquivo relativo à raiz do repositório.
+    #[inline]
+    pub fn git_file_masks(&self) -> &HashMap<PathBuf, u8> {
+        &self.git_file_masks
+    }
+
+    /// Mapa de máscaras agregadas de status Git propagadas para diretórios ancestrais.
+    #[inline]
+    pub fn git_dir_masks(&self) -> &HashMap<PathBuf, u8> {
+        &self.git_dir_masks
+    }
+
+    /// Indica se o modo de *inline blame* sob demanda está ativo.
+    #[inline]
+    pub const fn inline_blame_enabled(&self) -> bool {
+        self.inline_blame_enabled
     }
 
     /// Diagnósticos do último erro de recarga do `config.toml`, se houver.
@@ -693,6 +741,10 @@ impl EditorCore {
                         effects.push(CoreEffect::LspDidSave { doc_id, path });
                     }
                 }
+                self.emit_git_refresh_document(doc_id, false, &mut effects);
+                if self.trust_state.is_trusted() {
+                    effects.push(CoreEffect::GitRefreshWorkspaceStatus);
+                }
             }
             InputEvent::FileLoaded { path, buffer } => {
                 let (doc_id, view_id, _pane_id) =
@@ -708,6 +760,7 @@ impl EditorCore {
                     effects.push(effect);
                 }
                 self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                self.emit_git_refresh_document(doc_id, true, &mut effects);
                 self.maybe_open_document_lsp(doc_id, &mut effects);
                 self.apply_pending_navigation_if_matches(doc_id, &path, measurer);
                 self.request_visible_inlay_hints(&mut effects);
@@ -726,6 +779,7 @@ impl EditorCore {
                     doc.reload_from_buffer(buffer);
                     self.workspace.reset_views_for_document(doc_id);
                     self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                    self.emit_git_refresh_document(doc_id, true, &mut effects);
                     self.on_document_full_replaced_lsp(doc_id, &mut effects);
                     if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
                         self.trigger_find_search(&mut effects);
@@ -797,6 +851,7 @@ impl EditorCore {
                     if applied {
                         self.workspace.reset_views_for_document(doc_id);
                         self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                        self.schedule_git_diff_debounce(doc_id, &mut effects);
                         if let Some(before) = before_buf {
                             self.on_document_edited_lsp(
                                 doc_id,
@@ -1050,6 +1105,43 @@ impl EditorCore {
                         ".koda/ changed on disk — run :workspace-trust to re-approve",
                     )),
                 };
+                if state.is_trusted() {
+                    effects.push(CoreEffect::GitRefreshWorkspaceStatus);
+                    let doc_ids: Vec<DocumentId> = self
+                        .workspace
+                        .documents()
+                        .iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    for doc_id in doc_ids {
+                        self.emit_git_refresh_document(doc_id, true, &mut effects);
+                    }
+                    self.last_blame_cursor = None;
+                } else {
+                    self.git_file_masks.clear();
+                    self.git_dir_masks.clear();
+                    self.git_dirty_docs.clear();
+                    self.last_blame_cursor = None;
+                    if self.git_diff_debounce_scheduled {
+                        self.git_diff_debounce_scheduled = false;
+                        effects.push(CoreEffect::ScheduleGitDiffDebounce {
+                            active: false,
+                            delay_ms: 0,
+                        });
+                    }
+                    let doc_ids: Vec<DocumentId> = self
+                        .workspace
+                        .documents()
+                        .iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    for doc_id in doc_ids {
+                        if let Some(doc) = self.workspace.document_mut(doc_id) {
+                            doc.set_git_hunks(None);
+                            doc.clear_inline_blame();
+                        }
+                    }
+                }
             }
             InputEvent::InvokeExternalCommand { command_id, origin } => {
                 if let Ok(extra) =
@@ -1100,6 +1192,50 @@ impl EditorCore {
                     &mut effects,
                 );
             }
+            InputEvent::GitHeadUpdated { head } => {
+                self.git_head = head;
+            }
+            InputEvent::GitStatusUpdated {
+                head,
+                file_masks,
+                dir_masks,
+            } => {
+                if head.is_some() {
+                    self.git_head = head;
+                }
+                self.git_file_masks = file_masks;
+                self.git_dir_masks = dir_masks;
+            }
+            InputEvent::GitHunksUpdated {
+                doc_id,
+                rev,
+                index,
+            } => {
+                if let Some(doc) = self.workspace.document_mut(doc_id)
+                    && doc.revision() == rev
+                {
+                    doc.set_git_hunks(index);
+                }
+            }
+            InputEvent::GitBlameReady {
+                doc_id,
+                rev,
+                line_0based,
+                blame,
+            } => {
+                if let Some(doc) = self.workspace.document_mut(doc_id)
+                    && doc.revision() == rev
+                {
+                    doc.set_inline_blame(line_0based, blame);
+                }
+            }
+            InputEvent::GitDiffDebounceTick => {
+                self.git_diff_debounce_scheduled = false;
+                let dirty: Vec<DocumentId> = self.git_dirty_docs.drain().collect();
+                for doc_id in dirty {
+                    self.emit_git_refresh_document(doc_id, false, &mut effects);
+                }
+            }
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
                 if self.config.word_wrap {
@@ -1107,6 +1243,10 @@ impl EditorCore {
                         .apply_view_preferences(self.config.tab_size, true);
                 }
             }
+        }
+
+        if self.inline_blame_enabled {
+            self.maybe_request_inline_blame(&mut effects);
         }
 
         effects
@@ -1621,6 +1761,18 @@ impl EditorCore {
             }
             Action::JumpToDiagnostic { next } => {
                 self.jump_to_diagnostic(next, measurer);
+            }
+            Action::NextHunk => {
+                self.jump_to_git_hunk(true, measurer);
+            }
+            Action::PrevHunk => {
+                self.jump_to_git_hunk(false, measurer);
+            }
+            Action::RevertHunk => {
+                self.revert_git_hunk_at_cursor(measurer, effects);
+            }
+            Action::ToggleInlineBlame => {
+                self.toggle_inline_blame(effects);
             }
             Action::Dynamic(name) => {
                 let reg_cmd = self
@@ -3264,12 +3416,16 @@ impl EditorCore {
         }
 
         if !result.events.is_empty() {
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.apply_git_hunks_optimistic(&result.events);
+            }
             if let (Some(before), Some(cs)) = (before_buf.as_ref(), changes_for_sync.as_ref()) {
                 self.on_document_edited_lsp(doc_id, before, cs, Some(&result.events), effects);
             } else {
                 self.cancel_lsp_requests_for_doc(doc_id, effects);
             }
             self.emit_update_syntax(doc_id, result.events, false, effects);
+            self.schedule_git_diff_debounce(doc_id, effects);
         }
 
         if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
@@ -3338,12 +3494,16 @@ impl EditorCore {
         }
 
         if !out.events.is_empty() {
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.apply_git_hunks_optimistic(&out.events);
+            }
             if let (Some(before), Some(cs)) = (before_buf.as_ref(), applied_changes.as_ref()) {
                 self.on_document_edited_lsp(doc_id, before, cs, Some(&out.events), effects);
             } else {
                 self.cancel_lsp_requests_for_doc(doc_id, effects);
             }
             self.emit_update_syntax(doc_id, out.events, false, effects);
+            self.schedule_git_diff_debounce(doc_id, effects);
         }
 
         if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
@@ -3803,6 +3963,22 @@ impl EditorCore {
         let mut selections = Vec::new();
         let mut search_matches = Vec::new();
         let mut diagnostic_undercurls = Vec::new();
+        let mut git_gutter_markers = Vec::new();
+        let git_added_color = self.theme.style(ThemeRole::GitGutterAdded).fg;
+        let git_modified_color = self.theme.style(ThemeRole::GitGutterModified).fg;
+        let git_deleted_color = self.theme.style(ThemeRole::GitGutterDeleted).fg;
+        let git_blame_style = self.theme.style(ThemeRole::GitInlineBlameFg);
+        let visible_git_hunks = match (
+            doc_ref.and_then(|d| d.git_hunks()),
+            viewport.rows.first(),
+            viewport.rows.last(),
+        ) {
+            (Some(idx), Some(first), Some(last)) => {
+                idx.hunks_in_line_range(first.logical_row, last.logical_row.saturating_add(1))
+            }
+            _ => &[],
+        };
+        let mut inline_blame: Option<InlineBlameVisual> = None;
         let cell_w = measurer.nominal_cell_width().max(1.0);
 
         for (row_idx, vrow) in viewport.rows.iter().enumerate() {
@@ -3813,6 +3989,51 @@ impl EditorCore {
             } else {
                 None
             };
+
+            // Marcadores de diff Git na borda direita da calha (O(log H + V) sem MarkTree).
+            if vrow.wrap_subrow == 0 && !gutter_rect.is_empty() && !visible_git_hunks.is_empty() {
+                let bar_w = 3.0f32.min(gutter_rect.width * 0.2).max(2.0);
+                let bar_x = (gutter_rect.right() - bar_w - 1.0).max(gutter_rect.x);
+                for hunk in visible_git_hunks {
+                    match hunk.kind() {
+                        GitHunkKind::Added | GitHunkKind::Modified => {
+                            if vrow.logical_row >= hunk.new_start
+                                && vrow.logical_row < hunk.new_end()
+                            {
+                                let (kind, color) = if hunk.kind() == GitHunkKind::Added {
+                                    (GitGutterMarkerKind::Added, git_added_color)
+                                } else {
+                                    (GitGutterMarkerKind::Modified, git_modified_color)
+                                };
+                                git_gutter_markers.push(GitGutterMarkerVisual {
+                                    rect: Rect::new(bar_x, row_y, bar_w, lh),
+                                    kind,
+                                    color,
+                                });
+                            }
+                        }
+                        GitHunkKind::Deleted => {
+                            let tri_w = 6.0f32.min(gutter_rect.width * 0.35).max(4.0);
+                            let tri_h = 8.0f32.min(lh * 0.6).max(5.0);
+                            let tri_x = (gutter_rect.right() - tri_w - 1.0).max(gutter_rect.x);
+                            if hunk.new_start == 0 && vrow.logical_row == 0 {
+                                git_gutter_markers.push(GitGutterMarkerVisual {
+                                    rect: Rect::new(tri_x, row_y, tri_w, tri_h),
+                                    kind: GitGutterMarkerKind::Deleted,
+                                    color: git_deleted_color,
+                                });
+                            } else if hunk.new_start > 0 && vrow.logical_row == hunk.new_start - 1 {
+                                let tri_y = (row_y + lh - tri_h * 0.5).max(row_y);
+                                git_gutter_markers.push(GitGutterMarkerVisual {
+                                    rect: Rect::new(tri_x, tri_y, tri_w, tri_h),
+                                    kind: GitGutterMarkerKind::Deleted,
+                                    color: git_deleted_color,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
 
             let mut spans = Vec::with_capacity(vrow.spans.len());
             let mut hit_spans = Vec::with_capacity(vrow.spans.len());
@@ -3942,6 +4163,27 @@ impl EditorCore {
                 spans: hit_spans,
             });
             row_fold_indices.push((vrow.fold_row, vrow.wrap_subrow));
+            if self.inline_blame_enabled
+                && is_focused
+                && is_active_line
+                && vrow.wrap_subrow == 0
+                && inline_blame.is_none()
+                && let Some(blame) = doc_ref.and_then(|d| d.inline_blame_for_line(vrow.logical_row))
+            {
+                let end_x = spans
+                    .last()
+                    .map_or(text_rect.x - scroll_x, |s| s.x + s.width);
+                let blame_x = (end_x + cell_w * 3.0).max(text_rect.x);
+                if blame_x < text_rect.right() {
+                    inline_blame = Some(InlineBlameVisual {
+                        x: blame_x,
+                        y: row_y,
+                        height: lh,
+                        text: blame.format_inline(),
+                        style: git_blame_style,
+                    });
+                }
+            }
             rows.push(RenderRow {
                 logical_row: vrow.logical_row,
                 wrap_subrow: vrow.wrap_subrow,
@@ -4070,6 +4312,8 @@ impl EditorCore {
             rows,
             search_matches,
             diagnostic_undercurls,
+            git_gutter_markers,
+            inline_blame,
             selections,
             cursors,
             ime_preedit,
@@ -4462,6 +4706,7 @@ impl EditorCore {
             .map(|d| CompactString::new(format!("config.toml {}", d.format_short())));
 
         let active_lsp_progress = self.lsp_progress.values().next().cloned();
+        let git_branch = self.git_head.as_ref().map(GitHeadInfo::status_label);
 
         if let Some(view_id) = self.workspace.active_view_id()
             && let Some(view) = self.workspace.view(view_id)
@@ -4494,6 +4739,7 @@ impl EditorCore {
                 trust_state,
                 diagnostic_counts: doc.diagnostics().counts(),
                 lsp_status,
+                git_branch,
             };
         }
 
@@ -4515,6 +4761,7 @@ impl EditorCore {
             trust_state,
             diagnostic_counts: DiagnosticCounts::default(),
             lsp_status: active_lsp_progress,
+            git_branch,
         }
     }
 
@@ -4670,7 +4917,258 @@ impl EditorCore {
                     });
                 }
                 effects.push(CoreEffect::CloseSyntax { doc_id: *doc_id });
+                self.git_dirty_docs.remove(doc_id);
+                if self.git_dirty_docs.is_empty() && self.git_diff_debounce_scheduled {
+                    self.git_diff_debounce_scheduled = false;
+                    effects.push(CoreEffect::ScheduleGitDiffDebounce {
+                        active: false,
+                        delay_ms: 0,
+                    });
+                }
+                effects.push(CoreEffect::GitCloseDocument { doc_id: *doc_id });
             }
+        }
+    }
+
+    // ========================================================================
+    // Integração Git Headless (Gutter Hunks, Navegação, Reversão e Blame)
+    // ========================================================================
+
+    fn emit_git_refresh_document(
+        &self,
+        doc_id: DocumentId,
+        force_reload_base: bool,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        if !self.trust_state.is_trusted() {
+            return;
+        }
+        let Some(doc) = self.workspace.document(doc_id) else {
+            return;
+        };
+        let Some(path) = doc.path() else {
+            return;
+        };
+        if doc.exceeds_git_diff_limits(
+            self.config.max_git_diff_bytes,
+            self.config.max_git_diff_line_bytes,
+        ) {
+            return;
+        }
+        effects.push(CoreEffect::GitRefreshDocument {
+            doc_id,
+            path: path.to_path_buf(),
+            rev: doc.revision(),
+            snapshot: doc.snapshot(),
+            max_bytes: self.config.max_git_diff_bytes,
+            max_line_bytes: self.config.max_git_diff_line_bytes,
+            force_reload_base,
+        });
+    }
+
+    fn schedule_git_diff_debounce(&mut self, doc_id: DocumentId, effects: &mut Vec<CoreEffect>) {
+        if !self.trust_state.is_trusted() {
+            return;
+        }
+        let Some(doc) = self.workspace.document(doc_id) else {
+            return;
+        };
+        if doc.path().is_none() {
+            return;
+        }
+        if doc.exceeds_git_diff_limits(
+            self.config.max_git_diff_bytes,
+            self.config.max_git_diff_line_bytes,
+        ) {
+            if let Some(doc_mut) = self.workspace.document_mut(doc_id) {
+                doc_mut.set_git_hunks(None);
+            }
+            return;
+        }
+        self.git_dirty_docs.insert(doc_id);
+        self.git_diff_debounce_scheduled = true;
+        effects.push(CoreEffect::ScheduleGitDiffDebounce {
+            active: true,
+            delay_ms: GIT_DIFF_DEBOUNCE_MS,
+        });
+    }
+
+    fn maybe_request_inline_blame(&mut self, effects: &mut Vec<CoreEffect>) {
+        if !self.inline_blame_enabled || !self.trust_state.is_trusted() {
+            return;
+        }
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some(view) = self.workspace.view(view_id) else {
+            return;
+        };
+        let doc_id = view.doc_id();
+        let head = view.selections.primary().head;
+        let Some(doc) = self.workspace.document(doc_id) else {
+            return;
+        };
+        let Some(path) = doc.path() else {
+            return;
+        };
+        if doc.exceeds_git_diff_limits(
+            self.config.max_git_diff_bytes,
+            self.config.max_git_diff_line_bytes,
+        ) {
+            return;
+        }
+        let row = doc
+            .buffer()
+            .try_byte_to_point(head)
+            .map_or(0, |pt| pt.row);
+        let key = (doc_id, doc.revision(), row);
+        if self.last_blame_cursor == Some(key) {
+            return;
+        }
+        self.last_blame_cursor = Some(key);
+        effects.push(CoreEffect::GitRequestBlame {
+            doc_id,
+            path: path.to_path_buf(),
+            rev: doc.revision(),
+            snapshot: doc.snapshot(),
+            line_0based: row,
+        });
+    }
+
+    fn jump_to_git_hunk(&mut self, next: bool, measurer: &dyn TextMeasurer) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some(view) = self.workspace.view(view_id) else {
+            return;
+        };
+        let doc_id = view.doc_id();
+        let head = view.selections.primary().head;
+        let target_row = {
+            let Some(doc) = self.workspace.document(doc_id) else {
+                return;
+            };
+            let current_row = doc
+                .buffer()
+                .try_byte_to_point(head)
+                .map_or(0, |pt| pt.row);
+            let Some(index) = doc.git_hunks() else {
+                self.status_notice = Some(CompactString::const_new("No Git hunks in buffer"));
+                return;
+            };
+            let hunk = if next {
+                index.next_hunk_after(current_row)
+            } else {
+                index.prev_hunk_before(current_row)
+            };
+            let Some(h) = hunk else {
+                self.status_notice = Some(CompactString::const_new("No Git hunks in buffer"));
+                return;
+            };
+            h.anchor_line()
+        };
+        self.go_to_line(target_row, measurer);
+    }
+
+    fn revert_git_hunk_at_cursor(
+        &mut self,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some(doc_id) = self.workspace.view(view_id).map(|v| v.doc_id()) else {
+            return;
+        };
+        let head = match self.workspace.view(view_id) {
+            Some(v) => v.selections.primary().head,
+            None => return,
+        };
+
+        let (changeset, before_buf) = {
+            let Some(doc) = self.workspace.document(doc_id) else {
+                return;
+            };
+            let current_row = doc
+                .buffer()
+                .try_byte_to_point(head)
+                .map_or(0, |pt| pt.row);
+            let Some(index) = doc.git_hunks() else {
+                self.status_notice = Some(CompactString::const_new("No Git hunk at cursor"));
+                return;
+            };
+            let Some(hunk) = index.hunk_at_line(current_row) else {
+                self.status_notice = Some(CompactString::const_new("No Git hunk at cursor"));
+                return;
+            };
+            let Ok(Some(cs)) = index.build_revert_changeset(doc.buffer(), hunk, doc.line_ending())
+            else {
+                return;
+            };
+            let before = (doc.lsp_status() == LspSyncStatus::Open).then(|| doc.buffer().clone());
+            (cs, before)
+        };
+
+        let applied = if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
+            doc.break_history_coalesce();
+            let ok = doc
+                .apply_bulk_changeset(&changeset, &mut view.selections)
+                .is_ok();
+            if ok {
+                doc.break_history_coalesce();
+                view.preferred_x = None;
+                view.ime_preedit = None;
+            }
+            ok
+        } else {
+            false
+        };
+
+        if applied {
+            self.workspace.reset_views_for_document(doc_id);
+            if let Some(view) = self.workspace.view_mut(view_id) {
+                view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
+            }
+            self.emit_update_syntax(doc_id, Vec::new(), true, effects);
+            if let Some(before) = before_buf {
+                self.on_document_edited_lsp(doc_id, &before, &changeset, None, effects);
+            } else {
+                self.cancel_lsp_requests_for_doc(doc_id, effects);
+            }
+            self.emit_git_refresh_document(doc_id, false, effects);
+            self.status_notice = Some(CompactString::const_new("Reverted Git hunk"));
+            if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
+                self.trigger_find_search(effects);
+            }
+        }
+    }
+
+    fn toggle_inline_blame(&mut self, effects: &mut Vec<CoreEffect>) {
+        self.inline_blame_enabled = !self.inline_blame_enabled;
+        self.last_blame_cursor = None;
+        if self.inline_blame_enabled {
+            if !self.trust_state.is_trusted() {
+                self.status_notice = Some(CompactString::const_new(
+                    "Git inline blame requires a trusted workspace (:workspace-trust)",
+                ));
+            } else {
+                self.status_notice = Some(CompactString::const_new("Git inline blame enabled"));
+                self.maybe_request_inline_blame(effects);
+            }
+        } else {
+            let doc_ids: Vec<DocumentId> = self
+                .workspace
+                .documents()
+                .iter()
+                .map(|(id, _)| id)
+                .collect();
+            for doc_id in doc_ids {
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.clear_inline_blame();
+                }
+            }
+            self.status_notice = Some(CompactString::const_new("Git inline blame disabled"));
         }
     }
 
@@ -4883,6 +5381,7 @@ impl EditorCore {
                     view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
                 }
                 self.emit_update_syntax(doc_id, Vec::new(), true, effects);
+                self.schedule_git_diff_debounce(doc_id, effects);
                 if let Some(before) = before_buf {
                     self.on_document_edited_lsp(doc_id, &before, &cs, None, effects);
                 }
@@ -5122,6 +5621,7 @@ impl EditorCore {
                     view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
                 }
                 self.emit_update_syntax(doc_id, Vec::new(), true, effects);
+                self.schedule_git_diff_debounce(doc_id, effects);
                 if let Some(before) = before_buf {
                     self.on_document_edited_lsp(doc_id, &before, &cs, None, effects);
                 }
@@ -5826,6 +6326,10 @@ fn command_id_to_action(id: &str) -> Option<Action> {
         "editor.fold.level4" => Action::FoldLevel(4),
         "lsp.diagnostic.next" => Action::JumpToDiagnostic { next: true },
         "lsp.diagnostic.prev" => Action::JumpToDiagnostic { next: false },
+        "git.next_hunk" => Action::NextHunk,
+        "git.prev_hunk" => Action::PrevHunk,
+        "git.revert_hunk" => Action::RevertHunk,
+        "git.toggle_inline_blame" => Action::ToggleInlineBlame,
         other => {
             if let Some(theme_id) = other.strip_prefix("theme.")
                 && !theme_id.is_empty()

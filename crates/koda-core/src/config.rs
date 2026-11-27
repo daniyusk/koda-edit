@@ -123,6 +123,14 @@ pub struct EditorConfig {
     pub format_timeout_ms: u64,
     /// Timeout rígido em milissegundos para *format-on-save* (padrão 1000 ms).
     pub format_on_save_timeout_ms: u64,
+
+    // --- Integração Git da Fase 6A (ADR-006) ---
+    /// Limite máximo de bytes do documento/blob para diff e blame Git (`O(1)`, padrão 4 MiB).
+    pub max_git_diff_bytes: usize,
+    /// Limite máximo de bytes na maior linha lógica para diff e blame Git (`O(1)`, padrão 32 KiB).
+    pub max_git_diff_line_bytes: usize,
+    /// Habilita exibição inline esmaecida de `git blame` na linha do cursor (padrão `false`).
+    pub git_inline_blame: bool,
 }
 
 impl Default for EditorConfig {
@@ -154,6 +162,9 @@ impl Default for EditorConfig {
             max_format_line_bytes: 64 * 1024,
             format_timeout_ms: 3_000,
             format_on_save_timeout_ms: 1_000,
+            max_git_diff_bytes: 4 * 1024 * 1024,
+            max_git_diff_line_bytes: 32 * 1024,
+            git_inline_blame: false,
         }
     }
 }
@@ -185,7 +196,11 @@ pub const fn default_config_toml_template() -> &'static str {
         "max_bytes = 2097152     # 2 MiB\n",
         "max_line_bytes = 65536  # 64 KiB\n",
         "timeout_ms = 3000\n",
-        "on_save_timeout_ms = 1000\n",
+        "on_save_timeout_ms = 1000\n\n",
+        "[git]\n",
+        "max_diff_bytes = 4194304      # 4 MiB\n",
+        "max_diff_line_bytes = 32768   # 32 KiB\n",
+        "inline_blame = false\n",
     )
 }
 
@@ -264,6 +279,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [format]",
+                    &mut diagnostics,
+                ),
+            },
+            "git" => match item.as_table() {
+                Some(table) => parse_git_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [git]",
                     &mut diagnostics,
                 ),
             },
@@ -650,6 +674,67 @@ fn parse_format_section(
                 source,
                 key.span,
                 &format!("unknown key 'format.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
+fn parse_git_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "max_diff_bytes" => match item.as_i64() {
+                Some(v) if (64 * 1024..=64 * 1024 * 1024).contains(&v) => {
+                    cfg.max_git_diff_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "git.max_diff_bytes must be between 65536 and 67108864",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "git.max_diff_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            "max_diff_line_bytes" => match item.as_i64() {
+                Some(v) if (1024..=1024 * 1024).contains(&v) => {
+                    cfg.max_git_diff_line_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "git.max_diff_line_bytes must be between 1024 and 1048576",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "git.max_diff_line_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            "inline_blame" => match item.as_bool() {
+                Some(b) => cfg.git_inline_blame = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "git.inline_blame must be a boolean",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                &format!("unknown key 'git.{other}'"),
                 diagnostics,
             ),
         }

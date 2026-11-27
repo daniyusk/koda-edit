@@ -584,6 +584,21 @@ impl KeyResolver {
             Action::FoldLevel(3),
         );
 
+        // Integração Git (Etapa 6A.2)
+        r.bind(KeyStroke::named(NamedKey::F(5), Modifiers::ALT), Action::NextHunk);
+        r.bind(
+            KeyStroke::named(NamedKey::F(5), Modifiers::SHIFT | Modifiers::ALT),
+            Action::PrevHunk,
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('r', ctrl)],
+            Action::RevertHunk,
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('b', ctrl)],
+            Action::ToggleInlineBlame,
+        );
+
         // Contexto SnippetActive (Tab / Shift+Tab / Escape — tem precedência sobre inserção de Tab)
         let snippet_ctx = ContextMatcher::always()
             .require_flags(ContextFlags::SNIPPET_ACTIVE)

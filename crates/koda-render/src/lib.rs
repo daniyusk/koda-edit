@@ -23,7 +23,9 @@ pub use backend::{
     WgpuBackend,
 };
 pub use clipboard::{ClipboardError, SystemClipboard};
-pub use primitives::{GlyphAtlasKind, GlyphInstance, QUAD_FLAG_UNDERCURL, QuadInstance};
+pub use primitives::{
+    GlyphAtlasKind, GlyphInstance, QUAD_FLAG_GIT_DELETE_TRIANGLE, QUAD_FLAG_UNDERCURL, QuadInstance,
+};
 pub use scene::SceneBuilder;
 pub use text::{
     CachedGlyph, FontConfig, FontId, FontManager, FontMetrics, FontStyleKey, FontTextMeasurer,

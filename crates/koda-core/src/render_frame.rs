@@ -146,6 +146,43 @@ pub struct DiagnosticUndercurlRect {
     pub severity: DiagnosticSeverity,
 }
 
+/// Modalidade geométrica de um marcador de diff Git na calha (gutter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitGutterMarkerKind {
+    /// Barra vertical sólida de linhas adicionadas.
+    Added,
+    /// Barra vertical sólida de linhas modificadas.
+    Modified,
+    /// Triângulo SDF apontando para a direita indicando remoção de linhas.
+    Deleted,
+}
+
+/// Marcador de diff Git projetado na calha de um painel (Pass 1, `QuadInstance` 32 B).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GitGutterMarkerVisual {
+    /// Geometria do marcador em coordenadas do viewport (dentro de `gutter_rect`).
+    pub rect: Rect,
+    /// Modalidade geométrica (`Added`, `Modified` ou `Deleted`).
+    pub kind: GitGutterMarkerKind,
+    /// Cor semântica resolvida pelo tema (`GitGutterAdded`/`Modified`/`Deleted`).
+    pub color: Rgba8,
+}
+
+/// Anotação esmaecida de *inline blame* Git projetada após o final da linha ativa (Pass 2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineBlameVisual {
+    /// Coordenada X em pixels após o fim do conteúdo da linha ativa.
+    pub x: f32,
+    /// Coordenada Y em pixels (topo da linha ativa).
+    pub y: f32,
+    /// Altura da linha em pixels.
+    pub height: f32,
+    /// Texto compacto formatado (`"Autor (sha) • resumo"` ou `"You • Not Committed Yet"`).
+    pub text: CompactString,
+    /// Estilo esmaecido/itálico resolvido pelo tema (`ThemeRole::GitInlineBlameFg`).
+    pub style: Style,
+}
+
 /// Representação geométrica de um cursor visível no painel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CursorVisual {
@@ -541,6 +578,10 @@ pub struct PaneRenderFrame {
     pub search_matches: Vec<SearchHighlightRect>,
     /// Segmentos de *undercurl* de diagnósticos LSP visíveis no painel (ordenados por prioridade).
     pub diagnostic_undercurls: Vec<DiagnosticUndercurlRect>,
+    /// Marcadores de diff Git visíveis na calha do painel (barras + triângulos SDF).
+    pub git_gutter_markers: Vec<GitGutterMarkerVisual>,
+    /// Anotação esmaecida de *inline blame* Git na linha ativa, quando habilitada e disponível.
+    pub inline_blame: Option<InlineBlameVisual>,
     /// Retângulos de seleção visíveis no painel.
     pub selections: Vec<SelectionRect>,
     /// Cursores visíveis no painel.
@@ -588,6 +629,8 @@ pub struct StatusBarFrame {
     pub diagnostic_counts: DiagnosticCounts,
     /// Status/progresso LSP compacto (ex.: `"rust-analyzer: Indexing"`, `"LSP: Offline"`).
     pub lsp_status: Option<CompactString>,
+    /// Branch ou SHA curto do `HEAD` Git lido passivamente (ex.: `"git:main"`), inclusive em `Restricted`.
+    pub git_branch: Option<CompactString>,
 }
 
 /// Quadro completo e independente de GPU produzido por [`crate::EditorCore::build_render_frame`].

@@ -31,6 +31,7 @@ crossbeam-channel = "0.5"
 frizbee = { version = "0.13", default-features = false, features = ["std"] }
 ignore = { workspace = true }
 koda-core = { path = "../koda-core" }
+koda-git = { path = "../koda-git" }
 koda-lsp = { path = "../koda-lsp" }
 koda-plugin = { path = "../koda-plugin" }
 koda-render = { path = "../koda-render" }

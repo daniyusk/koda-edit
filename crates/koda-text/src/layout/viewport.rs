@@ -71,6 +71,23 @@ impl BufferSnapshot {
     pub fn estimate_tier2_touched_bytes(&self, changeset: &crate::edit::ChangeSet) -> usize {
         self.buffer.estimate_tier2_touched_bytes(changeset)
     }
+
+    /// Lê até `dst.len()` bytes a partir de `start_byte` alinhados em fronteira UTF-8,
+    /// contornando estritamente o `LruPageCache` interativo em documentos Tier 2.
+    #[inline]
+    pub fn read_range_bypass_lru<'a>(
+        &self,
+        start_byte: usize,
+        dst: &'a mut [u8],
+    ) -> io::Result<&'a str> {
+        self.buffer.read_range_bypass_lru(start_byte, dst)
+    }
+
+    /// Verifica se `offset` é uma fronteira válida UTF-8 e não divide um par `\r\n`.
+    #[inline]
+    pub fn try_is_valid_edit_boundary(&self, offset: ByteOffset) -> io::Result<bool> {
+        self.buffer.try_is_valid_edit_boundary(offset)
+    }
 }
 
 /// Coordenada visual projetada pelo [`DisplayMap`].

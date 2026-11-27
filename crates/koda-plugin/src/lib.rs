@@ -25,14 +25,29 @@
 
 use std::path::PathBuf;
 
+pub mod capability;
 pub mod diff;
 pub mod format;
 pub mod manifest;
 pub mod registry;
 pub mod trust;
+pub mod wasm;
 
+pub use capability::{
+    CapabilityError, CapabilityGuard, ExecOutput, PreparedCommand, build_sanitized_env,
+    is_sensitive_env_var, validate_workspace_relative_path,
+};
 pub use diff::{
     INTRA_HUNK_REFINE_MAX_BYTES, compute_minimal_edits, edits_to_changeset, filter_edits_to_range,
+};
+pub use wasm::{
+    DEFAULT_MODULE_CACHE_CAPACITY, DEFAULT_STORE_IDLE_TIMEOUT, ERR_CAPABILITY_DENIED,
+    ERR_EXEC_DENIED, ERR_GIT_DENIED, ERR_INVALID_ARG, ERR_INVALID_MEMORY, ERR_INVALID_UTF8,
+    ERR_IO, ERR_LIMIT_EXCEEDED, ERR_READ_BUDGET_EXCEEDED, ERR_UNTRUSTED_WORKSPACE,
+    MAX_EDITS_PER_INVOCATION, MAX_INSERT_BYTES_PER_INVOCATION, MAX_MARK_MESSAGE_BYTES,
+    MAX_READ_BUDGET_PER_CALL, MAX_RESPONSE_BYTES, MAX_SLICE_BYTES, MAX_WASM_TABLE_ELEMENTS,
+    PaginatedBufferReader, PaginatedReadError, STORE_RECYCLE_MEMORY_BYTES, WasmCommandOutput,
+    WasmCommandRequest, WasmPluginError, WasmPluginRuntime,
 };
 pub use format::{
     DEFAULT_MANUAL_FORMAT_TIMEOUT_MS, DEFAULT_MAX_FORMAT_BYTES, DEFAULT_MAX_FORMAT_LINE_BYTES,

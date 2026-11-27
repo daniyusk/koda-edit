@@ -42,7 +42,34 @@ impl IsolatedChild {
         cwd: &Path,
         stdin_piped: bool,
     ) -> io::Result<(Self, Option<ChildStdin>, ChildStdout, ChildStderr)> {
+        Self::spawn_inner(program, args, env, cwd, stdin_piped, false)
+    }
+
+    /// Inicia um processo filho isolado limpando integralmente o ambiente herdado
+    /// (`Command::env_clear`) e fornecendo exclusivamente as variáveis sanitizadas
+    /// em `env` (exigido pelo `CapabilityGuard` da Fase 5).
+    pub fn spawn_sanitized_stdio(
+        program: &Path,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+        stdin_piped: bool,
+    ) -> io::Result<(Self, Option<ChildStdin>, ChildStdout, ChildStderr)> {
+        Self::spawn_inner(program, args, env, cwd, stdin_piped, true)
+    }
+
+    fn spawn_inner(
+        program: &Path,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+        stdin_piped: bool,
+        clear_env: bool,
+    ) -> io::Result<(Self, Option<ChildStdin>, ChildStdout, ChildStderr)> {
         let mut cmd = Command::new(program);
+        if clear_env {
+            cmd.env_clear();
+        }
         cmd.args(args)
             .current_dir(cwd)
             .stdin(if stdin_piped {

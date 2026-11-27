@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use compact_str::CompactString;
 use koda_text::{
     BufferSnapshot, BulkApplyResult, ChangeSet, EditError, History, IndexingProgress,
-    MARK_LAYER_SNIPPET_TABSTOPS, MarkTree, RevisionId, SelectionSet, TextBuffer, Transaction,
-    TransactionResult, UndoRedoOutcome, apply_bulk_changeset,
+    MARK_LAYER_SNIPPET_TABSTOPS, MarkError, MarkTree, PluginId, RevisionId, SelectionSet,
+    TextBuffer, Transaction, TransactionResult, UndoRedoOutcome, apply_bulk_changeset,
 };
 
 use crate::arena::DocumentId;
+use crate::effect::PluginMarkBatch;
 use crate::lsp::{
     DiagnosticPayload, DiagnosticStore, InlayHintPayload, InlayHintStore, LspDiagnosticInput,
     LspInlayHintInput, LspPositionEncoding, LspRevisionEntry, LspRevisionRing, LspSyncStatus,
@@ -385,6 +386,17 @@ impl Document {
         self.marks.remove_layer(MARK_LAYER_SNIPPET_TABSTOPS);
     }
 
+    /// Substitui atomicamente as marcas do plugin `batch.plugin_id` na sua camada
+    /// isolada (`bits 8..=31`) da [`MarkTree`], sujeito ao teto de `10_000` marcas.
+    pub fn apply_plugin_marks(&mut self, batch: &PluginMarkBatch) -> Result<usize, MarkError> {
+        self.marks.replace_plugin_marks(batch.plugin_id, &batch.marks)
+    }
+
+    /// Remove cirurgicamente todas as marcas pertencentes a `plugin_id` neste documento.
+    pub fn clear_plugin_marks(&mut self, plugin_id: PluginId) -> usize {
+        self.marks.clear_plugin(plugin_id)
+    }
+
     /// Caminho opcional em disco associado ao documento.
     #[inline]
     pub fn path(&self) -> Option<&Path> {
@@ -581,7 +593,7 @@ impl Document {
         self.history = History::default();
         self.diagnostics.clear_all(&mut self.marks);
         self.inlays.clear_all(&mut self.marks);
-        self.marks.remove_layer(MARK_LAYER_SNIPPET_TABSTOPS);
+        self.marks.clear();
         self.lsp_revisions.clear();
         self.revision = self.revision.saturating_add(1);
         self.lsp_version = self.lsp_version.saturating_add(1);
@@ -634,7 +646,7 @@ impl Document {
         self.history = History::default();
         self.diagnostics.clear_all(&mut self.marks);
         self.inlays.clear_all(&mut self.marks);
-        self.marks.remove_layer(MARK_LAYER_SNIPPET_TABSTOPS);
+        self.marks.clear();
         self.lsp_revisions.clear();
         self.revision = self.revision.saturating_add(1);
         self.lsp_version = self.lsp_version.saturating_add(1);

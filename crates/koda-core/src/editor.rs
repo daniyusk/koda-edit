@@ -1064,6 +1064,29 @@ impl EditorCore {
                     &mut effects,
                 );
             }
+            InputEvent::PluginResult {
+                plugin_id,
+                command_id,
+                doc_id,
+                expected_rev,
+                edits,
+                marks,
+                response_message,
+                error,
+            } => {
+                self.apply_plugin_result(
+                    plugin_id,
+                    command_id,
+                    doc_id,
+                    expected_rev,
+                    edits,
+                    marks,
+                    response_message,
+                    error,
+                    measurer,
+                    &mut effects,
+                );
+            }
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
                 if self.config.word_wrap {
@@ -1569,16 +1592,43 @@ impl EditorCore {
                 self.exit_snippet_session();
             }
             Action::Dynamic(name) => {
-                let requires_trusted = self
+                let reg_cmd = self
                     .registered_commands
                     .iter()
                     .find(|c| c.id == name)
+                    .cloned();
+                let requires_trusted = reg_cmd
+                    .as_ref()
                     .is_some_and(|c| c.requires_trusted_workspace);
                 if requires_trusted && !self.trust_state.is_trusted() {
                     self.status_notice = Some(CompactString::const_new(
                         "Command requires a trusted workspace (:workspace-trust)",
                     ));
                 } else {
+                    if let Some(cmd) = reg_cmd
+                        && let Some(plugin_id) = cmd.plugin_id
+                        && let Some(view_id) = self.workspace.active_view_id()
+                        && let Some(view) = self.workspace.view(view_id)
+                    {
+                        let doc_id = view.doc_id();
+                        let selections: Vec<(usize, usize)> = view
+                            .selections
+                            .ranges()
+                            .iter()
+                            .map(|r| (r.anchor.0, r.head.0))
+                            .collect();
+                        if let Some(doc) = self.workspace.document(doc_id) {
+                            effects.push(CoreEffect::InvokePluginCommand {
+                                plugin_id,
+                                command_id: name.clone(),
+                                doc_id,
+                                expected_rev: doc.revision(),
+                                path: doc.path().map(Path::to_path_buf),
+                                snapshot: doc.snapshot(),
+                                selections,
+                            });
+                        }
+                    }
                     self.last_dynamic_action = Some(name);
                 }
             }
@@ -4577,6 +4627,230 @@ impl EditorCore {
                 snapshot: doc.snapshot(),
                 rev: doc.revision(),
             });
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "campos explícitos do evento PluginResult sem acoplamento ao crate koda-plugin"
+    )]
+    fn apply_plugin_result(
+        &mut self,
+        plugin_id: koda_text::PluginId,
+        command_id: CompactString,
+        doc_id: DocumentId,
+        expected_rev: u64,
+        edits: Vec<(Range<usize>, CompactString)>,
+        marks: Option<crate::effect::PluginMarkBatch>,
+        response_message: Option<CompactString>,
+        error: Option<CompactString>,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        if let Some(err_msg) = error {
+            self.status_notice = Some(CompactString::new(format!(
+                "Plugin '{command_id}': {err_msg}"
+            )));
+            return;
+        }
+
+        let Some(doc) = self.workspace.document(doc_id) else {
+            return;
+        };
+
+        // 1. Validação estrita de revisão: descarta resultado obsoleto sem corromper edições.
+        if doc.revision() != expected_rev {
+            self.status_notice = Some(CompactString::new(format!(
+                "Discarded stale result from plugin '{command_id}'"
+            )));
+            return;
+        }
+
+        let doc_len = doc.buffer().len();
+
+        // 2. Pré-validação de limites UTF-8 e fronteiras `\r\n` para TODAS as edições e marcas
+        //    antes de realizar qualquer mutação no buffer ou na `MarkTree`.
+        for (range, _) in &edits {
+            if range.start > range.end || range.end > doc_len {
+                self.status_notice = Some(CompactString::new(format!(
+                    "Rejected out-of-bounds edit from plugin '{command_id}'"
+                )));
+                return;
+            }
+            let start_ok = doc
+                .buffer()
+                .try_is_valid_edit_boundary(ByteOffset(range.start))
+                .unwrap_or(false);
+            let end_ok = doc
+                .buffer()
+                .try_is_valid_edit_boundary(ByteOffset(range.end))
+                .unwrap_or(false);
+            if !start_ok || !end_ok {
+                self.status_notice = Some(CompactString::new(format!(
+                    "Rejected edit breaking UTF-8 or CRLF boundary from plugin '{command_id}'"
+                )));
+                return;
+            }
+        }
+
+        if let Some(ref batch) = marks {
+            if batch.plugin_id != plugin_id || batch.plugin_id.is_core() {
+                self.status_notice = Some(CompactString::new(format!(
+                    "Rejected invalid PluginId in mark batch from '{command_id}'"
+                )));
+                return;
+            }
+            if batch.marks.len() > koda_text::MAX_MARKS_PER_PLUGIN_PER_DOC {
+                self.status_notice = Some(CompactString::new(format!(
+                    "Rejected mark batch exceeding {} marks from plugin '{command_id}'",
+                    koda_text::MAX_MARKS_PER_PLUGIN_PER_DOC
+                )));
+                return;
+            }
+            for spec in &batch.marks {
+                if spec.range.start > spec.range.end || spec.range.end > doc_len {
+                    self.status_notice = Some(CompactString::new(format!(
+                        "Rejected out-of-bounds mark from plugin '{command_id}'"
+                    )));
+                    return;
+                }
+                let start_ok = doc
+                    .buffer()
+                    .try_is_valid_edit_boundary(ByteOffset(spec.range.start))
+                    .unwrap_or(false);
+                let end_ok = doc
+                    .buffer()
+                    .try_is_valid_edit_boundary(ByteOffset(spec.range.end))
+                    .unwrap_or(false);
+                if !start_ok || !end_ok {
+                    self.status_notice = Some(CompactString::new(format!(
+                        "Rejected mark breaking UTF-8 or CRLF boundary from plugin '{command_id}'"
+                    )));
+                    return;
+                }
+            }
+        }
+
+        // 3. Constrói `ChangeSet` canônico (rejeita edições sobrepostas antes de mutar).
+        let changeset = if edits.is_empty() {
+            None
+        } else {
+            match ChangeSet::from_edits(
+                doc_len,
+                edits
+                    .iter()
+                    .map(|(r, text)| (ByteOffset(r.start)..ByteOffset(r.end), text.as_str())),
+            ) {
+                Ok(cs) if !cs.is_identity() => Some(cs),
+                Ok(_) => None,
+                Err(err) => {
+                    self.status_notice = Some(CompactString::new(format!(
+                        "Rejected invalid ChangeSet from plugin '{command_id}': {err}"
+                    )));
+                    return;
+                }
+            }
+        };
+
+        // 4. Comita primeiro o `PluginMarkBatch` (em coordenadas pré-edição do snapshot)
+        //    para que `apply_bulk_changeset` projete automaticamente as marcas para as
+        //    coordenadas pós-edição se houver `ChangeSet`.
+        if let Some(ref batch) = marks
+            && let Some(doc_mut) = self.workspace.document_mut(doc_id)
+            && let Err(err) = doc_mut.apply_plugin_marks(batch)
+        {
+            self.status_notice = Some(CompactString::new(format!(
+                "Failed to apply plugin marks for '{command_id}': {err}"
+            )));
+            return;
+        }
+
+        // 5. Comita o `ChangeSet` atômico (1 passo de Undo, preservação de cursores/MarkTree).
+        if let Some(cs) = changeset {
+            let before_buf = self
+                .workspace
+                .document(doc_id)
+                .map(|d| d.buffer().clone());
+
+            let active_view_for_doc = self
+                .workspace
+                .active_view_id()
+                .filter(|&vid| self.workspace.view(vid).is_some_and(|v| v.doc_id() == doc_id));
+
+            let applied = if let Some(vid) = active_view_for_doc {
+                let mut sel = self
+                    .workspace
+                    .view(vid)
+                    .map(|v| v.selections.clone())
+                    .unwrap_or_else(|| SelectionSet::point(ByteOffset::ZERO));
+                let ok = if let Some(doc_mut) = self.workspace.document_mut(doc_id) {
+                    doc_mut.break_history_coalesce();
+                    doc_mut.apply_bulk_changeset(&cs, &mut sel).is_ok()
+                } else {
+                    false
+                };
+                if ok {
+                    if let Some(view) = self.workspace.view_mut(vid) {
+                        view.selections = sel;
+                        view.preferred_x = None;
+                    }
+                    let other_views: Vec<ViewId> = self
+                        .workspace
+                        .views()
+                        .iter()
+                        .filter(|&(id, v)| id != vid && v.doc_id() == doc_id)
+                        .map(|(id, _)| id)
+                        .collect();
+                    for other_vid in other_views {
+                        if let Some(v) = self.workspace.view_mut(other_vid) {
+                            v.selections = v.selections.transform(&cs, Assoc::After);
+                            v.preferred_x = None;
+                        }
+                    }
+                }
+                ok
+            } else {
+                let mut dummy = SelectionSet::point(ByteOffset::ZERO);
+                let ok = if let Some(doc_mut) = self.workspace.document_mut(doc_id) {
+                    doc_mut.break_history_coalesce();
+                    doc_mut.apply_bulk_changeset(&cs, &mut dummy).is_ok()
+                } else {
+                    false
+                };
+                if ok {
+                    let all_views: Vec<ViewId> = self
+                        .workspace
+                        .views()
+                        .iter()
+                        .filter(|&(_, v)| v.doc_id() == doc_id)
+                        .map(|(id, _)| id)
+                        .collect();
+                    for vid in all_views {
+                        if let Some(v) = self.workspace.view_mut(vid) {
+                            v.selections = v.selections.transform(&cs, Assoc::After);
+                            v.preferred_x = None;
+                        }
+                    }
+                }
+                ok
+            };
+
+            if applied {
+                self.workspace.reset_views_for_document(doc_id);
+                if let Some(vid) = active_view_for_doc
+                    && let Some(view) = self.workspace.view_mut(vid)
+                {
+                    view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
+                }
+                self.emit_update_syntax(doc_id, Vec::new(), true, effects);
+                if let Some(before) = before_buf {
+                    self.on_document_edited_lsp(doc_id, &before, &cs, None, effects);
+                }
+            }
+        }
+
+        if let Some(msg) = response_message {
+            self.status_notice = Some(msg);
         }
     }
 

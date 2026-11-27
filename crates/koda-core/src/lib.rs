@@ -48,7 +48,7 @@ pub use config::{
 };
 pub use document::{Document, LineEnding, Tier2IndexingState};
 pub use editor::{AcceptedLspResponse, EditorCore};
-pub use effect::{CoreEffect, FormatTrigger};
+pub use effect::{CoreEffect, FormatTrigger, PluginMarkBatch};
 pub use hit_test::{
     ClickTracker, DIVIDER_HIT_SLOP_PX, DragState, HitLayout, HitPaneRows, HitRow, HitSpan,
     HitTarget, MULTI_CLICK_MAX_DIST_PX, MULTI_CLICK_MAX_DT_MS, OverlayButtonId,

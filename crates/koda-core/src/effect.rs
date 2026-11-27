@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use koda_text::{BufferSnapshot, TextEditEvent};
+use koda_text::{BufferSnapshot, PluginId, PluginMarkSpec, TextEditEvent};
 
 use crate::arena::DocumentId;
 use crate::config::EditorConfig;
@@ -19,6 +19,16 @@ use crate::lsp::{
 };
 use crate::overlay::PickerKind;
 use crate::render_frame::Rect;
+
+/// Lote atômico de marcas produzidas por um plugin para atualização da sua camada
+/// isolada na `MarkTree` (`bits 8..=31`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginMarkBatch {
+    /// Identificador numérico estável do plugin (`1..=65535`).
+    pub plugin_id: PluginId,
+    /// Marcas a gravar atomicamente na camada do plugin (vazio = limpa marcas do plugin).
+    pub marks: Vec<PluginMarkSpec>,
+}
 
 /// Motivo de disparo de uma operação de formatação ([`CoreEffect::FormatBuffer`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -302,5 +312,23 @@ pub enum CoreEffect {
     CancelFormat {
         /// Documento cuja formatação em andamento deve ser abortada.
         doc_id: DocumentId,
+    },
+    /// Solicita ao worker de plugins (`koda-plugin-worker`) executar um comando de
+    /// plugin sandboxed fora da thread principal sobre o `BufferSnapshot` CoW `O(1)`.
+    InvokePluginCommand {
+        /// Identificador textual da extensão dona do comando (ex.: `"my_ext"`).
+        plugin_id: CompactString,
+        /// Identificador canônico do comando a executar.
+        command_id: CompactString,
+        /// Documento alvo ativo no instante do disparo.
+        doc_id: DocumentId,
+        /// Revisão monotônica esperada do documento no instante da captura do snapshot.
+        expected_rev: u64,
+        /// Caminho em disco associado ao documento, se existir.
+        path: Option<PathBuf>,
+        /// Snapshot imutável `O(1)` (`Arc` CoW) do buffer.
+        snapshot: BufferSnapshot,
+        /// Seleções ativas da view focada como pares `(anchor, head)` em bytes UTF-8.
+        selections: Vec<(usize, usize)>,
     },
 }

@@ -22,14 +22,23 @@
 //! - `query_overlapping` poda subárvores em $O(1)$ por `child_layer_mask` e
 //!   `child_max_end`.
 
+mod plugin;
+
 use core::fmt;
 use core::ops::Range;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrayvec::ArrayVec;
 
 use crate::edit::{Assoc, ChangeSet, Operation};
 use crate::tree::ByteOffset;
+
+pub use plugin::{
+    MARK_PLUGIN_LAYER_COUNT, MARK_PLUGIN_LAYER_START, MARK_PLUGIN_LAYERS_MASK,
+    MAX_MARKS_PER_PLUGIN_PER_DOC, MarkMeta, PluginId, PluginLayerAllocator, PluginLayerSlot,
+    PluginMarkSpec,
+};
 
 /// Capacidade máxima de [`SpanEntry`] em cada folha da [`MarkTree`].
 pub const MARK_MAX_ENTRIES: usize = 32;
@@ -166,6 +175,17 @@ pub enum MarkError {
     },
     /// Espaço de 24 bits de [`MarkId`] esgotado (`> 16.777.215`).
     IdExhausted,
+    /// Identificador [`PluginId::CORE`] (`0`) não é permitido em operações de plugin.
+    InvalidPluginId,
+    /// Quantidade de marcas submetidas por um plugin excede [`MAX_MARKS_PER_PLUGIN_PER_DOC`].
+    PluginMarkLimitExceeded {
+        /// Plugin infrator.
+        plugin_id: PluginId,
+        /// Quantidade solicitada no lote.
+        count: usize,
+        /// Teto máximo permitido por plugin/documento (`10_000`).
+        max: usize,
+    },
 }
 
 impl fmt::Display for MarkError {
@@ -182,6 +202,20 @@ impl fmt::Display for MarkError {
             }
             Self::IdExhausted => {
                 write!(f, "espaço de identificadores MarkId (24 bits) esgotado")
+            }
+            Self::InvalidPluginId => {
+                write!(f, "PluginId(0) é reservado ao núcleo/LSP; esperado 1..=65535")
+            }
+            Self::PluginMarkLimitExceeded {
+                plugin_id,
+                count,
+                max,
+            } => {
+                write!(
+                    f,
+                    "plugin {} excedeu o limite de marcas por documento ({count} > {max})",
+                    plugin_id.0
+                )
             }
         }
     }
@@ -796,7 +830,11 @@ impl MarkRoot {
 pub struct MarkTree {
     root: MarkRoot,
     len: usize,
+    inactive_count: usize,
+    plugin_inactive_count: usize,
     next_id: u32,
+    plugin_allocator: PluginLayerAllocator,
+    plugin_meta: HashMap<MarkId, MarkMeta>,
 }
 
 impl Default for MarkTree {
@@ -813,7 +851,11 @@ impl MarkTree {
         Self {
             root: MarkRoot::Leaf(Arc::new(MarkLeafNode::empty())),
             len: 0,
+            inactive_count: 0,
+            plugin_inactive_count: 0,
             next_id: 0,
+            plugin_allocator: PluginLayerAllocator::new(),
+            plugin_meta: HashMap::new(),
         }
     }
 
@@ -835,11 +877,29 @@ impl MarkTree {
         self.root.layer_mask()
     }
 
+    /// Referência ao [`PluginLayerAllocator`] deste documento (camadas `8..=31`).
+    #[inline]
+    #[must_use]
+    pub const fn plugin_allocator(&self) -> &PluginLayerAllocator {
+        &self.plugin_allocator
+    }
+
+    /// Consulta os metadados externos ([`MarkMeta`]) de uma marca de plugin por [`MarkId`].
+    #[inline]
+    #[must_use]
+    pub fn mark_meta(&self, id: MarkId) -> Option<&MarkMeta> {
+        self.plugin_meta.get(&id)
+    }
+
     /// Remove todas as marcas da árvore (mantendo a sequência monotônica de [`MarkId`]).
     #[inline]
     pub fn clear(&mut self) {
         self.root = MarkRoot::Leaf(Arc::new(MarkLeafNode::empty()));
         self.len = 0;
+        self.inactive_count = 0;
+        self.plugin_inactive_count = 0;
+        self.plugin_allocator.clear();
+        self.plugin_meta.clear();
     }
 
     /// Insere um novo intervalo persistente em `layer_id` (`0..32`) com as
@@ -910,35 +970,44 @@ impl MarkTree {
         if self.len == 0 {
             return false;
         }
-        let removed = match &mut self.root {
+        let removed_entry = match &mut self.root {
             MarkRoot::Leaf(leaf_arc) => {
                 let leaf = Arc::make_mut(leaf_arc);
                 if let Some(pos) = leaf.entries.iter().position(|e| e.id() == id) {
-                    leaf.entries.remove(pos);
+                    let entry = leaf.entries.remove(pos);
                     if leaf.entries.is_empty() {
                         leaf.byte_span = 0;
                     }
                     leaf.recompute_aggregates();
-                    true
+                    Some(entry)
                 } else {
-                    false
+                    None
                 }
             }
             MarkRoot::Internal(node_arc) => {
-                let (removed, _) = remove_id_in_internal(node_arc, id, None);
-                if removed {
+                let (removed_entry, _) = remove_id_in_internal(node_arc, id, None);
+                if removed_entry.is_some() {
                     self.root.collapse_if_needed();
                 }
-                removed
+                removed_entry
             }
         };
-        if removed {
+        if let Some(entry) = removed_entry {
             self.len -= 1;
+            if !entry.is_active() {
+                self.inactive_count = self.inactive_count.saturating_sub(1);
+                if entry.layer_id() >= MARK_PLUGIN_LAYER_START {
+                    self.plugin_inactive_count = self.plugin_inactive_count.saturating_sub(1);
+                }
+            }
+            self.plugin_meta.remove(&id);
             if self.len == 0 {
                 self.root = MarkRoot::Leaf(Arc::new(MarkLeafNode::empty()));
             }
+            true
+        } else {
+            false
         }
-        removed
     }
 
     /// Remove a marca identificada por `id` sabendo que ela pertence a `layer_id`,
@@ -947,7 +1016,7 @@ impl MarkTree {
         if self.len == 0 || (layer_id as usize) >= MARK_LAYER_COUNT {
             return false;
         }
-        let removed = match &mut self.root {
+        let removed_entry = match &mut self.root {
             MarkRoot::Leaf(leaf_arc) => {
                 let leaf = Arc::make_mut(leaf_arc);
                 if let Some(pos) = leaf
@@ -955,74 +1024,301 @@ impl MarkTree {
                     .iter()
                     .position(|e| e.id() == id && e.layer_id() == layer_id)
                 {
-                    leaf.entries.remove(pos);
+                    let entry = leaf.entries.remove(pos);
                     if leaf.entries.is_empty() {
                         leaf.byte_span = 0;
                     }
                     leaf.recompute_aggregates();
-                    true
+                    Some(entry)
                 } else {
-                    false
+                    None
                 }
             }
             MarkRoot::Internal(node_arc) => {
-                let (removed, _) = remove_id_in_internal(node_arc, id, Some(layer_id));
-                if removed {
+                let (removed_entry, _) = remove_id_in_internal(node_arc, id, Some(layer_id));
+                if removed_entry.is_some() {
                     self.root.collapse_if_needed();
                 }
-                removed
+                removed_entry
             }
         };
-        if removed {
+        if let Some(entry) = removed_entry {
             self.len -= 1;
+            if !entry.is_active() {
+                self.inactive_count = self.inactive_count.saturating_sub(1);
+                if entry.layer_id() >= MARK_PLUGIN_LAYER_START {
+                    self.plugin_inactive_count = self.plugin_inactive_count.saturating_sub(1);
+                }
+            }
+            self.plugin_meta.remove(&id);
             if self.len == 0 {
                 self.root = MarkRoot::Leaf(Arc::new(MarkLeafNode::empty()));
             }
+            true
+        } else {
+            false
         }
-        removed
     }
 
     /// Remove todas as marcas pertencentes a `layer_id` (`0..32`), retornando a
     /// quantidade de entradas removidas.
     ///
-    /// Nota: remove tanto marcas ativas quanto inativas dessa camada; quando
-    /// nenhuma marca da camada está presente, retorna `0` sem percorrer subárvores
-    /// cuja `child_layer_mask` já garanta ausência (ou percorre se houver inativas).
+    /// Quando não existem marcas inativas na árvore, subárvores cujo bit em
+    /// `child_layer_mask` seja zero são podadas em $O(1)$.
     pub fn remove_layer(&mut self, layer_id: u8) -> usize {
         if self.len == 0 || (layer_id as usize) >= MARK_LAYER_COUNT {
             return 0;
         }
         let bit = 1u32 << layer_id;
-        let removed = match &mut self.root {
+        let has_inactive = if layer_id >= MARK_PLUGIN_LAYER_START {
+            self.plugin_inactive_count > 0
+        } else {
+            self.inactive_count > 0
+        };
+        if !has_inactive && (self.root.layer_mask() & bit) == 0 {
+            return 0;
+        }
+        let meta = &mut self.plugin_meta;
+        let (removed, removed_inactive) = match &mut self.root {
             MarkRoot::Leaf(leaf_arc) => {
                 if !leaf_arc.entries.iter().any(|e| e.layer_id() == layer_id) {
                     return 0;
                 }
                 let leaf = Arc::make_mut(leaf_arc);
-                let before = leaf.entries.len();
-                leaf.entries.retain(|e| e.layer_id() != layer_id);
-                let count = before - leaf.entries.len();
+                let mut count = 0usize;
+                let mut inactive = 0usize;
+                leaf.entries.retain(|e| {
+                    if e.layer_id() == layer_id {
+                        count += 1;
+                        if !e.is_active() {
+                            inactive += 1;
+                        }
+                        meta.remove(&e.id());
+                        false
+                    } else {
+                        true
+                    }
+                });
                 if leaf.entries.is_empty() {
                     leaf.byte_span = 0;
                 }
                 leaf.recompute_aggregates();
-                count
+                (count, inactive)
             }
             MarkRoot::Internal(node_arc) => {
-                // Fast-path quando a camada está completamente ausente (sem marcas ativas
-                // nem inativas); verificamos se há entradas inativas apenas se necessário.
-                let (count, _) = remove_layer_in_internal(node_arc, layer_id, bit);
+                let (count, inactive, _) =
+                    remove_layer_in_internal(node_arc, layer_id, bit, has_inactive, meta);
                 if count > 0 {
                     self.root.collapse_if_needed();
                 }
-                count
+                (count, inactive)
             }
         };
         self.len -= removed;
+        self.inactive_count = self.inactive_count.saturating_sub(removed_inactive);
+        if layer_id >= MARK_PLUGIN_LAYER_START {
+            self.plugin_inactive_count = self
+                .plugin_inactive_count
+                .saturating_sub(removed_inactive);
+        }
         if self.len == 0 {
             self.root = MarkRoot::Leaf(Arc::new(MarkLeafNode::empty()));
         }
         removed
+    }
+
+    /// Remove cirurgicamente todas as marcas pertencentes a `plugin_id` (`1..=65535`),
+    /// podando em $O(1)$ toda subárvore onde o bit da camada alocada é zero.
+    ///
+    /// - Para até 24 plugins simultâneos (slot exclusivo 1:1), remove diretamente pela camada.
+    /// - Em overflow (> 24 plugins compartilhando o mesmo bit via hash), desambigua
+    ///   estritamente por `owner: PluginId` na arena externa [`MarkMeta`], preservando
+    ///   intactas as marcas de todos os demais plugins no mesmo bit.
+    pub fn clear_plugin(&mut self, plugin_id: PluginId) -> usize {
+        if plugin_id.is_core() {
+            return 0;
+        }
+        let Some(slot) = self.plugin_allocator.get(plugin_id) else {
+            return 0;
+        };
+
+        let layer_id = slot.layer_id;
+        let bit = slot.layer_bit();
+        let shared = slot.shared;
+        let has_inactive = self.plugin_inactive_count > 0;
+
+        let (removed, removed_inactive) = if self.len == 0
+            || (!has_inactive && (self.root.layer_mask() & bit) == 0)
+        {
+            (0, 0)
+        } else {
+            let meta = &mut self.plugin_meta;
+            match &mut self.root {
+                MarkRoot::Leaf(leaf_arc) => {
+                    if !has_inactive && (leaf_arc.layer_mask & bit) == 0 {
+                        (0, 0)
+                    } else {
+                        let leaf = Arc::make_mut(leaf_arc);
+                        let mut count = 0usize;
+                        let mut inactive = 0usize;
+                        leaf.entries.retain(|e| {
+                            if entry_matches_plugin(*e, layer_id, plugin_id, shared, meta) {
+                                count += 1;
+                                if !e.is_active() {
+                                    inactive += 1;
+                                }
+                                meta.remove(&e.id());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if leaf.entries.is_empty() {
+                            leaf.byte_span = 0;
+                        }
+                        leaf.recompute_aggregates();
+                        (count, inactive)
+                    }
+                }
+                MarkRoot::Internal(node_arc) => {
+                    let (count, inactive, _) = remove_plugin_in_internal(
+                        node_arc,
+                        layer_id,
+                        bit,
+                        plugin_id,
+                        shared,
+                        has_inactive,
+                        meta,
+                    );
+                    if count > 0 {
+                        self.root.collapse_if_needed();
+                    }
+                    (count, inactive)
+                }
+            }
+        };
+
+        self.len -= removed;
+        self.inactive_count = self.inactive_count.saturating_sub(removed_inactive);
+        self.plugin_inactive_count = self
+            .plugin_inactive_count
+            .saturating_sub(removed_inactive);
+        if self.len == 0 {
+            self.root = MarkRoot::Leaf(Arc::new(MarkLeafNode::empty()));
+        }
+        self.plugin_allocator.release(plugin_id);
+        removed
+    }
+
+    /// Substitui atomicamente todas as marcas de `plugin_id` pelo lote `batch`,
+    /// respeitando o teto rígido de [`MAX_MARKS_PER_PLUGIN_PER_DOC`] (`10_000`) marcas
+    /// por plugin/documento.
+    ///
+    /// Valida integralmente `plugin_id`, o teto, todos os intervalos e o espaço de
+    /// [`MarkId`] **antes** de remover as marcas anteriores (garantia transacional forte).
+    pub fn replace_plugin_marks(
+        &mut self,
+        plugin_id: PluginId,
+        batch: &[PluginMarkSpec],
+    ) -> Result<usize, MarkError> {
+        if plugin_id.is_core() {
+            return Err(MarkError::InvalidPluginId);
+        }
+        if batch.len() > MAX_MARKS_PER_PLUGIN_PER_DOC {
+            return Err(MarkError::PluginMarkLimitExceeded {
+                plugin_id,
+                count: batch.len(),
+                max: MAX_MARKS_PER_PLUGIN_PER_DOC,
+            });
+        }
+
+        // Pré-validação completa antes de qualquer mutação na árvore.
+        for spec in batch {
+            if spec.range.start > spec.range.end {
+                return Err(MarkError::InvalidRange {
+                    start: spec.range.start,
+                    end: spec.range.end,
+                });
+            }
+            let span_len = spec.range.end - spec.range.start;
+            if u32::try_from(span_len).is_err() {
+                return Err(MarkError::SpanTooLong { len: span_len });
+            }
+        }
+        if (self.next_id as usize).saturating_add(batch.len()) > (MARK_MAX_ID as usize) + 1 {
+            return Err(MarkError::IdExhausted);
+        }
+
+        self.clear_plugin(plugin_id);
+        if batch.is_empty() {
+            return Ok(0);
+        }
+
+        let slot = self.plugin_allocator.allocate(plugin_id)?;
+        let layer_id = slot.layer_id;
+
+        for spec in batch {
+            let len_u32 = (spec.range.end - spec.range.start) as u32;
+            let id = MarkId(self.next_id);
+            self.next_id = self.next_id.saturating_add(1);
+
+            let entry = SpanEntry::new(
+                0,
+                len_u32,
+                id,
+                spec.start_bias,
+                spec.end_bias,
+                layer_id,
+                true,
+            );
+            self.insert_entry_at(spec.range.start, entry);
+            self.plugin_meta.insert(
+                id,
+                MarkMeta {
+                    owner: plugin_id,
+                    kind: spec.kind,
+                    color_rgba: spec.color_rgba,
+                    message: spec.message.clone(),
+                },
+            );
+            self.len += 1;
+        }
+
+        Ok(batch.len())
+    }
+
+    /// Consulta todas as marcas ativas pertencentes exclusivamente a `plugin_id` que
+    /// se sobrepõem a `range`, podando subárvores em $O(1)$ pelo bit do slot e
+    /// desambiguando por [`MarkMeta::owner`] quando o slot está compartilhado.
+    pub fn query_plugin_marks(
+        &self,
+        range: Range<usize>,
+        plugin_id: PluginId,
+        out: &mut Vec<ResolvedSpan>,
+    ) {
+        if plugin_id.is_core() {
+            return;
+        }
+        let Some(slot) = self.plugin_allocator.get(plugin_id) else {
+            return;
+        };
+        let start_len = out.len();
+        self.query_overlapping(range, slot.layer_bit(), out);
+        if slot.shared {
+            let mut write = start_len;
+            for read in start_len..out.len() {
+                let span = out[read];
+                if self
+                    .plugin_meta
+                    .get(&span.id)
+                    .is_some_and(|m| m.owner == plugin_id)
+                {
+                    out[write] = span;
+                    write += 1;
+                }
+            }
+            out.truncate(write);
+        }
     }
 
     /// Alterna o bit `active` da marca `id` sem desalocar ou remover sua âncora.
@@ -1033,22 +1329,42 @@ impl MarkTree {
         if self.len == 0 {
             return false;
         }
-        match &mut self.root {
+        let changed = match &mut self.root {
             MarkRoot::Leaf(leaf_arc) => {
                 if !leaf_arc.entries.iter().any(|e| e.id() == id) {
                     return false;
                 }
                 let leaf = Arc::make_mut(leaf_arc);
+                let mut found = None;
                 for e in &mut leaf.entries {
                     if e.id() == id {
+                        let was_active = e.is_active();
+                        let layer_id = e.layer_id();
                         e.set_active(active);
                         leaf.recompute_aggregates();
-                        return true;
+                        found = Some((was_active, layer_id));
+                        break;
                     }
                 }
-                false
+                found
             }
             MarkRoot::Internal(node_arc) => set_active_in_internal(node_arc, id, active),
+        };
+        if let Some((was_active, layer_id)) = changed {
+            if was_active && !active {
+                self.inactive_count += 1;
+                if layer_id >= MARK_PLUGIN_LAYER_START {
+                    self.plugin_inactive_count += 1;
+                }
+            } else if !was_active && active {
+                self.inactive_count = self.inactive_count.saturating_sub(1);
+                if layer_id >= MARK_PLUGIN_LAYER_START {
+                    self.plugin_inactive_count = self.plugin_inactive_count.saturating_sub(1);
+                }
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -1392,7 +1708,7 @@ fn remove_id_in_internal(
     node_arc: &mut Arc<MarkInternalNode>,
     id: MarkId,
     layer_filter: Option<u8>,
-) -> (bool, bool) {
+) -> (Option<SpanEntry>, bool) {
     let count = node_arc.child_count();
     for idx in 0..count {
         let (found, child_empty) = match &node_arc.children {
@@ -1407,17 +1723,17 @@ fn remove_id_in_internal(
                         unreachable!();
                     };
                     let leaf_mut = Arc::make_mut(&mut leaves_mut[idx]);
-                    leaf_mut.entries.remove(pos);
+                    let entry = leaf_mut.entries.remove(pos);
                     leaf_mut.recompute_aggregates();
-                    (true, leaf_mut.entries.is_empty())
+                    (Some(entry), leaf_mut.entries.is_empty())
                 } else {
-                    (false, false)
+                    (None, false)
                 }
             }
             MarkChildArray::Internal(_) => {
                 // Só clona o nó se o filho efetivamente contiver `id`.
                 if !subtree_contains_id(&node_arc.children, idx, id, layer_filter) {
-                    (false, false)
+                    (None, false)
                 } else {
                     let node = Arc::make_mut(node_arc);
                     let MarkChildArray::Internal(nodes_mut) = &mut node.children else {
@@ -1428,17 +1744,17 @@ fn remove_id_in_internal(
             }
         };
 
-        if found {
+        if found.is_some() {
             let node = Arc::make_mut(node_arc);
             if child_empty {
                 node.remove_empty_child(idx);
             } else {
                 node.refresh_child(idx);
             }
-            return (true, node.child_count() == 0);
+            return (found, node.child_count() == 0);
         }
     }
-    (false, false)
+    (None, false)
 }
 
 fn subtree_contains_id(
@@ -1492,33 +1808,48 @@ fn remove_layer_in_internal(
     node_arc: &mut Arc<MarkInternalNode>,
     layer_id: u8,
     bit: u32,
-) -> (usize, bool) {
+    has_inactive: bool,
+    meta: &mut HashMap<MarkId, MarkMeta>,
+) -> (usize, usize, bool) {
     let mut total_removed = 0usize;
+    let mut total_inactive = 0usize;
     let mut idx = 0usize;
 
     while idx < node_arc.child_count() {
         let has_active = (node_arc.child_layer_mask[idx] & bit) != 0;
-        if !has_active && !subtree_contains_layer(&node_arc.children, idx, layer_id, bit) {
+        if !has_active && (!has_inactive || !subtree_contains_layer(&node_arc.children, idx, layer_id, bit)) {
             idx += 1;
             continue;
         }
 
         let node = Arc::make_mut(node_arc);
-        let (removed, child_empty) = match &mut node.children {
+        let (removed, removed_inactive, child_empty) = match &mut node.children {
             MarkChildArray::Leaf(leaves) => {
                 let leaf = Arc::make_mut(&mut leaves[idx]);
-                let before = leaf.entries.len();
-                leaf.entries.retain(|e| e.layer_id() != layer_id);
-                let count = before - leaf.entries.len();
+                let mut count = 0usize;
+                let mut inactive = 0usize;
+                leaf.entries.retain(|e| {
+                    if e.layer_id() == layer_id {
+                        count += 1;
+                        if !e.is_active() {
+                            inactive += 1;
+                        }
+                        meta.remove(&e.id());
+                        false
+                    } else {
+                        true
+                    }
+                });
                 leaf.recompute_aggregates();
-                (count, leaf.entries.is_empty())
+                (count, inactive, leaf.entries.is_empty())
             }
             MarkChildArray::Internal(nodes) => {
-                remove_layer_in_internal(&mut nodes[idx], layer_id, bit)
+                remove_layer_in_internal(&mut nodes[idx], layer_id, bit, has_inactive, meta)
             }
         };
 
         total_removed += removed;
+        total_inactive += removed_inactive;
         if child_empty {
             node.remove_empty_child(idx);
         } else {
@@ -1527,14 +1858,99 @@ fn remove_layer_in_internal(
         }
     }
 
-    (total_removed, node_arc.child_count() == 0)
+    (total_removed, total_inactive, node_arc.child_count() == 0)
+}
+
+#[inline]
+fn entry_matches_plugin(
+    entry: SpanEntry,
+    layer_id: u8,
+    plugin_id: PluginId,
+    shared: bool,
+    meta: &HashMap<MarkId, MarkMeta>,
+) -> bool {
+    if entry.layer_id() != layer_id {
+        return false;
+    }
+    if !shared {
+        return true;
+    }
+    meta.get(&entry.id())
+        .is_some_and(|m| m.owner == plugin_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_plugin_in_internal(
+    node_arc: &mut Arc<MarkInternalNode>,
+    layer_id: u8,
+    bit: u32,
+    plugin_id: PluginId,
+    shared: bool,
+    has_inactive: bool,
+    meta: &mut HashMap<MarkId, MarkMeta>,
+) -> (usize, usize, bool) {
+    let mut total_removed = 0usize;
+    let mut total_inactive = 0usize;
+    let mut idx = 0usize;
+
+    while idx < node_arc.child_count() {
+        // Poda em O(1): subárvore cujo bit da camada do plugin é 0 jamais é visitada.
+        let has_active = (node_arc.child_layer_mask[idx] & bit) != 0;
+        if !has_active && (!has_inactive || !subtree_contains_layer(&node_arc.children, idx, layer_id, bit)) {
+            idx += 1;
+            continue;
+        }
+
+        let node = Arc::make_mut(node_arc);
+        let (removed, removed_inactive, child_empty) = match &mut node.children {
+            MarkChildArray::Leaf(leaves) => {
+                let leaf = Arc::make_mut(&mut leaves[idx]);
+                let mut count = 0usize;
+                let mut inactive = 0usize;
+                leaf.entries.retain(|e| {
+                    if entry_matches_plugin(*e, layer_id, plugin_id, shared, meta) {
+                        count += 1;
+                        if !e.is_active() {
+                            inactive += 1;
+                        }
+                        meta.remove(&e.id());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                leaf.recompute_aggregates();
+                (count, inactive, leaf.entries.is_empty())
+            }
+            MarkChildArray::Internal(nodes) => remove_plugin_in_internal(
+                &mut nodes[idx],
+                layer_id,
+                bit,
+                plugin_id,
+                shared,
+                has_inactive,
+                meta,
+            ),
+        };
+
+        total_removed += removed;
+        total_inactive += removed_inactive;
+        if child_empty {
+            node.remove_empty_child(idx);
+        } else {
+            node.refresh_child(idx);
+            idx += 1;
+        }
+    }
+
+    (total_removed, total_inactive, node_arc.child_count() == 0)
 }
 
 fn set_active_in_internal(
     node_arc: &mut Arc<MarkInternalNode>,
     id: MarkId,
     active: bool,
-) -> bool {
+) -> Option<(bool, u8)> {
     let count = node_arc.child_count();
     for idx in 0..count {
         if !subtree_contains_id(&node_arc.children, idx, id, None) {
@@ -1544,12 +1960,14 @@ fn set_active_in_internal(
         let updated = match &mut node.children {
             MarkChildArray::Leaf(leaves) => {
                 let leaf = Arc::make_mut(&mut leaves[idx]);
-                let mut found = false;
+                let mut found = None;
                 for e in &mut leaf.entries {
                     if e.id() == id {
+                        let was_active = e.is_active();
+                        let layer_id = e.layer_id();
                         e.set_active(active);
                         leaf.recompute_aggregates();
-                        found = true;
+                        found = Some((was_active, layer_id));
                         break;
                     }
                 }
@@ -1557,12 +1975,12 @@ fn set_active_in_internal(
             }
             MarkChildArray::Internal(nodes) => set_active_in_internal(&mut nodes[idx], id, active),
         };
-        if updated {
+        if updated.is_some() {
             node.refresh_child(idx);
-            return true;
+            return updated;
         }
     }
-    false
+    None
 }
 
 /// Mapeamento algébrico canônico de um endpoint `(pos, bias)` sob
@@ -2299,5 +2717,153 @@ mod tests {
         let mut out = Vec::new();
         tree.query_overlapping(0..10_000, 1u32 << 2, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn plugin_id_direct_slots_isolation_and_clear_plugin() {
+        let mut tree = MarkTree::new();
+        // Diagnósticos core (camada 0) não podem ser afetados por plugins.
+        for i in 0..80usize {
+            tree.insert(i * 10..i * 10 + 4, MARK_LAYER_DIAG_ERROR, Bias::Right, Bias::Left)
+                .unwrap();
+        }
+
+        let p1 = PluginId(1);
+        let p2 = PluginId(2);
+        let batch1: Vec<PluginMarkSpec> = (0..60usize)
+            .map(|i| PluginMarkSpec {
+                range: i * 12..i * 12 + 5,
+                start_bias: Bias::Right,
+                end_bias: Bias::Left,
+                kind: 1,
+                color_rgba: 0xFF00_00FF,
+                message: compact_str::CompactString::new(format!("p1-{i}")),
+            })
+            .collect();
+        let batch2: Vec<PluginMarkSpec> = (0..40usize)
+            .map(|i| PluginMarkSpec {
+                range: i * 15..i * 15 + 6,
+                start_bias: Bias::Left,
+                end_bias: Bias::Right,
+                kind: 2,
+                color_rgba: 0x00FF_00FF,
+                message: compact_str::CompactString::const_new("p2"),
+            })
+            .collect();
+
+        assert_eq!(tree.replace_plugin_marks(p1, &batch1).unwrap(), 60);
+        assert_eq!(tree.replace_plugin_marks(p2, &batch2).unwrap(), 40);
+        assert_eq!(tree.len(), 180);
+        tree.debug_verify_invariants();
+
+        let slot1 = tree.plugin_allocator().get(p1).unwrap();
+        let slot2 = tree.plugin_allocator().get(p2).unwrap();
+        assert!(slot1.layer_id >= MARK_PLUGIN_LAYER_START && slot1.layer_id < 32);
+        assert!(slot2.layer_id >= MARK_PLUGIN_LAYER_START && slot2.layer_id < 32);
+        assert_ne!(slot1.layer_id, slot2.layer_id);
+        assert!(!slot1.shared && !slot2.shared);
+
+        // `clear_plugin(p1)` remove somente as 60 marcas de p1 preservando p2 e core.
+        assert_eq!(tree.clear_plugin(p1), 60);
+        assert_eq!(tree.len(), 120);
+        assert!(tree.plugin_allocator().get(p1).is_none());
+        tree.debug_verify_invariants();
+
+        let mut out = Vec::new();
+        tree.query_plugin_marks(0..10_000, p1, &mut out);
+        assert!(out.is_empty());
+
+        tree.query_plugin_marks(0..10_000, p2, &mut out);
+        assert_eq!(out.len(), 40);
+        for span in &out {
+            let meta = tree.mark_meta(span.id).expect("meta p2");
+            assert_eq!(meta.owner, p2);
+            assert_eq!(meta.kind, 2);
+        }
+
+        out.clear();
+        tree.query_layer(MARK_LAYER_DIAG_ERROR, &mut out);
+        assert_eq!(out.len(), 80);
+    }
+
+    #[test]
+    fn plugin_layer_allocator_handles_over_24_plugins_via_hash_and_meta_disambiguation() {
+        let mut tree = MarkTree::new();
+        // 30 plugins anotam o mesmo documento simultaneamente (> 24 bits exclusivos).
+        for raw_id in 1..=30u16 {
+            let pid = PluginId(raw_id);
+            let spec = PluginMarkSpec {
+                range: (raw_id as usize * 10)..(raw_id as usize * 10 + 5),
+                start_bias: Bias::Right,
+                end_bias: Bias::Left,
+                kind: raw_id as u8,
+                color_rgba: raw_id as u32,
+                message: compact_str::CompactString::new(format!("plugin-{raw_id}")),
+            };
+            tree.replace_plugin_marks(pid, &[spec]).unwrap();
+        }
+
+        assert_eq!(tree.len(), 30);
+        assert_eq!(tree.plugin_allocator().active_plugin_count(), 30);
+        assert_eq!(tree.plugin_allocator().occupied_slot_count(), 24);
+        assert!(tree.plugin_allocator().has_shared_slots());
+        tree.debug_verify_invariants();
+
+        // Remove todos os plugins de overflow (25..=30) e verifica que 1..=24 permanecem intactos.
+        for raw_id in 25..=30u16 {
+            assert_eq!(tree.clear_plugin(PluginId(raw_id)), 1);
+        }
+        assert_eq!(tree.len(), 24);
+        assert!(!tree.plugin_allocator().has_shared_slots());
+        tree.debug_verify_invariants();
+
+        let mut out = Vec::new();
+        for raw_id in 1..=24u16 {
+            out.clear();
+            tree.query_plugin_marks(0..10_000, PluginId(raw_id), &mut out);
+            assert_eq!(out.len(), 1, "plugin {raw_id} must keep its mark intact");
+            assert_eq!(tree.mark_meta(out[0].id).unwrap().owner, PluginId(raw_id));
+        }
+    }
+
+    #[test]
+    fn replace_plugin_marks_enforces_10k_cap_and_rejects_core_id() {
+        let mut tree = MarkTree::new();
+        assert_eq!(
+            tree.replace_plugin_marks(PluginId::CORE, &[]),
+            Err(MarkError::InvalidPluginId)
+        );
+
+        let p = PluginId(7);
+        let initial = PluginMarkSpec {
+            range: 0..4,
+            start_bias: Bias::Left,
+            end_bias: Bias::Right,
+            kind: 1,
+            color_rgba: 0,
+            message: compact_str::CompactString::const_new("keep"),
+        };
+        assert_eq!(tree.replace_plugin_marks(p, &[initial]).unwrap(), 1);
+
+        let too_many: Vec<PluginMarkSpec> = (0..=MAX_MARKS_PER_PLUGIN_PER_DOC)
+            .map(|i| PluginMarkSpec {
+                range: i..i + 1,
+                start_bias: Bias::Left,
+                end_bias: Bias::Right,
+                kind: 0,
+                color_rgba: 0,
+                message: compact_str::CompactString::default(),
+            })
+            .collect();
+        assert_eq!(
+            tree.replace_plugin_marks(p, &too_many),
+            Err(MarkError::PluginMarkLimitExceeded {
+                plugin_id: p,
+                count: MAX_MARKS_PER_PLUGIN_PER_DOC + 1,
+                max: MAX_MARKS_PER_PLUGIN_PER_DOC,
+            })
+        );
+        // Garantia transacional: marca anterior continua intacta após rejeição.
+        assert_eq!(tree.len(), 1);
     }
 }

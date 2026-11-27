@@ -1877,6 +1877,7 @@ fn workspace_trust_status_badges_privileged_command_isolation_and_declarative_re
         title: CompactString::const_new("Fake"),
         shortcut: CompactString::const_new(""),
         requires_trusted_workspace: false,
+        plugin_id: None,
     }));
     // Comando com requires_trusted_workspace fica bloqueado em StaleConfig e roda em Trusted.
     assert!(core.register_command(RegisteredCommand {
@@ -1884,6 +1885,7 @@ fn workspace_trust_status_badges_privileged_command_isolation_and_declarative_re
         title: CompactString::const_new("Ext: Build"),
         shortcut: CompactString::const_new(""),
         requires_trusted_workspace: true,
+        plugin_id: None,
     }));
     assert_eq!(
         core.dispatch_command_from_origin("ext.build", CommandOrigin::UserDirect, &measurer)
@@ -2097,4 +2099,173 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
             .any(|e| matches!(e, CoreEffect::SaveSnapshot { doc_id: d, .. } if *d == doc_id)),
         "timeout/error during format-on-save must still save the file"
     );
+}
+
+#[test]
+fn plugin_command_invocation_validates_rev_utf8_crlf_and_commits_marks_atomically() {
+    use koda_core::{PluginMarkBatch, RegisteredCommand};
+    use koda_text::{Bias, PluginId, PluginMarkSpec};
+
+    let measurer = MonospaceMeasurer::default();
+    let mut core = EditorCore::new();
+
+    // Documento com UTF-8 multibyte (`é` = 2 B) e quebra `\r\n` para testar validação de bordas.
+    let initial = "café\r\nTODO item\r\n";
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("notes.txt"),
+            buffer: TextBuffer::from_str(initial),
+        },
+        &measurer,
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+
+    assert!(core.register_command(RegisteredCommand {
+        id: CompactString::const_new("todo.check"),
+        title: CompactString::const_new("TODO: Check"),
+        shortcut: CompactString::const_new(""),
+        requires_trusted_workspace: false,
+        plugin_id: Some(CompactString::const_new("todo-checker")),
+    }));
+
+    // 1. Disparar `Action::Dynamic("todo.check")` emite `CoreEffect::InvokePluginCommand`.
+    let effs = core.dispatch(
+        InputEvent::Action(Action::Dynamic(CompactString::const_new("todo.check"))),
+        &measurer,
+    );
+    let expected_rev = effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::InvokePluginCommand {
+                plugin_id,
+                command_id,
+                doc_id: d,
+                expected_rev,
+                ..
+            } if plugin_id == "todo-checker" && command_id == "todo.check" && *d == doc_id => {
+                Some(*expected_rev)
+            }
+            _ => None,
+        })
+        .expect("must emit CoreEffect::InvokePluginCommand");
+
+    let pid = PluginId(3);
+    let todo_start = initial.find("TODO").expect("TODO offset");
+
+    // 2. Rejeita edição quebrando fronteira UTF-8 (offset 4 cai no meio de `é`, bytes 3..5).
+    core.dispatch(
+        InputEvent::PluginResult {
+            plugin_id: pid,
+            command_id: CompactString::const_new("todo.check"),
+            doc_id,
+            expected_rev,
+            edits: vec![(4..4, CompactString::const_new("X"))],
+            marks: Some(PluginMarkBatch {
+                plugin_id: pid,
+                marks: vec![PluginMarkSpec {
+                    range: todo_start..todo_start + 4,
+                    start_bias: Bias::Right,
+                    end_bias: Bias::Left,
+                    kind: 1,
+                    color_rgba: 0xFF00_00FF,
+                    message: CompactString::const_new("should not commit"),
+                }],
+            }),
+            response_message: None,
+            error: None,
+        },
+        &measurer,
+    );
+    assert_eq!(
+        core.workspace().document(doc_id).unwrap().buffer().to_string(),
+        initial
+    );
+    assert!(
+        core.workspace().document(doc_id).unwrap().marks().is_empty(),
+        "rejected UTF-8 edit must not commit marks either"
+    );
+
+    // 3. Rejeita edição dividindo `\r\n` (`café` = 5 bytes, `\r` em 5, `\n` em 6 → offset 6 divide CRLF).
+    core.dispatch(
+        InputEvent::PluginResult {
+            plugin_id: pid,
+            command_id: CompactString::const_new("todo.check"),
+            doc_id,
+            expected_rev,
+            edits: vec![(6..6, CompactString::const_new("X"))],
+            marks: None,
+            response_message: None,
+            error: None,
+        },
+        &measurer,
+    );
+    assert_eq!(
+        core.workspace().document(doc_id).unwrap().buffer().to_string(),
+        initial
+    );
+
+    // 4. Descarta resultado com `expected_rev` obsoleto.
+    core.dispatch(
+        InputEvent::PluginResult {
+            plugin_id: pid,
+            command_id: CompactString::const_new("todo.check"),
+            doc_id,
+            expected_rev: expected_rev.saturating_add(99),
+            edits: vec![(0..0, CompactString::const_new("stale"))],
+            marks: None,
+            response_message: None,
+            error: None,
+        },
+        &measurer,
+    );
+    assert_eq!(
+        core.workspace().document(doc_id).unwrap().buffer().to_string(),
+        initial
+    );
+
+    // 5. Resultado válido comita `PluginMarkBatch` + `ChangeSet` atomicamente (projetando marcas).
+    core.dispatch(
+        InputEvent::PluginResult {
+            plugin_id: pid,
+            command_id: CompactString::const_new("todo.check"),
+            doc_id,
+            expected_rev,
+            edits: vec![(0..0, CompactString::const_new("// ok\r\n"))],
+            marks: Some(PluginMarkBatch {
+                plugin_id: pid,
+                marks: vec![PluginMarkSpec {
+                    range: todo_start..todo_start + 4,
+                    start_bias: Bias::Right,
+                    end_bias: Bias::Left,
+                    kind: 1,
+                    color_rgba: 0x00FF_00FF,
+                    message: CompactString::const_new("todo"),
+                }],
+            }),
+            response_message: Some(CompactString::const_new("checked 1 TODO")),
+            error: None,
+        },
+        &measurer,
+    );
+
+    let doc = core.workspace().document(doc_id).unwrap();
+    let text = doc.buffer().to_string();
+    assert_eq!(text, format!("// ok\r\n{initial}"));
+    assert_eq!(core.status_notice(), Some("checked 1 TODO"));
+
+    let mut out = Vec::new();
+    doc.marks().query_plugin_marks(0..text.len(), pid, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(&text[out[0].byte_range()], "TODO");
+
+    // Undo em 1 passo restaura o texto original e reprojeta a marca de volta.
+    core.dispatch(InputEvent::Action(Action::Undo), &measurer);
+    let doc_after_undo = core.workspace().document(doc_id).unwrap();
+    assert_eq!(doc_after_undo.buffer().to_string(), initial);
+    out.clear();
+    doc_after_undo
+        .marks()
+        .query_plugin_marks(0..initial.len(), pid, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(&initial[out[0].byte_range()], "TODO");
 }

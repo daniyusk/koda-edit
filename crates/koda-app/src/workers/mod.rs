@@ -12,9 +12,12 @@
 mod format_worker;
 mod lsp_worker;
 mod picker;
+mod plugin_worker;
 mod search_worker;
 mod syntax_worker;
 mod workspace_edit_worker;
+
+pub use plugin_worker::RegisteredWasmPlugin;
 
 use core::ops::Range;
 use std::collections::{HashMap, HashSet};
@@ -30,20 +33,21 @@ use koda_core::{
     ConfigDiagnostic, DocumentId, EditorConfig, FormatTrigger, LspContentChange,
     LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp,
     LspResponsePayload, LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind,
-    SyntaxMode, TrustState, parse_editor_config_toml,
+    PluginMarkBatch, SyntaxMode, TrustState, parse_editor_config_toml,
 };
 use koda_plugin::{
     DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState,
     WorkspaceTrustStore, default_extensions_dir,
 };
 use koda_syntax::{LanguageRegistration, ParsedTree};
-use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, TextBuffer, TextEditEvent};
+use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, PluginId, TextBuffer, TextEditEvent};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::dirty::WakeHandle;
 use format_worker::{FormatJob, FormatRunTask, run_format_worker};
 use lsp_worker::{LspJob, run_lsp_bridge};
 use picker::{PickerJob, run_picker_worker};
+use plugin_worker::{PluginInvokeTask, PluginJob, run_plugin_worker};
 use search_worker::{SearchJob, run_search_worker};
 use syntax_worker::{SyntaxJob, run_syntax_worker};
 use workspace_edit_worker::{WorkspaceEditJob, run_workspace_edit_worker};
@@ -361,6 +365,30 @@ pub enum WorkerJob {
         /// Preferência por espaços (`FormattingOptions.insertSpaces`).
         insert_spaces: bool,
     },
+    /// Registra os plugins Wasm descobertos no catálogo dentro do `koda-plugin-worker`.
+    RegisterWasmPlugins {
+        /// Lista de plugins Wasm prontos para execução sandboxed.
+        plugins: Vec<RegisteredWasmPlugin>,
+    },
+    /// Executa um comando em plugin Wasm sandboxed fora da thread principal.
+    InvokePluginCommand {
+        /// Identificador textual da extensão dona do comando.
+        plugin_id: CompactString,
+        /// Identificador canônico do comando.
+        command_id: CompactString,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada do documento no instante da captura do snapshot.
+        expected_rev: u64,
+        /// Diretório raiz do workspace.
+        workspace_root: PathBuf,
+        /// Estado de confiança criptograficamente verificado do workspace.
+        trust_state: WorkspaceTrustState,
+        /// Snapshot CoW `O(1)` (`Arc`).
+        snapshot: BufferSnapshot,
+        /// Seleções ativas da view focada como pares `(anchor, head)`.
+        selections: Vec<(usize, usize)>,
+    },
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -592,6 +620,25 @@ pub enum WorkerEvent {
         /// Nome do executável CLI ausente (para diagnóstico se LSP também indisponível).
         missing_cli: CompactString,
     },
+    /// Resultado assíncrono produzido pelo `koda-plugin-worker` (`wasmi 2.0.3`).
+    PluginResult {
+        /// Identificador numérico estável do plugin para isolamento na `MarkTree`.
+        plugin_id: PluginId,
+        /// Identificador canônico do comando executado.
+        command_id: CompactString,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada do documento no instante do disparo.
+        expected_rev: u64,
+        /// Edições propostas pelo plugin (validadas em `koda-core` antes do commit).
+        edits: Vec<(Range<usize>, CompactString)>,
+        /// Lote opcional de marcas a gravar na camada isolada do plugin na `MarkTree`.
+        marks: Option<PluginMarkBatch>,
+        /// Mensagem de resposta opcional gravada via `koda_env::set_response`.
+        response_message: Option<CompactString>,
+        /// Erro recuperável reportado pelo runtime ou `CapabilityGuard`.
+        error: Option<CompactString>,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -633,6 +680,7 @@ pub struct WorkerPool {
     lsp_tx: Option<Sender<LspJob>>,
     ws_edit_tx: Option<Sender<WorkspaceEditJob>>,
     format_tx: Option<Sender<FormatJob>>,
+    plugin_tx: Option<Sender<PluginJob>>,
     active_search_gen: Arc<AtomicU64>,
     active_picker_gen: Arc<AtomicU64>,
     syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
@@ -646,6 +694,7 @@ pub struct WorkerPool {
     lsp_thread: Option<JoinHandle<()>>,
     ws_edit_thread: Option<JoinHandle<()>>,
     format_thread: Option<JoinHandle<()>>,
+    plugin_thread: Option<JoinHandle<()>>,
     self_saves: SelfSaveMap,
 }
 
@@ -660,6 +709,7 @@ impl WorkerPool {
         let (lsp_tx, lsp_rx) = unbounded::<LspJob>();
         let (ws_edit_tx, ws_edit_rx) = unbounded::<WorkspaceEditJob>();
         let (format_tx, format_rx) = unbounded::<FormatJob>();
+        let (plugin_tx, plugin_rx) = unbounded::<PluginJob>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
@@ -726,6 +776,13 @@ impl WorkerPool {
             .spawn(move || run_format_worker(format_rx, format_event_tx, format_wake))
             .ok();
 
+        let plugin_event_tx = event_tx.clone();
+        let plugin_wake = wake.clone();
+        let plugin_thread = thread::Builder::new()
+            .name("koda-plugin-worker".to_owned())
+            .spawn(move || run_plugin_worker(plugin_rx, plugin_event_tx, plugin_wake))
+            .ok();
+
         let picker_self_tx = picker_tx.clone();
         let picker_event_tx = event_tx;
         let picker_wake = wake;
@@ -752,6 +809,7 @@ impl WorkerPool {
             lsp_tx: Some(lsp_tx),
             ws_edit_tx: Some(ws_edit_tx),
             format_tx: Some(format_tx),
+            plugin_tx: Some(plugin_tx),
             active_search_gen,
             active_picker_gen,
             syntax_cancels: Mutex::new(HashMap::new()),
@@ -765,6 +823,7 @@ impl WorkerPool {
             lsp_thread,
             ws_edit_thread,
             format_thread,
+            plugin_thread,
             self_saves,
         }
     }
@@ -1112,6 +1171,34 @@ impl WorkerPool {
                     });
                 }
             }
+            WorkerJob::RegisterWasmPlugins { plugins } => {
+                if let Some(ref tx) = self.plugin_tx {
+                    let _ = tx.send(PluginJob::RegisterPlugins(plugins));
+                }
+            }
+            WorkerJob::InvokePluginCommand {
+                plugin_id,
+                command_id,
+                doc_id,
+                expected_rev,
+                workspace_root,
+                trust_state,
+                snapshot,
+                selections,
+            } => {
+                if let Some(ref tx) = self.plugin_tx {
+                    let _ = tx.send(PluginJob::Invoke(Box::new(PluginInvokeTask {
+                        plugin_id,
+                        command_id,
+                        doc_id,
+                        expected_rev,
+                        workspace_root,
+                        trust_state,
+                        snapshot,
+                        selections,
+                    })));
+                }
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -1162,6 +1249,9 @@ impl WorkerPool {
         if let Some(tx) = self.format_tx.take() {
             let _ = tx.send(FormatJob::Shutdown);
         }
+        if let Some(tx) = self.plugin_tx.take() {
+            let _ = tx.send(PluginJob::Shutdown);
+        }
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
         }
@@ -1184,6 +1274,9 @@ impl WorkerPool {
             let _ = handle.join();
         }
         if let Some(handle) = self.format_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.plugin_thread.take() {
             let _ = handle.join();
         }
         if let Ok(mut map) = self.self_saves.lock() {

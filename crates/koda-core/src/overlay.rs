@@ -540,6 +540,8 @@ pub struct RegisteredCommand {
     pub shortcut: CompactString,
     /// Quando `true`, exige `TrustState::Trusted` para execução.
     pub requires_trusted_workspace: bool,
+    /// Identificador opcional do plugin dono deste comando (quando executável via runtime).
+    pub plugin_id: Option<CompactString>,
 }
 
 /// Estado de um seletor modal (`Command Palette` ou `Quick Open`).

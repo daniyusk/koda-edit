@@ -17,7 +17,8 @@ koda-lsp = { path = "../koda-lsp" }
 koda-text = { path = "../koda-text" }
 memchr = "2.8"
 sha2 = "0.10"
-toml-spanner = { version = "1.0.3", default-features = false }
+toml-spanner = { version = "1.0.3", default-features = false, features = ["from-toml"] }
+wasmi = { version = "2.0.3", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
 
 [dev-dependencies]
 proptest = "1.7"

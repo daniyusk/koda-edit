@@ -522,6 +522,147 @@ impl TextBuffer {
         }
     }
 
+    /// Verifica em $O(\log N)$ se `offset` é uma fronteira válida de edição:
+    /// fronteira UTF-8 válida em `0..=self.len()` **e** sem dividir um par `\r\n`.
+    pub fn try_is_valid_edit_boundary(&self, offset: ByteOffset) -> io::Result<bool> {
+        let target = offset.0;
+        let total = self.len();
+        if target > total {
+            return Ok(false);
+        }
+        if target == 0 || target == total {
+            return Ok(true);
+        }
+        if !self.try_is_char_boundary(offset)? {
+            return Ok(false);
+        }
+        // Verifica se `target` cai exatamente entre `\r` (target - 1) e `\n` (target).
+        let mut pair = [0u8; 2];
+        let mut cursor = self.leaf_cursor_at(target - 1);
+        let mut filled = 0usize;
+        let mut pos = target - 1;
+        while filled < 2 {
+            let (seg, chunk_start) = cursor.current_segment();
+            let rel = pos.saturating_sub(chunk_start);
+            match seg {
+                CursorSegment::Inline(bytes) => {
+                    let avail = bytes.len().saturating_sub(rel);
+                    let take = (2 - filled).min(avail);
+                    pair[filled..filled + take].copy_from_slice(&bytes[rel..rel + take]);
+                    filled += take;
+                    pos += take;
+                }
+                CursorSegment::FilePiece(piece) => {
+                    let storage = self.require_storage()?;
+                    let avail = piece.len().saturating_sub(rel);
+                    let take = (2 - filled).min(avail);
+                    let reader = storage.get_reader(FileId(piece.file_id))?;
+                    reader.read_exact_at(
+                        piece.file_offset + rel as u64,
+                        &mut pair[filled..filled + take],
+                    )?;
+                    filled += take;
+                    pos += take;
+                }
+            }
+            if filled < 2 && !cursor.step_forward() {
+                break;
+            }
+        }
+        Ok(!(filled == 2 && pair[0] == b'\r' && pair[1] == b'\n'))
+    }
+
+    /// Lê até `dst.len()` bytes a partir de `start_byte` ajustando o fim para a
+    /// fronteira UTF-8 válida imediatamente anterior (nunca cortando escalares multibyte).
+    ///
+    /// Em folhas Tier 2 (`LeafNode::FilePieces`), executa leitura posicional direta
+    /// sobre o [`PositionalReader`] subjacente **contornando estritamente** o
+    /// [`LruPageCache`](crate::storage::LruPageCache) interativo do viewport.
+    pub fn read_range_bypass_lru<'a>(
+        &self,
+        start_byte: usize,
+        dst: &'a mut [u8],
+    ) -> io::Result<&'a str> {
+        let total = self.len();
+        if start_byte > total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("start_byte ({start_byte}) excede o tamanho do buffer ({total})"),
+            ));
+        }
+        if start_byte == total || dst.is_empty() {
+            return Ok("");
+        }
+
+        let want = dst.len().min(total - start_byte);
+        let mut cursor = self.leaf_cursor_at(start_byte);
+        let mut written = 0usize;
+        let mut pos = start_byte;
+
+        while written < want {
+            let (seg, chunk_start) = cursor.current_segment();
+            let rel = pos.saturating_sub(chunk_start);
+            match seg {
+                CursorSegment::Inline(bytes) => {
+                    let avail = bytes.len().saturating_sub(rel);
+                    if avail > 0 {
+                        let take = (want - written).min(avail);
+                        dst[written..written + take].copy_from_slice(&bytes[rel..rel + take]);
+                        written += take;
+                        pos += take;
+                    }
+                }
+                CursorSegment::FilePiece(piece) => {
+                    let storage = self.require_storage()?;
+                    let avail = piece.len().saturating_sub(rel);
+                    if avail > 0 {
+                        let take = (want - written).min(avail);
+                        let reader = storage.get_reader(FileId(piece.file_id))?;
+                        reader.read_exact_at(
+                            piece.file_offset + rel as u64,
+                            &mut dst[written..written + take],
+                        )?;
+                        written += take;
+                        pos += take;
+                    }
+                }
+            }
+            if written < want && !cursor.step_forward() {
+                break;
+            }
+        }
+
+        if written == 0 {
+            return Ok("");
+        }
+
+        // Rejeita `start_byte` no meio de uma sequência UTF-8 multibyte.
+        if (dst[0] & 0xC0) == 0x80 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("start_byte ({start_byte}) não é uma fronteira UTF-8 válida"),
+            ));
+        }
+
+        match core::str::from_utf8(&dst[..written]) {
+            Ok(valid) => Ok(valid),
+            Err(err) if err.error_len().is_none() => {
+                // Sequência UTF-8 incompleta no final da janela: recua para fronteira válida.
+                let valid_len = err.valid_up_to();
+                core::str::from_utf8(&dst[..valid_len]).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("UTF-8 inválido após ajuste de fronteira: {e}"),
+                    )
+                })
+            }
+            Err(err) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("conteúdo de arquivo Tier 2 contém UTF-8 inválido: {err}"),
+            )),
+        }
+    }
+
     /// Verifica em $O(\log N)$ se `offset` é uma fronteira válida de caractere
     /// UTF-8 dentro de `0..=self.len()`.
     ///

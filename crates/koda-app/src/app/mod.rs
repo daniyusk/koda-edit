@@ -25,13 +25,13 @@ use koda_core::{
     SyntaxHighlighter, SyntaxMode, Theme, Tier2IndexingState, TrustState,
     default_config_toml_template,
 };
-use koda_plugin::{DeclarativeCatalog, FormatterRegistry, WorkspaceTrustState};
+use koda_plugin::{DeclarativeCatalog, FormatterRegistry, PluginRuntime, WorkspaceTrustState};
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, SystemClipboard,
     TextSystem, WgpuBackend,
 };
 use koda_syntax::{LanguageRegistration, ParsedTree, ViewportHighlighter};
-use koda_text::BufferSnapshot;
+use koda_text::{BufferSnapshot, PluginId};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -42,7 +42,7 @@ use crate::dirty::{CursorBlinkState, DirtyFlags, WakeHandle, WakeUp};
 use crate::input::{
     SmoothScroller, translate_ime_event, translate_keyboard_event, translate_modifiers,
 };
-use crate::workers::{WorkerEvent, WorkerJob, WorkerPool};
+use crate::workers::{RegisteredWasmPlugin, WorkerEvent, WorkerJob, WorkerPool};
 
 /// Largura inicial da janela em pixels lógicos.
 const INITIAL_WINDOW_WIDTH: f64 = 1280.0;
@@ -783,6 +783,26 @@ impl KodaApp {
                 CoreEffect::CancelFormat { doc_id } => {
                     self.workers.submit(WorkerJob::CancelFormat { doc_id });
                 }
+                CoreEffect::InvokePluginCommand {
+                    plugin_id,
+                    command_id,
+                    doc_id,
+                    expected_rev,
+                    path: _,
+                    snapshot,
+                    selections,
+                } => {
+                    self.workers.submit(WorkerJob::InvokePluginCommand {
+                        plugin_id,
+                        command_id,
+                        doc_id,
+                        expected_rev,
+                        workspace_root: self.workspace_root.clone(),
+                        trust_state: self.workspace_trust,
+                        snapshot,
+                        selections,
+                    });
+                }
             }
         }
     }
@@ -1187,6 +1207,33 @@ impl KodaApp {
                         );
                     }
                 }
+                WorkerEvent::PluginResult {
+                    plugin_id,
+                    command_id,
+                    doc_id,
+                    expected_rev,
+                    edits,
+                    marks,
+                    response_message,
+                    error,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::PluginResult {
+                            plugin_id,
+                            command_id,
+                            doc_id,
+                            expected_rev,
+                            edits,
+                            marks,
+                            response_message,
+                            error,
+                        },
+                        DirtyFlags::CONTENT
+                            | DirtyFlags::SELECTION
+                            | DirtyFlags::CURSOR
+                            | DirtyFlags::LAYOUT,
+                    );
+                }
                 WorkerEvent::IoError {
                     operation,
                     path,
@@ -1271,6 +1318,29 @@ impl KodaApp {
         merged_formatters.merge_from(&catalog.formatters);
         self.formatters = merged_formatters;
 
+        // 4.5. Registra plugins programáveis Wasm no `koda-plugin-worker` com `PluginId(1..)` determinístico.
+        let mut wasm_plugins = Vec::new();
+        let mut next_plugin_num: u16 = 1;
+        for ext in &catalog.extensions {
+            if ext.manifest.plugin.runtime == PluginRuntime::Wasm
+                && let Some(ref rel_entry) = ext.manifest.plugin.entry
+            {
+                let numeric_id = PluginId(next_plugin_num);
+                next_plugin_num = next_plugin_num.saturating_add(1).max(1);
+                wasm_plugins.push(RegisteredWasmPlugin {
+                    numeric_id,
+                    plugin_id: ext.manifest.plugin.id.clone(),
+                    wasm_path: ext.root_dir.join(rel_entry),
+                    expected_sha256: ext.manifest.plugin.sha256.clone(),
+                    capabilities: ext.manifest.capabilities.clone(),
+                    origin: ext.origin,
+                });
+            }
+        }
+        self.workers.submit(WorkerJob::RegisterWasmPlugins {
+            plugins: wasm_plugins,
+        });
+
         // 5. Registra temas, keymaps, snippets e comandos declarativos no `koda-core` e Command Palette.
         let mut extra_palette_items: Vec<PickerItem> = Vec::new();
         for theme_spec in &catalog.themes {
@@ -1317,6 +1387,7 @@ impl KodaApp {
                 title: cmd.title,
                 shortcut: CompactString::const_new(""),
                 requires_trusted_workspace: cmd.requires_trusted_workspace,
+                plugin_id: Some(cmd.plugin_id),
             }) {
                 extra_palette_items.push(palette_item);
             }

@@ -4,16 +4,17 @@
 //! Abstrai completamente `winit` e qualquer outro frontend (TUI/CLI/testes),
 //! mantendo o núcleo 100% determinístico e independente de janela.
 
+use core::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use koda_text::{ChangeSet, MatchSpan, TextBuffer};
+use koda_text::{ChangeSet, MatchSpan, PluginId, TextBuffer};
 
 use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::DocumentId;
 use crate::config::{ConfigDiagnostic, EditorConfig};
-use crate::effect::FormatTrigger;
+use crate::effect::{FormatTrigger, PluginMarkBatch};
 use crate::lsp::{
     LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspResponsePayload,
     LspServerCapabilitiesSummary,
@@ -302,6 +303,27 @@ pub enum InputEvent {
         /// Mensagem informativa opcional para a barra de status.
         status_message: Option<CompactString>,
         /// Mensagem de erro/timeout opcional (no modo `OnSave`, o salvamento prossegue normalmente).
+        error: Option<CompactString>,
+    },
+    /// Resultado assíncrono de [`crate::CoreEffect::InvokePluginCommand`] produzido pelo
+    /// worker de plugins (`wasmi 2.0.3`), sujeito à validação de `expected_rev` e limites
+    /// UTF-8/`\r\n` antes do commit atômico do `ChangeSet` e do [`PluginMarkBatch`].
+    PluginResult {
+        /// Identificador numérico estável do plugin para isolamento na `MarkTree`.
+        plugin_id: PluginId,
+        /// Identificador textual do comando executado.
+        command_id: CompactString,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante do disparo (descarta se o documento mudou).
+        expected_rev: u64,
+        /// Edições propostas pelo plugin (validadas em UTF-8/`\r\n` antes de montar `ChangeSet`).
+        edits: Vec<(Range<usize>, CompactString)>,
+        /// Lote opcional de marcas a aplicar na camada isolada do plugin na `MarkTree`.
+        marks: Option<PluginMarkBatch>,
+        /// Mensagem de status/resposta opcional definida via `koda_env::set_response`.
+        response_message: Option<CompactString>,
+        /// Erro recuperável reportado pelo runtime/guarda (ex.: `OutOfFuel`, `CapabilityDenied`).
         error: Option<CompactString>,
     },
     /// Redimensionamento do viewport da janela em pixels.

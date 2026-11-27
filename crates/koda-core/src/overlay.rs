@@ -524,6 +524,9 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "lsp.rename", label: "LSP: Rename Symbol", shortcut: "F2" },
     CommandSpec { id: "workspace.trust", label: "Workspace: Trust (:workspace-trust)", shortcut: "" },
     CommandSpec { id: "workspace.untrust", label: "Workspace: Untrust (:workspace-untrust)", shortcut: "" },
+    CommandSpec { id: "editor.format", label: "Format: Document (:format)", shortcut: "Shift+Alt+F" },
+    CommandSpec { id: "editor.format_force", label: "Format: Document Force (:format-force)", shortcut: "" },
+    CommandSpec { id: "editor.format_selection", label: "Format: Selection (:format-range)", shortcut: "" },
 ];
 
 /// Especificação dinâmica de um comando registrado declarativamente por uma extensão.

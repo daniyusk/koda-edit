@@ -112,6 +112,8 @@ pub struct FormatterSpec {
     pub command: PathBuf,
     /// Argumentos explícitos.
     pub args: Vec<String>,
+    /// Argumentos opcionais para formatação nativa de faixa (`FormatRange`).
+    pub range_args: Option<Vec<String>>,
     /// Se `true`, envia o documento via `stdin` e lê a saída de `stdout`.
     pub stdin: bool,
     /// Timeout de execução em milissegundos.
@@ -132,6 +134,171 @@ impl FormatterRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Cria um registro pré-populado com os formatters CLI padrão suportados
+    /// (`rustfmt`, `ruff`, `biome`, `prettier`, `stylua`, `clang-format`, `dprint`).
+    ///
+    /// Extensões declarativas carregadas posteriormente sobrescrevem os padrões
+    /// para as respectivas linguagens.
+    #[must_use]
+    pub fn with_builtin_defaults() -> Self {
+        let mut reg = Self::new();
+        let builtin = CompactString::const_new("koda.builtin");
+        let default_timeout = crate::format::DEFAULT_MANUAL_FORMAT_TIMEOUT_MS;
+
+        let defaults = [
+            FormatterSpec {
+                id: CompactString::const_new("rustfmt"),
+                plugin_id: builtin.clone(),
+                language_ids: vec![CompactString::const_new("rust")],
+                command: PathBuf::from("rustfmt"),
+                args: vec!["--emit".to_owned(), "stdout".to_owned()],
+                range_args: None,
+                stdin: true,
+                timeout_ms: default_timeout,
+                origin: ExtensionOrigin::UserGlobal,
+            },
+            FormatterSpec {
+                id: CompactString::const_new("ruff"),
+                plugin_id: builtin.clone(),
+                language_ids: vec![CompactString::const_new("python")],
+                command: PathBuf::from("ruff"),
+                args: vec![
+                    "format".to_owned(),
+                    "--stdin-filename".to_owned(),
+                    "{file}".to_owned(),
+                    "-".to_owned(),
+                ],
+                range_args: Some(vec![
+                    "format".to_owned(),
+                    "--stdin-filename".to_owned(),
+                    "{file}".to_owned(),
+                    "--range".to_owned(),
+                    "{start_line}-{end_line}".to_owned(),
+                    "-".to_owned(),
+                ]),
+                stdin: true,
+                timeout_ms: default_timeout,
+                origin: ExtensionOrigin::UserGlobal,
+            },
+            FormatterSpec {
+                id: CompactString::const_new("biome"),
+                plugin_id: builtin.clone(),
+                language_ids: vec![
+                    CompactString::const_new("javascript"),
+                    CompactString::const_new("typescript"),
+                    CompactString::const_new("javascriptreact"),
+                    CompactString::const_new("typescriptreact"),
+                    CompactString::const_new("json"),
+                ],
+                command: PathBuf::from("biome"),
+                args: vec![
+                    "format".to_owned(),
+                    "--stdin-file-path".to_owned(),
+                    "{file}".to_owned(),
+                ],
+                range_args: None,
+                stdin: true,
+                timeout_ms: default_timeout,
+                origin: ExtensionOrigin::UserGlobal,
+            },
+            FormatterSpec {
+                id: CompactString::const_new("prettier"),
+                plugin_id: builtin.clone(),
+                language_ids: vec![
+                    CompactString::const_new("css"),
+                    CompactString::const_new("html"),
+                    CompactString::const_new("markdown"),
+                    CompactString::const_new("yaml"),
+                ],
+                command: PathBuf::from("prettier"),
+                args: vec!["--stdin-filepath".to_owned(), "{file}".to_owned()],
+                range_args: Some(vec![
+                    "--stdin-filepath".to_owned(),
+                    "{file}".to_owned(),
+                    "--range-start".to_owned(),
+                    "{start_offset}".to_owned(),
+                    "--range-end".to_owned(),
+                    "{end_offset}".to_owned(),
+                ]),
+                stdin: true,
+                timeout_ms: default_timeout,
+                origin: ExtensionOrigin::UserGlobal,
+            },
+            FormatterSpec {
+                id: CompactString::const_new("stylua"),
+                plugin_id: builtin.clone(),
+                language_ids: vec![CompactString::const_new("lua")],
+                command: PathBuf::from("stylua"),
+                args: vec![
+                    "--stdin-filepath".to_owned(),
+                    "{file}".to_owned(),
+                    "-".to_owned(),
+                ],
+                range_args: Some(vec![
+                    "--stdin-filepath".to_owned(),
+                    "{file}".to_owned(),
+                    "--range-start".to_owned(),
+                    "{start_offset}".to_owned(),
+                    "--range-end".to_owned(),
+                    "{end_offset}".to_owned(),
+                    "-".to_owned(),
+                ]),
+                stdin: true,
+                timeout_ms: default_timeout,
+                origin: ExtensionOrigin::UserGlobal,
+            },
+            FormatterSpec {
+                id: CompactString::const_new("clang-format"),
+                plugin_id: builtin.clone(),
+                language_ids: vec![
+                    CompactString::const_new("c"),
+                    CompactString::const_new("cpp"),
+                    CompactString::const_new("objc"),
+                    CompactString::const_new("cuda"),
+                ],
+                command: PathBuf::from("clang-format"),
+                args: vec!["--assume-filename={file}".to_owned()],
+                range_args: Some(vec![
+                    "--assume-filename={file}".to_owned(),
+                    "--offset={start_offset}".to_owned(),
+                    "--length={length}".to_owned(),
+                ]),
+                stdin: true,
+                timeout_ms: default_timeout,
+                origin: ExtensionOrigin::UserGlobal,
+            },
+            FormatterSpec {
+                id: CompactString::const_new("dprint"),
+                plugin_id: builtin,
+                language_ids: vec![CompactString::const_new("toml")],
+                command: PathBuf::from("dprint"),
+                args: vec![
+                    "fmt".to_owned(),
+                    "--stdin".to_owned(),
+                    "{file}".to_owned(),
+                ],
+                range_args: None,
+                stdin: true,
+                timeout_ms: default_timeout,
+                origin: ExtensionOrigin::UserGlobal,
+            },
+        ];
+
+        for spec in defaults {
+            reg.register(spec);
+        }
+        reg
+    }
+
+    /// Mescla todos os formatters de `other` neste registro (com prioridade para `other`).
+    pub fn merge_from(&mut self, other: &Self) {
+        let mut specs: Vec<&FormatterSpec> = other.by_id.values().collect();
+        specs.sort_by(|a, b| a.id.cmp(&b.id));
+        for spec in specs {
+            self.register(spec.clone());
+        }
     }
 
     /// Registra `spec`, associando-o às linguagens declaradas.
@@ -537,6 +704,7 @@ impl DeclarativeCatalog {
             language_ids: filtered_langs,
             command: fmt.command.clone(),
             args: fmt.args.clone(),
+            range_args: fmt.range_args.clone(),
             stdin: fmt.stdin,
             timeout_ms: fmt.timeout_ms,
             origin,

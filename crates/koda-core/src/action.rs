@@ -404,11 +404,17 @@ pub enum Action {
     /// Abre (ou cria) `config.toml` em uma aba do editor para edição ao vivo.
     OpenConfig,
 
-    // --- Workspace Trust (Fase 5 — Etapa 5.1) ---
+    // --- Workspace Trust e Formatação (Fase 5) ---
     /// Aprova explicitamente o workspace atual (`:workspace-trust`), pinando o hash SHA-256 de `.koda/`.
     TrustWorkspace,
     /// Revoga a confiança do workspace atual (`:workspace-untrust`), retornando a `Restricted`.
     UntrustWorkspace,
+    /// Formata o documento ativo (`:format`), respeitando o portão `O(1)` via `TextSummary`.
+    FormatDocument,
+    /// Formata o documento ativo ignorando o portão de tamanho (`:format-force`).
+    FormatDocumentForce,
+    /// Formata apenas a faixa selecionada (`:format-range` — flags nativas ou *diff-clamping*).
+    FormatSelection,
 
     // --- Inteligência LSP (Fase 4) ---
     /// Solicita documentação sob o cursor (`textDocument/hover`).

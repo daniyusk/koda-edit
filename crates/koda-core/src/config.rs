@@ -111,6 +111,18 @@ pub struct EditorConfig {
     pub max_lsp_bytes: usize,
     /// Limite máximo de bytes na maior linha lógica para habilitar sincronização LSP.
     pub max_lsp_line_bytes: usize,
+
+    // --- Pipeline de formatação da Fase 5 (ADR-005) ---
+    /// Quando `true`, executa formatação automática antes de salvar (`Action::Save`).
+    pub format_on_save: bool,
+    /// Limite máximo de bytes do documento para formatação (`O(1)` via `TextSummary`, padrão 2 MiB).
+    pub max_format_bytes: usize,
+    /// Limite máximo de bytes na maior linha lógica para formatação (`O(1)`, padrão 64 KiB).
+    pub max_format_line_bytes: usize,
+    /// Timeout rígido em milissegundos para formatação manual (`:format`, padrão 3000 ms).
+    pub format_timeout_ms: u64,
+    /// Timeout rígido em milissegundos para *format-on-save* (padrão 1000 ms).
+    pub format_on_save_timeout_ms: u64,
 }
 
 impl Default for EditorConfig {
@@ -137,6 +149,11 @@ impl Default for EditorConfig {
             replace_all_ram_budget_bytes: 32 * 1024 * 1024,
             max_lsp_bytes: 2 * 1024 * 1024,
             max_lsp_line_bytes: 20 * 1024,
+            format_on_save: false,
+            max_format_bytes: 2 * 1024 * 1024,
+            max_format_line_bytes: 64 * 1024,
+            format_timeout_ms: 3_000,
+            format_on_save_timeout_ms: 1_000,
         }
     }
 }
@@ -162,7 +179,13 @@ pub const fn default_config_toml_template() -> &'static str {
         "max_line_bytes = 20480  # 20 KiB\n\n",
         "[lsp]\n",
         "max_bytes = 2097152     # 2 MiB\n",
-        "max_line_bytes = 20480  # 20 KiB\n",
+        "max_line_bytes = 20480  # 20 KiB\n\n",
+        "[format]\n",
+        "on_save = false\n",
+        "max_bytes = 2097152     # 2 MiB\n",
+        "max_line_bytes = 65536  # 64 KiB\n",
+        "timeout_ms = 3000\n",
+        "on_save_timeout_ms = 1000\n",
     )
 }
 
@@ -232,6 +255,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [lsp]",
+                    &mut diagnostics,
+                ),
+            },
+            "format" => match item.as_table() {
+                Some(table) => parse_format_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [format]",
                     &mut diagnostics,
                 ),
             },
@@ -527,6 +559,97 @@ fn parse_lsp_section(
                 source,
                 key.span,
                 &format!("unknown key 'lsp.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
+fn parse_format_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "on_save" => match item.as_bool() {
+                Some(b) => cfg.format_on_save = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "format.on_save must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "max_bytes" => match item.as_i64() {
+                Some(v) if (64 * 1024..=64 * 1024 * 1024).contains(&v) => {
+                    cfg.max_format_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "format.max_bytes must be between 65536 and 67108864",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "format.max_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            "max_line_bytes" => match item.as_i64() {
+                Some(v) if (1024..=4 * 1024 * 1024).contains(&v) => {
+                    cfg.max_format_line_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "format.max_line_bytes must be between 1024 and 4194304",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "format.max_line_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            "timeout_ms" => match item.as_i64() {
+                Some(v) if (100..=60_000).contains(&v) => cfg.format_timeout_ms = v as u64,
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "format.timeout_ms must be between 100 and 60000",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "format.timeout_ms must be an integer",
+                    diagnostics,
+                ),
+            },
+            "on_save_timeout_ms" => match item.as_i64() {
+                Some(v) if (100..=15_000).contains(&v) => cfg.format_on_save_timeout_ms = v as u64,
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "format.on_save_timeout_ms must be between 100 and 15000",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "format.on_save_timeout_ms must be an integer",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                &format!("unknown key 'format.{other}'"),
                 diagnostics,
             ),
         }

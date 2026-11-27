@@ -346,7 +346,9 @@ impl EditorCore {
             LspRequestKind::CompletionResolve
             | LspRequestKind::CodeActionResolve
             | LspRequestKind::Rename
-            | LspRequestKind::InlayHint => return,
+            | LspRequestKind::InlayHint
+            | LspRequestKind::Formatting
+            | LspRequestKind::RangeFormatting => return,
         };
 
         if self
@@ -1096,6 +1098,22 @@ impl EditorCore {
                         Some(CompactString::const_new("LSP: Empty workspace edit"));
                 }
             },
+            LspResponsePayload::FormatChangeSet(cs_opt) => {
+                let expected_rev = self
+                    .workspace
+                    .document(doc_id)
+                    .map_or(0, crate::Document::revision);
+                self.apply_format_completed(
+                    doc_id,
+                    expected_rev,
+                    crate::FormatTrigger::Manual,
+                    cs_opt,
+                    None,
+                    None,
+                    measurer,
+                    effects,
+                );
+            }
             LspResponsePayload::RawText(_) => {}
         }
     }

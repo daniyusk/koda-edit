@@ -9,12 +9,14 @@
 //!   **diretório pai**: documentos com debounce de 400 ms e `config.toml` com
 //!   debounce de 200 ms + parsing recuperável via `toml-spanner` fora da thread principal.
 
+mod format_worker;
 mod lsp_worker;
 mod picker;
 mod search_worker;
 mod syntax_worker;
 mod workspace_edit_worker;
 
+use core::ops::Range;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,20 +27,21 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use koda_core::{
-    ConfigDiagnostic, DocumentId, EditorConfig, LspContentChange, LspDiagnosticInput,
-    LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
-    LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, SyntaxMode,
-    TrustState, parse_editor_config_toml,
+    ConfigDiagnostic, DocumentId, EditorConfig, FormatTrigger, LspContentChange,
+    LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp,
+    LspResponsePayload, LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind,
+    SyntaxMode, TrustState, parse_editor_config_toml,
 };
 use koda_plugin::{
-    DeclarativeCatalog, ResolvedLspServer, WorkspaceTrustState, WorkspaceTrustStore,
-    default_extensions_dir,
+    DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState,
+    WorkspaceTrustStore, default_extensions_dir,
 };
 use koda_syntax::{LanguageRegistration, ParsedTree};
 use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, TextBuffer, TextEditEvent};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::dirty::WakeHandle;
+use format_worker::{FormatJob, FormatRunTask, run_format_worker};
 use lsp_worker::{LspJob, run_lsp_bridge};
 use picker::{PickerJob, run_picker_worker};
 use search_worker::{SearchJob, run_search_worker};
@@ -309,6 +312,55 @@ pub enum WorkerJob {
         /// Itens prontos para filtragem fuzzy.
         commands: Vec<PickerItem>,
     },
+    /// Executa um formatter CLI isolado no `koda-format-worker`.
+    FormatCli {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante do disparo.
+        expected_rev: u64,
+        /// Especificação do formatter CLI a executar.
+        spec: Box<FormatterSpec>,
+        /// Caminho do arquivo original, se existir.
+        file_path: Option<PathBuf>,
+        /// Diretório raiz do workspace.
+        workspace_root: PathBuf,
+        /// Estado de confiança criptograficamente verificado do workspace.
+        trust_state: WorkspaceTrustState,
+        /// Snapshot CoW `O(1)` (`Arc`).
+        snapshot: BufferSnapshot,
+        /// Faixa opcional em bytes UTF-8 para `FormatRange`.
+        range: Option<Range<usize>>,
+        /// Motivo do disparo (`Manual` ou `OnSave`).
+        trigger: FormatTrigger,
+        /// Teto de bytes aceitos na saída formatada (`2 * max_format_bytes`).
+        max_output_bytes: usize,
+        /// Timeout rígido em milissegundos.
+        timeout_ms: u64,
+        /// Largura de tabulação (para eventual fallback LSP).
+        tab_size: u8,
+        /// Preferência por espaços (para eventual fallback LSP).
+        insert_spaces: bool,
+    },
+    /// Cancela imediatamente qualquer formatação CLI em andamento para `doc_id`.
+    CancelFormat {
+        /// Documento cuja formatação deve ser cancelada.
+        doc_id: DocumentId,
+    },
+    /// Dispara `textDocument/formatting` / `rangeFormatting` em fallback via `koda-lsp-bridge`.
+    LspFormatFallback {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante do disparo.
+        expected_rev: u64,
+        /// Faixa opcional em bytes UTF-8 para `rangeFormatting`.
+        range: Option<Range<usize>>,
+        /// Motivo do disparo (`Manual` ou `OnSave`).
+        trigger: FormatTrigger,
+        /// Largura de tabulação (`FormattingOptions.tabSize`).
+        tab_size: u8,
+        /// Preferência por espaços (`FormattingOptions.insertSpaces`).
+        insert_spaces: bool,
+    },
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -508,6 +560,38 @@ pub enum WorkerEvent {
         /// Catálogo declarativo carregado (`UserGlobal` + `WorkspaceLocal` se `Trusted`).
         catalog: Box<DeclarativeCatalog>,
     },
+    /// Resultado de formatação CLI ou LSP já refinado pelo diff em dois estágios (`imara-diff`).
+    FormatCompleted {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante do disparo.
+        expected_rev: u64,
+        /// Motivo do disparo (`Manual` ou `OnSave`).
+        trigger: FormatTrigger,
+        /// [`ChangeSet`] atômico pronto para aplicação (`None` = NoOp).
+        changeset: Option<ChangeSet>,
+        /// Mensagem informativa opcional para a barra de status.
+        status_message: Option<CompactString>,
+        /// Mensagem de erro/timeout opcional.
+        error: Option<CompactString>,
+    },
+    /// Formatter CLI não foi encontrado no `PATH`; sinaliza ao host tentar fallback LSP.
+    FormatFallbackToLsp {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante do disparo.
+        expected_rev: u64,
+        /// Faixa opcional para `rangeFormatting`.
+        range: Option<Range<usize>>,
+        /// Motivo do disparo (`Manual` ou `OnSave`).
+        trigger: FormatTrigger,
+        /// Largura de tabulação.
+        tab_size: u8,
+        /// Preferência por espaços.
+        insert_spaces: bool,
+        /// Nome do executável CLI ausente (para diagnóstico se LSP também indisponível).
+        missing_cli: CompactString,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -548,9 +632,11 @@ pub struct WorkerPool {
     syntax_tx: Option<Sender<SyntaxJob>>,
     lsp_tx: Option<Sender<LspJob>>,
     ws_edit_tx: Option<Sender<WorkspaceEditJob>>,
+    format_tx: Option<Sender<FormatJob>>,
     active_search_gen: Arc<AtomicU64>,
     active_picker_gen: Arc<AtomicU64>,
     syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
+    format_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
     event_rx: Receiver<WorkerEvent>,
     io_threads: Vec<JoinHandle<()>>,
     watcher_thread: Option<JoinHandle<()>>,
@@ -559,6 +645,7 @@ pub struct WorkerPool {
     syntax_thread: Option<JoinHandle<()>>,
     lsp_thread: Option<JoinHandle<()>>,
     ws_edit_thread: Option<JoinHandle<()>>,
+    format_thread: Option<JoinHandle<()>>,
     self_saves: SelfSaveMap,
 }
 
@@ -572,6 +659,7 @@ impl WorkerPool {
         let (syntax_tx, syntax_rx) = unbounded::<SyntaxJob>();
         let (lsp_tx, lsp_rx) = unbounded::<LspJob>();
         let (ws_edit_tx, ws_edit_rx) = unbounded::<WorkspaceEditJob>();
+        let (format_tx, format_rx) = unbounded::<FormatJob>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
@@ -631,6 +719,13 @@ impl WorkerPool {
             })
             .ok();
 
+        let format_event_tx = event_tx.clone();
+        let format_wake = wake.clone();
+        let format_thread = thread::Builder::new()
+            .name("koda-format-worker".to_owned())
+            .spawn(move || run_format_worker(format_rx, format_event_tx, format_wake))
+            .ok();
+
         let picker_self_tx = picker_tx.clone();
         let picker_event_tx = event_tx;
         let picker_wake = wake;
@@ -656,9 +751,11 @@ impl WorkerPool {
             syntax_tx: Some(syntax_tx),
             lsp_tx: Some(lsp_tx),
             ws_edit_tx: Some(ws_edit_tx),
+            format_tx: Some(format_tx),
             active_search_gen,
             active_picker_gen,
             syntax_cancels: Mutex::new(HashMap::new()),
+            format_cancels: Mutex::new(HashMap::new()),
             event_rx,
             io_threads,
             watcher_thread,
@@ -667,6 +764,7 @@ impl WorkerPool {
             syntax_thread,
             lsp_thread,
             ws_edit_thread,
+            format_thread,
             self_saves,
         }
     }
@@ -947,6 +1045,73 @@ impl WorkerPool {
                     let _ = tx.send(PickerJob::SetExtraCommands(commands));
                 }
             }
+            WorkerJob::FormatCli {
+                doc_id,
+                expected_rev,
+                spec,
+                file_path,
+                workspace_root,
+                trust_state,
+                snapshot,
+                range,
+                trigger,
+                max_output_bytes,
+                timeout_ms,
+                tab_size,
+                insert_spaces,
+            } => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                if let Ok(mut guard) = self.format_cancels.lock()
+                    && let Some(prev) = guard.insert(doc_id, Arc::clone(&cancel))
+                {
+                    // Cancela imediatamente qualquer formatação anterior deste documento.
+                    prev.store(true, Ordering::Relaxed);
+                }
+                if let Some(ref tx) = self.format_tx {
+                    let _ = tx.send(FormatJob::Run(Box::new(FormatRunTask {
+                        doc_id,
+                        expected_rev,
+                        spec,
+                        file_path,
+                        workspace_root,
+                        trust_state,
+                        snapshot,
+                        range,
+                        trigger,
+                        max_output_bytes,
+                        timeout_ms,
+                        tab_size,
+                        insert_spaces,
+                        cancel,
+                    })));
+                }
+            }
+            WorkerJob::CancelFormat { doc_id } => {
+                if let Ok(mut guard) = self.format_cancels.lock()
+                    && let Some(prev) = guard.remove(&doc_id)
+                {
+                    prev.store(true, Ordering::Relaxed);
+                }
+            }
+            WorkerJob::LspFormatFallback {
+                doc_id,
+                expected_rev,
+                range,
+                trigger,
+                tab_size,
+                insert_spaces,
+            } => {
+                if let Some(ref tx) = self.lsp_tx {
+                    let _ = tx.send(LspJob::FormatFallback {
+                        doc_id,
+                        expected_rev,
+                        range,
+                        trigger,
+                        tab_size,
+                        insert_spaces,
+                    });
+                }
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -971,6 +1136,12 @@ impl WorkerPool {
             }
             guard.clear();
         }
+        if let Ok(mut guard) = self.format_cancels.lock() {
+            for flag in guard.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            guard.clear();
+        }
         self.io_tx.take();
         self.search_tx.take();
         if let Some(tx) = self.syntax_tx.take() {
@@ -987,6 +1158,9 @@ impl WorkerPool {
         }
         if let Some(tx) = self.ws_edit_tx.take() {
             let _ = tx.send(WorkspaceEditJob::Shutdown);
+        }
+        if let Some(tx) = self.format_tx.take() {
+            let _ = tx.send(FormatJob::Shutdown);
         }
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
@@ -1007,6 +1181,9 @@ impl WorkerPool {
             let _ = handle.join();
         }
         if let Some(handle) = self.ws_edit_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.format_thread.take() {
             let _ = handle.join();
         }
         if let Ok(mut map) = self.self_saves.lock() {

@@ -14,34 +14,36 @@ use std::sync::Arc;
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, select};
 use koda_core::{
-    DiagnosticCode, DiagnosticRelatedInfo, DiagnosticSeverity, DocumentId, LspCodeActionItem,
-    LspCompletionDefaultEditRange, LspCompletionItem, LspCompletionItemDefaults,
-    LspCompletionListResult, LspCompletionTextEdit, LspCompletionTriggerKind, LspContentChange,
-    LspDiagnosticInput, LspHoverResult, LspInlayHintInput, LspInlayHintKind, LspInsertTextFormat,
-    LspLocation, LspParameterInfo, LspPosition, LspPositionEncoding, LspPrepareRenameResult,
-    LspRange, LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
-    LspServerCapabilitiesSummary, LspSignatureHelpResult, LspSignatureInfo, LspTextDocumentEdit,
-    LspTextEdit, LspWorkspaceEdit,
+    DiagnosticCode, DiagnosticRelatedInfo, DiagnosticSeverity, DocumentId, FormatTrigger,
+    LspCodeActionItem, LspCompletionDefaultEditRange, LspCompletionItem,
+    LspCompletionItemDefaults, LspCompletionListResult, LspCompletionTextEdit,
+    LspCompletionTriggerKind, LspContentChange, LspDiagnosticInput, LspHoverResult,
+    LspInlayHintInput, LspInlayHintKind, LspInsertTextFormat, LspLocation, LspParameterInfo,
+    LspPosition, LspPositionEncoding, LspPrepareRenameResult, LspRange, LspRequestKind,
+    LspRequestPayload, LspResourceOp, LspResponsePayload, LspServerCapabilitiesSummary,
+    LspSignatureHelpResult, LspSignatureInfo, LspTextDocumentEdit, LspTextEdit, LspWorkspaceEdit,
+    lsp_range_to_byte_range,
 };
 use koda_lsp::proto::CapabilityToggle;
 use koda_lsp::{
-    CodeAction, CodeActionContext, CodeActionOrCommand, CodeActionParams,
-    CompletionContext, CompletionItem, CompletionItemDefaultsEditRange, CompletionParams,
-    CompletionResponse, CompletionTextEdit, CompletionTriggerKind, ConfigSource,
-    DefinitionResponse, Diagnostic as WireDiagnostic, DiagnosticRelatedInformation,
-    DiagnosticSeverity as WireSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentChangeOperation, Documentation,
-    Hover, HoverContents, InlayHint, InlayHintKind, InlayHintParams, InsertTextFormat, Location,
-    LspSupervisor, MarkedString, NumberOrString, ParameterLabel, Position as WirePosition,
-    PositionEncodingKind, PrepareRenameResponse, PublishDiagnosticsParams, Range as WireRange,
-    ReferenceContext, ReferenceParams, RenameParams, RequestId, ResourceOperation,
-    ServerCapabilities, ServerConfig, ServerConfigId, ServerKey, SignatureHelp,
-    SignatureHelpContext, SignatureHelpParams, SignatureHelpTriggerKind, SupervisorConfig,
-    SupervisorEvent, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentPositionParams, TextDocumentSyncKind, VersionedTextDocumentIdentifier,
-    WorkspaceEdit, WorkspaceRoot, WorkspaceTrust, file_path_to_url, methods, url_to_file_path,
+    CodeAction, CodeActionContext, CodeActionOrCommand, CodeActionParams, CompletionContext,
+    CompletionItem, CompletionItemDefaultsEditRange, CompletionParams, CompletionResponse,
+    CompletionTextEdit, CompletionTriggerKind, ConfigSource, DefinitionResponse,
+    Diagnostic as WireDiagnostic, DiagnosticRelatedInformation, DiagnosticSeverity as WireSeverity,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentChangeOperation, DocumentFormattingParams,
+    DocumentRangeFormattingParams, Documentation, FormattingOptions, Hover, HoverContents,
+    InlayHint, InlayHintKind, InlayHintParams, InsertTextFormat, Location, LspSupervisor,
+    MarkedString, NumberOrString, ParameterLabel, Position as WirePosition, PositionEncodingKind,
+    PrepareRenameResponse, PublishDiagnosticsParams, Range as WireRange, ReferenceContext,
+    ReferenceParams, RenameParams, RequestId, ResourceOperation, ServerCapabilities, ServerConfig,
+    ServerConfigId, ServerKey, SignatureHelp, SignatureHelpContext, SignatureHelpParams,
+    SignatureHelpTriggerKind, SupervisorConfig, SupervisorEvent, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncKind,
+    TextEdit as WireTextEdit, VersionedTextDocumentIdentifier, WorkspaceEdit, WorkspaceRoot,
+    WorkspaceTrust, file_path_to_url, methods, url_to_file_path,
 };
-use koda_plugin::{ExtensionOrigin, ResolvedLspServer};
+use koda_plugin::{ExtensionOrigin, ResolvedLspServer, refine_lsp_text_edits};
 use koda_text::BufferSnapshot;
 use serde_json::value::RawValue;
 use url::Url;
@@ -89,6 +91,17 @@ pub(super) enum LspJob {
         kind: LspRequestKind,
         generation: u64,
     },
+    /// Dispara `textDocument/formatting` ou `textDocument/rangeFormatting` em fallback do
+    /// pipeline de formatação, interceptando a resposta via `refine_lsp_text_edits`
+    /// (`compute_minimal_edits`) e devolvendo `WorkerEvent::FormatCompleted`.
+    FormatFallback {
+        doc_id: DocumentId,
+        expected_rev: u64,
+        range: Option<Range<usize>>,
+        trigger: FormatTrigger,
+        tab_size: u8,
+        insert_spaces: bool,
+    },
     Shutdown,
 }
 
@@ -114,6 +127,11 @@ enum InFlightExtra {
     None,
     CompletionResolve { item_index: usize },
     InlayHint { covered_lines: Range<u32> },
+    Formatting {
+        snapshot: BufferSnapshot,
+        /// Quando presente, emite `WorkerEvent::FormatCompleted` com `(expected_rev, trigger)`.
+        format_reply: Option<(u64, FormatTrigger)>,
+    },
 }
 
 struct InFlightMeta {
@@ -310,6 +328,23 @@ impl LspBridge {
                 generation,
             } => {
                 self.handle_cancel(doc_id, kind, generation);
+            }
+            LspJob::FormatFallback {
+                doc_id,
+                expected_rev,
+                range,
+                trigger,
+                tab_size,
+                insert_spaces,
+            } => {
+                self.handle_format_fallback(
+                    doc_id,
+                    expected_rev,
+                    range,
+                    trigger,
+                    tab_size,
+                    insert_spaces,
+                );
             }
             LspJob::Shutdown => {}
         }
@@ -666,6 +701,53 @@ impl LspBridge {
                 self.supervisor
                     .send_request(doc.server_key.clone(), methods::INLAY_HINT, &params)
             }
+            LspRequestPayload::Formatting {
+                tab_size,
+                insert_spaces,
+            } => {
+                extra = InFlightExtra::Formatting {
+                    snapshot: doc.latest_snapshot.clone(),
+                    format_reply: None,
+                };
+                let params = DocumentFormattingParams {
+                    text_document: text_doc,
+                    options: FormattingOptions {
+                        tab_size,
+                        insert_spaces,
+                        trim_trailing_whitespace: None,
+                        insert_final_newline: None,
+                        trim_final_newlines: None,
+                    },
+                };
+                self.supervisor
+                    .send_request(doc.server_key.clone(), methods::FORMATTING, &params)
+            }
+            LspRequestPayload::RangeFormatting {
+                range,
+                tab_size,
+                insert_spaces,
+            } => {
+                extra = InFlightExtra::Formatting {
+                    snapshot: doc.latest_snapshot.clone(),
+                    format_reply: None,
+                };
+                let params = DocumentRangeFormattingParams {
+                    text_document: text_doc,
+                    range: to_wire_range(range),
+                    options: FormattingOptions {
+                        tab_size,
+                        insert_spaces,
+                        trim_trailing_whitespace: None,
+                        insert_final_newline: None,
+                        trim_final_newlines: None,
+                    },
+                };
+                self.supervisor.send_request(
+                    doc.server_key.clone(),
+                    methods::RANGE_FORMATTING,
+                    &params,
+                )
+            }
         };
 
         if let Ok(req_id) = req_res {
@@ -690,6 +772,127 @@ impl LspBridge {
         if let Some((server_key, req_id)) = self.req_by_gen.remove(&(doc_id, kind, generation)) {
             self.in_flight.remove(&(server_key.clone(), req_id.clone()));
             let _ = self.supervisor.cancel_request(server_key, req_id);
+        }
+    }
+
+    fn handle_format_fallback(
+        &mut self,
+        doc_id: DocumentId,
+        expected_rev: u64,
+        range: Option<Range<usize>>,
+        trigger: FormatTrigger,
+        tab_size: u8,
+        insert_spaces: bool,
+    ) {
+        let Some(doc) = self.docs.get(&doc_id) else {
+            self.emit(WorkerEvent::FormatCompleted {
+                doc_id,
+                expected_rev,
+                trigger,
+                changeset: None,
+                status_message: None,
+                error: Some(CompactString::const_new(
+                    "No CLI or LSP formatter available for this document",
+                )),
+            });
+            return;
+        };
+        if !doc.did_open_sent {
+            self.emit(WorkerEvent::FormatCompleted {
+                doc_id,
+                expected_rev,
+                trigger,
+                changeset: None,
+                status_message: None,
+                error: Some(CompactString::const_new(
+                    "LSP server not ready for formatting",
+                )),
+            });
+            return;
+        }
+
+        let encoding = self
+            .servers
+            .get(&doc.server_key)
+            .map_or(LspPositionEncoding::Utf16, |s| s.encoding);
+        let text_doc = TextDocumentIdentifier {
+            uri: doc.uri.clone(),
+        };
+        let options = FormattingOptions {
+            tab_size: u32::from(tab_size),
+            insert_spaces,
+            trim_trailing_whitespace: None,
+            insert_final_newline: None,
+            trim_final_newlines: None,
+        };
+
+        let (kind, req_res) = if let Some(byte_range) = range {
+            let doc_len = doc.latest_snapshot.buffer().len();
+            let start = koda_core::lsp_position_from_offset(
+                doc.latest_snapshot.buffer(),
+                koda_text::ByteOffset(byte_range.start.min(doc_len)),
+                encoding,
+            );
+            let end = koda_core::lsp_position_from_offset(
+                doc.latest_snapshot.buffer(),
+                koda_text::ByteOffset(byte_range.end.min(doc_len)),
+                encoding,
+            );
+            let params = DocumentRangeFormattingParams {
+                text_document: text_doc,
+                range: to_wire_range(LspRange::new(start, end)),
+                options,
+            };
+            (
+                LspRequestKind::RangeFormatting,
+                self.supervisor.send_request(
+                    doc.server_key.clone(),
+                    methods::RANGE_FORMATTING,
+                    &params,
+                ),
+            )
+        } else {
+            let params = DocumentFormattingParams {
+                text_document: text_doc,
+                options,
+            };
+            (
+                LspRequestKind::Formatting,
+                self.supervisor
+                    .send_request(doc.server_key.clone(), methods::FORMATTING, &params),
+            )
+        };
+
+        match req_res {
+            Ok(req_id) => {
+                let server_key = doc.server_key.clone();
+                let lsp_version = doc.latest_version;
+                let snapshot = doc.latest_snapshot.clone();
+                self.in_flight.insert(
+                    (server_key, req_id),
+                    InFlightMeta {
+                        doc_id,
+                        lsp_version,
+                        generation: 0,
+                        kind,
+                        encoding,
+                        extra: InFlightExtra::Formatting {
+                            snapshot,
+                            format_reply: Some((expected_rev, trigger)),
+                        },
+                    },
+                );
+            }
+            Err(err) => {
+                self.emit(WorkerEvent::FormatCompleted {
+                    doc_id,
+                    expected_rev,
+                    trigger,
+                    changeset: None,
+                    status_message: None,
+                    error: Some(CompactString::new(format!("LSP formatting failed: {err}"))),
+                });
+            }
         }
     }
 
@@ -788,6 +991,39 @@ impl LspBridge {
                 };
                 self.req_by_gen
                     .remove(&(meta.doc_id, meta.kind, meta.generation));
+
+                // Se foi disparado via fallback do pipeline de formatação, emite `FormatCompleted`.
+                if let InFlightExtra::Formatting {
+                    snapshot,
+                    format_reply: Some((expected_rev, trigger)),
+                } = meta.extra
+                {
+                    if let Some(err) = error {
+                        self.emit(WorkerEvent::FormatCompleted {
+                            doc_id: meta.doc_id,
+                            expected_rev,
+                            trigger,
+                            changeset: None,
+                            status_message: None,
+                            error: Some(CompactString::new(err.message)),
+                        });
+                    } else {
+                        let changeset = decode_and_refine_lsp_formatting(
+                            &snapshot,
+                            meta.encoding,
+                            result.as_deref(),
+                        );
+                        self.emit(WorkerEvent::FormatCompleted {
+                            doc_id: meta.doc_id,
+                            expected_rev,
+                            trigger,
+                            changeset,
+                            status_message: None,
+                            error: None,
+                        });
+                    }
+                    return;
+                }
 
                 let response = if error.is_some() {
                     LspResponsePayload::RawText(None)
@@ -998,6 +1234,14 @@ fn summarize_server_capabilities(caps: &ServerCapabilities) -> LspServerCapabili
         supports_prepare_rename,
         supports_inlay_hints: caps
             .inlay_hint_provider
+            .as_ref()
+            .is_some_and(CapabilityToggle::is_enabled),
+        supports_formatting: caps
+            .document_formatting_provider
+            .as_ref()
+            .is_some_and(CapabilityToggle::is_enabled),
+        supports_range_formatting: caps
+            .document_range_formatting_provider
             .as_ref()
             .is_some_and(CapabilityToggle::is_enabled),
     }
@@ -1215,7 +1459,43 @@ fn decode_response_payload(
                 hints,
             }
         }
+        LspRequestKind::Formatting | LspRequestKind::RangeFormatting => {
+            let cs = match extra {
+                InFlightExtra::Formatting { snapshot, .. } => {
+                    decode_and_refine_lsp_formatting(&snapshot, encoding, raw_opt)
+                }
+                _ => None,
+            };
+            LspResponsePayload::FormatChangeSet(cs)
+        }
     }
+}
+
+/// Intercepta uma resposta `textDocument/formatting` / `rangeFormatting` (`Vec<TextEdit>`),
+/// converte intervalos na codificação negociada (`Utf8`/`Utf16`) e passa obrigatoriamente
+/// por `koda_plugin::refine_lsp_text_edits` (`compute_minimal_edits` em dois estágios).
+fn decode_and_refine_lsp_formatting(
+    snapshot: &BufferSnapshot,
+    encoding: LspPositionEncoding,
+    raw_opt: Option<&RawValue>,
+) -> Option<koda_text::ChangeSet> {
+    let raw_str = raw_opt.map(|r| r.get().trim()).unwrap_or("null");
+    if raw_str.is_empty() || raw_str == "null" {
+        return None;
+    }
+    let wire_edits = serde_json::from_str::<Vec<WireTextEdit>>(raw_str).ok()?;
+    if wire_edits.is_empty() {
+        return None;
+    }
+    let byte_edits: Vec<(Range<usize>, String)> = wire_edits
+        .into_iter()
+        .map(|te| {
+            let br = lsp_range_to_byte_range(snapshot.buffer(), from_wire_range(te.range), encoding);
+            (br, te.new_text)
+        })
+        .collect();
+
+    refine_lsp_text_edits(snapshot, &byte_edits).ok().flatten()
 }
 
 fn convert_completion_defaults(d: koda_lsp::CompletionItemDefaults) -> LspCompletionItemDefaults {

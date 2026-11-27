@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_text::{
-    BufferSnapshot, ByteOffset, ChangeSet, DisplayPoint, MARK_DIAG_LAYERS_MASK, MatchSpan, Point,
-    ResolvedSpan, SelectionRange, SelectionSet, TextBuffer, TextEditEvent, TextMeasurer,
+    Assoc, BufferSnapshot, ByteOffset, ChangeSet, DisplayPoint, MARK_DIAG_LAYERS_MASK, MatchSpan,
+    Point, ResolvedSpan, SelectionRange, SelectionSet, TextBuffer, TextEditEvent, TextMeasurer,
     Transaction, VisualRow, VisualSpan, VisualSpanKind, WrapMode, try_next_grapheme_boundary,
     try_next_word_boundary, try_prev_grapheme_boundary, try_prev_word_boundary, try_word_range_at,
 };
@@ -25,7 +25,7 @@ use crate::arena::{DocumentId, PaneId, ViewId};
 use crate::completion::CompletionSession;
 use crate::config::{ConfigDiagnostic, EditorConfig, ThemePreset};
 use crate::editor_lsp::PendingWorkspaceEditTx;
-use crate::effect::CoreEffect;
+use crate::effect::{CoreEffect, FormatTrigger};
 use crate::hit_test::{
     ClickTracker, DragState, HitLayout, HitPaneRows, HitRow, HitSpan, HitTarget, OverlayButtonId,
     SelectionGranularity,
@@ -168,6 +168,10 @@ pub struct EditorCore {
     registered_commands: Vec<RegisteredCommand>,
     extra_language_extensions: HashMap<CompactString, CompactString>,
     extra_language_filenames: HashMap<CompactString, CompactString>,
+    /// Formatação em voo por documento (`doc_id -> expected_rev`).
+    format_in_flight: HashMap<DocumentId, u64>,
+    /// Salvamento diferido aguardando conclusão do *format-on-save* (`doc_id -> path`).
+    pending_save_after_format: HashMap<DocumentId, PathBuf>,
 }
 
 impl Default for EditorCore {
@@ -239,6 +243,8 @@ impl EditorCore {
             registered_commands: Vec::new(),
             extra_language_extensions: HashMap::new(),
             extra_language_filenames: HashMap::new(),
+            format_in_flight: HashMap::new(),
+            pending_save_after_format: HashMap::new(),
         }
     }
 
@@ -1039,6 +1045,25 @@ impl EditorCore {
                     effects.extend(extra);
                 }
             }
+            InputEvent::FormatCompleted {
+                doc_id,
+                expected_rev,
+                trigger,
+                changeset,
+                status_message,
+                error,
+            } => {
+                self.apply_format_completed(
+                    doc_id,
+                    expected_rev,
+                    trigger,
+                    changeset,
+                    status_message,
+                    error,
+                    measurer,
+                    &mut effects,
+                );
+            }
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
                 if self.config.word_wrap {
@@ -1306,19 +1331,38 @@ impl EditorCore {
                 }
             }
             Action::Save => {
-                if let Some(doc_id) = self.workspace.active_document_id()
-                    && let Some(doc) = self.workspace.document_mut(doc_id)
-                {
-                    doc.break_history_coalesce();
-                    if let Some(path) = doc.path().map(Path::to_path_buf) {
-                        effects.push(CoreEffect::SaveSnapshot {
-                            doc_id,
-                            path,
-                            snapshot: doc.snapshot(),
-                            rev: doc.revision(),
-                        });
-                    } else {
-                        effects.push(CoreEffect::RequestSavePath { doc_id });
+                if let Some(doc_id) = self.workspace.active_document_id() {
+                    let save_meta = self.workspace.document_mut(doc_id).map(|doc| {
+                        doc.break_history_coalesce();
+                        let path = doc.path().map(Path::to_path_buf);
+                        let exceeds = doc.exceeds_format_limits(
+                            self.config.max_format_bytes,
+                            self.config.max_format_line_bytes,
+                        );
+                        (path, exceeds, doc.snapshot(), doc.revision())
+                    });
+                    if let Some((path_opt, exceeds, snapshot, rev)) = save_meta {
+                        if let Some(path) = path_opt {
+                            if self.config.format_on_save && !exceeds {
+                                self.pending_save_after_format.insert(doc_id, path);
+                                self.trigger_format_buffer(
+                                    doc_id,
+                                    None,
+                                    FormatTrigger::OnSave,
+                                    false,
+                                    effects,
+                                );
+                            } else {
+                                effects.push(CoreEffect::SaveSnapshot {
+                                    doc_id,
+                                    path,
+                                    snapshot,
+                                    rev,
+                                });
+                            }
+                        } else {
+                            effects.push(CoreEffect::RequestSavePath { doc_id });
+                        }
                     }
                 }
             }
@@ -1472,6 +1516,15 @@ impl EditorCore {
             }
             Action::UntrustWorkspace => {
                 effects.push(CoreEffect::UntrustWorkspace);
+            }
+            Action::FormatDocument => {
+                self.trigger_format_active(false, false, effects);
+            }
+            Action::FormatDocumentForce => {
+                self.trigger_format_active(true, false, effects);
+            }
+            Action::FormatSelection => {
+                self.trigger_format_active(false, true, effects);
             }
             Action::LspHover => {
                 self.request_lsp_interactive(LspRequestKind::Hover, effects);
@@ -4266,6 +4319,10 @@ impl EditorCore {
         for (doc_id, path, was_lsp_open) in candidates {
             if self.workspace.document(*doc_id).is_none() && !emitted.contains(doc_id) {
                 emitted.push(*doc_id);
+                if self.format_in_flight.remove(doc_id).is_some() {
+                    effects.push(CoreEffect::CancelFormat { doc_id: *doc_id });
+                }
+                self.pending_save_after_format.remove(doc_id);
                 self.cancel_lsp_requests_for_doc(*doc_id, effects);
                 self.lsp_pending_changes.remove(doc_id);
                 if self.lsp_pending_changes.is_empty() && self.lsp_flush_scheduled {
@@ -4285,6 +4342,241 @@ impl EditorCore {
                 }
                 effects.push(CoreEffect::CloseSyntax { doc_id: *doc_id });
             }
+        }
+    }
+
+    // ========================================================================
+    // Pipeline de Formatação (`:format`, `:format-force`, `:format-range`, On-Save)
+    // ========================================================================
+
+    /// Indica se o servidor LSP ativo para `lang` anunciou suporte a formatação
+    /// de documento (`range == false`) ou de faixa (`range == true`).
+    #[must_use]
+    pub fn lsp_supports_formatting(&self, lang: &str, range: bool) -> bool {
+        self.lsp_capabilities.get(lang).is_some_and(|caps| {
+            if range {
+                caps.supports_range_formatting
+            } else {
+                caps.supports_formatting
+            }
+        })
+    }
+
+    fn trigger_format_active(
+        &mut self,
+        force: bool,
+        selection_only: bool,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some((doc_id, primary_sel)) = self
+            .workspace
+            .view(view_id)
+            .map(|v| (v.doc_id(), v.selections.primary()))
+        else {
+            return;
+        };
+        let range = if selection_only && !primary_sel.is_empty() {
+            Some(primary_sel.from().0..primary_sel.to().0)
+        } else {
+            None
+        };
+        self.trigger_format_buffer(doc_id, range, FormatTrigger::Manual, force, effects);
+    }
+
+    fn trigger_format_buffer(
+        &mut self,
+        doc_id: DocumentId,
+        range: Option<Range<usize>>,
+        trigger: FormatTrigger,
+        force: bool,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let max_bytes = self.config.max_format_bytes;
+        let max_line_bytes = self.config.max_format_line_bytes;
+
+        let Some((exceeds, expected_rev, path, snapshot)) =
+            self.workspace.document(doc_id).map(|doc| {
+                (
+                    doc.exceeds_format_limits(max_bytes, max_line_bytes),
+                    doc.revision(),
+                    doc.path().map(Path::to_path_buf),
+                    doc.snapshot(),
+                )
+            })
+        else {
+            return;
+        };
+
+        // Portão O(1) via TextSummary: recusa arquivos gigantes / linhas minificadas salvo `:format-force`.
+        if exceeds && !force {
+            if trigger == FormatTrigger::Manual {
+                self.status_notice = Some(CompactString::const_new(
+                    "File too large to format (run :format-force to override)",
+                ));
+            }
+            return;
+        }
+
+        // Barreira causal LSP: garante que `didChange` pendentes foram descarregados caso
+        // o host faça fallback para `textDocument/formatting` / `rangeFormatting`.
+        self.flush_pending_lsp_changes(doc_id, effects);
+
+        let language_id = path
+            .as_deref()
+            .and_then(|p| self.detect_language_id_for_path(p));
+        let timeout_ms = match trigger {
+            FormatTrigger::Manual => self.config.format_timeout_ms,
+            FormatTrigger::OnSave => self.config.format_on_save_timeout_ms,
+        };
+
+        self.format_in_flight.insert(doc_id, expected_rev);
+        effects.push(CoreEffect::FormatBuffer {
+            doc_id,
+            expected_rev,
+            path,
+            language_id,
+            snapshot,
+            range,
+            trigger,
+            force,
+            max_format_bytes: max_bytes,
+            timeout_ms,
+            tab_size: self.config.tab_size,
+            insert_spaces: true,
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "campos explícitos do evento FormatCompleted sem acoplamento externo"
+    )]
+    pub(crate) fn apply_format_completed(
+        &mut self,
+        doc_id: DocumentId,
+        expected_rev: u64,
+        trigger: FormatTrigger,
+        changeset: Option<ChangeSet>,
+        status_message: Option<CompactString>,
+        error: Option<CompactString>,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        if self
+            .format_in_flight
+            .get(&doc_id)
+            .is_some_and(|&rev| rev == expected_rev)
+        {
+            self.format_in_flight.remove(&doc_id);
+        }
+
+        let current_rev = self.workspace.document(doc_id).map(crate::Document::revision);
+        if current_rev == Some(expected_rev)
+            && let Some(cs) = changeset
+            && !cs.is_identity()
+        {
+            let before_buf = self
+                .workspace
+                .document(doc_id)
+                .map(|d| d.buffer().clone());
+
+            let active_view_for_doc = self
+                .workspace
+                .active_view_id()
+                .filter(|&vid| self.workspace.view(vid).is_some_and(|v| v.doc_id() == doc_id));
+
+            let applied = if let Some(vid) = active_view_for_doc {
+                let mut sel = self
+                    .workspace
+                    .view(vid)
+                    .map(|v| v.selections.clone())
+                    .unwrap_or_else(|| SelectionSet::point(ByteOffset::ZERO));
+                let ok = if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.break_history_coalesce();
+                    doc.apply_bulk_changeset(&cs, &mut sel).is_ok()
+                } else {
+                    false
+                };
+                if ok {
+                    if let Some(view) = self.workspace.view_mut(vid) {
+                        view.selections = sel;
+                        view.preferred_x = None;
+                    }
+                    // Projeta cursores de eventuais outras views divididas no mesmo documento.
+                    let other_views: Vec<ViewId> = self
+                        .workspace
+                        .views()
+                        .iter()
+                        .filter(|&(id, v)| id != vid && v.doc_id() == doc_id)
+                        .map(|(id, _)| id)
+                        .collect();
+                    for other_vid in other_views {
+                        if let Some(v) = self.workspace.view_mut(other_vid) {
+                            v.selections = v.selections.transform(&cs, Assoc::After);
+                            v.preferred_x = None;
+                        }
+                    }
+                }
+                ok
+            } else {
+                let mut dummy = SelectionSet::point(ByteOffset::ZERO);
+                let ok = if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.break_history_coalesce();
+                    doc.apply_bulk_changeset(&cs, &mut dummy).is_ok()
+                } else {
+                    false
+                };
+                if ok {
+                    let all_views: Vec<ViewId> = self
+                        .workspace
+                        .views()
+                        .iter()
+                        .filter(|&(_, v)| v.doc_id() == doc_id)
+                        .map(|(id, _)| id)
+                        .collect();
+                    for vid in all_views {
+                        if let Some(v) = self.workspace.view_mut(vid) {
+                            v.selections = v.selections.transform(&cs, Assoc::After);
+                            v.preferred_x = None;
+                        }
+                    }
+                }
+                ok
+            };
+
+            if applied {
+                self.workspace.reset_views_for_document(doc_id);
+                if let Some(vid) = active_view_for_doc
+                    && let Some(view) = self.workspace.view_mut(vid)
+                {
+                    view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
+                }
+                self.emit_update_syntax(doc_id, Vec::new(), true, effects);
+                if let Some(before) = before_buf {
+                    self.on_document_edited_lsp(doc_id, &before, &cs, None, effects);
+                }
+            }
+        }
+
+        if let Some(err_msg) = error {
+            self.status_notice = Some(err_msg);
+        } else if let Some(msg) = status_message {
+            self.status_notice = Some(msg);
+        }
+
+        // No modo `OnSave`, SEMPRE conclui o salvamento (mesmo em NoOp, erro ou timeout).
+        if trigger == FormatTrigger::OnSave
+            && let Some(path) = self.pending_save_after_format.remove(&doc_id)
+            && let Some(doc) = self.workspace.document(doc_id)
+        {
+            effects.push(CoreEffect::SaveSnapshot {
+                doc_id,
+                path,
+                snapshot: doc.snapshot(),
+                rev: doc.revision(),
+            });
         }
     }
 
@@ -4346,6 +4638,9 @@ impl EditorCore {
         single_or_seq_events: Option<&[TextEditEvent]>,
         effects: &mut Vec<CoreEffect>,
     ) {
+        if self.format_in_flight.remove(&doc_id).is_some() {
+            effects.push(CoreEffect::CancelFormat { doc_id });
+        }
         self.cancel_lsp_requests_for_doc(doc_id, effects);
 
         let max_bytes = self.config.max_lsp_bytes;
@@ -4958,6 +5253,9 @@ fn command_id_to_action(id: &str) -> Option<Action> {
         "lsp.rename" => Action::LspRename,
         "workspace.trust" | ":workspace-trust" => Action::TrustWorkspace,
         "workspace.untrust" | ":workspace-untrust" => Action::UntrustWorkspace,
+        "editor.format" | ":format" => Action::FormatDocument,
+        "editor.format_force" | ":format-force" => Action::FormatDocumentForce,
+        "editor.format_selection" | ":format-range" => Action::FormatSelection,
         other => {
             if let Some(theme_id) = other.strip_prefix("theme.")
                 && !theme_id.is_empty()

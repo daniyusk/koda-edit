@@ -140,6 +140,10 @@ pub enum LspRequestKind {
     Rename,
     /// `textDocument/inlayHint`.
     InlayHint,
+    /// `textDocument/formatting`.
+    Formatting,
+    /// `textDocument/rangeFormatting`.
+    RangeFormatting,
 }
 
 /// Resumo headless das capacidades anunciadas pelo servidor no handshake `initialize`.
@@ -167,6 +171,10 @@ pub struct LspServerCapabilitiesSummary {
     pub supports_prepare_rename: bool,
     /// Servidor suporta `textDocument/inlayHint`.
     pub supports_inlay_hints: bool,
+    /// Servidor suporta `textDocument/formatting`.
+    pub supports_formatting: bool,
+    /// Servidor suporta `textDocument/rangeFormatting`.
+    pub supports_range_formatting: bool,
 }
 
 /// Motivo de disparo de `textDocument/completion`.
@@ -659,6 +667,22 @@ pub enum LspRequestPayload {
         /// Intervalo de linhas visíveis em coordenadas LSP.
         range: LspRange,
     },
+    /// `textDocument/formatting`.
+    Formatting {
+        /// Largura da tabulação em espaços.
+        tab_size: u32,
+        /// Preferência por espaços (`true`) em vez de tabs (`false`).
+        insert_spaces: bool,
+    },
+    /// `textDocument/rangeFormatting`.
+    RangeFormatting {
+        /// Faixa selecionada em coordenadas LSP.
+        range: LspRange,
+        /// Largura da tabulação em espaços.
+        tab_size: u32,
+        /// Preferência por espaços (`true`) em vez de tabs (`false`).
+        insert_spaces: bool,
+    },
 }
 
 /// Resposta tipada entregue pelo bridge LSP em [`crate::InputEvent::LspResponse`].
@@ -696,6 +720,9 @@ pub enum LspResponsePayload {
         /// Hints retornados pelo servidor.
         hints: Vec<LspInlayHintInput>,
     },
+    /// Resultado de `textDocument/formatting` / `rangeFormatting` já refinado pelo
+    /// diff em dois estágios (`compute_minimal_edits`) em um [`ChangeSet`] atômico.
+    FormatChangeSet(Option<ChangeSet>),
     /// Resposta textual genérica (mantém compatibilidade com testes headless simples).
     RawText(Option<String>),
 }

@@ -253,6 +253,10 @@ pub struct FormatterContribution {
     pub command: PathBuf,
     /// Argumentos explícitos passados ao executável (sem shell intermediário).
     pub args: Vec<String>,
+    /// Argumentos opcionais para formatação nativa de faixa (`FormatRange`), suportando
+    /// placeholders `{file}`, `{temp_file}`, `{start_line}`, `{end_line}`,
+    /// `{start_offset}`, `{end_offset}` e `{length}`.
+    pub range_args: Option<Vec<String>>,
     /// Quando `true` (padrão), alimenta o documento via `stdin` e lê resultado de `stdout`.
     pub stdin: bool,
     /// Timeout específico em milissegundos (`<= 60_000 ms`).
@@ -1584,6 +1588,7 @@ fn parse_formatters_table(
         let mut language_ids = Vec::new();
         let mut command: Option<PathBuf> = None;
         let mut args = Vec::new();
+        let mut range_args: Option<Vec<String>> = None;
         let mut stdin = true;
         let mut timeout_ms = DEFAULT_TIMEOUT_MS;
 
@@ -1638,6 +1643,21 @@ fn parse_formatters_table(
                     .into_iter()
                     .map(|s| s.to_string())
                     .collect();
+                }
+                "range_args" => {
+                    let parsed: Vec<String> = parse_string_array(
+                        source,
+                        item,
+                        &format!("formatters.{}.range_args", fmt_key.name),
+                        false,
+                        diagnostics,
+                    )
+                    .into_iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                    if !parsed.is_empty() {
+                        range_args = Some(parsed);
+                    }
                 }
                 "stdin" => parse_bool_field(
                     source,
@@ -1702,6 +1722,7 @@ fn parse_formatters_table(
                 language_ids,
                 command: cmd,
                 args,
+                range_args,
                 stdin,
                 timeout_ms,
             });

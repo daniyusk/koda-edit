@@ -10,7 +10,7 @@
 //! Consulte `AGENTS.md` e `docs/architecture/ADR-004-lsp-client-and-intelligence.md`
 //! para os invariantes arquiteturais obrigatórios da Fase 4.
 
-mod process;
+pub mod process;
 pub mod proto;
 pub mod supervisor;
 pub mod transport;
@@ -19,6 +19,7 @@ use core::fmt;
 use std::io;
 use std::path::PathBuf;
 
+pub use process::IsolatedChild;
 pub use proto::{
     CancelParams, ClientCapabilities, ClientInfo, CodeAction, CodeActionContext,
     CodeActionOrCommand, CodeActionParams, Command, CompletionContext, CompletionItem,
@@ -27,7 +28,8 @@ pub use proto::{
     CompletionTriggerKind, CreateFile, CreateFileOptions, DefinitionResponse, DeleteFile,
     DeleteFileOptions, Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, DiagnosticTag,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, DocumentChangeOperation, Documentation, Hover, HoverContents,
+    DidSaveTextDocumentParams, DocumentChangeOperation, DocumentFormattingParams,
+    DocumentRangeFormattingParams, Documentation, FormattingOptions, Hover, HoverContents,
     InitializeParams, InitializeResult, InitializedParams, InlayHint, InlayHintKind,
     InlayHintLabel, InlayHintLabelPart, InlayHintParams, InsertReplaceEdit, InsertTextFormat,
     InsertTextMode, Location, LocationLink, MarkedString, MarkupContent, MarkupKind,

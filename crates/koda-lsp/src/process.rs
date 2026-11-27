@@ -8,7 +8,7 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitSta
 
 /// Processo filho isolado em seu próprio grupo de processos / Job Object com RAII.
 #[derive(Debug)]
-pub(crate) struct IsolatedChild {
+pub struct IsolatedChild {
     child: Child,
     reaped: bool,
     #[cfg(unix)]
@@ -19,16 +19,37 @@ pub(crate) struct IsolatedChild {
 
 impl IsolatedChild {
     /// Inicia um processo filho isolado com pipes `stdin`/`stdout`/`stderr`.
-    pub(crate) fn spawn(
+    pub fn spawn(
         program: &Path,
         args: &[String],
         env: &[(String, String)],
         cwd: &Path,
     ) -> io::Result<(Self, ChildStdin, ChildStdout, ChildStderr)> {
+        let (child, stdin_opt, stdout, stderr) =
+            Self::spawn_with_stdio(program, args, env, cwd, true)?;
+        let stdin = stdin_opt
+            .ok_or_else(|| io::Error::other("child stdin pipe unavailable"))?;
+        Ok((child, stdin, stdout, stderr))
+    }
+
+    /// Inicia um processo filho isolado com `stdout`/`stderr` em pipes e `stdin`
+    /// configurável (`Stdio::piped()` quando `stdin_piped == true`, `Stdio::null()`
+    /// caso contrário — ideal para formatters CLI baseados em arquivo).
+    pub fn spawn_with_stdio(
+        program: &Path,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+        stdin_piped: bool,
+    ) -> io::Result<(Self, Option<ChildStdin>, ChildStdout, ChildStderr)> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
-            .stdin(Stdio::piped())
+            .stdin(if stdin_piped {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -39,24 +60,30 @@ impl IsolatedChild {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            // Isola o servidor filho em seu próprio grupo de processos (`pgid == pid`).
+            // Isola o processo filho em seu próprio grupo de processos (`pgid == pid`).
             cmd.process_group(0);
         }
 
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // `CREATE_NO_WINDOW` evita abertura de console visível ao lançar servidores LSP.
+            // `CREATE_NO_WINDOW` evita abertura de console visível ao lançar servidores/formatters.
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
         let mut child = cmd.spawn()?;
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("child stdin pipe unavailable"))?;
+        let stdin = if stdin_piped {
+            Some(
+                child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| io::Error::other("child stdin pipe unavailable"))?,
+            )
+        } else {
+            None
+        };
         let stdout = child
             .stdout
             .take()
@@ -87,8 +114,15 @@ impl IsolatedChild {
         ))
     }
 
+    /// Identificador de processo (PID) atribuído pelo sistema operacional.
+    #[inline]
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Verifica de forma não bloqueante se o processo já terminou (coletando se sim).
-    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if self.reaped {
             return Ok(None);
         }
@@ -104,7 +138,7 @@ impl IsolatedChild {
     /// Retorna `true` se um sinal gracioso foi efetivamente enviado e merece janela
     /// de espera dedicada; retorna `false` em plataformas sem `SIGTERM` (Windows),
     /// onde o fechamento de `stdin` após `exit` já cumpre o papel gracioso.
-    pub(crate) fn signal_graceful(&mut self) -> bool {
+    pub fn signal_graceful(&mut self) -> bool {
         if self.reaped {
             return false;
         }
@@ -121,8 +155,8 @@ impl IsolatedChild {
         }
     }
 
-    /// Força o encerramento de toda a árvore de processos do servidor (`SIGKILL` / `TerminateJobObject`).
-    pub(crate) fn terminate_force(&mut self) {
+    /// Força o encerramento de toda a árvore de processos (`SIGKILL` / `TerminateJobObject`).
+    pub fn terminate_force(&mut self) {
         if self.reaped {
             return;
         }
@@ -149,7 +183,7 @@ impl IsolatedChild {
 
     /// Aguarda explicitamente o término do processo filho (`waitpid` / `WaitForSingleObject`),
     /// garantindo zero processos zumbis.
-    pub(crate) fn wait_reap(&mut self) -> io::Result<Option<ExitStatus>> {
+    pub fn wait_reap(&mut self) -> io::Result<Option<ExitStatus>> {
         if self.reaped {
             return Ok(None);
         }

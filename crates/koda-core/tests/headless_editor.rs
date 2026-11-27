@@ -1400,6 +1400,8 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
                 supports_rename: true,
                 supports_prepare_rename: false,
                 supports_inlay_hints: false,
+                supports_formatting: true,
+                supports_range_formatting: true,
             },
         },
         &measurer,
@@ -1913,4 +1915,186 @@ fn workspace_trust_status_badges_privileged_command_isolation_and_declarative_re
         description: Some(CompactString::const_new("Function")),
     });
     assert_eq!(core.snippets_for_language("rust").len(), 1);
+}
+
+#[test]
+fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
+    let measurer = MonospaceMeasurer::new(8.0, 4);
+    let mut core = EditorCore::new();
+
+    // Abre um arquivo Rust com linha longa acima de max_format_line_bytes customizado.
+    let long_line = format!("fn main() {{ let x = \"{}\"; }}\n", "a".repeat(2048));
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("/workspace/src/main.rs"),
+            buffer: TextBuffer::from_str(&long_line),
+        },
+        &measurer,
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+
+    // Ajusta limite de linha para 1024 B para testar o portão O(1) via TextSummary.
+    core.config_mut().max_format_line_bytes = 1024;
+
+    // 1. `:format` deve ser recusado em O(1) sem emitir `CoreEffect::FormatBuffer`.
+    let effs = core.dispatch(InputEvent::Action(Action::FormatDocument), &measurer);
+    assert!(
+        !effs.iter().any(|e| matches!(e, CoreEffect::FormatBuffer { .. })),
+        "O(1) gate must block :format when longest_row_bytes exceeds max_format_line_bytes"
+    );
+    assert!(
+        core.status_notice()
+            .is_some_and(|s| s.contains(":format-force")),
+        "expected status notice suggesting :format-force, got {:?}",
+        core.status_notice()
+    );
+
+    // 2. `:format-force` deve contornar o portão O(1) e emitir `CoreEffect::FormatBuffer { force: true }`.
+    let force_effs = core.dispatch(InputEvent::Action(Action::FormatDocumentForce), &measurer);
+    let expected_rev = force_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::FormatBuffer {
+                doc_id: d,
+                expected_rev,
+                force: true,
+                trigger: koda_core::FormatTrigger::Manual,
+                ..
+            } if *d == doc_id => Some(*expected_rev),
+            _ => None,
+        })
+        .expect("FormatDocumentForce must emit FormatBuffer");
+
+    // 3. Editar durante formatação em voo deve emitir `CoreEffect::CancelFormat` e descartar
+    //    qualquer `FormatCompleted` obsoleto de `expected_rev`.
+    let edit_effs = core.dispatch(
+        InputEvent::Action(Action::InsertText(CompactString::const_new("// "))),
+        &measurer,
+    );
+    assert!(edit_effs.iter().any(|e| matches!(
+        e,
+        CoreEffect::CancelFormat { doc_id: d } if *d == doc_id
+    )));
+    let text_after_user_edit = core
+        .workspace()
+        .document(doc_id)
+        .expect("doc")
+        .buffer()
+        .to_string();
+    let stale_cs = koda_text::ChangeSet::from_edits(
+        long_line.len(),
+        [(ByteOffset(0)..ByteOffset(2), "XX")],
+    )
+    .expect("stale cs");
+    core.dispatch(
+        InputEvent::FormatCompleted {
+            doc_id,
+            expected_rev,
+            trigger: koda_core::FormatTrigger::Manual,
+            changeset: Some(stale_cs),
+            status_message: None,
+            error: None,
+        },
+        &measurer,
+    );
+    assert_eq!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .buffer()
+            .to_string(),
+        text_after_user_edit,
+        "stale FormatCompleted with outdated expected_rev must be discarded"
+    );
+
+    // 4. Format-on-save: `Action::Save` emite `FormatBuffer(OnSave, timeout=1000ms)`,
+    //    aplica o `ChangeSet` e emite `SaveSnapshot` com a revisão formatada.
+    core.config_mut().max_format_line_bytes = 64 * 1024;
+    core.config_mut().format_on_save = true;
+    let save_effs = core.dispatch(InputEvent::Action(Action::Save), &measurer);
+    let (fmt_rev, timeout_ms) = save_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::FormatBuffer {
+                doc_id: d,
+                expected_rev,
+                trigger: koda_core::FormatTrigger::OnSave,
+                timeout_ms,
+                ..
+            } if *d == doc_id => Some((*expected_rev, *timeout_ms)),
+            _ => None,
+        })
+        .expect("Save with format_on_save=true must emit FormatBuffer(OnSave)");
+    assert_eq!(timeout_ms, 1_000);
+    assert!(
+        !save_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::SaveSnapshot { .. })),
+        "SaveSnapshot must wait for FormatCompleted(OnSave)"
+    );
+
+    let cur_len = core
+        .workspace()
+        .document(doc_id)
+        .expect("doc")
+        .buffer()
+        .len();
+    let fmt_cs = koda_text::ChangeSet::from_edits(cur_len, [(ByteOffset(0)..ByteOffset(3), "//! ")])
+        .expect("fmt cs");
+    let after_fmt_effs = core.dispatch(
+        InputEvent::FormatCompleted {
+            doc_id,
+            expected_rev: fmt_rev,
+            trigger: koda_core::FormatTrigger::OnSave,
+            changeset: Some(fmt_cs),
+            status_message: None,
+            error: None,
+        },
+        &measurer,
+    );
+    let saved_rev = after_fmt_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::SaveSnapshot {
+                doc_id: d, rev, ..
+            } if *d == doc_id => Some(*rev),
+            _ => None,
+        })
+        .expect("FormatCompleted(OnSave) must emit SaveSnapshot");
+    assert_eq!(saved_rev, fmt_rev + 1);
+    assert!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .buffer()
+            .to_string()
+            .starts_with("//! ")
+    );
+
+    // 5. Falha/timeout no format-on-save NÃO pode impedir o salvamento (`SaveSnapshot`).
+    let save_effs2 = core.dispatch(InputEvent::Action(Action::Save), &measurer);
+    let fmt_rev2 = save_effs2
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::FormatBuffer { expected_rev, .. } => Some(*expected_rev),
+            _ => None,
+        })
+        .expect("FormatBuffer");
+    let err_effs = core.dispatch(
+        InputEvent::FormatCompleted {
+            doc_id,
+            expected_rev: fmt_rev2,
+            trigger: koda_core::FormatTrigger::OnSave,
+            changeset: None,
+            status_message: None,
+            error: Some(CompactString::const_new("formatter timed out after 1000 ms")),
+        },
+        &measurer,
+    );
+    assert!(
+        err_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::SaveSnapshot { doc_id: d, .. } if *d == doc_id)),
+        "timeout/error during format-on-save must still save the file"
+    );
 }

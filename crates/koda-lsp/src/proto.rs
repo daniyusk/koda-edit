@@ -70,6 +70,10 @@ pub mod methods {
     pub const INLAY_HINT_RESOLVE: &str = "inlayHint/resolve";
     /// Requisição servidor → cliente solicitando atualização dos *inlay hints*.
     pub const INLAY_HINT_REFRESH: &str = "workspace/inlayHint/refresh";
+    /// Requisição de formatação de documento inteiro.
+    pub const FORMATTING: &str = "textDocument/formatting";
+    /// Requisição de formatação de faixa selecionada.
+    pub const RANGE_FORMATTING: &str = "textDocument/rangeFormatting";
 }
 
 /// Converte um caminho de arquivo local para [`Url`] `file://` de forma determinística
@@ -717,6 +721,12 @@ pub struct TextDocumentClientCapabilities {
     /// *Inlay hints* inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inlay_hint: Option<InlayHintClientCapabilities>,
+    /// Formatação de documento inteiro (`textDocument/formatting`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formatting: Option<DynamicRegistrationCapability>,
+    /// Formatação de faixa selecionada (`textDocument/rangeFormatting`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_formatting: Option<DynamicRegistrationCapability>,
     /// Diagnósticos publicados pelo servidor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_diagnostics: Option<PublishDiagnosticsClientCapabilities>,
@@ -898,6 +908,12 @@ impl ClientCapabilities {
                             "label.command".to_owned(),
                         ],
                     }),
+                }),
+                formatting: Some(DynamicRegistrationCapability {
+                    dynamic_registration: Some(false),
+                }),
+                range_formatting: Some(DynamicRegistrationCapability {
+                    dynamic_registration: Some(false),
                 }),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     related_information: Some(true),
@@ -1158,6 +1174,12 @@ pub struct ServerCapabilities {
     /// Provedor de *inlay hints*.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inlay_hint_provider: Option<CapabilityToggle>,
+    /// Provedor de formatação de documento inteiro (`textDocument/formatting`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_formatting_provider: Option<CapabilityToggle>,
+    /// Provedor de formatação de faixa (`textDocument/rangeFormatting`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_range_formatting_provider: Option<CapabilityToggle>,
 }
 
 /// Resultado da requisição `initialize`.
@@ -2243,6 +2265,51 @@ pub struct InlayHint {
     /// Dados opacos preservados para `inlayHint/resolve`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Box<RawValue>>,
+}
+
+// ---------------------------------------------------------------------------
+// Document Formatting & Range Formatting (LSP 3.17)
+// ---------------------------------------------------------------------------
+
+/// Opções de formatação enviadas em `textDocument/formatting` e `textDocument/rangeFormatting`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormattingOptions {
+    /// Largura da tabulação em espaços.
+    pub tab_size: u32,
+    /// Preferência por espaços (`true`) em vez de caracteres `\t` (`false`).
+    pub insert_spaces: bool,
+    /// Remove espaços em branco ao final das linhas, se especificado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_trailing_whitespace: Option<bool>,
+    /// Garante quebra de linha ao final do arquivo, se especificado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_final_newline: Option<bool>,
+    /// Remove múltiplas quebras de linha excedentes no final do arquivo, se especificado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_final_newlines: Option<bool>,
+}
+
+/// Parâmetros da requisição `textDocument/formatting`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentFormattingParams {
+    /// Documento a formatar.
+    pub text_document: TextDocumentIdentifier,
+    /// Opções de formatação (indentação e espaços).
+    pub options: FormattingOptions,
+}
+
+/// Parâmetros da requisição `textDocument/rangeFormatting`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRangeFormattingParams {
+    /// Documento a formatar.
+    pub text_document: TextDocumentIdentifier,
+    /// Faixa selecionada em coordenadas LSP.
+    pub range: Range,
+    /// Opções de formatação (indentação e espaços).
+    pub options: FormattingOptions,
 }
 
 #[cfg(test)]

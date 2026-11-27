@@ -13,6 +13,7 @@ use koda_text::{ChangeSet, MatchSpan, TextBuffer};
 use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::DocumentId;
 use crate::config::{ConfigDiagnostic, EditorConfig};
+use crate::effect::FormatTrigger;
 use crate::lsp::{
     LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspResponsePayload,
     LspServerCapabilitiesSummary,
@@ -286,6 +287,22 @@ pub enum InputEvent {
         command_id: CompactString,
         /// Origem da invocação para verificação de privilégios.
         origin: CommandOrigin,
+    },
+    /// Resultado de uma operação de formatação em background (`CoreEffect::FormatBuffer`),
+    /// já convertido em um [`ChangeSet`] atômico pelo diff em dois estágios.
+    FormatCompleted {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante do disparo (descarta se o documento mudou).
+        expected_rev: u64,
+        /// Origem do disparo (`Manual` ou `OnSave`).
+        trigger: FormatTrigger,
+        /// [`ChangeSet`] mínimo pronto para `apply_bulk_changeset` (`None` = NoOp / sem alterações).
+        changeset: Option<ChangeSet>,
+        /// Mensagem informativa opcional para a barra de status.
+        status_message: Option<CompactString>,
+        /// Mensagem de erro/timeout opcional (no modo `OnSave`, o salvamento prossegue normalmente).
+        error: Option<CompactString>,
     },
     /// Redimensionamento do viewport da janela em pixels.
     Resize {

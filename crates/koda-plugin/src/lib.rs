@@ -25,9 +25,21 @@
 
 use std::path::PathBuf;
 
+pub mod diff;
+pub mod format;
 pub mod manifest;
 pub mod registry;
 pub mod trust;
+
+pub use diff::{
+    INTRA_HUNK_REFINE_MAX_BYTES, compute_minimal_edits, edits_to_changeset, filter_edits_to_range,
+};
+pub use format::{
+    DEFAULT_MANUAL_FORMAT_TIMEOUT_MS, DEFAULT_MAX_FORMAT_BYTES, DEFAULT_MAX_FORMAT_LINE_BYTES,
+    DEFAULT_ON_SAVE_FORMAT_TIMEOUT_MS, FormatError, FormatOutcome, FormatRunOptions,
+    MAX_FORMATTER_STDERR_BYTES, refine_lsp_text_edits, run_cli_formatter,
+    validate_formatter_security,
+};
 
 pub use manifest::{
     CommandContribution, DEFAULT_PLUGIN_MAX_FUEL, DEFAULT_TIMEOUT_MS, ExecCommandPolicy,

@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use koda_core::{
-    CoreEffect, DeclarativeSnippet, DocumentId, EditorConfig, EditorCore,
+    CoreEffect, DeclarativeSnippet, DocumentId, EditorConfig, EditorCore, FormatTrigger,
     HighlightSpan as CoreHighlightSpan, InputEvent, Modifiers, PickerItem, Rect, RegisteredCommand,
     SyntaxHighlighter, SyntaxMode, Theme, Tier2IndexingState, TrustState,
     default_config_toml_template,
 };
-use koda_plugin::{DeclarativeCatalog, FormatterRegistry};
+use koda_plugin::{DeclarativeCatalog, FormatterRegistry, WorkspaceTrustState};
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, SystemClipboard,
     TextSystem, WgpuBackend,
@@ -259,6 +259,7 @@ pub struct KodaApp {
 
     app_start: Instant,
     workspace_root: PathBuf,
+    workspace_trust: WorkspaceTrustState,
     formatters: FormatterRegistry,
     config_path: PathBuf,
     config_watched: bool,
@@ -382,7 +383,8 @@ impl KodaApp {
             wake,
             app_start: opts.process_start,
             workspace_root,
-            formatters: FormatterRegistry::new(),
+            workspace_trust: WorkspaceTrustState::Restricted,
+            formatters: FormatterRegistry::with_builtin_defaults(),
             config_path,
             config_watched,
             base_config,
@@ -710,6 +712,76 @@ impl KodaApp {
                     self.workers.submit(WorkerJob::UntrustWorkspace {
                         workspace_root: self.workspace_root.clone(),
                     });
+                }
+                CoreEffect::FormatBuffer {
+                    doc_id,
+                    expected_rev,
+                    path,
+                    language_id,
+                    snapshot,
+                    range,
+                    trigger,
+                    force: _,
+                    max_format_bytes,
+                    timeout_ms,
+                    tab_size,
+                    insert_spaces,
+                } => {
+                    let cli_spec = language_id
+                        .as_deref()
+                        .and_then(|lang| self.formatters.for_language(lang))
+                        .cloned();
+                    if let Some(spec) = cli_spec {
+                        let max_output_bytes = max_format_bytes
+                            .max(snapshot.buffer().len())
+                            .saturating_mul(2);
+                        self.workers.submit(WorkerJob::FormatCli {
+                            doc_id,
+                            expected_rev,
+                            spec: Box::new(spec),
+                            file_path: path,
+                            workspace_root: self.workspace_root.clone(),
+                            trust_state: self.workspace_trust,
+                            snapshot,
+                            range,
+                            trigger,
+                            max_output_bytes,
+                            timeout_ms,
+                            tab_size,
+                            insert_spaces,
+                        });
+                    } else if language_id.as_deref().is_some_and(|lang| {
+                        self.editor.lsp_supports_formatting(lang, range.is_some())
+                    }) {
+                        self.workers.submit(WorkerJob::LspFormatFallback {
+                            doc_id,
+                            expected_rev,
+                            range,
+                            trigger,
+                            tab_size,
+                            insert_spaces,
+                        });
+                    } else {
+                        let err = (trigger == FormatTrigger::Manual).then(|| {
+                            CompactString::const_new(
+                                "No formatter configured for this language",
+                            )
+                        });
+                        self.dispatch_core_event(
+                            InputEvent::FormatCompleted {
+                                doc_id,
+                                expected_rev,
+                                trigger,
+                                changeset: None,
+                                status_message: None,
+                                error: err,
+                            },
+                            DirtyFlags::CONTENT,
+                        );
+                    }
+                }
+                CoreEffect::CancelFormat { doc_id } => {
+                    self.workers.submit(WorkerJob::CancelFormat { doc_id });
                 }
             }
         }
@@ -1049,6 +1121,72 @@ impl KodaApp {
                 } => {
                     self.apply_workspace_trust_and_catalog(workspace_root, trust_state, *catalog);
                 }
+                WorkerEvent::FormatCompleted {
+                    doc_id,
+                    expected_rev,
+                    trigger,
+                    changeset,
+                    status_message,
+                    error,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::FormatCompleted {
+                            doc_id,
+                            expected_rev,
+                            trigger,
+                            changeset,
+                            status_message,
+                            error,
+                        },
+                        DirtyFlags::CONTENT
+                            | DirtyFlags::SELECTION
+                            | DirtyFlags::CURSOR
+                            | DirtyFlags::LAYOUT,
+                    );
+                }
+                WorkerEvent::FormatFallbackToLsp {
+                    doc_id,
+                    expected_rev,
+                    range,
+                    trigger,
+                    tab_size,
+                    insert_spaces,
+                    missing_cli,
+                } => {
+                    let lang = self
+                        .editor
+                        .workspace()
+                        .document(doc_id)
+                        .and_then(|d| d.path())
+                        .and_then(|p| self.editor.detect_language_id_for_path(p));
+                    if lang.as_deref().is_some_and(|l| {
+                        self.editor.lsp_supports_formatting(l, range.is_some())
+                    }) {
+                        self.workers.submit(WorkerJob::LspFormatFallback {
+                            doc_id,
+                            expected_rev,
+                            range,
+                            trigger,
+                            tab_size,
+                            insert_spaces,
+                        });
+                    } else {
+                        let err = (trigger == FormatTrigger::Manual).then(|| {
+                            CompactString::new(format!("Formatter '{missing_cli}' not found"))
+                        });
+                        self.dispatch_core_event(
+                            InputEvent::FormatCompleted {
+                                doc_id,
+                                expected_rev,
+                                trigger,
+                                changeset: None,
+                                status_message: None,
+                                error: err,
+                            },
+                            DirtyFlags::CONTENT,
+                        );
+                    }
+                }
                 WorkerEvent::IoError {
                     operation,
                     path,
@@ -1080,7 +1218,12 @@ impl KodaApp {
             }
         }
 
-        // 1. Atualiza TrustState no núcleo síncrono e no supervisor LSP.
+        // 1. Atualiza TrustState no núcleo síncrono, host e supervisor LSP.
+        self.workspace_trust = match trust_state {
+            TrustState::Restricted => WorkspaceTrustState::Restricted,
+            TrustState::Trusted => WorkspaceTrustState::Trusted,
+            TrustState::StaleConfig => WorkspaceTrustState::StaleConfig,
+        };
         self.dispatch_core_event(
             InputEvent::WorkspaceTrustChanged { state: trust_state },
             DirtyFlags::CONTENT,
@@ -1123,8 +1266,10 @@ impl KodaApp {
             });
         }
 
-        // 4. Armazena registro de formatters `[formatters.<id>]`.
-        self.formatters = catalog.formatters;
+        // 4. Armazena registro de formatters (padrões embutidos + extensões declarativas `[formatters.<id>]`).
+        let mut merged_formatters = FormatterRegistry::with_builtin_defaults();
+        merged_formatters.merge_from(&catalog.formatters);
+        self.formatters = merged_formatters;
 
         // 5. Registra temas, keymaps, snippets e comandos declarativos no `koda-core` e Command Palette.
         let mut extra_palette_items: Vec<PickerItem> = Vec::new();

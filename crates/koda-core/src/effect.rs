@@ -4,6 +4,7 @@
 //! sistema de janelas ou área de transferência: o host (`koda-app` ou suíte de
 //! testes) executa os efeitos retornados por [`crate::EditorCore::dispatch`].
 
+use core::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,6 +19,15 @@ use crate::lsp::{
 };
 use crate::overlay::PickerKind;
 use crate::render_frame::Rect;
+
+/// Motivo de disparo de uma operação de formatação ([`CoreEffect::FormatBuffer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FormatTrigger {
+    /// Invocado explicitamente pelo usuário (`:format`, `:format-force`, `:format-range` ou atalho).
+    Manual,
+    /// Invocado automaticamente durante `Action::Save` quando `format.on_save = true`.
+    OnSave,
+}
 
 /// Intenção de efeito colateral produzida pelo núcleo headless para o host.
 #[derive(Debug, Clone)]
@@ -259,4 +269,38 @@ pub enum CoreEffect {
     /// Solicita ao host revogar a confiança do workspace atual (`:workspace-untrust`),
     /// removendo o registro pinado e retornando a `TrustState::Restricted`.
     UntrustWorkspace,
+    /// Solicita ao host formatar o documento (ou faixa selecionada) fora da thread
+    /// principal via formatter CLI ou servidor LSP (passando pelo diff em dois estágios).
+    FormatBuffer {
+        /// Documento alvo da formatação.
+        doc_id: DocumentId,
+        /// Revisão monotônica esperada do documento no instante da captura do snapshot.
+        expected_rev: u64,
+        /// Caminho em disco associado ao documento, se existir.
+        path: Option<PathBuf>,
+        /// Identificador canônico de linguagem resolvido para escolha do formatter.
+        language_id: Option<CompactString>,
+        /// Snapshot imutável `O(1)` (`Arc` CoW) do documento no instante do disparo.
+        snapshot: BufferSnapshot,
+        /// Faixa opcional em bytes UTF-8 para `FormatRange` (`None` = documento inteiro).
+        range: Option<Range<usize>>,
+        /// Origem do disparo (`Manual` ou `OnSave`).
+        trigger: FormatTrigger,
+        /// Quando `true` (`:format-force`), indica que o usuário autorizou contornar o portão `O(1)`.
+        force: bool,
+        /// Limite de bytes configurado (`max_format_bytes`) para dimensionar o teto de `stdout` (`2x`).
+        max_format_bytes: usize,
+        /// Timeout rígido em milissegundos (`3000 ms` manual / `1000 ms` on-save).
+        timeout_ms: u64,
+        /// Largura de tabulação configurada (`FormattingOptions.tabSize`).
+        tab_size: u8,
+        /// Preferência por espaços (`FormattingOptions.insertSpaces`).
+        insert_spaces: bool,
+    },
+    /// Cancela imediatamente qualquer formatação em andamento para `doc_id` (ex.: edição
+    /// concorrente alterou `expected_rev` ou o documento foi fechado), matando o grupo de processos.
+    CancelFormat {
+        /// Documento cuja formatação em andamento deve ser abortada.
+        doc_id: DocumentId,
+    },
 }

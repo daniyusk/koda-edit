@@ -12,6 +12,16 @@ workspace = true
 
 [dependencies]
 compact_str = "0.8"
+imara-diff = "0.2.0"
+koda-lsp = { path = "../koda-lsp" }
 koda-text = { path = "../koda-text" }
+memchr = "2.8"
 sha2 = "0.10"
 toml-spanner = { version = "1.0.3", default-features = false }
+
+[dev-dependencies]
+proptest = "1.7"
+
+[[test]]
+name = "format_integration"
+harness = false

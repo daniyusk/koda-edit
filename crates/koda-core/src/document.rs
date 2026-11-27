@@ -239,6 +239,20 @@ impl Document {
         summary.bytes > max_lsp_bytes || (summary.longest_row_bytes as usize) > max_lsp_line_bytes
     }
 
+    /// Portão $O(1)$ via [`koda_text::TextSummary`] verificando se o documento excede
+    /// os limites de tamanho total ou maior linha lógica para formatação automática/manual
+    /// (contornável explicitamente via `:format-force`).
+    #[inline]
+    pub fn exceeds_format_limits(
+        &self,
+        max_format_bytes: usize,
+        max_format_line_bytes: usize,
+    ) -> bool {
+        let summary = self.buffer.summary();
+        summary.bytes > max_format_bytes
+            || (summary.longest_row_bytes as usize) > max_format_line_bytes
+    }
+
     /// Aplica um lote de diagnósticos publicado por `server_id`, projetando intervalos
     /// que cheguem referenciando uma `lsp_version` ligeiramente anterior através das
     /// revisões recentes antes de inseri-los nas 4 camadas da [`MarkTree`].

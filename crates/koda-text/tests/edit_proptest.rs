@@ -1,11 +1,12 @@
 //! Testes baseados em propriedades (`proptest`) para `SelectionSet`,
 //! `ChangeSet`, `History` e reconstrução ponta-a-ponta via `TextEditEvent`.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koda_text::{
-    ByteOffset, ChangeSet, History, Point, PointUtf16, RevisionId, SelectionRange, SelectionSet,
-    TextBuffer, TextEditEvent, Transaction,
+    ByteOffset, ChangeSet, History, MemoryReader, OpenConfig, Point, PointUtf16, RevisionId,
+    SelectionRange, SelectionSet, TextBuffer, TextEditEvent, Transaction,
 };
 use proptest::prelude::*;
 
@@ -434,4 +435,541 @@ fn multicursor_sequence_without_cursor_jumps_restores_exact_initial_and_tip_sele
     }
     assert_eq!(buf.to_string(), tip_text);
     assert_eq!(sel, tip_sel);
+}
+
+/// Verifica invariantes estritos da árvore de revisões `History`:
+/// - `total_retained_bytes <= memory_budget_bytes`;
+/// - soma exata de `retained_bytes` sobre todos os nós alcançáveis da raiz == `total_retained_bytes`;
+/// - contagem exata de nós alcançáveis == `history.len()`.
+fn assert_history_budget_invariants(history: &History) {
+    assert!(
+        history.total_retained_bytes() <= history.memory_budget_bytes(),
+        "total_retained_bytes ({}) excedeu memory_budget_bytes ({})",
+        history.total_retained_bytes(),
+        history.memory_budget_bytes()
+    );
+    let root_id = history.root_revision();
+    let root = history.revision(root_id).expect("raiz sempre presente");
+    assert_eq!(root.parent, None, "raiz nunca deve ter pai");
+    assert_eq!(root.retained_bytes(), 0, "raiz sempre retém 0 bytes");
+
+    let mut stack = vec![root_id];
+    let mut visited = 0usize;
+    let mut summed_bytes = 0usize;
+    while let Some(id) = stack.pop() {
+        let rev = history.revision(id).expect("nó filho deve existir");
+        visited += 1;
+        summed_bytes = summed_bytes.saturating_add(rev.retained_bytes());
+        for &child in &rev.children {
+            stack.push(child);
+        }
+    }
+    assert_eq!(visited, history.len(), "contagem de revisões vivas divergente");
+    assert_eq!(
+        summed_bytes,
+        history.total_retained_bytes(),
+        "contabilidade de retained_bytes divergente"
+    );
+}
+
+/// Ações para testar `SnapshotSlice` (Tier 1 multi-folha e Tier 2 multi-peça) e
+/// poda por orçamento de `History`.
+#[derive(Debug, Clone)]
+enum LargeEditAction {
+    /// Substitui um intervalo potencialmente grande (cruzando múltiplas folhas/peças).
+    ReplaceRange {
+        start_permille: u16,
+        end_permille: u16,
+        replacement: String,
+    },
+    /// Simula `Ctrl+A` seguido de substituição (deleção de 100% do documento).
+    SelectAllReplace {
+        replacement: String,
+    },
+    /// Substituição multi-cursor com 2..=4 intervalos.
+    MultiCursorReplace {
+        pairs: Vec<(u16, u16)>,
+        replacement: String,
+    },
+    /// Undo de 1 passo.
+    Undo,
+    /// Redo de 1 passo.
+    Redo,
+}
+
+fn large_edit_action_strategy() -> impl Strategy<Value = LargeEditAction> {
+    prop_oneof![
+        4 => (0u16..=1000, 0u16..=1000, small_text_strategy()).prop_map(
+            |(start_permille, end_permille, replacement)| LargeEditAction::ReplaceRange {
+                start_permille,
+                end_permille,
+                replacement,
+            },
+        ),
+        2 => small_text_strategy()
+            .prop_map(|replacement| LargeEditAction::SelectAllReplace { replacement }),
+        2 => (
+            prop::collection::vec((0u16..=1000, 0u16..=1000), 2..=4),
+            small_text_strategy(),
+        )
+            .prop_map(|(pairs, replacement)| LargeEditAction::MultiCursorReplace {
+                pairs,
+                replacement,
+            }),
+        2 => Just(LargeEditAction::Undo),
+        1 => Just(LargeEditAction::Redo),
+    ]
+}
+
+fn permille_char_boundary(s: &str, permille: u16) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    let raw = (s.len() * usize::from(permille.min(1000))) / 1000;
+    let mut b = raw.min(s.len());
+    while b > 0 && !s.is_char_boundary(b) {
+        b -= 1;
+    }
+    b
+}
+
+fn apply_changeset_to_string(src: &str, cs: &ChangeSet) -> String {
+    let mut cursor = 0usize;
+    let mut out = String::with_capacity(cs.len_after());
+    for op in cs.ops() {
+        match op {
+            koda_text::Operation::Retain(n) => {
+                out.push_str(&src[cursor..cursor + *n]);
+                cursor += *n;
+            }
+            koda_text::Operation::Delete(n) => cursor += *n,
+            koda_text::Operation::Insert(s) => out.push_str(s.as_str()),
+            koda_text::Operation::InsertSlice(_) => {
+                unreachable!("transações diretas só geram Operation::Insert")
+            }
+        }
+    }
+    out
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Valida `Undo`/`Redo` com `SnapshotSlice` cruzando múltiplas folhas Tier 1
+    /// (misturando deleções pequenas `Inline` <= 64 B e deleções grandes `SnapshotSlice` > 64 B).
+    #[test]
+    fn snapshot_slice_undo_redo_tier1_multileaf(
+        seed_lines in prop::collection::vec(small_text_strategy(), 180..240),
+        actions in prop::collection::vec(large_edit_action_strategy(), 25..45),
+    ) {
+        let mut initial = String::new();
+        for (i, line) in seed_lines.iter().enumerate() {
+            initial.push_str(&format!("L{i:04}: {line} 🦀\r\n"));
+        }
+        prop_assume!(initial.len() > 4096); // garante múltiplas folhas LeafNode::Inline
+
+        let mut buf = TextBuffer::from_str(&initial);
+        let mut shadow = initial.clone();
+        let mut sel = SelectionSet::point(ByteOffset::ZERO);
+        let mut history = History::with_memory_budget(sel.clone(), Duration::ZERO, 16 * 1024 * 1024);
+        history.set_max_inline_delete_bytes(64);
+        let mut rev_texts = std::collections::HashMap::new();
+        rev_texts.insert(history.current_revision(), shadow.clone());
+
+        let mut saw_snapshot_slice = false;
+        let mut now = Instant::now();
+
+        for action in actions {
+            now += Duration::from_secs(1);
+            match action {
+                LargeEditAction::ReplaceRange {
+                    start_permille,
+                    end_permille,
+                    replacement,
+                } => {
+                    let a = permille_char_boundary(&shadow, start_permille);
+                    let b = permille_char_boundary(&shadow, end_permille);
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    sel = SelectionSet::single(SelectionRange::new(ByteOffset(lo), ByteOffset(hi)));
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow.replace_range(lo..hi, &replacement);
+                    if let Some(rev) = res.revision {
+                        if history
+                            .revision(rev)
+                            .is_some_and(|r| r.inverse.has_snapshot_slices())
+                        {
+                            saw_snapshot_slice = true;
+                        }
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::SelectAllReplace { replacement } => {
+                    sel = SelectionSet::single(SelectionRange::new(
+                        ByteOffset::ZERO,
+                        ByteOffset(buf.len()),
+                    ));
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow = replacement;
+                    if let Some(rev) = res.revision {
+                        if history
+                            .revision(rev)
+                            .is_some_and(|r| r.inverse.has_snapshot_slices())
+                        {
+                            saw_snapshot_slice = true;
+                        }
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::MultiCursorReplace { pairs, replacement } => {
+                    let ranges: Vec<SelectionRange> = pairs
+                        .iter()
+                        .map(|&(p1, p2)| {
+                            let a = permille_char_boundary(&shadow, p1);
+                            let b = permille_char_boundary(&shadow, p2);
+                            SelectionRange::new(ByteOffset(a), ByteOffset(b))
+                        })
+                        .collect();
+                    sel = SelectionSet::try_new(ranges, 0).expect("sel");
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let changes = tx.changes().clone();
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow = apply_changeset_to_string(&shadow, &changes);
+                    if let Some(rev) = res.revision {
+                        if history
+                            .revision(rev)
+                            .is_some_and(|r| r.inverse.has_snapshot_slices())
+                        {
+                            saw_snapshot_slice = true;
+                        }
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::Undo => {
+                    if let Some(out) = history.undo(&mut buf).expect("undo") {
+                        sel = out.selection;
+                        shadow = rev_texts
+                            .get(&out.revision)
+                            .expect("revisão registrada")
+                            .clone();
+                    }
+                }
+                LargeEditAction::Redo => {
+                    if let Some(out) = history.redo(&mut buf).expect("redo") {
+                        sel = out.selection;
+                        shadow = rev_texts
+                            .get(&out.revision)
+                            .expect("revisão registrada")
+                            .clone();
+                    }
+                }
+            }
+
+            assert_selection_invariants(&sel, &buf);
+            assert_history_budget_invariants(&history);
+            prop_assert_eq!(buf.to_string(), shadow.clone());
+        }
+
+        // Undo completo até a raiz e Redo de exatamente `undo_steps` de volta a `tip_rev`.
+        let tip_text = buf.to_string();
+        let tip_rev = history.current_revision();
+        let mut undo_steps = 0usize;
+        while let Some(out) = history.undo(&mut buf).expect("undo") {
+            undo_steps += 1;
+            sel = out.selection;
+            let expected = rev_texts.get(&out.revision).expect("rev text");
+            prop_assert_eq!(buf.to_string(), expected.clone());
+            assert_selection_invariants(&sel, &buf);
+        }
+        prop_assert_eq!(history.current_revision(), history.root_revision());
+
+        for _ in 0..undo_steps {
+            let out = history.redo(&mut buf).expect("redo").expect("some redo");
+            sel = out.selection;
+            let expected = rev_texts.get(&out.revision).expect("rev text");
+            prop_assert_eq!(buf.to_string(), expected.clone());
+            assert_selection_invariants(&sel, &buf);
+        }
+        prop_assert_eq!(history.current_revision(), tip_rev);
+        prop_assert_eq!(buf.to_string(), tip_text);
+        let _ = saw_snapshot_slice;
+    }
+
+    /// Valida `Undo`/`Redo` com `SnapshotSlice` sobre documentos **Tier 2**
+    /// cruzando múltiplas `FilePiece`s (incluindo `Ctrl+A` + digitar + `Ctrl+Z` + `Ctrl+Y`).
+    #[test]
+    fn snapshot_slice_undo_redo_tier2_multipiece(
+        actions in prop::collection::vec(large_edit_action_strategy(), 12..24),
+    ) {
+        let mut initial = String::with_capacity(200 * 1024);
+        for i in 0..5_500usize {
+            initial.push_str(&format!("row_{i:05}: olá 🦀 tier2_block_payload\r\n"));
+        }
+        let reader = Arc::new(MemoryReader::new(initial.as_bytes().to_vec()));
+        let cfg = OpenConfig {
+            tier2_threshold_bytes: 64 * 1024,
+            ..OpenConfig::default()
+        };
+        let mut buf = TextBuffer::open_reader(reader, cfg).expect("open tier2");
+        buf.wait_for_indexing().expect("index");
+        prop_assert!(buf.is_tier2());
+
+        let mut shadow = initial.clone();
+        let mut sel = SelectionSet::point(ByteOffset::ZERO);
+        let mut history = History::with_memory_budget(sel.clone(), Duration::ZERO, 8 * 1024 * 1024);
+        history.set_max_inline_delete_bytes(128);
+        let mut rev_texts = std::collections::HashMap::new();
+        rev_texts.insert(history.current_revision(), shadow.clone());
+
+        let mut now = Instant::now();
+        for action in actions {
+            now += Duration::from_secs(1);
+            match action {
+                LargeEditAction::ReplaceRange {
+                    start_permille,
+                    end_permille,
+                    replacement,
+                } => {
+                    let a = permille_char_boundary(&shadow, start_permille);
+                    let b = permille_char_boundary(&shadow, end_permille);
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    sel = SelectionSet::single(SelectionRange::new(ByteOffset(lo), ByteOffset(hi)));
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow.replace_range(lo..hi, &replacement);
+                    if let Some(rev) = res.revision {
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::SelectAllReplace { replacement } => {
+                    sel = SelectionSet::single(SelectionRange::new(
+                        ByteOffset::ZERO,
+                        ByteOffset(buf.len()),
+                    ));
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow = replacement;
+                    if let Some(rev) = res.revision {
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::MultiCursorReplace { pairs, replacement } => {
+                    let ranges: Vec<SelectionRange> = pairs
+                        .iter()
+                        .map(|&(p1, p2)| {
+                            let a = permille_char_boundary(&shadow, p1);
+                            let b = permille_char_boundary(&shadow, p2);
+                            SelectionRange::new(ByteOffset(a), ByteOffset(b))
+                        })
+                        .collect();
+                    sel = SelectionSet::try_new(ranges, 0).expect("sel");
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let changes = tx.changes().clone();
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow = apply_changeset_to_string(&shadow, &changes);
+                    if let Some(rev) = res.revision {
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::Undo => {
+                    if let Some(out) = history.undo(&mut buf).expect("undo") {
+                        sel = out.selection;
+                        shadow = rev_texts.get(&out.revision).expect("rev text").clone();
+                    }
+                }
+                LargeEditAction::Redo => {
+                    if let Some(out) = history.redo(&mut buf).expect("redo") {
+                        sel = out.selection;
+                        shadow = rev_texts.get(&out.revision).expect("rev text").clone();
+                    }
+                }
+            }
+            assert_selection_invariants(&sel, &buf);
+            assert_history_budget_invariants(&history);
+            prop_assert_eq!(buf.to_string(), shadow.clone());
+        }
+
+        while let Some(out) = history.undo(&mut buf).expect("undo") {
+            let expected = rev_texts.get(&out.revision).expect("rev text");
+            prop_assert_eq!(buf.to_string(), expected.clone());
+        }
+        prop_assert_eq!(history.current_revision(), history.root_revision());
+    }
+
+    /// Valida a poda contínua por orçamento de `History` sob rajadas de edições,
+    /// deleções grandes, undo, redo e ramificações com teto apertado (`1..=8 KiB`).
+    #[test]
+    fn history_budget_pruning_preserves_consistency_and_bounds_ram(
+        budget in 1024usize..=8192usize,
+        inline_limit in prop_oneof![Just(32usize), Just(256usize), Just(4096usize)],
+        actions in prop::collection::vec(large_edit_action_strategy(), 35..60),
+    ) {
+        let initial = "base_line_0123456789_🦀\r\n".repeat(120);
+        let mut buf = TextBuffer::from_str(&initial);
+        let mut shadow = initial.clone();
+        let mut sel = SelectionSet::point(ByteOffset::ZERO);
+        let mut history = History::with_memory_budget(sel.clone(), Duration::ZERO, budget);
+        history.set_max_inline_delete_bytes(inline_limit);
+
+        let mut rev_texts = std::collections::HashMap::new();
+        rev_texts.insert(history.current_revision(), shadow.clone());
+        let mut now = Instant::now();
+
+        for action in actions {
+            now += Duration::from_secs(1);
+            match action {
+                LargeEditAction::ReplaceRange {
+                    start_permille,
+                    end_permille,
+                    replacement,
+                } => {
+                    let a = permille_char_boundary(&shadow, start_permille);
+                    let b = permille_char_boundary(&shadow, end_permille);
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    sel = SelectionSet::single(SelectionRange::new(ByteOffset(lo), ByteOffset(hi)));
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow.replace_range(lo..hi, &replacement);
+                    if let Some(rev) = res.revision {
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::SelectAllReplace { replacement } => {
+                    sel = SelectionSet::single(SelectionRange::new(
+                        ByteOffset::ZERO,
+                        ByteOffset(buf.len()),
+                    ));
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow = replacement;
+                    if let Some(rev) = res.revision {
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::MultiCursorReplace { pairs, replacement } => {
+                    let ranges: Vec<SelectionRange> = pairs
+                        .iter()
+                        .map(|&(p1, p2)| {
+                            let a = permille_char_boundary(&shadow, p1);
+                            let b = permille_char_boundary(&shadow, p2);
+                            SelectionRange::new(ByteOffset(a), ByteOffset(b))
+                        })
+                        .collect();
+                    sel = SelectionSet::try_new(ranges, 0).expect("sel");
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let changes = tx.changes().clone();
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow = apply_changeset_to_string(&shadow, &changes);
+                    if let Some(rev) = res.revision {
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::Undo => {
+                    if let Some(out) = history.undo(&mut buf).expect("undo") {
+                        sel = out.selection;
+                        shadow = rev_texts.get(&out.revision).expect("rev text").clone();
+                    }
+                }
+                LargeEditAction::Redo => {
+                    if let Some(out) = history.redo(&mut buf).expect("redo") {
+                        sel = out.selection;
+                        shadow = rev_texts.get(&out.revision).expect("rev text").clone();
+                    }
+                }
+            }
+
+            assert_history_budget_invariants(&history);
+            assert_selection_invariants(&sel, &buf);
+            prop_assert_eq!(buf.to_string(), shadow.clone());
+        }
+
+        // Toda revisão sobrevivente deve permitir undo até `root_revision()` e redo de volta a `tip_rev`.
+        let tip_rev = history.current_revision();
+        let tip_text = buf.to_string();
+        let mut undo_steps = 0usize;
+        while let Some(out) = history.undo(&mut buf).expect("undo") {
+            undo_steps += 1;
+            let expected = rev_texts.get(&out.revision).expect("rev text");
+            prop_assert_eq!(buf.to_string(), expected.clone());
+        }
+        prop_assert_eq!(history.current_revision(), history.root_revision());
+        for _ in 0..undo_steps {
+            let out = history.redo(&mut buf).expect("redo").expect("some redo");
+            let expected = rev_texts.get(&out.revision).expect("rev text");
+            prop_assert_eq!(buf.to_string(), expected.clone());
+        }
+        prop_assert_eq!(history.current_revision(), tip_rev);
+        prop_assert_eq!(buf.to_string(), tip_text);
+    }
+
+    /// Propriedades algébricas de `compose` e `invert_with_inline_limit` quando há `SnapshotSlice`.
+    #[test]
+    fn changeset_compose_and_invert_with_snapshot_slices(
+        initial in initial_doc_strategy(),
+        cursors_a in prop::collection::vec((any::<u16>(), any::<u16>()), 1..=4),
+        ins_a in small_text_strategy(),
+        cursors_b in prop::collection::vec((any::<u16>(), any::<u16>()), 1..=4),
+        ins_b in small_text_strategy(),
+        inline_limit in 0usize..=16usize,
+    ) {
+        let doc0 = TextBuffer::from_str(&initial);
+        let sel_a = build_selection_from_seeds(&initial, &cursors_a, 0);
+        let cs_a = ChangeSet::from_edits(
+            doc0.len(),
+            sel_a.ranges().iter().map(|r| (r.as_byte_range(), ins_a.as_str())),
+        )
+        .expect("cs_a");
+
+        let inv_a = cs_a
+            .invert_with_inline_limit(&doc0, inline_limit)
+            .expect("inv_a");
+
+        let mut doc1 = doc0.clone();
+        cs_a.apply(&mut doc1).expect("apply A");
+        let text1 = doc1.to_string();
+
+        // Inversão com SnapshotSlice restaura doc0 exatamente.
+        let mut back = doc1.clone();
+        inv_a.apply(&mut back).expect("apply inv_a");
+        prop_assert_eq!(back.to_string(), initial.clone());
+
+        // Composição envolvendo inv_a (que pode conter SnapshotSlice) + cs_b.
+        let sel_b = build_selection_from_seeds(&text1, &cursors_b, 0);
+        let cs_b = ChangeSet::from_edits(
+            doc1.len(),
+            sel_b.ranges().iter().map(|r| (r.as_byte_range(), ins_b.as_str())),
+        )
+        .expect("cs_b");
+        let inv_b = cs_b
+            .invert_with_inline_limit(&doc1, inline_limit)
+            .expect("inv_b");
+
+        let mut doc2 = doc1.clone();
+        cs_b.apply(&mut doc2).expect("apply B");
+
+        // Composição dos inversos (`inv_b.compose(inv_a)`) deve reverter `doc2 -> doc0` em 1 passo!
+        let composed_inv = inv_b.compose(&inv_a).expect("compose inv_b + inv_a");
+        let mut direct_back = doc2;
+        composed_inv.apply(&mut direct_back).expect("apply composed_inv");
+        prop_assert_eq!(direct_back.to_string(), initial);
+    }
 }

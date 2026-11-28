@@ -13,16 +13,190 @@ use super::EditError;
 use super::history::{EditKind, History, RevisionId};
 use super::selection::SelectionSet;
 
+/// Limiar padrão em bytes acima do qual uma deleção em [`ChangeSet::invert`]
+/// deixa de ser materializada em `CompactString` e passa a ser representada por
+/// uma fatia imutável CoW ([`SnapshotSlice`]) em $O(1)$ (8 MiB).
+pub const MAX_UNDO_INLINE_DELETE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Fatia imutável *Copy-on-Write* referenciando um intervalo de bytes UTF-8
+/// válidos em um [`TextBuffer`] anterior sem materializar o texto em `String`
+/// contígua (custo $O(1)$ via `Arc`).
+#[derive(Debug, Clone)]
+pub struct SnapshotSlice {
+    /// Snapshot CoW imutável do documento de origem.
+    pub snapshot: TextBuffer,
+    /// Intervalo de bytes UTF-8 válidos `[start, end)` dentro de `snapshot`.
+    pub range: ByteRange<usize>,
+}
+
+impl SnapshotSlice {
+    /// Cria uma nova fatia CoW imutável sobre `snapshot[range]`.
+    #[inline]
+    pub fn new(snapshot: TextBuffer, range: ByteRange<usize>) -> Self {
+        Self { snapshot, range }
+    }
+
+    /// Comprimento em bytes UTF-8 desta fatia.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.range.end.saturating_sub(self.range.start)
+    }
+
+    /// Retorna `true` se o intervalo da fatia é vazio.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.range.start >= self.range.end
+    }
+
+    /// Retorna `true` se o snapshot referenciado é respaldado por armazenamento Tier 2.
+    #[inline]
+    pub fn is_tier2(&self) -> bool {
+        self.snapshot.is_tier2()
+    }
+
+    /// Estima os bytes de memória RAM retidos por esta fatia no histórico:
+    ///
+    /// - Em **Tier 2**, o conteúdo permanece em disco; apenas os metadados da B+ Tree
+    ///   (`~1 KiB` por `1 MiB` de `FilePiece` + sobrecarga de caminho CoW) ocupam RAM.
+    /// - Em **Tier 1**, as folhas `LeafNode::Inline` do intervalo permanecem em RAM.
+    #[inline]
+    pub fn estimated_retained_bytes(&self) -> usize {
+        let base = core::mem::size_of::<Self>();
+        if self.snapshot.is_tier2() {
+            base.saturating_add((self.len() / 512).max(4096))
+        } else {
+            base.saturating_add(self.len())
+        }
+    }
+}
+
+impl PartialEq for SnapshotSlice {
+    fn eq(&self, other: &Self) -> bool {
+        if self.range == other.range && self.snapshot.root_ptr_eq(&other.snapshot) {
+            return true;
+        }
+        if self.len() != other.len() {
+            return false;
+        }
+        if self.is_empty() {
+            return true;
+        }
+        let Ok(mut left) = self
+            .snapshot
+            .try_chunks_in_range(ByteOffset(self.range.start)..ByteOffset(self.range.end))
+        else {
+            return false;
+        };
+        let Ok(mut right) = other
+            .snapshot
+            .try_chunks_in_range(ByteOffset(other.range.start)..ByteOffset(other.range.end))
+        else {
+            return false;
+        };
+
+        let mut a_chunk = None;
+        let mut b_chunk = None;
+        let mut a_pos = 0usize;
+        let mut b_pos = 0usize;
+
+        loop {
+            if a_chunk.as_ref().is_none_or(|c: &crate::storage::TextChunk<'_>| a_pos >= c.len()) {
+                match left.next() {
+                    Some(Ok(chunk)) => {
+                        a_chunk = Some(chunk);
+                        a_pos = 0;
+                    }
+                    Some(Err(_)) => return false,
+                    None => {
+                        let b_done = b_chunk.as_ref().is_none_or(|c: &crate::storage::TextChunk<'_>| b_pos >= c.len());
+                        return b_done && right.next().is_none();
+                    }
+                }
+            }
+            if b_chunk.as_ref().is_none_or(|c: &crate::storage::TextChunk<'_>| b_pos >= c.len()) {
+                match right.next() {
+                    Some(Ok(chunk)) => {
+                        b_chunk = Some(chunk);
+                        b_pos = 0;
+                    }
+                    Some(Err(_)) | None => return false,
+                }
+            }
+
+            let a_slice = &a_chunk.as_ref().expect("a_chunk presente").as_bytes()[a_pos..];
+            let b_slice = &b_chunk.as_ref().expect("b_chunk presente").as_bytes()[b_pos..];
+            let n = a_slice.len().min(b_slice.len());
+            if a_slice[..n] != b_slice[..n] {
+                return false;
+            }
+            a_pos += n;
+            b_pos += n;
+        }
+    }
+}
+
+impl Eq for SnapshotSlice {}
+
+/// Representação de um trecho deletado capturado durante [`ChangeSet::invert`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeletedSpan {
+    /// Texto curto materializado inline (`<= MAX_UNDO_INLINE_DELETE_BYTES`).
+    Inline(CompactString),
+    /// Fatia imutável CoW de um [`TextBuffer`] anterior sem cópia contígua.
+    SnapshotSlice {
+        /// Snapshot CoW imutável da árvore anterior.
+        snapshot: TextBuffer,
+        /// Intervalo de bytes UTF-8 válidos `[start, end)` dentro de `snapshot`.
+        range: ByteRange<usize>,
+    },
+}
+
+impl DeletedSpan {
+    /// Comprimento em bytes UTF-8 do trecho deletado.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline(s) => s.len(),
+            Self::SnapshotSlice { range, .. } => range.end.saturating_sub(range.start),
+        }
+    }
+
+    /// Retorna `true` se o trecho deletado é vazio.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Operação elementar de um [`ChangeSet`] canônico.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operation {
     /// Mantém `n` bytes inalterados do documento de origem.
     Retain(usize),
     /// Remove `n` bytes do documento de origem.
     Delete(usize),
-    /// Insere `text` no documento de destino.
+    /// Insere `text` inline no documento de destino.
     Insert(CompactString),
+    /// Insere uma fatia imutável CoW de um [`TextBuffer`] anterior sem materializar
+    /// grandes deleções (ex.: `Ctrl+A` em 915 MiB) em `String` contígua.
+    InsertSlice(Box<SnapshotSlice>),
 }
+
+impl Operation {
+    /// Retorna o comprimento em bytes se esta operação for uma inserção
+    /// (`Insert` ou `InsertSlice`), ou `None` caso contrário.
+    #[inline]
+    pub fn inserted_len(&self) -> Option<usize> {
+        match self {
+            Self::Insert(s) => Some(s.len()),
+            Self::InsertSlice(slice) => Some(slice.len()),
+            Self::Retain(_) | Self::Delete(_) => None,
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Operation>() == 24);
 
 /// Afinidade utilizada ao projetar um [`ByteOffset`] através de um [`ChangeSet`]
 /// quando o deslocamento coincide com uma inserção ou remoção.
@@ -58,8 +232,19 @@ pub struct TextEditEvent {
     pub start_utf16: PointUtf16,
     /// Coordenada `(row, col_utf16)` final antiga para sincronização LSP.
     pub old_end_utf16: PointUtf16,
-    /// Texto UTF-8 inserido neste hunk (vazio em deleções puras).
+    /// Texto UTF-8 inserido neste hunk (vazio em deleções puras ou quando o hunk
+    /// reinseriu uma fatia CoW [`SnapshotSlice`] sem materialização em `String`).
     pub inserted_text: CompactString,
+}
+
+impl TextEditEvent {
+    /// Retorna `true` quando o texto inserido foi omitido intencionalmente (ex.:
+    /// Undo de uma deleção massiva via [`SnapshotSlice`]) para evitar alocar
+    /// centenas de megabytes em RAM.
+    #[inline]
+    pub fn is_inserted_text_omitted(&self) -> bool {
+        self.inserted_text.len() != self.new_end_byte.0.saturating_sub(self.start_byte.0)
+    }
 }
 
 /// Construtor incremental que garante a forma canônica de [`ChangeSet`]:
@@ -108,18 +293,24 @@ impl ChangeSetBuilder {
     }
 
     /// Remove `n` bytes do documento de origem, mantendo a ordem canônica
-    /// `Delete` antes de `Insert`.
+    /// `Delete` antes de qualquer `Insert` / `InsertSlice`.
     #[inline]
     pub fn delete(&mut self, n: usize) -> &mut Self {
         if n == 0 {
             return self;
         }
         self.len_before += n;
-        let trailing_insert = if matches!(self.ops.last(), Some(Operation::Insert(_))) {
-            self.ops.pop()
-        } else {
-            None
-        };
+
+        // Mantém a ordem canônica `Delete` antes de todas as inserções adjacentes.
+        let mut trailing_inserts = Vec::new();
+        while matches!(
+            self.ops.last(),
+            Some(Operation::Insert(_) | Operation::InsertSlice(_))
+        ) {
+            if let Some(op) = self.ops.pop() {
+                trailing_inserts.push(op);
+            }
+        }
 
         if let Some(Operation::Delete(prev)) = self.ops.last_mut() {
             *prev += n;
@@ -127,7 +318,7 @@ impl ChangeSetBuilder {
             self.ops.push(Operation::Delete(n));
         }
 
-        if let Some(ins) = trailing_insert {
+        for ins in trailing_inserts.into_iter().rev() {
             self.ops.push(ins);
         }
         self
@@ -163,6 +354,38 @@ impl ChangeSetBuilder {
         self
     }
 
+    /// Insere uma fatia imutável CoW `snapshot[range]` sem materializar texto em
+    /// `String`, fundindo fatias contíguas provenientes do mesmo snapshot.
+    #[inline]
+    pub fn insert_slice(&mut self, snapshot: TextBuffer, range: ByteRange<usize>) -> &mut Self {
+        if range.start >= range.end {
+            return self;
+        }
+        let slice_len = range.end - range.start;
+        self.len_after += slice_len;
+        if let Some(Operation::InsertSlice(prev)) = self.ops.last_mut()
+            && prev.snapshot.root_ptr_eq(&snapshot)
+            && prev.range.end == range.start
+        {
+            prev.range.end = range.end;
+            return self;
+        }
+        self.ops
+            .push(Operation::InsertSlice(Box::new(SnapshotSlice::new(
+                snapshot, range,
+            ))));
+        self
+    }
+
+    /// Insere um [`DeletedSpan`] (inline ou [`SnapshotSlice`]).
+    #[inline]
+    pub fn insert_deleted_span(&mut self, span: DeletedSpan) -> &mut Self {
+        match span {
+            DeletedSpan::Inline(text) => self.insert_compact(text),
+            DeletedSpan::SnapshotSlice { snapshot, range } => self.insert_slice(snapshot, range),
+        }
+    }
+
     /// Finaliza e retorna o [`ChangeSet`] canônico.
     #[inline]
     pub fn finish(self) -> ChangeSet {
@@ -176,14 +399,18 @@ impl ChangeSetBuilder {
 
 /// Representação canônica, composável e invertível de uma transformação de texto.
 ///
-/// Opera exclusivamente sobre comprimentos em bytes UTF-8 (`ByteOffset`), sem
-/// jamais reter snapshots da B+ Tree (Invariante 6).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Opera exclusivamente sobre comprimentos em bytes UTF-8 (`ByteOffset`), usando
+/// `CompactString` para edições normais e fatias CoW [`SnapshotSlice`] sob demanda
+/// apenas para deleções gigantes acima de [`MAX_UNDO_INLINE_DELETE_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeSet {
     ops: Vec<Operation>,
     len_before: usize,
     len_after: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<ChangeSet>() == 40);
 
 impl ChangeSet {
     /// Cria um [`ChangeSet`] identidade para um documento de `doc_len` bytes.
@@ -273,7 +500,7 @@ impl ChangeSet {
             match op {
                 Operation::Retain(_) => {}
                 Operation::Delete(_) => return false,
-                Operation::Insert(_) => has_insert = true,
+                Operation::Insert(_) | Operation::InsertSlice(_) => has_insert = true,
             }
         }
         has_insert
@@ -287,19 +514,49 @@ impl ChangeSet {
             match op {
                 Operation::Retain(_) => {}
                 Operation::Delete(_) => has_delete = true,
-                Operation::Insert(_) => return false,
+                Operation::Insert(_) | Operation::InsertSlice(_) => return false,
             }
         }
         has_delete
     }
 
-    /// Retorna `true` se qualquer `Insert` deste [`ChangeSet`] contém `\n` ou `\r`.
+    /// Retorna `true` se qualquer inserção deste [`ChangeSet`] contém `\n` ou `\r`
+    /// (retorna `true` conservadoramente para [`Operation::InsertSlice`] sem ler disco).
     #[inline]
     pub fn inserts_newline(&self) -> bool {
         self.ops.iter().any(|op| match op {
             Operation::Insert(s) => s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r'),
-            _ => false,
+            Operation::InsertSlice(_) => true,
+            Operation::Retain(_) | Operation::Delete(_) => false,
         })
+    }
+
+    /// Retorna `true` se este [`ChangeSet`] contém ao menos uma fatia CoW
+    /// [`Operation::InsertSlice`].
+    #[inline]
+    pub fn has_snapshot_slices(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, Operation::InsertSlice(_)))
+    }
+
+    /// Estima os bytes de memória heap efetivamente retidos por este [`ChangeSet`].
+    pub fn estimated_retained_bytes(&self) -> usize {
+        let mut total = self.ops.capacity() * core::mem::size_of::<Operation>();
+        for op in &self.ops {
+            match op {
+                Operation::Retain(_) | Operation::Delete(_) => {}
+                Operation::Insert(s) => {
+                    if s.is_heap_allocated() {
+                        total = total.saturating_add(s.capacity());
+                    }
+                }
+                Operation::InsertSlice(slice) => {
+                    total = total.saturating_add(slice.estimated_retained_bytes());
+                }
+            }
+        }
+        total
     }
 
     /// Compõe `self` (aplicado primeiro) seguido de `other` (aplicado depois) em
@@ -328,6 +585,10 @@ impl ChangeSet {
                 }
                 (_, Some(OpSlice::Insert(s))) => {
                     builder.insert(s);
+                    cur_b = iter_b.next().map(OpSlice::from_op);
+                }
+                (_, Some(OpSlice::InsertSlice(snap, start, end))) => {
+                    builder.insert_slice(snap.clone(), start..end);
                     cur_b = iter_b.next().map(OpSlice::from_op);
                 }
                 (None, None) => break,
@@ -365,6 +626,32 @@ impl ChangeSet {
                     cur_a = advance_insert(sa, take, &mut iter_a);
                     cur_b = advance_delete(nb, take, &mut iter_b);
                 }
+                (Some(OpSlice::InsertSlice(snap, start, end)), Some(OpSlice::Retain(nb))) => {
+                    let rem_len = end - start;
+                    let take = rem_len.min(nb);
+                    let split_at = start + take;
+                    if take < rem_len && !snap.try_is_char_boundary(ByteOffset(split_at))? {
+                        return Err(EditError::InvalidUtf8Boundary {
+                            offset: ByteOffset(split_at),
+                        });
+                    }
+                    builder.insert_slice(snap.clone(), start..split_at);
+                    cur_a = advance_insert_slice(snap, start, end, take, &mut iter_a);
+                    cur_b = advance_retain(nb, take, &mut iter_b);
+                }
+                (Some(OpSlice::InsertSlice(snap, start, end)), Some(OpSlice::Delete(nb))) => {
+                    let rem_len = end - start;
+                    let take = rem_len.min(nb);
+                    let split_at = start + take;
+                    if take < rem_len && !snap.try_is_char_boundary(ByteOffset(split_at))? {
+                        return Err(EditError::InvalidUtf8Boundary {
+                            offset: ByteOffset(split_at),
+                        });
+                    }
+                    // Fatia inserida por `self` cancelada pela deleção de `other`.
+                    cur_a = advance_insert_slice(snap, start, end, take, &mut iter_a);
+                    cur_b = advance_delete(nb, take, &mut iter_b);
+                }
                 _ => {
                     return Err(EditError::LengthMismatch {
                         expected: self.len_after,
@@ -378,10 +665,27 @@ impl ChangeSet {
     }
 
     /// Calcula o [`ChangeSet`] inverso exato de `self` em relação ao documento
-    /// `before` (estado anterior à aplicação), copiando apenas os trechos
-    /// deletados para [`CompactString`] em passagem linear única sem reter
-    /// snapshots da B+ Tree.
+    /// `before` (estado anterior à aplicação):
+    ///
+    /// - **Fast-path $O(\text{ops.len()})$:** quando não há `Operation::Delete(_)`,
+    ///   inverte diretamente sem tocar na B+ Tree.
+    /// - **Seek $O(\log N)$:** quando há `Operation::Delete(n)`, salta diretamente
+    ///   para cada intervalo deletado sem caminhar folha a folha em `Retain`.
+    /// - **Proteção contra deleções gigantes:** se uma deleção (ou a soma de deleções)
+    ///   ultrapassar [`MAX_UNDO_INLINE_DELETE_BYTES`], captura uma fatia CoW imutável
+    ///   [`Operation::InsertSlice`] em $O(1)$ sem materializar `String` contígua.
+    #[inline]
     pub fn invert(&self, before: &TextBuffer) -> Result<Self, EditError> {
+        self.invert_with_inline_limit(before, MAX_UNDO_INLINE_DELETE_BYTES)
+    }
+
+    /// Variante de [`Self::invert`] com limiar configurável `max_inline_delete_bytes`
+    /// acima do qual trechos deletados são representados por [`Operation::InsertSlice`].
+    pub fn invert_with_inline_limit(
+        &self,
+        before: &TextBuffer,
+        max_inline_delete_bytes: usize,
+    ) -> Result<Self, EditError> {
         if self.len_before != before.len() {
             return Err(EditError::LengthMismatch {
                 expected: self.len_before,
@@ -392,83 +696,100 @@ impl ChangeSet {
             return Ok(Self::identity(self.len_before));
         }
 
+        // Fast-path O(ops.len()): inserções puras (99% das teclas digitadas) não
+        // precisam criar cursor nem tocar em nenhum nó da B+ Tree.
+        if !self.ops.iter().any(|op| matches!(op, Operation::Delete(_))) {
+            let mut builder = ChangeSetBuilder::with_capacity(self.ops.len());
+            for op in &self.ops {
+                match op {
+                    Operation::Retain(n) => {
+                        builder.retain(*n);
+                    }
+                    Operation::Insert(text) => {
+                        builder.delete(text.len());
+                    }
+                    Operation::InsertSlice(slice) => {
+                        builder.delete(slice.len());
+                    }
+                    Operation::Delete(_) => unreachable!("verificado acima"),
+                }
+            }
+            return Ok(builder.finish());
+        }
+
         let mut builder = ChangeSetBuilder::with_capacity(self.ops.len());
-        let mut cursor = if before.is_empty() {
-            None
-        } else {
-            Some(before.leaf_cursor_at(0))
-        };
         let mut pos = 0usize;
+        let mut total_inline_bytes = 0usize;
 
         for op in &self.ops {
             match op {
                 Operation::Retain(n) => {
                     builder.retain(*n);
-                    let mut rem = *n;
-                    while rem > 0 {
-                        let cur = cursor.as_mut().ok_or(EditError::LengthMismatch {
-                            expected: self.len_before,
-                            actual: pos,
-                        })?;
-                        let (leaf, piece_idx, chunk_start) = cur.current_leaf();
-                        if piece_idx == 0 && pos == chunk_start && rem >= leaf.len() {
-                            pos += leaf.len();
-                            rem -= leaf.len();
-                            if !cur.step_to_next_leaf() {
-                                cursor = None;
-                            }
-                            continue;
-                        }
-                        let (seg, seg_start) = cur.current_segment();
-                        let seg_len = match seg {
-                            crate::tree::rope::CursorSegment::Inline(b) => b.len(),
-                            crate::tree::rope::CursorSegment::FilePiece(p) => p.len(),
-                        };
-                        let seg_end = seg_start + seg_len;
-                        let take = rem.min(seg_end - pos);
-                        pos += take;
-                        rem -= take;
-                        if pos == seg_end && !cur.step_forward() {
-                            cursor = None;
-                        }
-                    }
+                    pos += *n;
                 }
                 Operation::Delete(n) => {
-                    let mut rem = *n;
-                    let mut deleted = CompactString::with_capacity(rem);
-                    while rem > 0 {
-                        let cur = cursor.as_mut().ok_or(EditError::LengthMismatch {
-                            expected: self.len_before,
-                            actual: pos,
-                        })?;
-                        let (chunk, c_start) = cur.current_chunk()?;
-                        let c_str = chunk.as_str();
-                        let c_end = c_start + c_str.len();
-                        let local_start = pos - c_start;
-                        let take = rem.min(c_end - pos);
-                        let local_end = local_start + take;
+                    let del_start = pos;
+                    let del_end = pos + *n;
+                    let use_snapshot_slice = *n > max_inline_delete_bytes
+                        || total_inline_bytes.saturating_add(*n) > max_inline_delete_bytes;
 
-                        if !c_str.is_char_boundary(local_start) {
+                    if use_snapshot_slice {
+                        // Valida apenas as 2 fronteiras UTF-8 em O(log N) sem ler o miolo.
+                        if !before.try_is_char_boundary(ByteOffset(del_start))? {
                             return Err(EditError::InvalidUtf8Boundary {
-                                offset: ByteOffset(pos),
+                                offset: ByteOffset(del_start),
                             });
                         }
-                        if !c_str.is_char_boundary(local_end) {
+                        if !before.try_is_char_boundary(ByteOffset(del_end))? {
                             return Err(EditError::InvalidUtf8Boundary {
-                                offset: ByteOffset(pos + take),
+                                offset: ByteOffset(del_end),
                             });
                         }
-                        deleted.push_str(&c_str[local_start..local_end]);
-                        pos += take;
-                        rem -= take;
-                        if pos == c_end && !cur.step_forward() {
-                            cursor = None;
+                        builder.insert_slice(before.clone(), del_start..del_end);
+                    } else {
+                        // Seek direto O(log N) exclusivamente no intervalo deletado.
+                        let mut cursor = before.leaf_cursor_at(del_start);
+                        let mut rem = *n;
+                        let mut cur_pos = del_start;
+                        let mut deleted = CompactString::with_capacity(rem);
+                        while rem > 0 {
+                            let (chunk, c_start) = cursor.current_chunk()?;
+                            let c_str = chunk.as_str();
+                            let c_end = c_start + c_str.len();
+                            let local_start = cur_pos - c_start;
+                            let take = rem.min(c_end - cur_pos);
+                            let local_end = local_start + take;
+
+                            if !c_str.is_char_boundary(local_start) {
+                                return Err(EditError::InvalidUtf8Boundary {
+                                    offset: ByteOffset(cur_pos),
+                                });
+                            }
+                            if !c_str.is_char_boundary(local_end) {
+                                return Err(EditError::InvalidUtf8Boundary {
+                                    offset: ByteOffset(cur_pos + take),
+                                });
+                            }
+                            deleted.push_str(&c_str[local_start..local_end]);
+                            cur_pos += take;
+                            rem -= take;
+                            if cur_pos == c_end && !cursor.step_forward() && rem > 0 {
+                                return Err(EditError::LengthMismatch {
+                                    expected: self.len_before,
+                                    actual: cur_pos,
+                                });
+                            }
                         }
+                        total_inline_bytes = total_inline_bytes.saturating_add(*n);
+                        builder.insert_compact(deleted);
                     }
-                    builder.insert_compact(deleted);
+                    pos = del_end;
                 }
                 Operation::Insert(text) => {
                     builder.delete(text.len());
+                }
+                Operation::InsertSlice(slice) => {
+                    builder.delete(slice.len());
                 }
             }
         }
@@ -511,6 +832,12 @@ impl ChangeSet {
                     }
                     new_pos += text.len();
                 }
+                Operation::InsertSlice(slice) => {
+                    if target == old_pos && assoc == Assoc::Before {
+                        return ByteOffset(new_pos);
+                    }
+                    new_pos += slice.len();
+                }
             }
         }
 
@@ -551,7 +878,7 @@ impl ChangeSet {
                     }
                     check_pos += *n;
                 }
-                Operation::Insert(_) => {
+                Operation::Insert(_) | Operation::InsertSlice(_) => {
                     let start = ByteOffset(check_pos);
                     if !buffer.try_is_char_boundary(start)? {
                         return Err(EditError::InvalidUtf8Boundary { offset: start });
@@ -585,23 +912,35 @@ impl ChangeSet {
                     cur_offset += *n;
                     idx += 1;
                 }
-                Operation::Delete(del_len) => {
-                    let inserted = match self.ops.get(idx + 1) {
-                        Some(Operation::Insert(text)) => {
-                            idx += 2;
-                            text.clone()
-                        }
-                        _ => {
-                            idx += 1;
-                            CompactString::default()
-                        }
-                    };
-                    let event = apply_hunk(buffer, cur_offset, *del_len, inserted)?;
-                    cur_offset = event.new_end_byte.0;
-                    events.push(event);
-                }
+                Operation::Delete(del_len) => match self.ops.get(idx + 1) {
+                    Some(Operation::Insert(text)) => {
+                        idx += 2;
+                        let event = apply_hunk(buffer, cur_offset, *del_len, text.clone())?;
+                        cur_offset = event.new_end_byte.0;
+                        events.push(event);
+                    }
+                    Some(Operation::InsertSlice(slice)) => {
+                        idx += 2;
+                        let event = apply_hunk_slice(buffer, cur_offset, *del_len, slice)?;
+                        cur_offset = event.new_end_byte.0;
+                        events.push(event);
+                    }
+                    _ => {
+                        idx += 1;
+                        let event =
+                            apply_hunk(buffer, cur_offset, *del_len, CompactString::default())?;
+                        cur_offset = event.new_end_byte.0;
+                        events.push(event);
+                    }
+                },
                 Operation::Insert(text) => {
                     let event = apply_hunk(buffer, cur_offset, 0, text.clone())?;
+                    cur_offset = event.new_end_byte.0;
+                    events.push(event);
+                    idx += 1;
+                }
+                Operation::InsertSlice(slice) => {
+                    let event = apply_hunk_slice(buffer, cur_offset, 0, slice)?;
                     cur_offset = event.new_end_byte.0;
                     events.push(event);
                     idx += 1;
@@ -725,7 +1064,10 @@ pub fn apply_bulk_changeset_at(
         .map(|s| s.transform(changeset, Assoc::After));
 
     let rollback = buffer.clone();
-    let inverse = buffer.try_apply_changeset_bulk(changeset, history.is_some())?;
+    let inline_limit = history
+        .as_ref()
+        .map_or(MAX_UNDO_INLINE_DELETE_BYTES, |h| h.max_inline_delete_bytes());
+    let inverse = buffer.try_apply_changeset_bulk(changeset, history.is_some(), inline_limit)?;
 
     if let Some(ref next_sel) = next_selection
         && let Err(err) = next_sel.validate_for_buffer(buffer)
@@ -809,16 +1151,12 @@ fn compute_changeset_envelope(changeset: &ChangeSet) -> (usize, usize, usize, us
                 idx += 1;
             }
             Operation::Delete(del_len) => {
-                let ins_len = match ops.get(idx + 1) {
-                    Some(Operation::Insert(s)) => {
-                        idx += 2;
-                        s.len()
-                    }
-                    _ => {
-                        idx += 1;
-                        0
-                    }
-                };
+                let mut ins_len = 0usize;
+                idx += 1;
+                while let Some(len) = ops.get(idx).and_then(Operation::inserted_len) {
+                    ins_len += len;
+                    idx += 1;
+                }
                 if first_start.is_none() {
                     first_start = Some(old_pos);
                 }
@@ -833,6 +1171,16 @@ fn compute_changeset_envelope(changeset: &ChangeSet) -> (usize, usize, usize, us
                     first_start = Some(old_pos);
                 }
                 new_pos += s.len();
+                last_old_end = old_pos;
+                last_new_end = new_pos;
+                hunks += 1;
+                idx += 1;
+            }
+            Operation::InsertSlice(slice) => {
+                if first_start.is_none() {
+                    first_start = Some(old_pos);
+                }
+                new_pos += slice.len();
                 last_old_end = old_pos;
                 last_new_end = new_pos;
                 hunks += 1;
@@ -893,11 +1241,61 @@ fn apply_hunk(
     })
 }
 
+fn apply_hunk_slice(
+    buffer: &mut TextBuffer,
+    cur_offset: usize,
+    del_len: usize,
+    slice: &SnapshotSlice,
+) -> Result<TextEditEvent, EditError> {
+    let start_byte = ByteOffset(cur_offset);
+    let old_end_byte = ByteOffset(cur_offset + del_len);
+    let new_end_byte = ByteOffset(cur_offset + slice.len());
+
+    let start_point = buffer.try_byte_to_point(start_byte)?;
+    let old_end_point = if del_len == 0 {
+        start_point
+    } else {
+        buffer.try_byte_to_point(old_end_byte)?
+    };
+    let start_utf16 = buffer.try_byte_to_point_utf16(start_byte)?;
+    let old_end_utf16 = if del_len == 0 {
+        start_utf16
+    } else {
+        buffer.try_byte_to_point_utf16(old_end_byte)?
+    };
+
+    if del_len > 0 {
+        buffer.try_remove(start_byte..old_end_byte)?;
+    }
+    if !slice.is_empty() {
+        buffer.try_insert_snapshot_slice(start_byte, &slice.snapshot, slice.range.clone())?;
+    }
+
+    let new_end_point = if slice.is_empty() {
+        start_point
+    } else {
+        buffer.try_byte_to_point(new_end_byte)?
+    };
+
+    Ok(TextEditEvent {
+        start_byte,
+        old_end_byte,
+        new_end_byte,
+        start_point,
+        old_end_point,
+        new_end_point,
+        start_utf16,
+        old_end_utf16,
+        inserted_text: CompactString::default(),
+    })
+}
+
 #[derive(Clone, Copy)]
 enum OpSlice<'a> {
     Retain(usize),
     Delete(usize),
     Insert(&'a str),
+    InsertSlice(&'a TextBuffer, usize, usize),
 }
 
 impl<'a> OpSlice<'a> {
@@ -907,6 +1305,9 @@ impl<'a> OpSlice<'a> {
             Operation::Retain(n) => Self::Retain(*n),
             Operation::Delete(n) => Self::Delete(*n),
             Operation::Insert(s) => Self::Insert(s.as_str()),
+            Operation::InsertSlice(slice) => {
+                Self::InsertSlice(&slice.snapshot, slice.range.start, slice.range.end)
+            }
         }
     }
 }
@@ -945,6 +1346,22 @@ fn advance_insert<'a>(
 ) -> Option<OpSlice<'a>> {
     if rem.len() > take {
         Some(OpSlice::Insert(&rem[take..]))
+    } else {
+        iter.next().map(OpSlice::from_op)
+    }
+}
+
+#[inline]
+fn advance_insert_slice<'a>(
+    snap: &'a TextBuffer,
+    start: usize,
+    end: usize,
+    take: usize,
+    iter: &mut core::slice::Iter<'a, Operation>,
+) -> Option<OpSlice<'a>> {
+    let next_start = start + take;
+    if next_start < end {
+        Some(OpSlice::InsertSlice(snap, next_start, end))
     } else {
         iter.next().map(OpSlice::from_op)
     }
@@ -1047,5 +1464,128 @@ mod tests {
         assert_eq!(ev.start_utf16, PointUtf16::new(0, 1));
         assert_eq!(ev.old_end_utf16, PointUtf16::new(0, 3));
         assert_eq!(ev.inserted_text, "🦀\nx");
+        assert!(!ev.is_inserted_text_omitted());
+    }
+
+    #[test]
+    fn invert_pure_insert_fast_path_and_seek_on_multi_leaf_buffer() {
+        let mut raw = String::new();
+        for i in 0..400usize {
+            raw.push_str(&format!("linha_{i:04}: olá 🦀 mundo!\r\n"));
+        }
+        let buf = TextBuffer::from_str(&raw);
+
+        // 1. Inserção pura: fast-path O(ops.len()) sem cursor na B+ Tree.
+        let mid = raw.len() / 2;
+        let mid_boundary = buf.try_floor_char_boundary(ByteOffset(mid)).expect("bound");
+        let cs_ins = ChangeSet::from_edits(buf.len(), [(mid_boundary..mid_boundary, "INSERTED")])
+            .expect("cs_ins");
+        let inv_ins = cs_ins.invert(&buf).expect("inv_ins");
+        assert!(!inv_ins.has_snapshot_slices());
+        let mut applied = buf.clone();
+        cs_ins.apply(&mut applied).expect("apply ins");
+        inv_ins.apply(&mut applied).expect("apply inv_ins");
+        assert_eq!(applied.to_string(), raw);
+
+        // 2. Múltiplas deleções espaçadas com grandes `Retain` intermediários (seek O(log N)).
+        let p1 = buf.try_floor_char_boundary(ByteOffset(100)).expect("p1");
+        let p2 = buf.try_floor_char_boundary(ByteOffset(140)).expect("p2");
+        let p3 = buf
+            .try_floor_char_boundary(ByteOffset(raw.len() - 200))
+            .expect("p3");
+        let p4 = buf
+            .try_floor_char_boundary(ByteOffset(raw.len() - 120))
+            .expect("p4");
+        let cs_del = ChangeSet::from_edits(buf.len(), [(p1..p2, "A"), (p3..p4, "B")]).expect("del");
+        let inv_del = cs_del.invert(&buf).expect("inv_del");
+        assert!(!inv_del.has_snapshot_slices());
+        let mut applied_del = buf.clone();
+        cs_del.apply(&mut applied_del).expect("apply del");
+        inv_del.apply(&mut applied_del).expect("apply inv_del");
+        assert_eq!(applied_del.to_string(), raw);
+    }
+
+    #[test]
+    fn invert_large_delete_uses_snapshot_slice_and_roundtrips_tier2() {
+        use std::sync::Arc;
+
+        use crate::storage::{MemoryReader, OpenConfig};
+
+        let mut raw = String::with_capacity(220 * 1024);
+        for i in 0..6_000usize {
+            raw.push_str(&format!("line_{i:05}: café 🦀 payload_data_block!\r\n"));
+        }
+        let reader = Arc::new(MemoryReader::new(raw.as_bytes().to_vec()));
+        let cfg = OpenConfig {
+            tier2_threshold_bytes: 64 * 1024,
+            ..OpenConfig::default()
+        };
+        let mut buf = TextBuffer::open_reader(reader, cfg).expect("open tier2");
+        buf.wait_for_indexing().expect("index");
+        assert!(buf.is_tier2());
+
+        // 1. Ctrl+A + digitar 'x' com limiar de 1 KiB -> deve usar SnapshotSlice.
+        let cs_all =
+            ChangeSet::from_edits(buf.len(), [(ByteOffset::ZERO..ByteOffset(buf.len()), "x")])
+                .expect("cs_all");
+        let inv_all = cs_all
+            .invert_with_inline_limit(&buf, 1024)
+            .expect("inv_all");
+        assert!(inv_all.has_snapshot_slices());
+        assert!(inv_all.estimated_retained_bytes() < 32 * 1024);
+
+        cs_all.apply(&mut buf).expect("apply all");
+        assert_eq!(buf.to_string(), "x");
+
+        let events = inv_all.apply(&mut buf).expect("undo all");
+        assert_eq!(events.len(), 1);
+        assert!(events[0].is_inserted_text_omitted());
+        assert_eq!(events[0].new_end_byte, ByteOffset(raw.len()));
+        assert_eq!(buf.to_string(), raw);
+
+        // 2. Deleção parcial cruzando múltiplas FilePieces.
+        let s = buf.try_floor_char_boundary(ByteOffset(40_000)).expect("s");
+        let e = buf.try_floor_char_boundary(ByteOffset(160_000)).expect("e");
+        let cs_mid = ChangeSet::from_edits(buf.len(), [(s..e, "MIDDLE")]).expect("cs_mid");
+        let inv_mid = cs_mid
+            .invert_with_inline_limit(&buf, 1024)
+            .expect("inv_mid");
+        assert!(inv_mid.has_snapshot_slices());
+
+        cs_mid.apply(&mut buf).expect("apply mid");
+        assert_eq!(buf.len(), raw.len() - (e.0 - s.0) + "MIDDLE".len());
+
+        inv_mid.apply(&mut buf).expect("undo mid");
+        assert_eq!(buf.to_string(), raw);
+    }
+
+    #[test]
+    fn compose_with_snapshot_slices_preserves_algebraic_equivalence() {
+        let raw = "alpha_0123456789_🦀_beta_0123456789_gamma\r\ndelta_0123456789_epsilon";
+        let doc0 = TextBuffer::from_str(raw);
+        let cs_del = ChangeSet::from_edits(doc0.len(), [(ByteOffset(0)..ByteOffset(doc0.len()), "")])
+            .expect("cs_del");
+        // Inverso com SnapshotSlice cobrindo todo o documento.
+        let inv_slice = cs_del
+            .invert_with_inline_limit(&doc0, 4)
+            .expect("inv_slice");
+        assert!(inv_slice.has_snapshot_slices());
+
+        // Segunda edição sobre o documento restaurado: deleta um trecho no meio da fatia e insere "ZZZ".
+        let cut_s = doc0.try_floor_char_boundary(ByteOffset(10)).expect("s");
+        let cut_e = doc0.try_floor_char_boundary(ByteOffset(35)).expect("e");
+        let cs_edit =
+            ChangeSet::from_edits(doc0.len(), [(cut_s..cut_e, "ZZZ")]).expect("cs_edit");
+
+        let composed = inv_slice.compose(&cs_edit).expect("compose");
+
+        let mut seq = TextBuffer::new();
+        inv_slice.apply(&mut seq).expect("apply inv");
+        cs_edit.apply(&mut seq).expect("apply edit");
+
+        let mut direct = TextBuffer::new();
+        composed.apply(&mut direct).expect("apply composed");
+
+        assert_eq!(direct.to_string(), seq.to_string());
     }
 }

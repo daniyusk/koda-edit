@@ -320,6 +320,21 @@ pub fn auto_unfold_for_changeset(
                     }
                 }
             }
+            Operation::InsertSlice(slice) => {
+                if !slice.is_empty() {
+                    scratch.clear();
+                    marks.query_overlapping(
+                        old_pos..old_pos.saturating_add(1),
+                        MARK_FOLD_LAYER_MASK,
+                        &mut scratch,
+                    );
+                    for span in &scratch {
+                        if span.start < old_pos && old_pos < span.end {
+                            to_remove.push(span.id);
+                        }
+                    }
+                }
+            }
             Operation::Delete(n) => {
                 if *n > 0 {
                     let del_start = old_pos;

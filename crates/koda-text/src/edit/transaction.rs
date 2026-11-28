@@ -268,8 +268,13 @@ impl Transaction {
             });
         }
 
-        let inverse = if history.is_some() && self.record_history {
-            Some(self.changes.invert(buffer)?)
+        let inverse = if let Some(ref hist) = history
+            && self.record_history
+        {
+            Some(
+                self.changes
+                    .invert_with_inline_limit(buffer, hist.max_inline_delete_bytes())?,
+            )
         } else {
             None
         };

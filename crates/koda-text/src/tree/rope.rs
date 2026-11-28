@@ -448,10 +448,22 @@ impl TextBuffer {
         estimate_tier2_touched_bytes_impl(self, changeset)
     }
 
+    /// Compara em $O(1)$ se duas instâncias de [`TextBuffer`] compartilham
+    /// exatamente a mesma raiz imutável (`Arc::ptr_eq`), sem realizar leitura.
+    #[inline]
+    pub(crate) fn root_ptr_eq(&self, other: &Self) -> bool {
+        match (&self.root, &other.root) {
+            (Root::Leaf(a), Root::Leaf(b)) => Arc::ptr_eq(a, b),
+            (Root::Internal(a), Root::Internal(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Aplica um [`ChangeSet`](crate::edit::ChangeSet) em passagem única linear
     /// *bottom-up*, preservando folhas e peças Tier 2 intocadas por `Arc::clone`
     /// (zero cópia, zero I/O) e construindo opcionalmente o `ChangeSet` inverso
-    /// na mesma passagem.
+    /// na mesma passagem (usando [`SnapshotSlice`](crate::edit::SnapshotSlice) se
+    /// uma deleção exceder `max_inline_delete_bytes`).
     ///
     /// Em caso de erro (fronteira UTF-8 inválida ou falha de I/O no Tier 2),
     /// `self` permanece intacto (garantia forte de atomicidade).
@@ -459,6 +471,7 @@ impl TextBuffer {
         &mut self,
         changeset: &crate::edit::ChangeSet,
         build_inverse: bool,
+        max_inline_delete_bytes: usize,
     ) -> Result<Option<crate::edit::ChangeSet>, crate::edit::EditError> {
         use crate::edit::{ChangeSet, EditError};
 
@@ -481,7 +494,8 @@ impl TextBuffer {
             None
         };
         let src: &TextBuffer = snapshot_buf.as_ref().unwrap_or(self);
-        let (new_root, inverse) = apply_bulk_single_pass(src, changeset, build_inverse)?;
+        let (new_root, inverse) =
+            apply_bulk_single_pass(src, changeset, build_inverse, max_inline_delete_bytes)?;
 
         if snapshot_buf.is_some() {
             self.pull_latest_for_mutation();
@@ -766,6 +780,155 @@ impl TextBuffer {
     pub fn insert(&mut self, offset: ByteOffset, text: &str) {
         self.try_insert(offset, text)
             .expect("falha em insert; use try_insert para tratamento de erro");
+    }
+
+    /// Insere uma fatia imutável `range` de um snapshot [`TextBuffer`] na posição
+    /// `offset` em $O(\log N)$ sem materializar os bytes intermediários em uma
+    /// `String` contígua.
+    ///
+    /// Quando `snapshot` compartilha o mesmo [`Tier2Storage`] (ou é Tier 1),
+    /// reaproveita subárvores `Arc<InternalNode>` / `Arc<LeafNode>` / `FilePiece`
+    /// diretamente por *Copy-on-Write* — em particular, restaurar o documento
+    /// inteiro sobre um buffer vazio (ex.: Undo de `Ctrl+A` em 915 MiB) executa
+    /// em $O(1)$ com zero I/O e zero alocação de texto.
+    pub fn try_insert_snapshot_slice(
+        &mut self,
+        offset: ByteOffset,
+        snapshot: &TextBuffer,
+        range: Range<usize>,
+    ) -> io::Result<()> {
+        if offset.0 > self.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "offset de inserção fora dos limites: {} > {}",
+                    offset.0,
+                    self.len()
+                ),
+            ));
+        }
+        if !self.try_is_char_boundary(offset)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "offset de inserção {} não é uma fronteira UTF-8 válida",
+                    offset.0
+                ),
+            ));
+        }
+        if range.start > range.end || range.end > snapshot.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "intervalo de snapshot inválido: {:?} (len = {})",
+                    range,
+                    snapshot.len()
+                ),
+            ));
+        }
+        if range.is_empty() {
+            return Ok(());
+        }
+        if !snapshot.try_is_char_boundary(ByteOffset(range.start))? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "início do intervalo de snapshot {} não é uma fronteira UTF-8 válida",
+                    range.start
+                ),
+            ));
+        }
+        if !snapshot.try_is_char_boundary(ByteOffset(range.end))? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fim do intervalo de snapshot {} não é uma fronteira UTF-8 válida",
+                    range.end
+                ),
+            ));
+        }
+
+        self.pull_latest_for_mutation();
+
+        let compatible_storage = match (&self.storage, &snapshot.storage) {
+            (_, None) | (None, Some(_)) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        };
+
+        let prev_storage = self.storage.clone();
+        let middle = if compatible_storage {
+            if self.storage.is_none() && snapshot.storage.is_some() {
+                self.storage = snapshot.storage.clone();
+            }
+            let snap_root = snapshot.active_root().as_root().clone();
+            let snap_storage = snapshot.storage.as_deref();
+            if range.start == 0 && range.end == snapshot.len() {
+                snap_root
+            } else {
+                let (_, rest) =
+                    try_split_root_for_edit(snap_root, range.start, snap_storage).map_err(
+                        |(_, err)| {
+                            self.storage = prev_storage.clone();
+                            err
+                        },
+                    )?;
+                let (mid, _) =
+                    try_split_root_for_edit(rest, range.len(), snap_storage).map_err(
+                        |(_, err)| {
+                            self.storage = prev_storage.clone();
+                            err
+                        },
+                    )?;
+                mid
+            }
+        } else {
+            // Fallback seguro para snapshots de um Tier2Storage diferente: faz
+            // streaming dos chunks diretamente em folhas Inline sem String única.
+            let mut out_leaves: Vec<Arc<LeafNode>> = Vec::new();
+            let mut pending = String::with_capacity(4 * MAX_INLINE_BYTES);
+            for chunk in snapshot.try_chunks_in_range(ByteOffset(range.start)..ByteOffset(range.end))? {
+                let chunk = chunk?;
+                push_bulk_inline(&mut out_leaves, &mut pending, chunk.as_str(), None)?;
+            }
+            flush_bulk_inline(&mut out_leaves, &mut pending, None)?;
+            build_root_from_leaves(out_leaves)
+        };
+
+        if self.is_empty() {
+            self.root = middle;
+            return Ok(());
+        }
+
+        let storage = self.storage.clone();
+        let backup = self.root.clone();
+        let old_root = core::mem::replace(&mut self.root, Root::Leaf(Arc::clone(empty_leaf())));
+        let (left, right) = match try_split_root_for_edit(old_root, offset.0, storage.as_deref()) {
+            Ok(pair) => pair,
+            Err((restored, err)) => {
+                self.root = restored;
+                self.storage = prev_storage;
+                return Err(err);
+            }
+        };
+        let left_mid = match concat_roots(left, middle, storage.as_deref()) {
+            Ok(r) => r,
+            Err(err) => {
+                self.root = backup;
+                self.storage = prev_storage;
+                return Err(err);
+            }
+        };
+        match concat_roots(left_mid, right, storage.as_deref()) {
+            Ok(r) => {
+                self.root = r;
+                Ok(())
+            }
+            Err(err) => {
+                self.root = backup;
+                self.storage = prev_storage;
+                Err(err)
+            }
+        }
     }
 
     /// Remove o intervalo de bytes `range` utilizando *Copy-on-Write* (`Arc::make_mut`),
@@ -4378,16 +4541,21 @@ fn estimate_tier2_touched_bytes_impl(
                 idx += 1;
             }
             Operation::Delete(del_len) => {
-                let ins_len = match ops.get(idx + 1) {
-                    Some(Operation::Insert(s)) => {
-                        idx += 2;
-                        s.len()
+                let mut ins_len = 0usize;
+                idx += 1;
+                while let Some(op) = ops.get(idx) {
+                    match op {
+                        Operation::Insert(s) => {
+                            ins_len = ins_len.saturating_add(s.len());
+                            idx += 1;
+                        }
+                        Operation::InsertSlice(slice) => {
+                            ins_len = ins_len.saturating_add(slice.estimated_retained_bytes());
+                            idx += 1;
+                        }
+                        _ => break,
                     }
-                    _ => {
-                        idx += 1;
-                        0
-                    }
-                };
+                }
                 let hunk_start = src_pos;
                 let hunk_end = src_pos + *del_len;
                 total_touched = total_touched.saturating_add(ins_len);
@@ -4485,6 +4653,10 @@ fn estimate_tier2_touched_bytes_impl(
                 }
                 idx += 1;
             }
+            Operation::InsertSlice(slice) => {
+                total_touched = total_touched.saturating_add(slice.estimated_retained_bytes());
+                idx += 1;
+            }
         }
     }
 
@@ -4499,6 +4671,7 @@ fn apply_bulk_single_pass(
     src: &TextBuffer,
     changeset: &crate::edit::ChangeSet,
     build_inverse: bool,
+    max_inline_delete_bytes: usize,
 ) -> Result<(Root, Option<crate::edit::ChangeSet>), crate::edit::EditError> {
     use crate::edit::{ChangeSetBuilder, EditError, Operation};
 
@@ -4506,7 +4679,9 @@ fn apply_bulk_single_pass(
     let mut out_leaves: Vec<Arc<LeafNode>> =
         Vec::with_capacity(changeset.len_after().div_ceil(MAX_INLINE_BYTES).min(65_536) + 4);
     let mut pending_inline = String::with_capacity(4 * MAX_INLINE_BYTES);
-    let mut inv_builder = build_inverse.then(|| ChangeSetBuilder::with_capacity(changeset.ops().len()));
+    let mut inv_builder =
+        build_inverse.then(|| ChangeSetBuilder::with_capacity(changeset.ops().len()));
+    let mut inv_inline_bytes = 0usize;
 
     let mut cursor = if src.is_empty() {
         None
@@ -4534,6 +4709,30 @@ fn apply_bulk_single_pass(
                 push_bulk_inline(&mut out_leaves, &mut pending_inline, text.as_str(), storage)?;
                 if let Some(ref mut inv) = inv_builder {
                     inv.delete(text.len());
+                }
+            }
+            Operation::InsertSlice(slice) => {
+                if let Some(ref cur) = cursor {
+                    let (_, chunk_start) = cur.current_segment();
+                    if src_pos > chunk_start {
+                        let (chunk, c_start) = cur.current_chunk()?;
+                        let local = src_pos - c_start;
+                        if !chunk.as_str().is_char_boundary(local) {
+                            return Err(EditError::InvalidUtf8Boundary {
+                                offset: ByteOffset(src_pos),
+                            });
+                        }
+                    }
+                }
+                append_snapshot_slice_to_bulk(
+                    &slice.snapshot,
+                    slice.range.clone(),
+                    storage,
+                    &mut out_leaves,
+                    &mut pending_inline,
+                )?;
+                if let Some(ref mut inv) = inv_builder {
+                    inv.delete(slice.len());
                 }
             }
             Operation::Retain(n) => {
@@ -4628,6 +4827,35 @@ fn apply_bulk_single_pass(
                 }
             }
             Operation::Delete(n) => {
+                let del_start = src_pos;
+                let del_end = src_pos + *n;
+                let use_snapshot_slice = inv_builder.is_some()
+                    && (*n > max_inline_delete_bytes
+                        || inv_inline_bytes.saturating_add(*n) > max_inline_delete_bytes);
+
+                if use_snapshot_slice {
+                    if !src.try_is_char_boundary(ByteOffset(del_start))? {
+                        return Err(EditError::InvalidUtf8Boundary {
+                            offset: ByteOffset(del_start),
+                        });
+                    }
+                    if !src.try_is_char_boundary(ByteOffset(del_end))? {
+                        return Err(EditError::InvalidUtf8Boundary {
+                            offset: ByteOffset(del_end),
+                        });
+                    }
+                    if let Some(ref mut inv) = inv_builder {
+                        inv.insert_slice(src.clone(), del_start..del_end);
+                    }
+                    src_pos = del_end;
+                    cursor = if src_pos < src.len() {
+                        Some(src.leaf_cursor_at(src_pos))
+                    } else {
+                        None
+                    };
+                    continue;
+                }
+
                 let mut rem = *n;
                 while rem > 0 {
                     let cur = cursor.as_mut().ok_or(EditError::LengthMismatch {
@@ -4680,6 +4908,7 @@ fn apply_bulk_single_pass(
 
                     if let Some(ref mut inv) = inv_builder {
                         inv.insert(&c_str[local_start..local_end]);
+                        inv_inline_bytes = inv_inline_bytes.saturating_add(take);
                     }
                     src_pos += take;
                     rem -= take;
@@ -4694,6 +4923,121 @@ fn apply_bulk_single_pass(
     flush_bulk_inline(&mut out_leaves, &mut pending_inline, storage)?;
     let new_root = build_root_from_leaves(out_leaves);
     Ok((new_root, inv_builder.map(ChangeSetBuilder::finish)))
+}
+
+/// Anexa uma fatia CoW `range` de `snapshot` em `out_leaves` reaproveitando folhas
+/// e `FilePiece`s intocados por `Arc::clone` quando o armazenamento é compatível.
+fn append_snapshot_slice_to_bulk(
+    snapshot: &TextBuffer,
+    range: Range<usize>,
+    dst_storage: Option<&Tier2Storage>,
+    out_leaves: &mut Vec<Arc<LeafNode>>,
+    pending_inline: &mut String,
+) -> Result<(), crate::edit::EditError> {
+    use crate::edit::EditError;
+
+    if range.is_empty() {
+        return Ok(());
+    }
+    if range.end > snapshot.len() {
+        return Err(EditError::OutOfBounds {
+            offset: ByteOffset(range.end),
+            len: snapshot.len(),
+        });
+    }
+
+    let can_reuse_tier2 = match (dst_storage, snapshot.storage.as_deref()) {
+        (_, None) => true,
+        (Some(a), Some(b)) => core::ptr::eq(a, b),
+        (None, Some(_)) => false,
+    };
+
+    let mut cursor = Some(snapshot.leaf_cursor_at(range.start));
+    let mut pos = range.start;
+    let mut rem = range.len();
+
+    while rem > 0 {
+        let cur = cursor.as_mut().ok_or(EditError::LengthMismatch {
+            expected: range.end,
+            actual: pos,
+        })?;
+        let (leaf, piece_idx, chunk_start) = cur.current_leaf();
+
+        if can_reuse_tier2 && piece_idx == 0 && pos == chunk_start && rem >= leaf.len() {
+            let leaf_len = leaf.len();
+            let leaf_arc = cur.current_leaf_arc(&snapshot.root);
+            push_bulk_leaf(out_leaves, pending_inline, leaf_arc, dst_storage)?;
+            pos += leaf_len;
+            rem -= leaf_len;
+            if !cur.step_to_next_leaf() {
+                cursor = None;
+            }
+            continue;
+        }
+
+        if can_reuse_tier2
+            && let LeafNode::FilePieces {
+                indexed_mask,
+                pieces,
+                ..
+            } = leaf
+            && pos == chunk_start
+            && rem >= pieces[piece_idx].len()
+        {
+            let mut kept_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+            let mut kept_mask = 0u16;
+            let mut idx_p = piece_idx;
+            while idx_p < pieces.len() && rem >= pieces[idx_p].len() {
+                let p = pieces[idx_p];
+                let dst_i = kept_pieces.len();
+                kept_pieces.push(p);
+                if (*indexed_mask & (1u16 << idx_p)) != 0 {
+                    kept_mask |= 1u16 << dst_i;
+                }
+                pos += p.len();
+                rem -= p.len();
+                idx_p += 1;
+                if !cur.step_forward() {
+                    cursor = None;
+                    break;
+                }
+            }
+            let new_leaf = Arc::new(LeafNode::from_file_pieces(kept_pieces, kept_mask));
+            push_bulk_leaf(out_leaves, pending_inline, new_leaf, dst_storage)?;
+            continue;
+        }
+
+        let (chunk, c_start) = cur.current_chunk()?;
+        let c_str = chunk.as_str();
+        let c_end = c_start + c_str.len();
+        let local_start = pos - c_start;
+        let take = rem.min(c_end - pos);
+        let local_end = local_start + take;
+
+        if !c_str.is_char_boundary(local_start) {
+            return Err(EditError::InvalidUtf8Boundary {
+                offset: ByteOffset(pos),
+            });
+        }
+        if !c_str.is_char_boundary(local_end) {
+            return Err(EditError::InvalidUtf8Boundary {
+                offset: ByteOffset(pos + take),
+            });
+        }
+        push_bulk_inline(
+            out_leaves,
+            pending_inline,
+            &c_str[local_start..local_end],
+            dst_storage,
+        )?;
+        pos += take;
+        rem -= take;
+        if pos == c_end && !cur.step_forward() {
+            cursor = None;
+        }
+    }
+
+    Ok(())
 }
 
 fn append_leaf_with_seam_repair(

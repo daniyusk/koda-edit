@@ -1476,21 +1476,23 @@ impl MarkTree {
                         idx += 1;
                     }
                     Operation::Delete(del_len) => {
-                        let ins_len = match ops.get(idx + 1) {
-                            Some(Operation::Insert(s)) => {
-                                idx += 2;
-                                s.len()
-                            }
-                            _ => {
-                                idx += 1;
-                                0
-                            }
-                        };
+                        let mut ins_len = 0usize;
+                        idx += 1;
+                        while let Some(len) = ops.get(idx).and_then(Operation::inserted_len) {
+                            ins_len += len;
+                            idx += 1;
+                        }
                         self.splice(cur_offset, *del_len, ins_len);
                         cur_offset += ins_len;
                     }
                     Operation::Insert(s) => {
                         let ins_len = s.len();
+                        self.splice(cur_offset, 0, ins_len);
+                        cur_offset += ins_len;
+                        idx += 1;
+                    }
+                    Operation::InsertSlice(slice) => {
+                        let ins_len = slice.len();
                         self.splice(cur_offset, 0, ins_len);
                         cur_offset += ins_len;
                         idx += 1;
@@ -2311,13 +2313,12 @@ fn count_changeset_hunks(changeset: &ChangeSet) -> usize {
             Operation::Retain(_) => idx += 1,
             Operation::Delete(_) => {
                 count += 1;
-                if matches!(ops.get(idx + 1), Some(Operation::Insert(_))) {
-                    idx += 2;
-                } else {
+                idx += 1;
+                while ops.get(idx).and_then(Operation::inserted_len).is_some() {
                     idx += 1;
                 }
             }
-            Operation::Insert(_) => {
+            Operation::Insert(_) | Operation::InsertSlice(_) => {
                 count += 1;
                 idx += 1;
             }
@@ -2341,16 +2342,12 @@ fn extract_hunks_in_old_coords(changeset: &ChangeSet) -> Vec<OldHunk> {
                 idx += 1;
             }
             Operation::Delete(del_len) => {
-                let ins_len = match ops.get(idx + 1) {
-                    Some(Operation::Insert(s)) => {
-                        idx += 2;
-                        s.len()
-                    }
-                    _ => {
-                        idx += 1;
-                        0
-                    }
-                };
+                let mut ins_len = 0usize;
+                idx += 1;
+                while let Some(len) = ops.get(idx).and_then(Operation::inserted_len) {
+                    ins_len += len;
+                    idx += 1;
+                }
                 hunks.push(OldHunk {
                     old_start: old_pos,
                     old_end: old_pos + *del_len,
@@ -2362,6 +2359,17 @@ fn extract_hunks_in_old_coords(changeset: &ChangeSet) -> Vec<OldHunk> {
             }
             Operation::Insert(s) => {
                 let ins_len = s.len();
+                hunks.push(OldHunk {
+                    old_start: old_pos,
+                    old_end: old_pos,
+                    new_start: new_pos,
+                    new_end: new_pos + ins_len,
+                });
+                new_pos += ins_len;
+                idx += 1;
+            }
+            Operation::InsertSlice(slice) => {
+                let ins_len = slice.len();
                 hunks.push(OldHunk {
                     old_start: old_pos,
                     old_end: old_pos,

@@ -1,19 +1,26 @@
-//! Árvore de revisões ([`History`]) para Undo/Redo sem perda de ramificações.
+//! Árvore de revisões ([`History`]) para Undo/Redo sem perda de ramificações
+//! e com orçamento configurável de memória.
 //!
-//! Armazena exclusivamente [`ChangeSet`] invertíveis e [`SelectionSet`] em cada
-//! revisão — **nunca** snapshots completos da B+ Tree (Invariante 6) — e suporta
-//! coalescência inteligente para rajadas contíguas de digitação ou deleção.
+//! Armazena [`ChangeSet`] invertíveis e [`SelectionSet`] em cada revisão — usando
+//! fatias CoW [`SnapshotSlice`](super::changeset::SnapshotSlice) apenas para
+//! deleções gigantes acima de [`MAX_UNDO_INLINE_DELETE_BYTES`] — e poda
+//! automaticamente ancestrais mais antigos quando `total_retained_bytes` excede
+//! `memory_budget_bytes` (padrão [`DEFAULT_HISTORY_BUDGET_BYTES`] = 32 MiB).
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::tree::TextBuffer;
 
 use super::EditError;
-use super::changeset::{ChangeSet, TextEditEvent};
-use super::selection::SelectionSet;
+use super::changeset::{ChangeSet, MAX_UNDO_INLINE_DELETE_BYTES, TextEditEvent};
+use super::selection::{Range as SelectionRange, SelectionSet};
 
 /// Janela temporal padrão para coalescência de rajadas contíguas de digitação (500 ms).
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(500);
+
+/// Orçamento padrão de memória retida na árvore de histórico (32 MiB).
+pub const DEFAULT_HISTORY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
 /// Identificador estável de uma revisão dentro de [`History`].
 #[repr(transparent)]
@@ -44,7 +51,7 @@ pub enum EditKind {
 pub struct Revision {
     /// Identificador desta revisão.
     pub id: RevisionId,
-    /// Revisão ancestral imediata (`None` apenas em [`RevisionId::ROOT`]).
+    /// Revisão ancestral imediata (`None` apenas na raiz atual do histórico).
     pub parent: Option<RevisionId>,
     /// Filho mais recentemente visitado a partir desta revisão (alvo padrão de `redo`).
     pub last_child: Option<RevisionId>,
@@ -62,6 +69,16 @@ pub struct Revision {
     pub selection_after: SelectionSet,
     /// Tipo semântico da edição para coalescência.
     pub kind: EditKind,
+    /// Memória estimada (bytes) retida por esta revisão no orçamento de [`History`].
+    retained_bytes: usize,
+}
+
+impl Revision {
+    /// Retorna os bytes estimados retidos por esta revisão no orçamento de [`History`].
+    #[inline]
+    pub const fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
 }
 
 /// Resultado retornado por operações de navegação no histórico (`undo`, `redo`, `checkout`).
@@ -75,14 +92,23 @@ pub struct UndoRedoOutcome {
     pub events: Vec<TextEditEvent>,
 }
 
-/// Árvore de revisões persistente para Undo/Redo com preservação de ramos e
-/// coalescência inteligente.
+/// Árvore de revisões persistente para Undo/Redo com preservação de ramos,
+/// coalescência inteligente e teto configurável de memória retida.
 #[derive(Debug, Clone)]
 pub struct History {
-    revisions: Vec<Revision>,
+    /// Armazenamento indexado por `id.0 - base_id`, permitindo podar ancestrais
+    /// antigos e compactar a frente sem renumerar `RevisionId`s existentes.
+    revisions: VecDeque<Option<Revision>>,
+    base_id: usize,
+    next_id: usize,
+    root: RevisionId,
     current: RevisionId,
+    live_count: usize,
     coalesce_window: Duration,
     coalesce_barrier: bool,
+    memory_budget_bytes: usize,
+    total_retained_bytes: usize,
+    max_inline_delete_bytes: usize,
 }
 
 impl Default for History {
@@ -92,15 +118,34 @@ impl Default for History {
 }
 
 impl History {
-    /// Cria um novo [`History`] enraizado em [`RevisionId::ROOT`] com a seleção inicial.
+    /// Cria um novo [`History`] enraizado em [`RevisionId::ROOT`] com a seleção inicial
+    /// e orçamento padrão ([`DEFAULT_HISTORY_BUDGET_BYTES`]).
     pub fn new(initial_selection: SelectionSet) -> Self {
-        Self::with_coalesce_window(initial_selection, DEFAULT_COALESCE_WINDOW)
+        Self::with_memory_budget(
+            initial_selection,
+            DEFAULT_COALESCE_WINDOW,
+            DEFAULT_HISTORY_BUDGET_BYTES,
+        )
     }
 
-    /// Cria um novo [`History`] com janela de coalescência configurável.
+    /// Cria um novo [`History`] com janela de coalescência configurável e orçamento padrão.
     pub fn with_coalesce_window(
         initial_selection: SelectionSet,
         coalesce_window: Duration,
+    ) -> Self {
+        Self::with_memory_budget(
+            initial_selection,
+            coalesce_window,
+            DEFAULT_HISTORY_BUDGET_BYTES,
+        )
+    }
+
+    /// Cria um novo [`History`] com janela de coalescência e orçamento de memória
+    /// configuráveis.
+    pub fn with_memory_budget(
+        initial_selection: SelectionSet,
+        coalesce_window: Duration,
+        memory_budget_bytes: usize,
     ) -> Self {
         let root = Revision {
             id: RevisionId::ROOT,
@@ -113,12 +158,22 @@ impl History {
             selection_before: initial_selection.clone(),
             selection_after: initial_selection,
             kind: EditKind::Other,
+            retained_bytes: 0,
         };
+        let mut revisions = VecDeque::with_capacity(8);
+        revisions.push_back(Some(root));
         Self {
-            revisions: vec![root],
+            revisions,
+            base_id: 0,
+            next_id: 1,
+            root: RevisionId::ROOT,
             current: RevisionId::ROOT,
+            live_count: 1,
             coalesce_window,
             coalesce_barrier: true,
+            memory_budget_bytes,
+            total_retained_bytes: 0,
+            max_inline_delete_bytes: MAX_UNDO_INLINE_DELETE_BYTES,
         }
     }
 
@@ -128,34 +183,82 @@ impl History {
         self.current
     }
 
-    /// Quantidade total de revisões na árvore (incluindo [`RevisionId::ROOT`]).
+    /// Retorna o [`RevisionId`] da raiz atual da árvore de revisões
+    /// (inicialmente [`RevisionId::ROOT`]; pode avançar após poda por orçamento).
     #[inline]
-    pub fn len(&self) -> usize {
-        self.revisions.len()
+    pub const fn root_revision(&self) -> RevisionId {
+        self.root
     }
 
-    /// Sempre retorna `false`, pois [`RevisionId::ROOT`] existe desde a criação.
+    /// Quantidade total de revisões vivas na árvore (incluindo a raiz atual).
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.revisions.is_empty()
+    pub const fn len(&self) -> usize {
+        self.live_count
     }
 
-    /// Consulta os metadados de uma revisão pelo seu [`RevisionId`].
+    /// Sempre retorna `false`, pois a raiz atual existe desde a criação.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.live_count == 0
+    }
+
+    /// Retorna o orçamento máximo de memória retida configurado (em bytes).
+    #[inline]
+    pub const fn memory_budget_bytes(&self) -> usize {
+        self.memory_budget_bytes
+    }
+
+    /// Ajusta o orçamento máximo de memória retida, podando imediatamente
+    /// revisões mais antigas caso o total atual exceda o novo limite.
+    #[inline]
+    pub fn set_memory_budget_bytes(&mut self, budget_bytes: usize) {
+        self.memory_budget_bytes = budget_bytes;
+        self.enforce_memory_budget();
+    }
+
+    /// Retorna o total estimado de bytes atualmente retidos pelas revisões vivas.
+    #[inline]
+    pub const fn total_retained_bytes(&self) -> usize {
+        self.total_retained_bytes
+    }
+
+    /// Limiar em bytes acima do qual deleções são capturadas como [`SnapshotSlice`]
+    /// em vez de `CompactString` inline durante [`Transaction::apply_at`](super::Transaction::apply_at).
+    #[inline]
+    pub const fn max_inline_delete_bytes(&self) -> usize {
+        self.max_inline_delete_bytes
+    }
+
+    /// Ajusta o limiar de materialização inline de deleções para este histórico.
+    #[inline]
+    pub fn set_max_inline_delete_bytes(&mut self, limit_bytes: usize) {
+        self.max_inline_delete_bytes = limit_bytes;
+    }
+
+    /// Consulta os metadados de uma revisão viva pelo seu [`RevisionId`].
     #[inline]
     pub fn revision(&self, id: RevisionId) -> Option<&Revision> {
-        self.revisions.get(id.0)
+        let idx = id.0.checked_sub(self.base_id)?;
+        self.revisions.get(idx)?.as_ref()
+    }
+
+    #[inline]
+    fn revision_mut(&mut self, id: RevisionId) -> Option<&mut Revision> {
+        let idx = id.0.checked_sub(self.base_id)?;
+        self.revisions.get_mut(idx)?.as_mut()
     }
 
     /// Indica se existe ao menos um passo disponível para [`Self::undo`].
     #[inline]
     pub fn can_undo(&self) -> bool {
-        self.current != RevisionId::ROOT
+        self.current != self.root
     }
 
     /// Indica se existe ao menos um passo disponível para [`Self::redo`].
     #[inline]
     pub fn can_redo(&self) -> bool {
-        self.revisions[self.current.0].last_child.is_some()
+        self.revision(self.current)
+            .is_some_and(|r| r.last_child.is_some())
     }
 
     /// Retorna a janela temporal configurada para coalescência.
@@ -200,7 +303,8 @@ impl History {
 
     /// Registra uma transição usando um `timestamp` monotônico explícito,
     /// aplicando coalescência inteligente quando a edição continua uma rajada
-    /// contígua dentro de `coalesce_window`.
+    /// contígua dentro de `coalesce_window`, e podando revisões mais antigas
+    /// se `total_retained_bytes` exceder `memory_budget_bytes`.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_at(
         &mut self,
@@ -218,19 +322,53 @@ impl History {
             kind,
             timestamp,
         ) {
-            let cur = &mut self.revisions[self.current.0];
-            let merged_changes = cur.changes.compose(&changes)?;
-            let merged_inverse = inverse.compose(&cur.inverse)?;
-            cur.changes = merged_changes;
-            cur.inverse = merged_inverse;
-            cur.selection_after = selection_after;
-            cur.timestamp = timestamp;
+            let cur_id = self.current;
+            let (merged_changes, merged_inverse) = {
+                let cur = self
+                    .revision(cur_id)
+                    .ok_or(EditError::InvalidRevision { id: cur_id })?;
+                let mc = cur.changes.compose(&changes)?;
+                let mi = inverse.compose(&cur.inverse)?;
+                (mc, mi)
+            };
+
+            let (old_bytes, new_bytes) = {
+                let cur = self
+                    .revision_mut(cur_id)
+                    .ok_or(EditError::InvalidRevision { id: cur_id })?;
+                let old_b = cur.retained_bytes;
+                cur.changes = merged_changes;
+                cur.inverse = merged_inverse;
+                cur.selection_after = selection_after;
+                cur.timestamp = timestamp;
+                let new_b = compute_revision_retained_bytes(
+                    &cur.changes,
+                    &cur.inverse,
+                    &cur.selection_before,
+                    &cur.selection_after,
+                );
+                cur.retained_bytes = new_b;
+                (old_b, new_b)
+            };
+            self.total_retained_bytes = self
+                .total_retained_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.enforce_memory_budget();
             return Ok(self.current);
         }
 
-        let new_id = RevisionId(self.revisions.len());
+        let new_id = RevisionId(self.next_id);
+        self.next_id += 1;
         let parent_id = self.current;
-        self.revisions.push(Revision {
+        let retained_bytes = compute_revision_retained_bytes(
+            &changes,
+            &inverse,
+            &selection_before,
+            &selection_after,
+        );
+
+        self.revisions.push_back(Some(Revision {
             id: new_id,
             parent: Some(parent_id),
             last_child: None,
@@ -241,33 +379,41 @@ impl History {
             selection_before,
             selection_after,
             kind,
-        });
+            retained_bytes,
+        }));
+        self.live_count += 1;
+        self.total_retained_bytes = self.total_retained_bytes.saturating_add(retained_bytes);
 
-        let parent = &mut self.revisions[parent_id.0];
-        parent.children.push(new_id);
-        parent.last_child = Some(new_id);
+        if let Some(parent) = self.revision_mut(parent_id) {
+            parent.children.push(new_id);
+            parent.last_child = Some(new_id);
+        }
 
         self.current = new_id;
         self.coalesce_barrier = false;
+        self.enforce_memory_budget();
         Ok(new_id)
     }
 
     /// Desfaz a revisão atual aplicando seu [`ChangeSet`] inverso ao `buffer`
     /// e recuando para `parent`.
     pub fn undo(&mut self, buffer: &mut TextBuffer) -> Result<Option<UndoRedoOutcome>, EditError> {
-        if self.current == RevisionId::ROOT {
+        if self.current == self.root {
             return Ok(None);
         }
 
         let cur_id = self.current;
-        let parent_id = self.revisions[cur_id.0]
-            .parent
+        let cur = self
+            .revision(cur_id)
             .ok_or(EditError::InvalidRevision { id: cur_id })?;
+        let parent_id = cur.parent.ok_or(EditError::InvalidRevision { id: cur_id })?;
 
-        let events = self.revisions[cur_id.0].inverse.apply(buffer)?;
-        let selection = self.revisions[cur_id.0].selection_before.clone();
+        let events = cur.inverse.apply(buffer)?;
+        let selection = cur.selection_before.clone();
 
-        self.revisions[parent_id.0].last_child = Some(cur_id);
+        if let Some(parent) = self.revision_mut(parent_id) {
+            parent.last_child = Some(cur_id);
+        }
         self.current = parent_id;
         self.coalesce_barrier = true;
 
@@ -280,12 +426,15 @@ impl History {
 
     /// Refaz o ramo mais recente (`last_child`) a partir da revisão atual.
     pub fn redo(&mut self, buffer: &mut TextBuffer) -> Result<Option<UndoRedoOutcome>, EditError> {
-        let Some(child_id) = self.revisions[self.current.0].last_child else {
+        let Some(child_id) = self.revision(self.current).and_then(|r| r.last_child) else {
             return Ok(None);
         };
 
-        let events = self.revisions[child_id.0].changes.apply(buffer)?;
-        let selection = self.revisions[child_id.0].selection_after.clone();
+        let child = self
+            .revision(child_id)
+            .ok_or(EditError::InvalidRevision { id: child_id })?;
+        let events = child.changes.apply(buffer)?;
+        let selection = child.selection_after.clone();
 
         self.current = child_id;
         self.coalesce_barrier = true;
@@ -297,7 +446,7 @@ impl History {
         }))
     }
 
-    /// Navega diretamente para qualquer revisão `target` da árvore (inclusive em
+    /// Navega diretamente para qualquer revisão viva `target` da árvore (inclusive em
     /// ramos alternativos) subindo até o menor ancestral comum via `inverse` e
     /// descendo até `target` via `changes`.
     pub fn checkout(
@@ -305,14 +454,14 @@ impl History {
         target: RevisionId,
         buffer: &mut TextBuffer,
     ) -> Result<UndoRedoOutcome, EditError> {
-        if target.0 >= self.revisions.len() {
+        let Some(target_rev) = self.revision(target) else {
             return Err(EditError::InvalidRevision { id: target });
-        }
+        };
 
         if target == self.current {
             return Ok(UndoRedoOutcome {
                 revision: target,
-                selection: self.revisions[target.0].selection_after.clone(),
+                selection: target_rev.selection_after.clone(),
                 events: Vec::new(),
             });
         }
@@ -333,7 +482,10 @@ impl History {
 
         // Sobe de `current` até o LCA aplicando `inverse`.
         for &rev_id in path_cur[lca_depth + 1..].iter().rev() {
-            match self.revisions[rev_id.0].inverse.apply(buffer) {
+            let rev = self
+                .revision(rev_id)
+                .ok_or(EditError::InvalidRevision { id: rev_id })?;
+            match rev.inverse.apply(buffer) {
                 Ok(mut evs) => all_events.append(&mut evs),
                 Err(err) => {
                     *buffer = rollback;
@@ -344,7 +496,10 @@ impl History {
 
         // Desce do LCA até `target` aplicando `changes`.
         for &rev_id in &path_target[lca_depth + 1..] {
-            match self.revisions[rev_id.0].changes.apply(buffer) {
+            let rev = self
+                .revision(rev_id)
+                .ok_or(EditError::InvalidRevision { id: rev_id })?;
+            match rev.changes.apply(buffer) {
                 Ok(mut evs) => all_events.append(&mut evs),
                 Err(err) => {
                     *buffer = rollback;
@@ -355,14 +510,16 @@ impl History {
 
         // Atualiza `last_child` ao longo do caminho até `target`.
         for pair in path_target.windows(2) {
-            self.revisions[pair[0].0].last_child = Some(pair[1]);
+            if let Some(node) = self.revision_mut(pair[0]) {
+                node.last_child = Some(pair[1]);
+            }
         }
 
-        let selection = if target == RevisionId::ROOT {
-            self.revisions[RevisionId::ROOT.0].selection_after.clone()
-        } else {
-            self.revisions[target.0].selection_after.clone()
-        };
+        let selection = self
+            .revision(target)
+            .expect("revisão alvo validada")
+            .selection_after
+            .clone();
 
         self.current = target;
         self.coalesce_barrier = true;
@@ -378,7 +535,7 @@ impl History {
         let mut path = Vec::new();
         loop {
             path.push(id);
-            match self.revisions[id.0].parent {
+            match self.revision(id).and_then(|r| r.parent) {
                 Some(parent) => id = parent,
                 None => break,
             }
@@ -395,12 +552,17 @@ impl History {
         kind: EditKind,
         timestamp: Instant,
     ) -> bool {
-        if self.coalesce_barrier || self.current == RevisionId::ROOT || self.coalesce_window.is_zero() {
+        if self.coalesce_barrier || self.current == self.root || self.coalesce_window.is_zero() {
             return false;
         }
 
-        let prev = &self.revisions[self.current.0];
+        let Some(prev) = self.revision(self.current) else {
+            return false;
+        };
         if !prev.children.is_empty() || prev.kind != kind {
+            return false;
+        }
+        if prev.inverse.has_snapshot_slices() || new_inverse.has_snapshot_slices() {
             return false;
         }
         if prev.changes.len_after() != new_changes.len_before() {
@@ -429,6 +591,184 @@ impl History {
             EditKind::Other => false,
         }
     }
+
+    /// Garante `self.total_retained_bytes <= self.memory_budget_bytes` podando
+    /// os ancestrais mais antigos (avançando `self.root` ao longo do caminho
+    /// `root -> current`) e, se ainda exceder quando `root == current`, podando
+    /// ramos de redo pendentes.
+    fn enforce_memory_budget(&mut self) {
+        if self.total_retained_bytes <= self.memory_budget_bytes {
+            return;
+        }
+
+        // 1. Avança a raiz passo a passo ao longo de `root -> current`.
+        //    Se a revisão atual sozinha exceder o orçamento, ela própria é promovida
+        //    a nova raiz (não-reversível, `retained_bytes = 0`), liberando o
+        //    `ChangeSet`/`SnapshotSlice` sem travar nem estourar a RAM.
+        while self.total_retained_bytes > self.memory_budget_bytes && self.root != self.current {
+            let path = self.path_from_root(self.current);
+            debug_assert!(path.len() >= 2 && path[0] == self.root);
+            let old_root = path[0];
+            let next_root = path[1];
+            self.advance_root(old_root, next_root);
+        }
+
+        // 2. Se ainda exceder (ex.: orçamento reduzido com ramos de redo em `current`),
+        //    descarta ramos secundários primeiro e depois poda a cauda do ramo ativo.
+        if self.total_retained_bytes > self.memory_budget_bytes {
+            self.prune_redo_descendants(self.current);
+        }
+
+        self.compact_front_tombstones();
+    }
+
+    fn advance_root(&mut self, old_root: RevisionId, next_root: RevisionId) {
+        let siblings_to_drop: Vec<RevisionId> = self
+            .revision(old_root)
+            .map(|r| {
+                r.children
+                    .iter()
+                    .copied()
+                    .filter(|&c| c != next_root)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for sib in siblings_to_drop {
+            self.remove_subtree(sib);
+        }
+
+        self.remove_single_node(old_root);
+
+        if let Some(nr) = self.revision_mut(next_root) {
+            let freed = nr.retained_bytes;
+            nr.parent = None;
+            nr.changes = ChangeSet::identity(0);
+            nr.inverse = ChangeSet::identity(0);
+            nr.selection_before = nr.selection_after.clone();
+            nr.retained_bytes = 0;
+            self.total_retained_bytes = self.total_retained_bytes.saturating_sub(freed);
+        }
+        self.root = next_root;
+        if self.root == self.current {
+            self.coalesce_barrier = true;
+        }
+    }
+
+    fn prune_redo_descendants(&mut self, anchor: RevisionId) {
+        // Primeiro remove filhos secundários (`!= last_child`) diretamente abaixo de `anchor`.
+        let secondary: Vec<RevisionId> = self
+            .revision(anchor)
+            .map(|r| {
+                r.children
+                    .iter()
+                    .copied()
+                    .filter(|&c| Some(c) != r.last_child)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for child in secondary {
+            if self.total_retained_bytes <= self.memory_budget_bytes {
+                return;
+            }
+            if let Some(a) = self.revision_mut(anchor) {
+                a.children.retain(|&c| c != child);
+            }
+            self.remove_subtree(child);
+        }
+
+        // Em seguida, poda nós mais profundos da subárvore restante a partir das folhas.
+        while self.total_retained_bytes > self.memory_budget_bytes {
+            let Some(deepest_leaf) = self.find_deepest_descendant(anchor) else {
+                break;
+            };
+            if deepest_leaf == anchor {
+                break;
+            }
+            let parent_id = self.revision(deepest_leaf).and_then(|r| r.parent);
+            if let Some(pid) = parent_id
+                && let Some(parent) = self.revision_mut(pid)
+            {
+                parent.children.retain(|&c| c != deepest_leaf);
+                if parent.last_child == Some(deepest_leaf) {
+                    parent.last_child = parent.children.last().copied();
+                }
+            }
+            self.remove_single_node(deepest_leaf);
+        }
+    }
+
+    fn find_deepest_descendant(&self, start: RevisionId) -> Option<RevisionId> {
+        let mut stack = vec![(start, 0usize)];
+        let mut best: Option<(RevisionId, usize)> = None;
+        while let Some((id, depth)) = stack.pop() {
+            let Some(rev) = self.revision(id) else {
+                continue;
+            };
+            if rev.children.is_empty() {
+                if best.is_none_or(|(_, d)| depth > d) {
+                    best = Some((id, depth));
+                }
+            } else {
+                for &c in &rev.children {
+                    stack.push((c, depth + 1));
+                }
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    fn remove_subtree(&mut self, root: RevisionId) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if let Some(rev) = self.revision(id) {
+                for &child in &rev.children {
+                    stack.push(child);
+                }
+            }
+            self.remove_single_node(id);
+        }
+    }
+
+    fn remove_single_node(&mut self, id: RevisionId) {
+        let Some(idx) = id.0.checked_sub(self.base_id) else {
+            return;
+        };
+        if let Some(slot) = self.revisions.get_mut(idx)
+            && let Some(removed) = slot.take()
+        {
+            self.live_count = self.live_count.saturating_sub(1);
+            self.total_retained_bytes = self
+                .total_retained_bytes
+                .saturating_sub(removed.retained_bytes);
+        }
+    }
+
+    fn compact_front_tombstones(&mut self) {
+        while matches!(self.revisions.front(), Some(None)) {
+            let _ = self.revisions.pop_front();
+            self.base_id += 1;
+        }
+        if self.revisions.capacity() > 64 && self.revisions.len() * 4 < self.revisions.capacity() {
+            self.revisions.shrink_to_fit();
+        }
+    }
+}
+
+#[inline]
+fn compute_revision_retained_bytes(
+    changes: &ChangeSet,
+    inverse: &ChangeSet,
+    selection_before: &SelectionSet,
+    selection_after: &SelectionSet,
+) -> usize {
+    let sel_bytes = (selection_before.ranges().len() + selection_after.ranges().len())
+        .saturating_mul(core::mem::size_of::<SelectionRange>());
+    core::mem::size_of::<Revision>()
+        .saturating_add(changes.estimated_retained_bytes())
+        .saturating_add(inverse.estimated_retained_bytes())
+        .saturating_add(sel_bytes)
 }
 
 #[cfg(test)]
@@ -527,5 +867,139 @@ mod tests {
         let out_b = history.checkout(rev_b, &mut buf).expect("checkout B");
         assert_eq!(buf.to_string(), "base_B");
         assert_eq!(out_b.revision, rev_b);
+    }
+
+    #[test]
+    fn prunes_oldest_revisions_when_memory_budget_exceeded() {
+        let mut buf = TextBuffer::new();
+        let mut sel = SelectionSet::point(ByteOffset::ZERO);
+        let budget = 4 * 1024; // 4 KiB
+        let mut history = History::with_memory_budget(sel.clone(), Duration::ZERO, budget);
+        let mut now = Instant::now();
+        let mut snapshots: Vec<(RevisionId, String)> = Vec::new();
+
+        for i in 0..40usize {
+            now += Duration::from_secs(1);
+            let payload = format!("rev_{i:02}_payload_text_block_0123456789\n");
+            let tx = Transaction::replace_selection(&buf, &sel, &payload).expect("tx");
+            let res = tx
+                .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                .expect("apply");
+            let rev_id = res.revision.expect("rev");
+            snapshots.push((rev_id, buf.to_string()));
+            assert!(
+                history.total_retained_bytes() <= budget,
+                "orçamento excedido na iteração {i}: {} > {budget}",
+                history.total_retained_bytes()
+            );
+        }
+
+        assert!(
+            history.root_revision() > RevisionId::ROOT,
+            "revisões antigas devem ter sido podadas"
+        );
+        assert!(history.revision(RevisionId::ROOT).is_none());
+        assert!(matches!(
+            history.checkout(RevisionId::ROOT, &mut buf),
+            Err(EditError::InvalidRevision {
+                id: RevisionId::ROOT
+            })
+        ));
+
+        let tip_text = buf.to_string();
+        let root_id = history.root_revision();
+        let expected_root_text = snapshots
+            .iter()
+            .find(|(id, _)| *id == root_id)
+            .expect("texto da nova raiz")
+            .1
+            .clone();
+
+        while history.undo(&mut buf).expect("undo").is_some() {}
+        assert_eq!(history.current_revision(), root_id);
+        assert!(!history.can_undo());
+        assert_eq!(buf.to_string(), expected_root_text);
+
+        while history.redo(&mut buf).expect("redo").is_some() {}
+        assert_eq!(buf.to_string(), tip_text);
+    }
+
+    #[test]
+    fn oversized_single_tier1_delete_becomes_non_reversible_within_budget() {
+        let raw = "x".repeat(32 * 1024);
+        let mut buf = TextBuffer::from_str(&raw);
+        let mut sel = SelectionSet::single(crate::edit::Range::new(
+            ByteOffset::ZERO,
+            ByteOffset(buf.len()),
+        ));
+        let budget = 8 * 1024; // 8 KiB < 32 KiB deletados em Tier 1
+        let mut history = History::with_memory_budget(sel.clone(), Duration::ZERO, budget);
+        history.set_max_inline_delete_bytes(1024);
+
+        let tx = Transaction::replace_selection(&buf, &sel, "y").expect("tx");
+        let res = tx
+            .apply(&mut buf, &mut sel, Some(&mut history))
+            .expect("apply");
+        let rev_id = res.revision.expect("rev");
+
+        assert_eq!(buf.to_string(), "y");
+        assert_eq!(history.root_revision(), rev_id);
+        assert_eq!(history.current_revision(), rev_id);
+        assert!(!history.can_undo());
+        assert_eq!(history.total_retained_bytes(), 0);
+
+        // Próxima edição pequena continua sendo normalmente reversível até `rev_id`.
+        let tx2 = Transaction::replace_selection(&buf, &sel, "!").expect("tx2");
+        tx2.apply(&mut buf, &mut sel, Some(&mut history))
+            .expect("apply2");
+        assert_eq!(buf.to_string(), "y!");
+        assert!(history.can_undo());
+        history.undo(&mut buf).expect("undo").expect("some");
+        assert_eq!(buf.to_string(), "y");
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn shrinking_budget_prunes_redo_branches() {
+        let mut buf = TextBuffer::from_str("base");
+        let mut sel = SelectionSet::point(ByteOffset(4));
+        let mut history = History::with_memory_budget(sel.clone(), Duration::ZERO, 64 * 1024);
+        let t0 = Instant::now();
+
+        let tx_a = Transaction::replace_selection(&buf, &sel, &"A".repeat(4096)).expect("tx_a");
+        let rev_a = tx_a
+            .apply_at(&mut buf, &mut sel, Some(&mut history), t0)
+            .expect("a")
+            .revision
+            .expect("rev_a");
+
+        sel = history.undo(&mut buf).expect("u").expect("some").selection;
+
+        let tx_b = Transaction::replace_selection(&buf, &sel, &"B".repeat(4096)).expect("tx_b");
+        let rev_b = tx_b
+            .apply_at(
+                &mut buf,
+                &mut sel,
+                Some(&mut history),
+                t0 + Duration::from_secs(1),
+            )
+            .expect("b")
+            .revision
+            .expect("rev_b");
+
+        let _ = history.undo(&mut buf).expect("u2").expect("some");
+        assert_eq!(history.current_revision(), RevisionId::ROOT);
+        assert!(history.total_retained_bytes() > 8 * 1024);
+
+        // Reduz o orçamento para manter apenas `rev_b` (last_child) e descartar ramo secundário `rev_a`.
+        history.set_memory_budget_bytes(6 * 1024);
+        assert!(history.total_retained_bytes() <= 6 * 1024);
+        assert!(history.revision(rev_a).is_none());
+        assert!(history.revision(rev_b).is_some());
+
+        // Reduz para 0: descarta também o ramo de redo restante.
+        history.set_memory_budget_bytes(0);
+        assert_eq!(history.total_retained_bytes(), 0);
+        assert!(!history.can_redo());
     }
 }

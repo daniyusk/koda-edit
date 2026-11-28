@@ -1284,6 +1284,10 @@ pub fn extract_pre_edit_lsp_events(
                         idx += 2;
                         text.clone()
                     }
+                    Some(Operation::InsertSlice(_)) => {
+                        // Fatias CoW gigantes ultrapassam o teto de sincronização incremental.
+                        return None;
+                    }
                     _ => {
                         idx += 1;
                         CompactString::default()
@@ -1295,6 +1299,9 @@ pub fn extract_pre_edit_lsp_events(
             Operation::Insert(text) => {
                 raw_hunks.push((old_pos, old_pos, text.clone()));
                 idx += 1;
+            }
+            Operation::InsertSlice(_) => {
+                return None;
             }
         }
         if raw_hunks.len() > MAX_INCREMENTAL_LSP_HUNKS {

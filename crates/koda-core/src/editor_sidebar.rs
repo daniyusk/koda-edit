@@ -730,8 +730,8 @@ impl EditorCore {
 
         let row_h = self.sidebar_row_height_px();
         let total_rows = self.file_tree.display_row_count();
-        let content_h = (total_rows as f32) * row_h;
-        let has_scrollbar = content_h > list_h + 1.0 && sidebar_rect.width > sb_w * 3.0;
+        let content_h = (total_rows as f64) * f64::from(row_h);
+        let has_scrollbar = content_h > f64::from(list_h) + 1.0 && sidebar_rect.width > sb_w * 3.0;
 
         let list_w = if has_scrollbar {
             (sidebar_rect.width - sb_w).max(0.0)
@@ -740,9 +740,10 @@ impl EditorCore {
         };
         let list_rect = Rect::new(sidebar_rect.x, list_top, list_w, list_h);
 
-        let max_scroll = self.file_tree.max_scroll_px(row_h);
-        let scroll_y = self.file_tree.scroll_offset_px().clamp(0.0, max_scroll);
-        let first_idx = (scroll_y / row_h).floor().max(0.0) as usize;
+        let max_scroll = self.file_tree.max_scroll(row_h);
+        let mut scroll = self.file_tree.scroll();
+        scroll.clamp_to_max(max_scroll, row_h);
+        let first_idx = (scroll.anchor_row as usize).min(total_rows);
         let visible_cap = ((list_h / row_h).ceil() as usize).saturating_add(2);
         let end_idx = first_idx.saturating_add(visible_cap).min(total_rows);
 
@@ -767,7 +768,7 @@ impl EditorCore {
             let Some(node) = self.file_tree.node(disp.node_id) else {
                 continue;
             };
-            let row_y = list_rect.y + (idx as f32) * row_h - scroll_y;
+            let row_y = list_rect.y + scroll.row_top_offset_px(idx as u64, row_h);
             let row_rect = Rect::new(list_rect.x, row_y, list_rect.width, row_h);
             if row_rect.bottom() <= list_rect.y || row_rect.y >= list_rect.bottom() {
                 continue;
@@ -856,14 +857,10 @@ impl EditorCore {
 
         let scrollbar_v = if has_scrollbar && list_h > 4.0 {
             let track_rect = Rect::new(list_rect.right(), list_rect.y, sb_w, list_h);
-            let thumb_h = ((list_h / content_h) * list_h)
-                .clamp(SIDEBAR_MIN_THUMB_PX * sf, list_h)
-                .round();
-            let frac = if max_scroll > 0.0 {
-                (scroll_y / max_scroll).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let thumb_h = ((f64::from(list_h) / content_h.max(1.0)) * f64::from(list_h))
+                .clamp(f64::from(SIDEBAR_MIN_THUMB_PX * sf), f64::from(list_h))
+                .round() as f32;
+            let frac = self.file_tree.scroll_fraction(row_h) as f32;
             let thumb_y = track_rect.y + frac * (list_h - thumb_h).max(0.0);
             let thumb_rect = Rect::new(track_rect.x + 1.0, thumb_y, (sb_w - 2.0).max(2.0), thumb_h);
             self.hit_layout

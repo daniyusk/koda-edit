@@ -38,6 +38,12 @@ const MIN_STEP_DT_SECS: f32 = 0.001;
 /// Limite superior de passo temporal `dt` para evitar saltos bruscos após pausas.
 const MAX_STEP_DT_SECS: f32 = 0.050;
 
+/// Progresso mínimo absoluto abaixo do qual um eixo é considerado bloqueado no limite.
+const MIN_APPLIED_PROGRESS_EPSILON_PX: f64 = 1e-6;
+
+/// Resíduo numérico descartado após convergência / passo de *snap* bem-sucedido.
+const SNAP_RESIDUAL_EPSILON_PX: f64 = 1e-3;
+
 /// Converte [`ModifiersState`] do `winit` para [`koda_core::Modifiers`].
 #[inline]
 pub fn translate_modifiers(state: ModifiersState) -> Modifiers {
@@ -138,11 +144,11 @@ pub fn translate_ime_event(event: Ime) -> ImeEvent {
 }
 
 /// Controlador de rolagem suave com suporte a `PixelDelta` direto e interpolação
-/// exponencial em `LineDelta` com *snap* abaixo de `0.25 px`.
+/// exponencial em `LineDelta` com *snap* abaixo de `0.25 px` e feedback real de consumo.
 #[derive(Debug, Clone)]
 pub struct SmoothScroller {
     pending_dx: f32,
-    pending_dy: f32,
+    pending_dy: f64,
     last_step: Option<Instant>,
     frame_interval: Duration,
 }
@@ -188,9 +194,9 @@ impl SmoothScroller {
 
     /// Processa um [`MouseScrollDelta`] do `winit`.
     ///
-    /// - `PixelDelta`: retorna `Some((dx, dy))` para aplicação direta subpixel.
+    /// - `PixelDelta`: retorna `Some((dx, dy))` em `f64` vertical para aplicação direta subpixel.
     /// - `LineDelta`: acumula no alvo exponencial e retorna `None` (o avanço ocorre
-    ///   em [`Self::step`] durante `about_to_wait()`).
+    ///   em [`Self::next_step`] + [`Self::commit_applied`] durante `about_to_wait()`).
     pub fn on_wheel(
         &mut self,
         delta: MouseScrollDelta,
@@ -198,13 +204,13 @@ impl SmoothScroller {
         cell_width_px: f32,
         shift_held: bool,
         now: Instant,
-    ) -> Option<(f32, f32)> {
+    ) -> Option<(f32, f64)> {
         match delta {
             MouseScrollDelta::PixelDelta(pos) => {
                 let raw_x = if pos.x.is_finite() { -pos.x as f32 } else { 0.0 };
-                let raw_y = if pos.y.is_finite() { -pos.y as f32 } else { 0.0 };
+                let raw_y = if pos.y.is_finite() { -pos.y } else { 0.0 };
                 let (dx, dy) = if shift_held && raw_x == 0.0 {
-                    (raw_y, 0.0)
+                    (raw_y as f32, 0.0)
                 } else {
                     (raw_x, raw_y)
                 };
@@ -241,7 +247,7 @@ impl SmoothScroller {
                 } else {
                     (
                         raw_x * COLS_PER_WHEEL_NOTCH * cw,
-                        raw_y * LINES_PER_WHEEL_NOTCH * lh,
+                        f64::from(raw_y) * f64::from(LINES_PER_WHEEL_NOTCH) * f64::from(lh),
                     )
                 };
                 if !self.is_active() {
@@ -255,9 +261,10 @@ impl SmoothScroller {
         }
     }
 
-    /// Avança a interpolação exponencial em `now`, retornando o incremento `(dx, dy)`
-    /// em pixels a ser aplicado no viewport, ou `None` se inativo.
-    pub fn step(&mut self, now: Instant) -> Option<(f32, f32)> {
+    /// Calcula o próximo incremento `(dx, dy)` em pixels para `now` **sem descartar**
+    /// o saldo pendente até a confirmação do deslocamento efetivamente aplicado via
+    /// [`Self::commit_applied`].
+    pub fn next_step(&mut self, now: Instant) -> Option<(f32, f64)> {
         if !self.is_active() {
             self.last_step = None;
             return None;
@@ -271,18 +278,42 @@ impl SmoothScroller {
         self.last_step = Some(now);
 
         let alpha = 1.0 - (-SMOOTH_SCROLL_DECAY_RATE * dt_secs).exp();
-        let dx = step_axis(&mut self.pending_dx, alpha);
-        let dy = step_axis(&mut self.pending_dy, alpha);
-
-        if !self.is_active() {
-            self.last_step = None;
-        }
+        let dx = propose_axis_f32(self.pending_dx, alpha);
+        let dy = propose_axis_f64(self.pending_dy, f64::from(alpha));
 
         if dx == 0.0 && dy == 0.0 {
+            self.cancel();
             None
         } else {
             Some((dx, dy))
         }
+    }
+
+    /// Confirma o deslocamento `(applied_dx, applied_dy)` efetivamente aplicado pelo
+    /// viewport em resposta ao passo `requested` retornado por [`Self::next_step`].
+    ///
+    /// - Desconta apenas o deslocamento realmente aplicado (não descarta impulsos em
+    ///   arredondamentos subpixel ou passos parciais).
+    /// - Se um eixo não conseguiu avançar (atingiu limite `0` / `max_row` ou modo wrapped),
+    ///   zera imediatamente o saldo pendente daquele eixo para não ficar preso.
+    pub fn commit_applied(&mut self, requested: (f32, f64), applied: (f32, f64)) {
+        reconcile_axis_f32(&mut self.pending_dx, requested.0, applied.0);
+        reconcile_axis_f64(&mut self.pending_dy, requested.1, applied.1);
+        if !self.is_active() {
+            self.last_step = None;
+        }
+    }
+
+    /// Executa um passo completo de interpolação delegando a aplicação a `apply`,
+    /// que retorna o deslocamento `(applied_dx, applied_dy)` efetivamente aplicado.
+    pub fn step_with<F>(&mut self, now: Instant, apply: F) -> Option<(f32, f64)>
+    where
+        F: FnOnce(f32, f64) -> (f32, f64),
+    {
+        let requested = self.next_step(now)?;
+        let applied = apply(requested.0, requested.1);
+        self.commit_applied(requested, applied);
+        Some(applied)
     }
 
     /// Próximo instante de animação para `ControlFlow::WaitUntil`, ou `None`
@@ -299,19 +330,63 @@ impl SmoothScroller {
 }
 
 #[inline]
-fn step_axis(pending: &mut f32, alpha: f32) -> f32 {
-    if *pending == 0.0 {
+fn propose_axis_f32(pending: f32, alpha: f32) -> f32 {
+    if pending == 0.0 {
         return 0.0;
     }
-    let step = *pending * alpha;
-    let remaining = *pending - step;
+    let step = pending * alpha;
+    let remaining = pending - step;
     if remaining.abs() < SMOOTH_SCROLL_SNAP_EPSILON_PX {
-        let final_step = *pending;
-        *pending = 0.0;
-        final_step
+        pending
     } else {
-        *pending = remaining;
         step
+    }
+}
+
+#[inline]
+fn propose_axis_f64(pending: f64, alpha: f64) -> f64 {
+    if pending == 0.0 {
+        return 0.0;
+    }
+    let step = pending * alpha;
+    let remaining = pending - step;
+    if remaining.abs() < f64::from(SMOOTH_SCROLL_SNAP_EPSILON_PX) {
+        pending
+    } else {
+        step
+    }
+}
+
+#[inline]
+fn reconcile_axis_f32(pending: &mut f32, requested: f32, applied: f32) {
+    let mut p = f64::from(*pending);
+    reconcile_axis_f64(&mut p, f64::from(requested), f64::from(applied));
+    *pending = p as f32;
+}
+
+#[inline]
+fn reconcile_axis_f64(pending: &mut f64, requested: f64, applied: f64) {
+    if requested == 0.0 || *pending == 0.0 {
+        return;
+    }
+    if !applied.is_finite()
+        || applied.abs() <= MIN_APPLIED_PROGRESS_EPSILON_PX
+        || (applied * requested) < 0.0
+    {
+        // Atingiu limite (topo/fundo/wrap) — interrompe imediatamente para voltar a Wait.
+        *pending = 0.0;
+        return;
+    }
+    let was_final_snap = (*pending - requested).abs() <= SNAP_RESIDUAL_EPSILON_PX;
+    if was_final_snap && (requested - applied).abs() <= SNAP_RESIDUAL_EPSILON_PX {
+        *pending = 0.0;
+        return;
+    }
+    let next = *pending - applied;
+    if next * *pending <= 0.0 || next.abs() <= SNAP_RESIDUAL_EPSILON_PX {
+        *pending = 0.0;
+    } else {
+        *pending = next;
     }
 }
 
@@ -614,11 +689,11 @@ mod tests {
         assert!(queued.is_none());
         assert!(scroller.is_active());
 
-        let mut total_dy = 0.0f32;
+        let mut total_dy = 0.0f64;
         let mut now = t0;
         let mut steps = 0usize;
         while scroller.is_active() && steps < 120 {
-            if let Some((dx, dy)) = scroller.step(now) {
+            if let Some((dx, dy)) = scroller.step_with(now, |dx, dy| (dx, dy)) {
                 assert_eq!(dx, 0.0);
                 assert!(dy > 0.0);
                 total_dy += dy;
@@ -635,6 +710,83 @@ mod tests {
         assert!(
             (total_dy - 60.0).abs() < 1e-3,
             "total scrolled pixels must equal target (got {total_dy})"
+        );
+    }
+
+    #[test]
+    fn smooth_scroller_feedback_advances_at_30m_lines_stops_at_limits_and_preserves_subpixels() {
+        use koda_core::VerticalScroll;
+
+        // 1. Integração real com `VerticalScroll` na linha 30_000_000 em 60/120/144 Hz e 1x/2x HiDPI.
+        let t0 = Instant::now();
+        for lh in [20.0_f32, 40.0_f32] {
+            for frame_ns in [16_666_667_u64, 8_333_333_u64, 6_944_444_u64] {
+                let frame = Duration::from_nanos(frame_ns);
+                let mut scroller = SmoothScroller::new(frame);
+                let mut scroll = VerticalScroll::at_row(30_000_000);
+                scroller.on_wheel(MouseScrollDelta::LineDelta(0.0, -1.0), lh, 8.0, false, t0);
+
+                let mut now = t0;
+                let mut steps = 0usize;
+                while scroller.is_active() && steps < 300 {
+                    let _ = scroller.step_with(now, |dx, dy| {
+                        let applied_dy = scroll.scroll_by_pixels(dy, lh, 40_000_000, true);
+                        (dx, applied_dy)
+                    });
+                    now += frame;
+                    steps += 1;
+                }
+                assert!(
+                    !scroller.is_active(),
+                    "scroller must converge (lh={lh}, frame_ns={frame_ns})"
+                );
+                let moved_px = ((scroll.anchor_row - 30_000_000) as f64) * f64::from(lh)
+                    + f64::from(scroll.subpixel_offset_px);
+                let target_px = 3.0 * f64::from(lh);
+                assert!(
+                    (moved_px - target_px).abs() < 1e-2,
+                    "expected {target_px} px at row 30M (lh={lh}, frame_ns={frame_ns}), moved {moved_px}"
+                );
+            }
+        }
+
+        // 2. Ao atingir limite (`max_row`), cancela imediatamente em vez de ficar preso animando.
+        let frame = Duration::from_millis(16);
+        let mut clamped_scroller = SmoothScroller::new(frame);
+        let mut at_end = VerticalScroll::at_row(99);
+        clamped_scroller.on_wheel(MouseScrollDelta::LineDelta(0.0, -1.0), 20.0, 8.0, false, t0);
+        let applied = clamped_scroller.step_with(t0, |dx, dy| {
+            let applied_dy = at_end.scroll_by_pixels(dy, 20.0, 100, true);
+            (dx, applied_dy)
+        });
+        assert_eq!(applied, Some((0.0, 0.0)));
+        assert!(
+            !clamped_scroller.is_active(),
+            "scroller must stop immediately on boundary clamp"
+        );
+        assert!(clamped_scroller.next_deadline(t0).is_none());
+
+        // 3. Feedback de consumo parcial (ex.: truncamento inteiro) não descarta impulsos.
+        let mut quant_scroller = SmoothScroller::new(frame);
+        quant_scroller.on_wheel(MouseScrollDelta::LineDelta(0.0, -1.0), 20.0, 8.0, false, t0);
+        let mut total_quant = 0.0f64;
+        let mut now = t0;
+        let mut steps = 0usize;
+        while quant_scroller.is_active() && steps < 200 {
+            if let Some((_, dy)) = quant_scroller.step_with(now, |dx, dy| {
+                // Simula consumidor que só aplica pixels inteiros (pelo menos 1 px quando >= 0.25).
+                let applied_dy = if dy >= 1.0 { dy.floor() } else { dy };
+                (dx, applied_dy)
+            }) {
+                total_quant += dy;
+            }
+            now += frame;
+            steps += 1;
+        }
+        assert!(!quant_scroller.is_active());
+        assert!(
+            (total_quant - 60.0).abs() < 1e-2,
+            "partial consumption must preserve impulses (got {total_quant})"
         );
     }
 }

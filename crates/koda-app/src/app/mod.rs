@@ -1995,7 +1995,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     let (dx, dy) = if shift_held && lx == 0.0 {
                         (-ly * 4.0 * cw, 0.0)
                     } else {
-                        (-lx * 4.0 * cw, -ly * 3.0 * lh)
+                        (-lx * 4.0 * cw, f64::from(-ly) * 3.0 * f64::from(lh))
                     };
                     self.dispatch_core_event(
                         InputEvent::Scroll {
@@ -2081,19 +2081,26 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             );
         }
 
-        // 2. Avança interpolação exponencial de scroll suave (LineDelta) se ativa.
-        if self.scroller.is_active()
-            && !self.redraw_in_flight
-            && let Some((dx, dy)) = self.scroller.step(now)
-        {
-            self.dispatch_core_event(
-                InputEvent::Scroll {
-                    dx,
-                    dy,
-                    in_pixels: true,
-                },
-                DirtyFlags::LAYOUT | DirtyFlags::CURSOR,
-            );
+        // 2. Avança interpolação exponencial de scroll suave (LineDelta) com feedback
+        //    real de consumo do viewport (`View::scroll_by_pixels`).
+        if self.scroller.is_active() && !self.redraw_in_flight {
+            let mut effects = Vec::new();
+            if let Some((applied_dx, applied_dy)) = self.scroller.step_with(now, |dx, dy| {
+                effects = self.editor.dispatch(
+                    InputEvent::Scroll {
+                        dx,
+                        dy,
+                        in_pixels: true,
+                    },
+                    &self.measurer,
+                );
+                self.editor.last_scroll_applied()
+            }) {
+                if applied_dx != 0.0 || applied_dy != 0.0 {
+                    self.dirty |= DirtyFlags::LAYOUT | DirtyFlags::CURSOR;
+                }
+                self.execute_effects(effects);
+            }
         }
 
         // 3. Avança máquina de piscar do cursor somente quando habilitada, focada e ativa.

@@ -196,6 +196,8 @@ pub struct EditorCore {
     pub(crate) file_op_prompt: Option<FileOpPromptState>,
     /// Última posição do ponteiro do mouse em pixels do viewport (para roteamento de scroll na sidebar).
     pub(crate) last_pointer_px: (f32, f32),
+    /// Deslocamento `(dx, dy)` efetivamente aplicado pelo último evento/ação de scroll.
+    last_scroll_applied: (f32, f64),
 }
 
 impl Default for EditorCore {
@@ -279,6 +281,7 @@ impl EditorCore {
             file_tree: FileTreeState::new(),
             file_op_prompt: None,
             last_pointer_px: (-1.0, -1.0),
+            last_scroll_applied: (0.0, 0.0),
         }
     }
 
@@ -446,6 +449,14 @@ impl EditorCore {
     #[inline]
     pub fn last_dynamic_action(&self) -> Option<&str> {
         self.last_dynamic_action.as_deref()
+    }
+
+    /// Deslocamento `(applied_dx, applied_dy)` efetivamente aplicado pelo último
+    /// evento ou ação de scroll despachado via [`Self::dispatch`].
+    #[inline]
+    #[must_use]
+    pub const fn last_scroll_applied(&self) -> (f32, f64) {
+        self.last_scroll_applied
     }
 
     /// Estado atual de *Workspace Trust* (`Restricted`, `Trusted` ou `StaleConfig`).
@@ -728,6 +739,7 @@ impl EditorCore {
                 }
             }
             InputEvent::Scroll { dx, dy, in_pixels } => {
+                self.last_scroll_applied = (0.0, 0.0);
                 let pointer_in_sidebar = self
                     .hit_layout
                     .sidebar_bounds()
@@ -739,17 +751,19 @@ impl EditorCore {
                     if step != 0 {
                         picker.move_selection(step);
                     }
+                    self.last_scroll_applied = (0.0, dy);
                 } else if pointer_in_sidebar
                     || (self.focus == FocusTarget::Sidebar && self.sidebar_dock.visible)
                 {
                     let rh = self.sidebar_row_height_px();
-                    let dy_px = if in_pixels { dy } else { dy * rh };
-                    self.file_tree.scroll_by_px(dy_px, rh);
+                    let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
+                    let applied_dy = self.file_tree.scroll_by_px(dy_px, rh);
+                    self.last_scroll_applied = (0.0, applied_dy);
                 } else {
                     let action = if in_pixels {
                         Action::ScrollPixels { dx, dy }
                     } else {
-                        Action::ScrollLines(dy)
+                        Action::ScrollLines(dy as f32)
                     };
                     self.execute_action(action, measurer, &mut effects);
                 }
@@ -1652,16 +1666,23 @@ impl EditorCore {
             }
             Action::ScrollLines(delta) => {
                 let lh = self.config.line_height_px;
+                self.last_scroll_applied = (0.0, 0.0);
                 if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
-                    let total_lines = doc.buffer().line_count();
-                    view.scroll_by_lines(delta, lh, total_lines);
+                    let total_lines = view.display_line_count();
+                    let is_fully_indexed = doc.buffer().is_fully_indexed();
+                    let applied_dy =
+                        view.scroll_by_lines(delta, lh, total_lines, is_fully_indexed);
+                    self.last_scroll_applied = (0.0, applied_dy);
                 }
             }
             Action::ScrollPixels { dx, dy } => {
                 let lh = self.config.line_height_px;
+                self.last_scroll_applied = (0.0, 0.0);
                 if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
-                    let total_lines = doc.buffer().line_count();
-                    view.scroll_by_pixels(dx, dy, lh, total_lines);
+                    let total_lines = view.display_line_count();
+                    let is_fully_indexed = doc.buffer().is_fully_indexed();
+                    self.last_scroll_applied =
+                        view.scroll_by_pixels(dx, dy, lh, total_lines, is_fully_indexed);
                 }
             }
             Action::Save => {
@@ -2943,7 +2964,8 @@ impl EditorCore {
             HitTarget::SidebarScrollbarTrack { track_rect } => {
                 self.click_tracker.reset();
                 self.focus = FocusTarget::Sidebar;
-                let frac = ((y - track_rect.y) / track_rect.height.max(1.0)).clamp(0.0, 1.0);
+                let frac = (f64::from(y - track_rect.y) / f64::from(track_rect.height.max(1.0)))
+                    .clamp(0.0, 1.0);
                 let rh = self.sidebar_row_height_px();
                 self.file_tree.scroll_to_fraction(frac, rh);
             }
@@ -3051,7 +3073,8 @@ impl EditorCore {
             } => {
                 self.click_tracker.reset();
                 self.workspace.set_active_pane(pane_id);
-                let frac = ((y - track_rect.y) / track_rect.height.max(1.0)).clamp(0.0, 1.0);
+                let frac = (f64::from(y - track_rect.y) / f64::from(track_rect.height.max(1.0)))
+                    .clamp(0.0, 1.0);
                 self.scroll_view_to_fraction(view_id, frac);
             }
             HitTarget::Gutter { pane_id, view_id } => {
@@ -3257,7 +3280,7 @@ impl EditorCore {
             } => {
                 let usable = (track_rect.height - thumb_height).max(1.0);
                 let top = y - grab_offset_y - track_rect.y;
-                let frac = (top / usable).clamp(0.0, 1.0);
+                let frac = (f64::from(top) / f64::from(usable)).clamp(0.0, 1.0);
                 let rh = self.sidebar_row_height_px();
                 self.file_tree.scroll_to_fraction(frac, rh);
             }
@@ -3283,8 +3306,8 @@ impl EditorCore {
                 grab_offset_y,
                 ..
             } => {
-                let usable = (track_rect.height - thumb_height).max(1.0);
-                let top = y - grab_offset_y - track_rect.y;
+                let usable = f64::from((track_rect.height - thumb_height).max(1.0));
+                let top = f64::from(y - grab_offset_y - track_rect.y);
                 let frac = (top / usable).clamp(0.0, 1.0);
                 self.scroll_view_to_fraction(view_id, frac);
             }
@@ -3424,12 +3447,13 @@ impl EditorCore {
 
         let lh = self.config.line_height_px.max(1.0);
         if let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) {
-            let total_lines = self
+            let is_fully_indexed = self
                 .workspace
                 .document(doc_id)
-                .map_or(1, |d| d.buffer().line_count());
+                .is_none_or(|d| d.buffer().is_fully_indexed());
             if let Some(view) = self.workspace.view_mut(view_id) {
-                view.scroll_by_pixels(dx, dy, lh, total_lines);
+                let total_lines = view.display_line_count();
+                view.scroll_by_pixels(dx, f64::from(dy), lh, total_lines, is_fully_indexed);
             }
         }
 
@@ -3437,14 +3461,24 @@ impl EditorCore {
         let clamped_x = x.clamp(text_rect.x, text_rect.right());
         let clamped_y = y.clamp(text_rect.y, text_rect.bottom());
         if let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) {
-            let total_lines = self
+            let is_fully_indexed = self
                 .workspace
                 .document(doc_id)
-                .map_or(1, |d| d.buffer().line_count());
+                .is_none_or(|d| d.buffer().is_fully_indexed());
             let target_pos = self.workspace.view_mut(view_id).and_then(|view| {
-                let rel_y = (clamped_y - text_rect.y + view.scroll_y).max(0.0);
+                let total_lines = view.display_line_count();
+                let local_y = f64::from((clamped_y - text_rect.y).max(0.0))
+                    + f64::from(view.scroll.subpixel_offset_px);
+                let row_offset = (local_y / f64::from(lh)).floor().max(0.0) as u64;
+                let max_row = u64::from(total_lines.saturating_sub(1));
+                let candidate = view.scroll.anchor_row.saturating_add(row_offset);
+                let bounded = if is_fully_indexed {
+                    candidate.min(max_row)
+                } else {
+                    candidate
+                };
+                let row = bounded.min(u64::from(u32::MAX)) as u32;
                 let rel_x = (clamped_x - text_rect.x + view.scroll_x).max(0.0);
-                let row = ((rel_y / lh).floor() as u32).min(total_lines.saturating_sub(1));
                 view.display_to_buffer(DisplayPoint::new(row, 0, rel_x), measurer)
                     .ok()
                     .map(|off| (row, off))
@@ -3530,32 +3564,39 @@ impl EditorCore {
         }
     }
 
-    fn scroll_view_to_fraction(&mut self, view_id: ViewId, fraction: f32) {
-        let frac = fraction.clamp(0.0, 1.0);
+    fn scroll_view_to_fraction(&mut self, view_id: ViewId, fraction: f64) {
+        let frac = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let lh = self.config.line_height_px.max(1.0);
         let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
             return;
         };
-        let target_scroll_y = {
+        let total_display_lines = self
+            .workspace
+            .view(view_id)
+            .map(crate::View::display_line_count);
+        let target_scroll = {
             let Some(doc) = self.workspace.document(doc_id) else {
                 return;
             };
             let buf = doc.buffer();
             if !buf.is_fully_indexed() {
                 // Modo Tier 2 ainda indexando: posiciona por proporção `byte_offset / total_bytes`.
-                let target_byte = ((buf.len() as f64) * f64::from(frac)) as usize;
+                let target_byte = ((buf.len() as f64) * frac) as usize;
                 let row = buf
                     .try_byte_to_point(ByteOffset(target_byte.min(buf.len())))
                     .map_or(0, |p| p.row);
-                (row as f32) * lh
+                crate::VerticalScroll::at_row(u64::from(row))
             } else {
-                let total_lines = buf.line_count();
-                let max_y = (total_lines.saturating_sub(1) as f32) * lh;
-                frac * max_y
+                let total_lines = total_display_lines.unwrap_or_else(|| buf.line_count());
+                crate::VerticalScroll::from_fraction(frac, lh, total_lines)
             }
         };
         if let Some(view) = self.workspace.view_mut(view_id) {
-            view.scroll_y = target_scroll_y.max(0.0);
+            view.scroll = target_scroll;
         }
     }
 
@@ -4038,7 +4079,7 @@ impl EditorCore {
         let head = view.selections.primary().head;
         let dp = view.buffer_to_display(head, measurer).ok()?;
         let x = text_rect.x + (dp.x - view.scroll_x).max(0.0);
-        let y = text_rect.y + (dp.logical_row as f32) * lh - view.scroll_y;
+        let y = text_rect.y + view.scroll.row_top_offset_px(u64::from(dp.logical_row), lh);
         Some(Rect::new(x, y.max(text_rect.y), self.config.cursor_width_px, lh))
     }
 
@@ -4195,7 +4236,6 @@ impl EditorCore {
         } else {
             0.0
         };
-        let scroll_y = view.scroll_y;
 
         let mut cursor_display_points: Vec<(DisplayPoint, bool)> =
             Vec::with_capacity(ranges_snapshot.len());
@@ -4265,6 +4305,7 @@ impl EditorCore {
         let view = self.workspace.view(layout.view_id)?;
         let viewport = view.viewport();
         let total_display_lines = view.display_line_count();
+        let scroll = view.scroll;
         let syntax_spans = view.syntax_cache().spans();
         let doc_ref = self.workspace.document(doc_id);
         let theme = &self.theme;
@@ -4523,14 +4564,9 @@ impl EditorCore {
                     as f32;
                 (r, vis)
             } else {
-                let max_scroll_y = (total_display_lines.saturating_sub(1) as f32) * lh;
-                let r = if max_scroll_y > 0.0 {
-                    (scroll_y / max_scroll_y).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let total_h = (total_display_lines.max(1) as f32) * lh;
-                let vis = (text_rect.height / total_h.max(1.0)).clamp(0.0, 1.0);
+                let r = scroll.fraction(lh, total_display_lines) as f32;
+                let total_h = f64::from(total_display_lines.max(1)) * f64::from(lh);
+                let vis = (f64::from(text_rect.height) / total_h.max(1.0)).clamp(0.0, 1.0) as f32;
                 (r, vis)
             };
 

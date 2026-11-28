@@ -152,7 +152,7 @@ impl EditorCore {
                 )
             } else {
                 let lh = self.config.line_height_px.max(1.0);
-                let first = (view.scroll_y / lh).floor().max(0.0) as u32;
+                let first = view.scroll.anchor_row.min(u64::from(u32::MAX)) as u32;
                 let count = ((view.last_text_area_px().1 / lh).ceil() as u32).max(24);
                 (
                     first.min(total_lines.saturating_sub(1)),
@@ -1895,7 +1895,7 @@ impl EditorCore {
         let view = self.workspace.view_mut(view_id)?;
         let dp = view.buffer_to_display(anchor_offset, measurer).ok()?;
         let x = (text_rect.x + (dp.x - view.scroll_x)).clamp(text_rect.x, text_rect.right());
-        let y = (text_rect.y + (dp.logical_row as f32) * lh - view.scroll_y)
+        let y = (text_rect.y + view.scroll.row_top_offset_px(u64::from(dp.logical_row), lh))
             .clamp(text_rect.y, text_rect.bottom());
         Some(Rect::new(x, y, 2.0, lh))
     }

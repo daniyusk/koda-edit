@@ -338,8 +338,8 @@ pub enum Action {
     ScrollPixels {
         /// Deslocamento horizontal em pixels.
         dx: f32,
-        /// Deslocamento vertical em pixels.
-        dy: f32,
+        /// Deslocamento vertical em pixels (`f64` para precisão total em 30M+ linhas).
+        dy: f64,
     },
 
     // --- Workspace e Clipboard ---

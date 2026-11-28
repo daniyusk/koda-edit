@@ -124,5 +124,5 @@ pub use trust::{
     CommandBlockReason, CommandOrigin, TrustState, authorize_command, is_privileged_action,
     is_privileged_command_id,
 };
-pub use view::{ImePreedit, View};
+pub use view::{ImePreedit, VerticalScroll, View};
 pub use workspace::{DividerLayout, Pane, PaneLayout, PaneNode, SplitAxis, Workspace};

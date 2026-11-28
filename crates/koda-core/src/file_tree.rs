@@ -20,6 +20,7 @@ use frizbee::{Config as FrizbeeConfig, Matcher};
 
 use crate::git::GitStatusIndex;
 use crate::overlay::MiniInput;
+use crate::view::VerticalScroll;
 
 /// Profundidade máxima de encadeamento automático para `auto_fold_dirs` (evita travessia ilimitada).
 const MAX_AUTO_FOLD_CHAIN: usize = 8;
@@ -224,7 +225,7 @@ pub struct FileTreeState {
     visible_rows: Vec<NodeId>,
     selected_node: Option<NodeId>,
     hovered_row: Option<usize>,
-    scroll_offset_px: f32,
+    scroll: VerticalScroll,
     last_list_height_px: f32,
     auto_fold_dirs: bool,
     generation: u64,
@@ -256,7 +257,7 @@ impl FileTreeState {
             visible_rows: Vec::new(),
             selected_node: None,
             hovered_row: None,
-            scroll_offset_px: 0.0,
+            scroll: VerticalScroll::ZERO,
             last_list_height_px: 400.0,
             auto_fold_dirs: true,
             generation: 0,
@@ -384,11 +385,11 @@ impl FileTreeState {
         }
     }
 
-    /// Deslocamento vertical atual em pixels.
+    /// Posição vertical exata da lista ([`VerticalScroll`]).
     #[inline]
     #[must_use]
-    pub const fn scroll_offset_px(&self) -> f32 {
-        self.scroll_offset_px
+    pub const fn scroll(&self) -> VerticalScroll {
+        self.scroll
     }
 
     /// Registra a altura útil da lista no último frame (para auto-scroll de seleção).
@@ -450,7 +451,7 @@ impl FileTreeState {
         self.filtered_rows.clear();
         self.selected_node = None;
         self.hovered_row = None;
-        self.scroll_offset_px = 0.0;
+        self.scroll = VerticalScroll::ZERO;
 
         self.nodes.push(TreeNode {
             name: self.root_name.clone(),
@@ -895,7 +896,7 @@ impl FileTreeState {
         self.filter_active = false;
         self.filter_input.clear();
         self.filtered_rows.clear();
-        self.scroll_offset_px = 0.0;
+        self.scroll = VerticalScroll::ZERO;
         self.hovered_row = None;
     }
 
@@ -967,7 +968,7 @@ impl FileTreeState {
             });
         }
 
-        self.scroll_offset_px = 0.0;
+        self.scroll = VerticalScroll::ZERO;
         self.hovered_row = None;
         if let Some(first) = self.filtered_rows.first() {
             self.selected_node = Some(first.node_id);
@@ -1089,44 +1090,64 @@ impl FileTreeState {
         }
     }
 
-    /// Rola verticalmente a lista da sidebar por `dy_px` mantendo bounds válidos.
-    pub fn scroll_by_px(&mut self, dy_px: f32, row_height_px: f32) {
-        if !dy_px.is_finite() {
-            return;
-        }
-        let max_scroll = self.max_scroll_px(row_height_px);
-        self.scroll_offset_px = (self.scroll_offset_px + dy_px).clamp(0.0, max_scroll);
+    /// Rola verticalmente a lista da sidebar por `dy_px` mantendo bounds válidos,
+    /// retornando o deslocamento efetivamente aplicado em pixels.
+    pub fn scroll_by_px(&mut self, dy_px: f64, row_height_px: f32) -> f64 {
+        let rh = row_height_px.max(1.0);
+        let max_scroll = self.max_scroll(rh);
+        self.scroll.scroll_by_pixels_bounded(dy_px, rh, max_scroll)
     }
 
-    /// Rola verticalmente a lista da sidebar para uma fração normalizada `[0.0, 1.0]`.
-    pub fn scroll_to_fraction(&mut self, frac: f32, row_height_px: f32) {
-        let max_scroll = self.max_scroll_px(row_height_px);
-        self.scroll_offset_px = (frac.clamp(0.0, 1.0) * max_scroll).clamp(0.0, max_scroll);
+    /// Rola verticalmente a lista da sidebar para uma fração normalizada `[0.0, 1.0]` em `f64`.
+    pub fn scroll_to_fraction(&mut self, frac: f64, row_height_px: f32) {
+        let rh = row_height_px.max(1.0);
+        let max_px = self.max_scroll_px_f64(rh);
+        let f = if frac.is_finite() {
+            frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.scroll = VerticalScroll::from_pixels_f64(f * max_px, rh);
+        self.scroll.clamp_to_max(self.max_scroll(rh), rh);
     }
 
-    /// Scroll vertical máximo em pixels baseado na contagem de linhas projetadas (`O(1)`).
+    /// Scroll vertical máximo em pixels (`f64`) baseado na contagem de linhas projetadas (`O(1)`).
     #[inline]
     #[must_use]
-    pub fn max_scroll_px(&self, row_height_px: f32) -> f32 {
-        let content_h = (self.display_row_count() as f32) * row_height_px.max(1.0);
-        (content_h - self.last_list_height_px).max(0.0)
+    pub fn max_scroll_px_f64(&self, row_height_px: f32) -> f64 {
+        let content_h = (self.display_row_count() as f64) * f64::from(row_height_px.max(1.0));
+        (content_h - f64::from(self.last_list_height_px)).max(0.0)
     }
 
-    /// Ajusta `scroll_offset_px` para manter a linha selecionada dentro da janela visível.
+    /// Posição máxima de [`VerticalScroll`] para a altura de viewport atual (`O(1)`).
+    #[inline]
+    #[must_use]
+    pub fn max_scroll(&self, row_height_px: f32) -> VerticalScroll {
+        let rh = row_height_px.max(1.0);
+        VerticalScroll::from_pixels_f64(self.max_scroll_px_f64(rh), rh)
+    }
+
+    /// Fração normalizada `[0.0, 1.0]` do scroll atual em `f64`.
+    #[inline]
+    #[must_use]
+    pub fn scroll_fraction(&self, row_height_px: f32) -> f64 {
+        let rh = row_height_px.max(1.0);
+        let max_px = self.max_scroll_px_f64(rh);
+        if max_px <= 0.0 {
+            return 0.0;
+        }
+        (self.scroll.total_pixels_f64(rh) / max_px).clamp(0.0, 1.0)
+    }
+
+    /// Ajusta [`Self::scroll`] para manter a linha selecionada dentro da janela visível.
     pub fn ensure_selected_visible(&mut self, row_height_px: f32) {
         let Some(idx) = self.selected_display_index() else {
             return;
         };
         let rh = row_height_px.max(1.0);
-        let row_top = (idx as f32) * rh;
-        let row_bottom = row_top + rh;
-        if row_top < self.scroll_offset_px {
-            self.scroll_offset_px = row_top;
-        } else if row_bottom > self.scroll_offset_px + self.last_list_height_px {
-            self.scroll_offset_px = (row_bottom - self.last_list_height_px).max(0.0);
-        }
-        let max_scroll = self.max_scroll_px(rh);
-        self.scroll_offset_px = self.scroll_offset_px.clamp(0.0, max_scroll);
+        self.scroll
+            .ensure_row_visible(idx as u64, self.last_list_height_px, rh);
+        self.scroll.clamp_to_max(self.max_scroll(rh), rh);
     }
 
     /// Reconstrói o caminho absoluto completo em disco para `node_id`.

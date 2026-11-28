@@ -64,7 +64,7 @@ pub enum InputEvent {
         /// Deslocamento horizontal.
         dx: f32,
         /// Deslocamento vertical (positivo avança/desce no documento).
-        dy: f32,
+        dy: f64,
         /// Se `true`, `dx`/`dy` estão em pixels; se `false`, em linhas.
         in_pixels: bool,
     },

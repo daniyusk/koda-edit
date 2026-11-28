@@ -475,6 +475,42 @@ pub enum Action {
     /// Alterna a exibição sob demanda de *inline blame* esmaecido na linha ativa.
     ToggleInlineBlame,
 
+    // --- Explorador de Arquivos e Layout Ortogonal (Etapa 6A.3) ---
+    /// Alterna a visibilidade da barra lateral (`Ctrl+B`) sem alterar proporções BSP.
+    ToggleSidebar,
+    /// Revela (se oculta) e move o foco de teclado para o Explorador de Arquivos (`Ctrl+0`).
+    FocusSidebar,
+    /// Retorna o foco de teclado para o painel de edição ativo (`Ctrl+1`).
+    FocusEditor,
+    /// Move a seleção verticalmente na árvore de arquivos (positivo desce, negativo sobe).
+    SidebarMoveSelection(i32),
+    /// Seleciona o primeiro item visível da árvore de arquivos (`Home`).
+    SidebarSelectFirst,
+    /// Seleciona o último item visível da árvore de arquivos (`End`).
+    SidebarSelectLast,
+    /// Expande o diretório selecionado ou move para seu primeiro filho (`ArrowRight`).
+    SidebarExpandOrEnter,
+    /// Recolhe o diretório expandido ou salta para o diretório pai (`ArrowLeft`).
+    SidebarCollapseOrParent,
+    /// Abre o arquivo selecionado no editor ou alterna o diretório selecionado (`Enter`).
+    SidebarActivateSelected,
+    /// Ativa o filtro rápido inline (`/` na sidebar) usando `frizbee`.
+    SidebarStartFilter,
+    /// Limpa o filtro rápido inline e retorna foco à lista da sidebar.
+    SidebarClearFilter,
+    /// Abre o prompt para criar um novo arquivo no diretório selecionado.
+    SidebarPromptCreateFile,
+    /// Abre o prompt para criar uma nova pasta no diretório selecionado.
+    SidebarPromptCreateDir,
+    /// Abre o prompt para renomear o arquivo ou pasta selecionado.
+    SidebarPromptRename,
+    /// Abre o prompt de confirmação para mover o item selecionado para a lixeira do SO.
+    SidebarPromptDeleteTrash,
+    /// Abre o prompt de dupla confirmação para exclusão permanente do item selecionado.
+    SidebarPromptDeletePermanent,
+    /// Alterna a compactação automática de cadeias de diretório único (`auto_fold_dirs`).
+    SidebarToggleAutoFoldDirs,
+
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).
     Dynamic(CompactString),

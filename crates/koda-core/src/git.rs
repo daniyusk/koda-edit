@@ -6,12 +6,105 @@
 //! do núcleo e as 24 camadas dinâmicas de plugins).
 
 use core::ops::Range;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_text::{ByteOffset, ChangeSet, EditError, Point, TextBuffer, TextEditEvent};
 
 use crate::document::LineEnding;
+
+/// Bitmask de status Git para arquivo/diretório modificado (`M`).
+pub const GIT_STATUS_MODIFIED: u8 = 1 << 0;
+/// Bitmask de status Git para arquivo/diretório adicionado/staged (`A`).
+pub const GIT_STATUS_ADDED: u8 = 1 << 1;
+/// Bitmask de status Git para arquivo/diretório removido (`D`).
+pub const GIT_STATUS_DELETED: u8 = 1 << 2;
+/// Bitmask de status Git para arquivo/diretório não rastreado (`U`).
+pub const GIT_STATUS_UNTRACKED: u8 = 1 << 3;
+/// Bitmask de status Git para conflito de merge (`!`).
+pub const GIT_STATUS_CONFLICT: u8 = 1 << 4;
+/// Bitmask de status Git para arquivo renomeado/copiado (`R`).
+pub const GIT_STATUS_RENAMED: u8 = 1 << 5;
+
+/// Índice compacto de status Git do workspace alimentado por `git status --porcelain=v2 -z`.
+///
+/// Mantém mapas separados de arquivos e diretórios ancestrais (`OR` agregado) para
+/// projeção imediata dos badges (`M`, `A`, `D`, `U`, `!`) no [`crate::FileTreeState`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GitStatusIndex {
+    file_masks: HashMap<PathBuf, u8>,
+    dir_masks: HashMap<PathBuf, u8>,
+}
+
+impl GitStatusIndex {
+    /// Cria um [`GitStatusIndex`] vazio.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Substitui atomicamente os mapas de status após nova consulta do worker `koda-git`.
+    pub fn update(&mut self, file_masks: HashMap<PathBuf, u8>, dir_masks: HashMap<PathBuf, u8>) {
+        self.file_masks = file_masks;
+        self.dir_masks = dir_masks;
+    }
+
+    /// Limpa todo o índice (ex.: ao revogar *Workspace Trust* ou sair de repositório Git).
+    pub fn clear(&mut self) {
+        self.file_masks.clear();
+        self.dir_masks.clear();
+    }
+
+    /// Mapa somente-leitura de máscaras por caminho relativo de arquivo.
+    #[inline]
+    #[must_use]
+    pub fn file_masks(&self) -> &HashMap<PathBuf, u8> {
+        &self.file_masks
+    }
+
+    /// Mapa somente-leitura de máscaras agregadas (`OR`) por diretório relativo ancestral.
+    #[inline]
+    #[must_use]
+    pub fn dir_masks(&self) -> &HashMap<PathBuf, u8> {
+        &self.dir_masks
+    }
+
+    /// Consulta a bitmask `GIT_STATUS_*` para um arquivo relativo à raiz do workspace.
+    #[inline]
+    #[must_use]
+    pub fn mask_for_file(&self, rel_path: &Path) -> u8 {
+        self.file_masks.get(rel_path).copied().unwrap_or(0)
+    }
+
+    /// Consulta a bitmask agregada `GIT_STATUS_*` para um diretório relativo à raiz do workspace.
+    #[inline]
+    #[must_use]
+    pub fn mask_for_dir(&self, rel_path: &Path) -> u8 {
+        self.dir_masks.get(rel_path).copied().unwrap_or(0)
+    }
+
+    /// Resolve o caractere prioritário de badge (`!`, `M`, `A`, `D`, `U`) para uma bitmask.
+    #[inline]
+    #[must_use]
+    pub const fn badge_char(mask: u8) -> Option<char> {
+        if mask & GIT_STATUS_CONFLICT != 0 {
+            Some('!')
+        } else if mask & GIT_STATUS_MODIFIED != 0 || mask & GIT_STATUS_RENAMED != 0 {
+            Some('M')
+        } else if mask & GIT_STATUS_ADDED != 0 {
+            Some('A')
+        } else if mask & GIT_STATUS_DELETED != 0 {
+            Some('D')
+        } else if mask & GIT_STATUS_UNTRACKED != 0 {
+            Some('U')
+        } else {
+            None
+        }
+    }
+}
 
 /// Atraso padrão de *debounce* (ms) para recálculo de gutter diffs no worker `koda-git`.
 pub const GIT_DIFF_DEBOUNCE_MS: u32 = 200;

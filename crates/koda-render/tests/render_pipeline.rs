@@ -577,3 +577,115 @@ fn scene_builder_renders_git_gutter_bars_sdf_delete_triangle_and_inline_blame_in
         "expected SDF delete triangle quad in Pass 1"
     );
 }
+
+#[test]
+fn virtualized_sidebar_and_file_op_prompt_render_clipped_in_exact_two_draw_calls() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use koda_core::{DirEntryData, GIT_STATUS_ADDED, GIT_STATUS_MODIFIED};
+
+    let config = FontConfig::default();
+    let measurer = FontTextMeasurer::new(config.clone());
+    let mut text_system = TextSystem::new(config);
+
+    let mut editor = koda_core::EditorCore::new();
+    editor.config_mut().line_height_px = measurer.metrics().line_height;
+
+    let mut entries = vec![DirEntryData {
+        name: "src".into(),
+        is_dir: true,
+        is_symlink: false,
+        is_ignored: false,
+        file_id: Some((1, 2)),
+    }];
+    for i in 0..45 {
+        entries.push(DirEntryData {
+            name: format!("very_long_filename_that_must_be_strictly_clipped_{i:02}.rs").into(),
+            is_dir: false,
+            is_symlink: false,
+            is_ignored: i % 5 == 0,
+            file_id: None,
+        });
+    }
+
+    editor.dispatch(
+        InputEvent::FileTreeSetRoot {
+            root: PathBuf::from("/workspace/koda-edit"),
+            root_file_id: Some((1, 1)),
+            entries,
+            open_sidebar: true,
+        },
+        &measurer,
+    );
+
+    let mut file_masks = HashMap::new();
+    file_masks.insert(
+        PathBuf::from("very_long_filename_that_must_be_strictly_clipped_00.rs"),
+        GIT_STATUS_MODIFIED,
+    );
+    file_masks.insert(
+        PathBuf::from("very_long_filename_that_must_be_strictly_clipped_01.rs"),
+        GIT_STATUS_ADDED,
+    );
+    let mut dir_masks = HashMap::new();
+    dir_masks.insert(PathBuf::from("src"), GIT_STATUS_MODIFIED);
+    editor.dispatch(
+        InputEvent::GitStatusUpdated {
+            head: None,
+            file_masks,
+            dir_masks,
+        },
+        &measurer,
+    );
+    editor.dispatch(InputEvent::Action(Action::FocusSidebar), &measurer);
+    editor.dispatch(InputEvent::Action(Action::SidebarStartFilter), &measurer);
+
+    let frame = editor.build_render_frame((1024.0, 600.0), &measurer);
+    let sidebar = frame.sidebar.as_ref().expect("sidebar visible");
+    assert_eq!(sidebar.bounds.width, 240.0);
+    assert_eq!(sidebar.divider_rect.width, 1.0);
+    assert!(sidebar.scrollbar_v.is_some());
+    assert!(sidebar.filter_input.is_some());
+    // Virtualização O(1): 46 nós na arena, mas somente as linhas visíveis no viewport são projetadas.
+    assert!(sidebar.rows.len() < 35);
+    assert!(frame.panes[0].bounds.x >= sidebar.divider_rect.right());
+
+    let mut scene = SceneBuilder::new();
+    let mut backend = NullBackend::new(1024, 600, 1.0);
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend)
+        .expect("render sidebar");
+    assert_eq!(backend.frame_count, 1);
+    assert!(!backend.last_quads.is_empty());
+    assert!(!backend.last_glyphs.is_empty());
+
+    // Verifica que nenhum glifo da sidebar ultrapassa a borda direita da sidebar (clip_rect estrito).
+    for g in &backend.last_glyphs {
+        let gx = g.pos_size[0];
+        let gw = g.pos_size[2];
+        if gx < sidebar.bounds.right() && g.pos_size[1] < 576.0 {
+            assert!(
+                gx + gw <= sidebar.bounds.right() + 0.5,
+                "sidebar glyph leaked past sidebar right edge: gx={gx} gw={gw} right={}",
+                sidebar.bounds.right()
+            );
+        }
+    }
+
+    // Abre prompt modal de exclusão permanente (dupla confirmação) e valida renderização nos 2 draw calls.
+    editor.dispatch(
+        InputEvent::Action(Action::SidebarPromptDeletePermanent),
+        &measurer,
+    );
+    let prompt_frame = editor.build_render_frame((1024.0, 600.0), &measurer);
+    assert!(
+        prompt_frame
+            .overlays
+            .iter()
+            .any(|o| matches!(o, koda_core::OverlayFrame::FileOpPrompt(_)))
+    );
+    scene
+        .render_to_backend(&prompt_frame, &mut text_system, &mut backend)
+        .expect("render with FileOpPrompt overlay");
+    assert_eq!(backend.frame_count, 2);
+}

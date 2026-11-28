@@ -26,7 +26,8 @@ use crate::completion::CompletionSession;
 use crate::config::{ConfigDiagnostic, EditorConfig, ThemePreset};
 use crate::editor_lsp::PendingWorkspaceEditTx;
 use crate::effect::{CoreEffect, FormatTrigger};
-use crate::git::{GIT_DIFF_DEBOUNCE_MS, GitHeadInfo, GitHunkKind};
+use crate::file_tree::{FileTreeState, NodeId};
+use crate::git::{GIT_DIFF_DEBOUNCE_MS, GitHeadInfo, GitHunkKind, GitStatusIndex};
 use crate::hit_test::{
     ClickTracker, DragState, HitLayout, HitPaneRows, HitRow, HitSpan, HitTarget, OverlayButtonId,
     SelectionGranularity,
@@ -36,6 +37,7 @@ use crate::keymap::{
     ContextFlags, ContextMatcher, EditorMode, FocusTarget, KeyContext, KeyResolution, KeyResolver,
     parse_context_matcher, parse_key_sequence,
 };
+use crate::layout::{LayoutRoot, SidebarDock, resolve_sidebar_split};
 use crate::lsp::{
     DiagnosticCounts, DiagnosticSeverity, LSP_FLUSH_DEBOUNCE_MS, LspCodeActionItem, LspLocation,
     LspPosition, LspPositionEncoding, LspRequestKind, LspServerCapabilitiesSummary, LspSyncStatus,
@@ -43,8 +45,8 @@ use crate::lsp::{
     text_edits_to_lsp_changes,
 };
 use crate::overlay::{
-    ActiveOverlay, FindField, FindReplaceState, HoverCardState, MiniInput, PickerItem, PickerKind,
-    PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
+    ActiveOverlay, FileOpPromptState, FindField, FindReplaceState, HoverCardState, MiniInput,
+    PickerItem, PickerKind, PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
 };
 use crate::render_frame::{
     CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame, GitGutterMarkerKind,
@@ -176,10 +178,8 @@ pub struct EditorCore {
     pending_save_after_format: HashMap<DocumentId, PathBuf>,
     /// Estado passivo do `HEAD` Git (exibido na status bar mesmo em `Restricted`).
     git_head: Option<GitHeadInfo>,
-    /// Máscaras de status Git (`GIT_STATUS_*`) por arquivo relativo.
-    git_file_masks: HashMap<PathBuf, u8>,
-    /// Máscaras agregadas de status Git propagadas para diretórios ancestrais.
-    git_dir_masks: HashMap<PathBuf, u8>,
+    /// Índice de status Git do workspace (`file_masks` + `dir_masks` propagados).
+    pub(crate) git_status: GitStatusIndex,
     /// Exibe anotação inline esmaecida de `git blame` sob demanda na linha ativa.
     inline_blame_enabled: bool,
     /// Documentos editados aguardando recálculo debounced (~200 ms) de gutter diffs.
@@ -188,6 +188,14 @@ pub struct EditorCore {
     git_diff_debounce_scheduled: bool,
     /// Última tripla `(doc_id, rev, row)` consultada para inline blame (evita duplicatas).
     last_blame_cursor: Option<(DocumentId, u64, u32)>,
+    /// Estado ortogonal da barra lateral esquerda ([`SidebarDock`]).
+    pub(crate) sidebar_dock: SidebarDock,
+    /// Arena preguiçosa e estado virtualizado do Explorador de Arquivos ([`FileTreeState`]).
+    pub(crate) file_tree: FileTreeState,
+    /// Prompt modal de operações de arquivo (`Create` / `Rename` / `Trash` / `Permanent Delete`).
+    pub(crate) file_op_prompt: Option<FileOpPromptState>,
+    /// Última posição do ponteiro do mouse em pixels do viewport (para roteamento de scroll na sidebar).
+    pub(crate) last_pointer_px: (f32, f32),
 }
 
 impl Default for EditorCore {
@@ -262,12 +270,15 @@ impl EditorCore {
             format_in_flight: HashMap::new(),
             pending_save_after_format: HashMap::new(),
             git_head: None,
-            git_file_masks: HashMap::new(),
-            git_dir_masks: HashMap::new(),
+            git_status: GitStatusIndex::new(),
             inline_blame_enabled: false,
             git_dirty_docs: HashSet::new(),
             git_diff_debounce_scheduled: false,
             last_blame_cursor: None,
+            sidebar_dock: SidebarDock::new(false),
+            file_tree: FileTreeState::new(),
+            file_op_prompt: None,
+            last_pointer_px: (-1.0, -1.0),
         }
     }
 
@@ -335,9 +346,40 @@ impl EditorCore {
         let tab_size = config.tab_size;
         let word_wrap = config.word_wrap;
         self.inline_blame_enabled = config.git_inline_blame;
+        self.file_tree.set_auto_fold_dirs(config.auto_fold_dirs);
         self.config = config;
         self.workspace.apply_view_preferences(tab_size, word_wrap);
         self.config_diagnostics.clear();
+    }
+
+    /// Estado atual da barra lateral ortogonal ([`SidebarDock`]).
+    #[inline]
+    pub const fn sidebar_dock(&self) -> SidebarDock {
+        self.sidebar_dock
+    }
+
+    /// Referência mutável ao [`SidebarDock`].
+    #[inline]
+    pub fn sidebar_dock_mut(&mut self) -> &mut SidebarDock {
+        &mut self.sidebar_dock
+    }
+
+    /// Referência somente-leitura ao [`FileTreeState`] do Explorador de Arquivos.
+    #[inline]
+    pub const fn file_tree(&self) -> &FileTreeState {
+        &self.file_tree
+    }
+
+    /// Referência mutável ao [`FileTreeState`] do Explorador de Arquivos.
+    #[inline]
+    pub fn file_tree_mut(&mut self) -> &mut FileTreeState {
+        &mut self.file_tree
+    }
+
+    /// Constrói o [`LayoutRoot`] ortogonal atual combinando `sidebar_dock` e a raiz BSP.
+    #[inline]
+    pub fn layout_root(&self) -> Option<LayoutRoot> {
+        LayoutRoot::from_workspace(Some(self.sidebar_dock), &self.workspace)
     }
 
     /// Estado atual do `HEAD` Git lido passivamente (`Branch` ou `Detached`).
@@ -346,16 +388,22 @@ impl EditorCore {
         self.git_head.as_ref()
     }
 
+    /// Referência ao [`GitStatusIndex`] consolidado do workspace.
+    #[inline]
+    pub const fn git_status(&self) -> &GitStatusIndex {
+        &self.git_status
+    }
+
     /// Mapa de máscaras de status Git por arquivo relativo à raiz do repositório.
     #[inline]
     pub fn git_file_masks(&self) -> &HashMap<PathBuf, u8> {
-        &self.git_file_masks
+        self.git_status.file_masks()
     }
 
     /// Mapa de máscaras agregadas de status Git propagadas para diretórios ancestrais.
     #[inline]
     pub fn git_dir_masks(&self) -> &HashMap<PathBuf, u8> {
-        &self.git_dir_masks
+        self.git_status.dir_masks()
     }
 
     /// Indica se o modo de *inline blame* sob demanda está ativo.
@@ -656,6 +704,8 @@ impl EditorCore {
             InputEvent::Key { stroke, text } => {
                 if self.focus == FocusTarget::Overlay && self.active_overlay.is_some() {
                     self.handle_overlay_key(stroke, text.as_deref(), measurer, &mut effects);
+                } else if self.focus == FocusTarget::Sidebar && self.file_tree.is_filter_active() {
+                    self.handle_sidebar_filter_key(stroke, text.as_deref(), &mut effects);
                 } else {
                     let ctx = self.key_context();
                     if let KeyResolution::Action(action) =
@@ -671,11 +721,17 @@ impl EditorCore {
             InputEvent::Ime(ime_event) => {
                 if self.focus == FocusTarget::Overlay && self.active_overlay.is_some() {
                     self.handle_overlay_ime(ime_event, &mut effects);
+                } else if self.focus == FocusTarget::Sidebar && self.file_tree.is_filter_active() {
+                    self.handle_sidebar_filter_ime(ime_event);
                 } else {
                     self.handle_ime(ime_event, measurer, &mut effects);
                 }
             }
             InputEvent::Scroll { dx, dy, in_pixels } => {
+                let pointer_in_sidebar = self
+                    .hit_layout
+                    .sidebar_bounds()
+                    .is_some_and(|r| r.contains(self.last_pointer_px.0, self.last_pointer_px.1));
                 if self.active_overlay == Some(ActiveOverlay::Picker)
                     && let Some(ref mut picker) = self.picker_state
                 {
@@ -683,6 +739,12 @@ impl EditorCore {
                     if step != 0 {
                         picker.move_selection(step);
                     }
+                } else if pointer_in_sidebar
+                    || (self.focus == FocusTarget::Sidebar && self.sidebar_dock.visible)
+                {
+                    let rh = self.sidebar_row_height_px();
+                    let dy_px = if in_pixels { dy } else { dy * rh };
+                    self.file_tree.scroll_by_px(dy_px, rh);
                 } else {
                     let action = if in_pixels {
                         Action::ScrollPixels { dx, dy }
@@ -698,9 +760,11 @@ impl EditorCore {
                 mods,
                 timestamp_ms,
             } => {
+                self.last_pointer_px = (x, y);
                 self.handle_pointer_down(x, y, mods, timestamp_ms, measurer, &mut effects);
             }
             InputEvent::PointerDrag { x, y } => {
+                self.last_pointer_px = (x, y);
                 self.handle_pointer_drag(x, y, measurer, &mut effects);
             }
             InputEvent::PointerUp { .. } => {
@@ -709,6 +773,9 @@ impl EditorCore {
             InputEvent::PointerHoverDwell { x, y } => {
                 self.handle_pointer_hover_dwell(x, y, measurer, &mut effects);
             }
+            InputEvent::PointerMove { x, y } => {
+                self.handle_pointer_move(x, y);
+            }
             InputEvent::AutoScrollTick { dt_ms } => {
                 self.handle_auto_scroll_tick(dt_ms, measurer, &mut effects);
             }
@@ -716,6 +783,12 @@ impl EditorCore {
                 if !text.is_empty() {
                     if self.focus == FocusTarget::Overlay && self.active_overlay.is_some() {
                         self.paste_into_active_overlay(&text, &mut effects);
+                    } else if self.focus == FocusTarget::Sidebar
+                        && self.file_tree.is_filter_active()
+                    {
+                        if self.file_tree.filter_input_mut().insert_str(&text) {
+                            self.file_tree.rebuild_filtered_rows();
+                        }
                     } else {
                         self.insert_str_at_active_view(&text, measurer, &mut effects);
                     }
@@ -1118,8 +1191,8 @@ impl EditorCore {
                     }
                     self.last_blame_cursor = None;
                 } else {
-                    self.git_file_masks.clear();
-                    self.git_dir_masks.clear();
+                    self.git_status.clear();
+                    self.file_tree.apply_git_status(&self.git_status);
                     self.git_dirty_docs.clear();
                     self.last_blame_cursor = None;
                     if self.git_diff_debounce_scheduled {
@@ -1203,8 +1276,8 @@ impl EditorCore {
                 if head.is_some() {
                     self.git_head = head;
                 }
-                self.git_file_masks = file_masks;
-                self.git_dir_masks = dir_masks;
+                self.git_status.update(file_masks, dir_masks);
+                self.file_tree.apply_git_status(&self.git_status);
             }
             InputEvent::GitHunksUpdated {
                 doc_id,
@@ -1235,6 +1308,60 @@ impl EditorCore {
                 for doc_id in dirty {
                     self.emit_git_refresh_document(doc_id, false, &mut effects);
                 }
+            }
+            InputEvent::FileTreeSetRoot {
+                root,
+                root_file_id,
+                entries,
+                open_sidebar,
+            } => {
+                self.handle_file_tree_set_root(
+                    root,
+                    root_file_id,
+                    entries,
+                    open_sidebar,
+                    &mut effects,
+                );
+            }
+            InputEvent::FileTreeDirLoaded {
+                node_id,
+                path,
+                generation,
+                dir_file_id,
+                entries,
+                symlink_cycle,
+                error,
+            } => {
+                self.handle_file_tree_dir_loaded(
+                    node_id,
+                    path,
+                    generation,
+                    dir_file_id,
+                    entries,
+                    symlink_cycle,
+                    error,
+                    &mut effects,
+                );
+            }
+            InputEvent::FileTreeDirsChanged { dirs } => {
+                self.handle_file_tree_dirs_changed(dirs, &mut effects);
+            }
+            InputEvent::FileTreeRescanExpanded => {
+                self.handle_file_tree_rescan_expanded(&mut effects);
+            }
+            InputEvent::FileTreeOpCompleted {
+                operation,
+                affected_dir,
+                created_or_renamed_path,
+                error,
+            } => {
+                self.handle_file_tree_op_completed(
+                    operation,
+                    affected_dir,
+                    created_or_renamed_path,
+                    error,
+                    &mut effects,
+                );
             }
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
@@ -1300,9 +1427,39 @@ impl EditorCore {
         self.hit_layout.clear();
 
         let (workspace_rect, status_rect) = self.split_workspace_and_status_rects(width, height);
-        let (pane_layouts, divider_layouts) = self
-            .workspace
-            .layout_panes(workspace_rect, self.config.pane_divider_px);
+        let (sidebar_rect, sidebar_divider_rect, bsp_rect, pane_layouts, divider_layouts) =
+            if let Some(layout_root) =
+                LayoutRoot::from_workspace(Some(self.sidebar_dock), &self.workspace)
+            {
+                let resolved = layout_root.resolve(
+                    workspace_rect,
+                    &self.workspace,
+                    self.config.pane_divider_px,
+                    self.config.ui_scale_factor,
+                );
+                (
+                    resolved.sidebar_rect,
+                    resolved.sidebar_divider_rect,
+                    resolved.bsp_rect,
+                    resolved.panes,
+                    resolved.dividers,
+                )
+            } else {
+                let (sb, div, bsp) = resolve_sidebar_split(
+                    Some(&self.sidebar_dock),
+                    workspace_rect,
+                    self.config.ui_scale_factor,
+                );
+                (sb, div, bsp, Vec::new(), Vec::new())
+            };
+
+        let sidebar = if let (Some(sb_rect), Some(div_rect)) = (sidebar_rect, sidebar_divider_rect)
+        {
+            Some(self.build_sidebar_frame(sb_rect, div_rect, workspace_rect, measurer))
+        } else {
+            self.hit_layout.set_sidebar_bounds(None);
+            None
+        };
 
         let mut dividers = Vec::with_capacity(divider_layouts.len());
         for div in divider_layouts {
@@ -1316,7 +1473,7 @@ impl EditorCore {
         let mut tab_bars = Vec::with_capacity(pane_layouts.len());
 
         for layout in pane_layouts {
-            let is_focused = active_pane == Some(layout.pane_id);
+            let is_focused = active_pane == Some(layout.pane_id) && self.focus != FocusTarget::Sidebar;
             let (tab_bar_opt, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
             if let Some(tb_rect) = tab_bar_opt
                 && let Some(tab_bar) =
@@ -1337,12 +1494,13 @@ impl EditorCore {
         }
 
         let status_bar = status_rect.map(|rect| self.build_status_bar(rect));
-        let overlays = self.build_overlays(workspace_rect, measurer);
+        let overlays = self.build_overlays(bsp_rect, workspace_rect, measurer);
 
         RenderFrame {
             viewport_px: (width, height),
             clear_color: self.theme.bg_or_fg(ThemeRole::EditorBg),
             divider_color: self.theme.bg_or_fg(ThemeRole::PaneDivider),
+            sidebar,
             dividers,
             tab_bars,
             panes,
@@ -1774,6 +1932,65 @@ impl EditorCore {
             Action::ToggleInlineBlame => {
                 self.toggle_inline_blame(effects);
             }
+            Action::ToggleSidebar => {
+                self.toggle_sidebar();
+            }
+            Action::FocusSidebar => {
+                self.focus_sidebar();
+            }
+            Action::FocusEditor => {
+                self.focus_editor_panel();
+            }
+            Action::SidebarMoveSelection(delta) => {
+                let rh = self.sidebar_row_height_px();
+                self.file_tree.move_selection(delta, rh);
+            }
+            Action::SidebarSelectFirst => {
+                let rh = self.sidebar_row_height_px();
+                self.file_tree.select_first(rh);
+            }
+            Action::SidebarSelectLast => {
+                let rh = self.sidebar_row_height_px();
+                self.file_tree.select_last(rh);
+            }
+            Action::SidebarExpandOrEnter => {
+                self.sidebar_expand_or_enter(effects);
+            }
+            Action::SidebarCollapseOrParent => {
+                self.sidebar_collapse_or_parent(effects);
+            }
+            Action::SidebarActivateSelected => {
+                if let Some(nid) = self.file_tree.selected_node() {
+                    self.sidebar_activate_node(nid, false, effects);
+                }
+            }
+            Action::SidebarStartFilter => {
+                self.sidebar_dock.set_visible(true);
+                self.focus = FocusTarget::Sidebar;
+                self.file_tree.start_filter();
+            }
+            Action::SidebarClearFilter => {
+                self.file_tree.clear_filter();
+            }
+            Action::SidebarPromptCreateFile => {
+                self.open_sidebar_create_prompt(false);
+            }
+            Action::SidebarPromptCreateDir => {
+                self.open_sidebar_create_prompt(true);
+            }
+            Action::SidebarPromptRename => {
+                self.open_sidebar_rename_prompt();
+            }
+            Action::SidebarPromptDeleteTrash => {
+                self.open_sidebar_delete_prompt(false);
+            }
+            Action::SidebarPromptDeletePermanent => {
+                self.open_sidebar_delete_prompt(true);
+            }
+            Action::SidebarToggleAutoFoldDirs => {
+                let next = !self.file_tree.auto_fold_dirs();
+                self.file_tree.set_auto_fold_dirs(next);
+            }
             Action::Dynamic(name) => {
                 let reg_cmd = self
                     .registered_commands
@@ -1878,6 +2095,9 @@ impl EditorCore {
                 self.active_overlay = None;
                 self.focus = FocusTarget::Editor;
                 self.mode = EditorMode::Normal;
+            }
+            Some(ActiveOverlay::FileOpPrompt) => {
+                self.close_file_op_prompt();
             }
             None => {
                 if self.find_state.open {
@@ -2338,6 +2558,9 @@ impl EditorCore {
                     }
                 }
             }
+            Some(ActiveOverlay::FileOpPrompt) => {
+                self.handle_file_op_prompt_key(stroke, text, effects);
+            }
             None => {}
         }
     }
@@ -2533,6 +2756,12 @@ impl EditorCore {
                     prompt.input.insert_str(text);
                 }
             }
+            Some(ActiveOverlay::FileOpPrompt) => {
+                if let Some(ref mut prompt) = self.file_op_prompt {
+                    prompt.input.insert_str(text);
+                    prompt.error = None;
+                }
+            }
             None => {}
         }
     }
@@ -2542,6 +2771,7 @@ impl EditorCore {
             Some(ActiveOverlay::Picker) => self.picker_state.as_mut().map(|p| &mut p.input),
             Some(ActiveOverlay::FindReplace) => Some(self.find_state.active_input_mut()),
             Some(ActiveOverlay::Rename) => self.rename_prompt.as_mut().map(|p| &mut p.input),
+            Some(ActiveOverlay::FileOpPrompt) => self.file_op_prompt.as_mut().map(|p| &mut p.input),
             None => None,
         }
     }
@@ -2640,6 +2870,12 @@ impl EditorCore {
                         self.active_overlay = Some(ActiveOverlay::FindReplace);
                         self.close_active_overlay(effects);
                     }
+                    OverlayButtonId::FileOpConfirm => {
+                        self.confirm_file_op_prompt(effects);
+                    }
+                    OverlayButtonId::FileOpCancel => {
+                        self.close_file_op_prompt();
+                    }
                 }
             }
             HitTarget::PickerInput { text_rect } => {
@@ -2674,12 +2910,71 @@ impl EditorCore {
                     prompt.input.set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
                 }
             }
+            HitTarget::FileOpPromptInput { text_rect } => {
+                self.click_tracker.reset();
+                if let Some(ref mut prompt) = self.file_op_prompt {
+                    let off = measurer.hit_test_x(prompt.input.text(), text_rect.x, x);
+                    prompt.input.set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
+                }
+            }
             HitTarget::OverlayPanel => {
                 self.click_tracker.reset();
             }
             HitTarget::PickerBackdrop => {
                 self.click_tracker.reset();
                 self.close_active_overlay(effects);
+            }
+            HitTarget::SidebarDivider { workspace_bounds } => {
+                self.click_tracker.reset();
+                self.drag_state = Some(DragState::SidebarDivider { workspace_bounds });
+            }
+            HitTarget::SidebarScrollbarThumb {
+                track_rect,
+                thumb_rect,
+            } => {
+                self.click_tracker.reset();
+                self.focus = FocusTarget::Sidebar;
+                self.drag_state = Some(DragState::SidebarScrollbarThumb {
+                    track_rect,
+                    thumb_height: thumb_rect.height,
+                    grab_offset_y: y - thumb_rect.y,
+                });
+            }
+            HitTarget::SidebarScrollbarTrack { track_rect } => {
+                self.click_tracker.reset();
+                self.focus = FocusTarget::Sidebar;
+                let frac = ((y - track_rect.y) / track_rect.height.max(1.0)).clamp(0.0, 1.0);
+                let rh = self.sidebar_row_height_px();
+                self.file_tree.scroll_to_fraction(frac, rh);
+            }
+            HitTarget::SidebarFilterInput { text_rect } => {
+                self.click_tracker.reset();
+                self.focus = FocusTarget::Sidebar;
+                let off = measurer.hit_test_x(self.file_tree.filter_input().text(), text_rect.x, x);
+                self.file_tree
+                    .filter_input_mut()
+                    .set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
+            }
+            HitTarget::SidebarRow {
+                node_id,
+                is_chevron,
+                ..
+            } => {
+                self.click_tracker.reset();
+                self.active_overlay = None;
+                self.picker_state = None;
+                self.file_op_prompt = None;
+                self.mode = EditorMode::Normal;
+                self.focus = FocusTarget::Sidebar;
+                self.sidebar_activate_node(NodeId(node_id), is_chevron, effects);
+            }
+            HitTarget::SidebarArea => {
+                self.click_tracker.reset();
+                self.active_overlay = None;
+                self.picker_state = None;
+                self.file_op_prompt = None;
+                self.mode = EditorMode::Normal;
+                self.focus = FocusTarget::Sidebar;
             }
             HitTarget::TabClose { pane_id, tab_index } => {
                 self.click_tracker.reset();
@@ -2948,6 +3243,24 @@ impl EditorCore {
         };
 
         match drag {
+            DragState::SidebarDivider { workspace_bounds } => {
+                self.sidebar_dock.resize_from_pointer_x(
+                    x,
+                    workspace_bounds.x,
+                    self.config.ui_scale_factor,
+                );
+            }
+            DragState::SidebarScrollbarThumb {
+                track_rect,
+                thumb_height,
+                grab_offset_y,
+            } => {
+                let usable = (track_rect.height - thumb_height).max(1.0);
+                let top = y - grab_offset_y - track_rect.y;
+                let frac = (top / usable).clamp(0.0, 1.0);
+                let rh = self.sidebar_row_height_px();
+                self.file_tree.scroll_to_fraction(frac, rh);
+            }
             DragState::PaneDivider {
                 node_id,
                 axis,
@@ -4323,13 +4636,14 @@ impl EditorCore {
 
     fn build_overlays(
         &mut self,
+        bsp_rect: Rect,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Vec<OverlayFrame> {
         let mut overlays = Vec::new();
 
         if self.find_state.open
-            && let Some(find_overlay) = self.build_find_overlay(workspace_rect, measurer)
+            && let Some(find_overlay) = self.build_find_overlay(bsp_rect, measurer)
         {
             overlays.push(OverlayFrame::FindReplace(find_overlay));
         }
@@ -4340,7 +4654,13 @@ impl EditorCore {
             overlays.push(OverlayFrame::Picker(picker_overlay));
         }
 
-        self.push_lsp_overlays(workspace_rect, measurer, &mut overlays);
+        if self.file_op_prompt.is_some()
+            && let Some(prompt_overlay) = self.build_file_op_prompt_overlay(workspace_rect, measurer)
+        {
+            overlays.push(prompt_overlay);
+        }
+
+        self.push_lsp_overlays(bsp_rect, measurer, &mut overlays);
 
         overlays
     }
@@ -6223,7 +6543,7 @@ fn logical_line_span_no_materialize(buf: &TextBuffer, row: u32) -> Range<ByteOff
     start..end
 }
 
-fn apply_mini_input_key(
+pub(crate) fn apply_mini_input_key(
     input: &mut MiniInput,
     stroke: KeyStroke,
     text: Option<&str>,
@@ -6330,6 +6650,14 @@ fn command_id_to_action(id: &str) -> Option<Action> {
         "git.prev_hunk" => Action::PrevHunk,
         "git.revert_hunk" => Action::RevertHunk,
         "git.toggle_inline_blame" => Action::ToggleInlineBlame,
+        "view.toggle_sidebar" => Action::ToggleSidebar,
+        "view.focus_sidebar" => Action::FocusSidebar,
+        "explorer.new_file" => Action::SidebarPromptCreateFile,
+        "explorer.new_folder" => Action::SidebarPromptCreateDir,
+        "explorer.rename" => Action::SidebarPromptRename,
+        "explorer.delete_trash" => Action::SidebarPromptDeleteTrash,
+        "explorer.delete_permanent" => Action::SidebarPromptDeletePermanent,
+        "explorer.toggle_auto_fold_dirs" => Action::SidebarToggleAutoFoldDirs,
         other => {
             if let Some(theme_id) = other.strip_prefix("theme.")
                 && !theme_id.is_empty()

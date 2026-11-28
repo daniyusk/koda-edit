@@ -9,6 +9,7 @@
 //!   **diretório pai**: documentos com debounce de 400 ms e `config.toml` com
 //!   debounce de 200 ms + parsing recuperável via `toml-spanner` fora da thread principal.
 
+mod file_tree_worker;
 mod format_worker;
 mod git_worker;
 mod lsp_worker;
@@ -31,11 +32,11 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use koda_core::{
-    ConfigDiagnostic, DocumentId, EditorConfig, FormatTrigger, GitBlameInfo, GitHeadInfo,
-    GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding, LspRequestKind,
-    LspRequestPayload, LspResourceOp, LspResponsePayload, LspServerCapabilitiesSummary,
-    LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch, SyntaxMode, TrustState,
-    parse_editor_config_toml,
+    ConfigDiagnostic, DirEntryData, DocumentId, EditorConfig, FormatTrigger, GitBlameInfo,
+    GitHeadInfo, GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding,
+    LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
+    LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch,
+    SyntaxMode, TrustState, parse_editor_config_toml,
 };
 use koda_git::GitTrust;
 use koda_plugin::{
@@ -47,6 +48,7 @@ use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, PluginId, TextBuffer, Text
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::dirty::WakeHandle;
+use file_tree_worker::{FileTreeJob, run_file_tree_worker};
 use format_worker::{FormatJob, FormatRunTask, run_format_worker};
 use git_worker::{GitJob, run_git_worker};
 use lsp_worker::{LspJob, run_lsp_bridge};
@@ -64,6 +66,9 @@ const WATCHER_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// Janela de *debounce* para recarregamento ao vivo do `config.toml` (200 ms).
 const CONFIG_WATCHER_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// Janela de *debounce* para recarregamento de diretórios expandidos da sidebar (150 ms).
+const TREE_WATCHER_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Janela de supressão após salvamento atômico próprio para não disparar falso reload.
 const SELF_SAVE_SUPPRESS_WINDOW: Duration = Duration::from_millis(1200);
@@ -435,6 +440,58 @@ pub enum WorkerJob {
     },
     /// Atualiza o status Git do workspace (`git status --porcelain=v2 -z -unormal`).
     GitRefreshStatus,
+    /// Inicializa a raiz do Explorador de Arquivos (lendo apenas filhos imediatos via `IncrementalIgnore`).
+    FileTreeSetRoot {
+        /// Diretório raiz do workspace.
+        root: PathBuf,
+        /// Indica se a sidebar deve abrir visível automaticamente.
+        open_sidebar: bool,
+    },
+    /// Lê apenas os filhos imediatos de `path` verificando ciclos de symlink `(dev, ino)`.
+    FileTreeReadDir {
+        /// Nó diretório alvo na arena `FileTreeState`.
+        node_id: u32,
+        /// Caminho do diretório em disco.
+        path: PathBuf,
+        /// Cadeia de identidades `(dev, ino)` ancestrais.
+        ancestor_file_ids: Vec<(u64, u64)>,
+        /// Geração monotônica para descarte de respostas obsoletas.
+        generation: u64,
+    },
+    /// Registra diretório expandido no watcher adaptativo (`NonRecursive` no Linux / filtro `O(1)` nos demais).
+    FileTreeWatchDir {
+        /// Diretório expandido.
+        path: PathBuf,
+    },
+    /// Remove diretório recolhido do watcher adaptativo (`unwatch()` imediato no Linux).
+    FileTreeUnwatchDir {
+        /// Diretório recolhido.
+        path: PathBuf,
+    },
+    /// Cria novo arquivo (`OpenOptions::create_new(true)`).
+    FileTreeCreateFile {
+        /// Caminho do novo arquivo.
+        path: PathBuf,
+    },
+    /// Cria novo diretório.
+    FileTreeCreateDir {
+        /// Caminho do novo diretório.
+        path: PathBuf,
+    },
+    /// Renomeia arquivo ou diretório.
+    FileTreeRename {
+        /// Caminho atual.
+        from: PathBuf,
+        /// Novo caminho.
+        to: PathBuf,
+    },
+    /// Exclui arquivo ou diretório (`trash::delete` por padrão; `permanent == true` sob dupla confirmação).
+    FileTreeDelete {
+        /// Caminho alvo.
+        path: PathBuf,
+        /// `false` = Lixeira do SO (`trash 5.2`); `true` = exclusão permanente.
+        permanent: bool,
+    },
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -721,6 +778,52 @@ pub enum WorkerEvent {
         /// Metadados de blame resolvidos (ou `None`).
         blame: Option<GitBlameInfo>,
     },
+    /// Raiz do Explorador de Arquivos carregada (apenas filhos imediatos).
+    FileTreeRootLoaded {
+        /// Caminho canônico da raiz.
+        root: PathBuf,
+        /// Identidade `(dev, ino)` da raiz, se disponível.
+        root_file_id: Option<(u64, u64)>,
+        /// Filhos imediatos classificados via `IncrementalIgnore`.
+        entries: Vec<DirEntryData>,
+        /// Indica se a sidebar deve abrir automaticamente.
+        open_sidebar: bool,
+    },
+    /// Filhos imediatos de um diretório expandido carregados.
+    FileTreeDirLoaded {
+        /// Nó diretório alvo na arena.
+        node_id: u32,
+        /// Caminho do diretório lido.
+        path: PathBuf,
+        /// Geração monotônica.
+        generation: u64,
+        /// Identidade `(dev, ino)` do diretório lido.
+        dir_file_id: Option<(u64, u64)>,
+        /// Filhos imediatos lidos.
+        entries: Vec<DirEntryData>,
+        /// `true` se um ciclo `(dev, ino)` foi detectado e bloqueado.
+        symlink_cycle: bool,
+        /// Erro de I/O, se houver.
+        error: Option<CompactString>,
+    },
+    /// Notificação debounced do watcher de diretórios expandidos alterados.
+    FileTreeDirsChanged {
+        /// Diretórios expandidos a recarregar.
+        dirs: Vec<PathBuf>,
+    },
+    /// Notificação de `Flag::Rescan` ou edição de `.gitignore`: recarregar apenas diretórios expandidos.
+    FileTreeRescanExpanded,
+    /// Conclusão de operação de criação/renomeação/exclusão no Explorador.
+    FileTreeOpCompleted {
+        /// Tipo da operação (`create_file`, `create_dir`, `rename`, `delete_trash`, `delete_permanent`).
+        operation: CompactString,
+        /// Diretório afetado a recarregar.
+        affected_dir: PathBuf,
+        /// Caminho criado ou renomeado, se houver.
+        created_or_renamed_path: Option<PathBuf>,
+        /// Erro reportado, se houver.
+        error: Option<CompactString>,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -745,6 +848,15 @@ enum WatcherCmd {
     WatchWorkspaceTrust {
         workspace_root: PathBuf,
     },
+    SetTreeRoot {
+        root: PathBuf,
+    },
+    WatchTreeDir {
+        dir: PathBuf,
+    },
+    UnwatchTreeDir {
+        dir: PathBuf,
+    },
     Shutdown,
 }
 
@@ -764,6 +876,7 @@ pub struct WorkerPool {
     format_tx: Option<Sender<FormatJob>>,
     plugin_tx: Option<Sender<PluginJob>>,
     git_tx: Option<Sender<GitJob>>,
+    file_tree_tx: Option<Sender<FileTreeJob>>,
     active_search_gen: Arc<AtomicU64>,
     active_picker_gen: Arc<AtomicU64>,
     syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
@@ -779,6 +892,7 @@ pub struct WorkerPool {
     format_thread: Option<JoinHandle<()>>,
     plugin_thread: Option<JoinHandle<()>>,
     git_thread: Option<JoinHandle<()>>,
+    file_tree_thread: Option<JoinHandle<()>>,
     self_saves: SelfSaveMap,
 }
 
@@ -795,6 +909,7 @@ impl WorkerPool {
         let (format_tx, format_rx) = unbounded::<FormatJob>();
         let (plugin_tx, plugin_rx) = unbounded::<PluginJob>();
         let (git_tx, git_rx) = unbounded::<GitJob>();
+        let (file_tree_tx, file_tree_rx) = unbounded::<FileTreeJob>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
@@ -817,9 +932,20 @@ impl WorkerPool {
         let watch_event_tx = event_tx.clone();
         let watch_wake = wake.clone();
         let watch_saves = Arc::clone(&self_saves);
+        let watch_ft_tx = file_tree_tx.clone();
+        let watch_git_tx = git_tx.clone();
         let watcher_thread = thread::Builder::new()
             .name("koda-fs-watcher".to_owned())
-            .spawn(move || run_watcher_thread(watch_rx, watch_event_tx, watch_wake, watch_saves))
+            .spawn(move || {
+                run_watcher_thread(
+                    watch_rx,
+                    watch_event_tx,
+                    watch_wake,
+                    watch_saves,
+                    watch_ft_tx,
+                    watch_git_tx,
+                )
+            })
             .ok();
 
         let search_event_tx = event_tx.clone();
@@ -875,6 +1001,13 @@ impl WorkerPool {
             .spawn(move || run_git_worker(git_rx, git_event_tx, git_wake))
             .ok();
 
+        let ft_event_tx = event_tx.clone();
+        let ft_wake = wake.clone();
+        let file_tree_thread = thread::Builder::new()
+            .name("koda-filetree-worker".to_owned())
+            .spawn(move || run_file_tree_worker(file_tree_rx, ft_event_tx, ft_wake))
+            .ok();
+
         let picker_self_tx = picker_tx.clone();
         let picker_event_tx = event_tx;
         let picker_wake = wake;
@@ -903,6 +1036,7 @@ impl WorkerPool {
             format_tx: Some(format_tx),
             plugin_tx: Some(plugin_tx),
             git_tx: Some(git_tx),
+            file_tree_tx: Some(file_tree_tx),
             active_search_gen,
             active_picker_gen,
             syntax_cancels: Mutex::new(HashMap::new()),
@@ -918,6 +1052,7 @@ impl WorkerPool {
             format_thread,
             plugin_thread,
             git_thread,
+            file_tree_thread,
             self_saves,
         }
     }
@@ -1349,6 +1484,59 @@ impl WorkerPool {
                     let _ = tx.send(GitJob::RefreshStatus);
                 }
             }
+            WorkerJob::FileTreeSetRoot { root, open_sidebar } => {
+                if let Some(ref tx) = self.watch_tx {
+                    let _ = tx.send(WatcherCmd::SetTreeRoot { root: root.clone() });
+                }
+                if let Some(ref tx) = self.file_tree_tx {
+                    let _ = tx.send(FileTreeJob::SetRoot { root, open_sidebar });
+                }
+            }
+            WorkerJob::FileTreeReadDir {
+                node_id,
+                path,
+                ancestor_file_ids,
+                generation,
+            } => {
+                if let Some(ref tx) = self.file_tree_tx {
+                    let _ = tx.send(FileTreeJob::ReadDir {
+                        node_id,
+                        path,
+                        ancestor_file_ids,
+                        generation,
+                    });
+                }
+            }
+            WorkerJob::FileTreeWatchDir { path } => {
+                if let Some(ref tx) = self.watch_tx {
+                    let _ = tx.send(WatcherCmd::WatchTreeDir { dir: path });
+                }
+            }
+            WorkerJob::FileTreeUnwatchDir { path } => {
+                if let Some(ref tx) = self.watch_tx {
+                    let _ = tx.send(WatcherCmd::UnwatchTreeDir { dir: path });
+                }
+            }
+            WorkerJob::FileTreeCreateFile { path } => {
+                if let Some(ref tx) = self.file_tree_tx {
+                    let _ = tx.send(FileTreeJob::CreateFile { path });
+                }
+            }
+            WorkerJob::FileTreeCreateDir { path } => {
+                if let Some(ref tx) = self.file_tree_tx {
+                    let _ = tx.send(FileTreeJob::CreateDir { path });
+                }
+            }
+            WorkerJob::FileTreeRename { from, to } => {
+                if let Some(ref tx) = self.file_tree_tx {
+                    let _ = tx.send(FileTreeJob::Rename { from, to });
+                }
+            }
+            WorkerJob::FileTreeDelete { path, permanent } => {
+                if let Some(ref tx) = self.file_tree_tx {
+                    let _ = tx.send(FileTreeJob::Delete { path, permanent });
+                }
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -1405,6 +1593,9 @@ impl WorkerPool {
         if let Some(tx) = self.git_tx.take() {
             let _ = tx.send(GitJob::Shutdown);
         }
+        if let Some(tx) = self.file_tree_tx.take() {
+            let _ = tx.send(FileTreeJob::Shutdown);
+        }
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
         }
@@ -1433,6 +1624,9 @@ impl WorkerPool {
             let _ = handle.join();
         }
         if let Some(handle) = self.git_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.file_tree_thread.take() {
             let _ = handle.join();
         }
         if let Ok(mut map) = self.self_saves.lock() {
@@ -1646,14 +1840,21 @@ fn spawn_tier2_progress_monitor(
         });
 }
 
-/// Gerencia o `notify::RecommendedWatcher` vigiando exclusivamente diretórios pai
-/// com debounce explícito (400 ms para documentos, 200 ms para `config.toml`) e
-/// 0% de CPU quando não há eventos pendentes.
+/// Gerencia o `notify 9.0.0` (`RecommendedWatcher`) com estratégia adaptativa por SO:
+/// - **Documentos & `config.toml`:** vigia exclusivamente diretórios pai (`NonRecursive`) com debounce explícito.
+/// - **Explorador de Arquivos no Linux (`#[cfg(target_os = "linux")]`):** `RecursiveMode::NonRecursive`
+///   apenas na raiz, `.git/` e diretórios expandidos, com `watcher.unwatch(dir)` imediato ao recolher
+///   uma pasta ou trocar/fechar o workspace (proteção contra esgotamento de `inotify`).
+/// - **Explorador no Windows/macOS (`#[cfg(not(target_os = "linux"))]`):** um único watch
+///   `RecursiveMode::Recursive` na raiz filtrando eventos em `O(1)` contra `expanded_tree_dirs`.
+/// - **`Flag::Rescan`:** recarrega exclusivamente os diretórios atualmente expandidos.
 fn run_watcher_thread(
     cmd_rx: Receiver<WatcherCmd>,
     event_tx: Sender<WorkerEvent>,
     wake: WakeHandle,
     self_saves: SelfSaveMap,
+    file_tree_tx: Sender<FileTreeJob>,
+    git_tx: Sender<GitJob>,
 ) {
     let (raw_tx, raw_rx) = unbounded::<notify::Result<Event>>();
     let mut watcher: Option<RecommendedWatcher> =
@@ -1663,6 +1864,7 @@ fn run_watcher_thread(
         .ok();
 
     let mut watched_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut non_tree_watched_dirs: HashSet<PathBuf> = HashSet::new();
     let mut doc_targets: HashMap<(PathBuf, String), Vec<(DocumentId, PathBuf)>> = HashMap::new();
     let mut pending_docs: HashMap<DocumentId, (PathBuf, Instant)> = HashMap::new();
 
@@ -1674,13 +1876,30 @@ fn run_watcher_thread(
     let mut trust_ws_root: Option<PathBuf> = None;
     let mut pending_trust_recheck: Option<Instant> = None;
 
+    // Estado adaptativo do watcher do Explorador de Arquivos (`FileTreeState`).
+    let mut tree_root: Option<PathBuf> = None;
+    let mut expanded_tree_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut tree_only_watched: HashSet<PathBuf> = HashSet::new();
+    let mut pending_tree_dirs: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut pending_tree_rescan: Option<Instant> = None;
+    let mut pending_gitignore_rebuild = false;
+    let mut pending_git_status_refresh: Option<Instant> = None;
+
     loop {
         let next_doc_due = pending_docs.values().map(|(_, due)| *due).min();
         let next_cfg_due = pending_config.as_ref().map(|(_, due)| *due);
-        let next_due = [next_doc_due, next_cfg_due, pending_trust_recheck]
-            .into_iter()
-            .flatten()
-            .min();
+        let next_tree_dir_due = pending_tree_dirs.values().copied().min();
+        let next_due = [
+            next_doc_due,
+            next_cfg_due,
+            pending_trust_recheck,
+            next_tree_dir_due,
+            pending_tree_rescan,
+            pending_git_status_refresh,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         let timeout = next_due.map(|due| due.saturating_duration_since(Instant::now()));
 
@@ -1702,6 +1921,7 @@ fn run_watcher_thread(
                 }) => {
                     let norm_dir = normalize_dir(&parent_dir);
                     let full_path = norm_dir.join(file_name.as_str());
+                    non_tree_watched_dirs.insert(norm_dir.clone());
                     register_watch_dir(&mut watcher, &mut watched_dirs, &norm_dir, &event_tx, &wake);
 
                     let key = (norm_dir, normalize_filename(file_name.as_str()));
@@ -1716,14 +1936,14 @@ fn run_watcher_thread(
                 }) => {
                     let norm_dir = normalize_dir(&parent_dir);
                     let full_path = norm_dir.join(file_name.as_str());
+                    non_tree_watched_dirs.insert(norm_dir.clone());
                     register_watch_dir(&mut watcher, &mut watched_dirs, &norm_dir, &event_tx, &wake);
                     let key = (norm_dir, normalize_filename(file_name.as_str()));
                     config_target = Some((key, full_path));
                 }
                 Ok(WatcherCmd::WatchWorkspaceTrust { workspace_root }) => {
                     let norm_ws = normalize_dir(&workspace_root);
-                    // Vigia o diretório pai (raiz do workspace) para detectar criação/remoção de `.koda/`
-                    // e a própria pasta `.koda/` (recursiva) se já existir.
+                    non_tree_watched_dirs.insert(norm_ws.clone());
                     register_watch_dir(&mut watcher, &mut watched_dirs, &norm_ws, &event_tx, &wake);
                     let koda_dir = norm_ws.join(".koda");
                     if koda_dir.is_dir()
@@ -1733,11 +1953,98 @@ fn run_watcher_thread(
                     }
                     trust_ws_root = Some(norm_ws);
                 }
+                Ok(WatcherCmd::SetTreeRoot { root }) => {
+                    let norm_root = normalize_dir(&root);
+                    // Limpa quaisquer watches anteriores da árvore antes de registrar a nova raiz.
+                    clear_tree_watches(
+                        &mut watcher,
+                        &mut tree_only_watched,
+                        &mut watched_dirs,
+                        &non_tree_watched_dirs,
+                    );
+                    expanded_tree_dirs.clear();
+                    pending_tree_dirs.clear();
+                    pending_tree_rescan = None;
+
+                    expanded_tree_dirs.insert(norm_root.clone());
+                    #[cfg(target_os = "linux")]
+                    {
+                        if !watched_dirs.contains(&norm_root) {
+                            register_watch_dir(
+                                &mut watcher,
+                                &mut watched_dirs,
+                                &norm_root,
+                                &event_tx,
+                                &wake,
+                            );
+                            tree_only_watched.insert(norm_root.clone());
+                        }
+                        let git_dir = norm_root.join(".git");
+                        if git_dir.is_dir() && !watched_dirs.contains(&git_dir) {
+                            register_watch_dir(
+                                &mut watcher,
+                                &mut watched_dirs,
+                                &git_dir,
+                                &event_tx,
+                                &wake,
+                            );
+                            tree_only_watched.insert(git_dir);
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        if let Some(w) = watcher.as_mut()
+                            && w.watch(&norm_root, RecursiveMode::Recursive).is_ok()
+                        {
+                            watched_dirs.insert(norm_root.clone());
+                            tree_only_watched.insert(norm_root.clone());
+                        }
+                    }
+                    tree_root = Some(norm_root);
+                }
+                Ok(WatcherCmd::WatchTreeDir { dir }) => {
+                    let norm_dir = normalize_dir(&dir);
+                    expanded_tree_dirs.insert(norm_dir.clone());
+                    #[cfg(target_os = "linux")]
+                    {
+                        if !watched_dirs.contains(&norm_dir) {
+                            register_watch_dir(
+                                &mut watcher,
+                                &mut watched_dirs,
+                                &norm_dir,
+                                &event_tx,
+                                &wake,
+                            );
+                            tree_only_watched.insert(norm_dir);
+                        }
+                    }
+                }
+                Ok(WatcherCmd::UnwatchTreeDir { dir }) => {
+                    let norm_dir = normalize_dir(&dir);
+                    if tree_root.as_ref() != Some(&norm_dir) {
+                        expanded_tree_dirs.remove(&norm_dir);
+                        pending_tree_dirs.remove(&norm_dir);
+                        #[cfg(target_os = "linux")]
+                        {
+                            if tree_only_watched.remove(&norm_dir)
+                                && !non_tree_watched_dirs.contains(&norm_dir)
+                            {
+                                watched_dirs.remove(&norm_dir);
+                                if let Some(w) = watcher.as_mut() {
+                                    let _ = w.unwatch(&norm_dir);
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok(WatcherCmd::Shutdown) | Err(_) => break,
             },
             Ok(oper) if oper.index() == raw_idx => match oper.recv(&raw_rx) {
                 Ok(Ok(fs_event)) => {
                     let now = Instant::now();
+                    if fs_event.need_rescan() {
+                        pending_tree_rescan = Some(now + TREE_WATCHER_DEBOUNCE);
+                    }
                     if let Some(ref ws_root) = trust_ws_root
                         && event_touches_koda_dir(&fs_event, ws_root)
                     {
@@ -1749,6 +2056,15 @@ fn run_watcher_thread(
                         }
                         pending_trust_recheck = Some(now + CONFIG_WATCHER_DEBOUNCE);
                     }
+                    process_tree_notify_event(
+                        &fs_event,
+                        &expanded_tree_dirs,
+                        &mut pending_tree_dirs,
+                        &mut pending_tree_rescan,
+                        &mut pending_gitignore_rebuild,
+                        &mut pending_git_status_refresh,
+                        now,
+                    );
                     process_notify_event(
                         &fs_event,
                         &doc_targets,
@@ -1786,7 +2102,6 @@ fn run_watcher_thread(
         }
 
         // 2. Recarrega e valida `config.toml` fora da thread principal após debounce de 200 ms.
-        // Nota: recarrega mesmo após self-save (editar `config.toml` dentro do próprio `koda`!).
         if let Some((path, due)) = pending_config.clone()
             && now >= due
         {
@@ -1803,9 +2118,114 @@ fn run_watcher_thread(
                 evaluate_trust_and_emit(ws_root, &event_tx, &wake);
             }
         }
+
+        // 4. Trata `Flag::Rescan` ou edição de `.gitignore`: reconstrói matcher e recarrega pastas expandidas.
+        if let Some(due) = pending_tree_rescan
+            && now >= due
+        {
+            pending_tree_rescan = None;
+            pending_tree_dirs.clear();
+            if pending_gitignore_rebuild {
+                pending_gitignore_rebuild = false;
+                let _ = file_tree_tx.send(FileTreeJob::RebuildIgnoreMatcher);
+            }
+            let _ = event_tx.send(WorkerEvent::FileTreeRescanExpanded);
+            wake.wake();
+        }
+
+        // 5. Emite diretórios expandidos alterados após debounce de 150 ms.
+        let mut ready_dirs = Vec::new();
+        for (dir, due) in &pending_tree_dirs {
+            if now >= *due {
+                ready_dirs.push(dir.clone());
+            }
+        }
+        if !ready_dirs.is_empty() {
+            for dir in &ready_dirs {
+                pending_tree_dirs.remove(dir);
+            }
+            let _ = event_tx.send(WorkerEvent::FileTreeDirsChanged { dirs: ready_dirs });
+            wake.wake();
+        }
+
+        // 6. Dispara atualização de status Git ao detectar alteração em `.git/HEAD` ou `.git/index`.
+        if let Some(due) = pending_git_status_refresh
+            && now >= due
+        {
+            pending_git_status_refresh = None;
+            let _ = git_tx.send(GitJob::RefreshStatus);
+        }
     }
 
+    // Desregistra todos os watches ativos antes de encerrar a thread.
+    clear_tree_watches(
+        &mut watcher,
+        &mut tree_only_watched,
+        &mut watched_dirs,
+        &non_tree_watched_dirs,
+    );
     drop(watcher);
+}
+
+fn clear_tree_watches(
+    watcher: &mut Option<RecommendedWatcher>,
+    tree_only_watched: &mut HashSet<PathBuf>,
+    watched_dirs: &mut HashSet<PathBuf>,
+    non_tree_watched_dirs: &HashSet<PathBuf>,
+) {
+    for dir in tree_only_watched.drain() {
+        if !non_tree_watched_dirs.contains(&dir) {
+            watched_dirs.remove(&dir);
+            if let Some(w) = watcher.as_mut() {
+                let _ = w.unwatch(&dir);
+            }
+        }
+    }
+}
+
+fn process_tree_notify_event(
+    event: &Event,
+    expanded_tree_dirs: &HashSet<PathBuf>,
+    pending_tree_dirs: &mut HashMap<PathBuf, Instant>,
+    pending_tree_rescan: &mut Option<Instant>,
+    pending_gitignore_rebuild: &mut bool,
+    pending_git_status_refresh: &mut Option<Instant>,
+    now: Instant,
+) {
+    if matches!(event.kind, EventKind::Access(_)) || expanded_tree_dirs.is_empty() {
+        return;
+    }
+
+    for path in &event.paths {
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name.eq_ignore_ascii_case(".gitignore")
+            || file_name.eq_ignore_ascii_case(".ignore")
+            || (file_name.eq_ignore_ascii_case("exclude")
+                && path.components().any(|c| {
+                    matches!(c, Component::Normal(s) if s.to_str().is_some_and(|x| x.eq_ignore_ascii_case(".git")))
+                }))
+        {
+            *pending_gitignore_rebuild = true;
+            *pending_tree_rescan = Some(now + TREE_WATCHER_DEBOUNCE);
+        }
+
+        if path.components().any(|c| {
+            matches!(c, Component::Normal(s) if s.to_str().is_some_and(|x| x.eq_ignore_ascii_case(".git")))
+        }) {
+            if file_name.eq_ignore_ascii_case("HEAD") || file_name.eq_ignore_ascii_case("index") {
+                *pending_git_status_refresh = Some(now + TREE_WATCHER_DEBOUNCE);
+            }
+            continue;
+        }
+
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            continue;
+        };
+        let norm_parent = normalize_dir(parent);
+        if expanded_tree_dirs.contains(&norm_parent) {
+            pending_tree_dirs.insert(norm_parent, now + TREE_WATCHER_DEBOUNCE);
+        }
+    }
 }
 
 fn event_touches_koda_dir(event: &Event, workspace_root: &Path) -> bool {
@@ -2076,6 +2496,501 @@ mod tests {
 
         pool.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_tree_worker_and_adaptive_watcher_detect_expanded_dir_changes_and_ignore_collapsed() {
+        let dir = temp_test_dir("tree_adaptive_watch");
+        let sub_a = dir.join("sub_a");
+        let sub_b = dir.join("sub_b");
+        std::fs::create_dir_all(&sub_a).expect("sub_a");
+        std::fs::create_dir_all(&sub_b).expect("sub_b");
+        std::fs::write(sub_a.join("one.rs"), "fn one() {}").expect("one");
+
+        let wake = WakeHandle::for_test(Arc::new(AtomicUsize::new(0)));
+        let mut pool = WorkerPool::start(wake);
+
+        pool.submit(WorkerJob::FileTreeSetRoot {
+            root: dir.clone(),
+            open_sidebar: true,
+        });
+        let root_entries = wait_for_event(&pool, Duration::from_secs(3), |ev| match ev {
+            WorkerEvent::FileTreeRootLoaded { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .expect("FileTreeRootLoaded");
+        assert_eq!(root_entries.len(), 2);
+
+        // Expande `sub_a` -> registra watch adaptativo.
+        pool.submit(WorkerJob::FileTreeWatchDir {
+            path: sub_a.clone(),
+        });
+        thread::sleep(Duration::from_millis(120));
+
+        // Cria arquivo dentro de `sub_a` (expandido) -> deve notificar `FileTreeDirsChanged`.
+        std::fs::write(sub_a.join("added.rs"), "fn added() {}").expect("added");
+        let changed = wait_for_event(&pool, Duration::from_secs(3), |ev| match ev {
+            WorkerEvent::FileTreeDirsChanged { dirs } => Some(dirs),
+            _ => None,
+        });
+        assert!(
+            changed.is_some(),
+            "adaptive watcher must emit FileTreeDirsChanged for expanded directory"
+        );
+
+        // Recolhe `sub_a` -> chama `unwatch()` no Linux / remove do filtro O(1) no Windows/macOS.
+        pool.submit(WorkerJob::FileTreeUnwatchDir {
+            path: sub_a.clone(),
+        });
+        thread::sleep(Duration::from_millis(120));
+
+        // Cria arquivo dentro de `sub_b` (nunca expandido) -> filtrado em O(1) sem recarregar.
+        std::fs::write(sub_b.join("ignored_ev.rs"), "fn x() {}").expect("sub_b file");
+        let unexpected = wait_for_event(&pool, Duration::from_millis(350), |ev| match ev {
+            WorkerEvent::FileTreeDirsChanged { dirs }
+                if dirs.iter().any(|d| d.ends_with("sub_b")) =>
+            {
+                Some(dirs)
+            }
+            _ => None,
+        });
+        assert!(
+            unexpected.is_none(),
+            "collapsed directory must not trigger FileTreeDirsChanged"
+        );
+
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Suíte empírica `--release` da Fase 6A: mede RSS antes e depois de expandir múltiplas
+    /// pastas da sidebar em um repositório grande, ativar gutter diffs + inline blame e dobrar
+    /// blocos aninhados (`FoldMap`), validando ausência de vazamento de watches e processos `git`.
+    #[test]
+    #[ignore = "benchmark empírico --release executado sob demanda para docs/benchmarks/baseline-phase6a-v0.6.md"]
+    fn phase6a_empirical_release_baseline() {
+        use koda_core::{Action, CoreEffect, EditorCore, InputEvent, TrustState};
+        use koda_git::GitTrust;
+        use koda_text::MonospaceMeasurer;
+
+        fn sample_rss_kib() -> (u64, u64) {
+            #[cfg(windows)]
+            {
+                let pid = std::process::id();
+                let out = std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        &format!(
+                            "$p = Get-Process -Id {pid}; Write-Output \"$($p.WorkingSet64) $($p.PrivateMemorySize64)\""
+                        ),
+                    ])
+                    .output()
+                    .ok();
+                if let Some(o) = out {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    let mut it = s.split_whitespace();
+                    let ws = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let pv = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    return (ws / 1024, pv / 1024);
+                }
+                (0, 0)
+            }
+            #[cfg(not(windows))]
+            {
+                (0, 0)
+            }
+        }
+
+        fn count_git_processes() -> usize {
+            #[cfg(windows)]
+            {
+                let out = std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        "@(Get-Process -Name git -ErrorAction SilentlyContinue).Count",
+                    ])
+                    .output()
+                    .ok();
+                out.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+                    .unwrap_or(0)
+            }
+            #[cfg(not(windows))]
+            {
+                0
+            }
+        }
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .to_path_buf();
+        let large_file = repo_root
+            .join("crates")
+            .join("koda-core")
+            .join("src")
+            .join("editor.rs");
+
+        let (ws0, pv0) = sample_rss_kib();
+        let git_before = count_git_processes();
+        println!(
+            "PHASE6A_STAGE stage=0_baseline ws_mib={:.2} priv_mib={:.2} git_procs={git_before}",
+            ws0 as f64 / 1024.0,
+            pv0 as f64 / 1024.0
+        );
+
+        let measurer = MonospaceMeasurer::default();
+        let mut editor = EditorCore::new();
+        editor.set_trust_state(TrustState::Trusted);
+        let wake = WakeHandle::for_test(Arc::new(AtomicUsize::new(0)));
+        let mut pool = WorkerPool::start(wake);
+
+        // 1. Inicializa raiz do repositório real (`koda-edit`) + Git trusted.
+        let t_root = Instant::now();
+        pool.submit(WorkerJob::SetWorkspaceRoot {
+            root: repo_root.clone(),
+        });
+        pool.submit(WorkerJob::GitSetTrust {
+            trust: GitTrust::Trusted,
+        });
+        pool.submit(WorkerJob::FileTreeSetRoot {
+            root: repo_root.clone(),
+            open_sidebar: true,
+        });
+
+        let root_ev = wait_for_event(&pool, Duration::from_secs(5), |ev| match ev {
+            WorkerEvent::FileTreeRootLoaded {
+                root,
+                root_file_id,
+                entries,
+                open_sidebar,
+            } => Some((root, root_file_id, entries, open_sidebar)),
+            _ => None,
+        })
+        .expect("root loaded");
+        let root_ms = t_root.elapsed().as_secs_f64() * 1000.0;
+        let init_effs = editor.dispatch(
+            InputEvent::FileTreeSetRoot {
+                root: root_ev.0,
+                root_file_id: root_ev.1,
+                entries: root_ev.2,
+                open_sidebar: root_ev.3,
+            },
+            &measurer,
+        );
+        for eff in init_effs {
+            if let CoreEffect::FileTreeReadDir {
+                node_id,
+                path,
+                ancestor_file_ids,
+                generation,
+            } = eff
+            {
+                pool.submit(WorkerJob::FileTreeReadDir {
+                    node_id,
+                    path,
+                    ancestor_file_ids,
+                    generation,
+                });
+            }
+        }
+
+        // Aguarda status Git inicial para propagar badges na sidebar.
+        if let Some((head, file_masks, dir_masks)) =
+            wait_for_event(&pool, Duration::from_secs(5), |ev| match ev {
+                WorkerEvent::GitStatusUpdated {
+                    head,
+                    file_masks,
+                    dir_masks,
+                } => Some((head, file_masks, dir_masks)),
+                _ => None,
+            })
+        {
+            editor.dispatch(
+                InputEvent::GitStatusUpdated {
+                    head,
+                    file_masks,
+                    dir_masks,
+                },
+                &measurer,
+            );
+        }
+
+        let (ws1, pv1) = sample_rss_kib();
+        println!(
+            "PHASE6A_STAGE stage=1_root_open root_ms={root_ms:.2} arena_nodes={} visible_rows={} ws_mib={:.2} priv_mib={:.2}",
+            editor.file_tree().live_node_count(),
+            editor.file_tree().visible_rows().len(),
+            ws1 as f64 / 1024.0,
+            pv1 as f64 / 1024.0
+        );
+
+        // 2. Expande múltiplas pastas da sidebar (`crates/`, cada crate, `src/`, `docs/`, etc.).
+        let t_expand = Instant::now();
+        let mut expanded_count = 0usize;
+        let mut watch_count = 0usize;
+        for _round in 0..4 {
+            let dirs_to_expand: Vec<koda_core::NodeId> = editor
+                .file_tree()
+                .visible_rows()
+                .iter()
+                .copied()
+                .filter(|&nid| {
+                    editor.file_tree().node(nid).is_some_and(|n| {
+                        n.is_dir() && !n.is_expanded() && !n.is_ignored() && !n.is_symlink()
+                    })
+                })
+                .collect();
+            if dirs_to_expand.is_empty() {
+                break;
+            }
+            let mut pending = 0usize;
+            for nid in dirs_to_expand {
+                let (req, watches) = editor.file_tree_mut().expand_dir(nid);
+                for w in watches {
+                    watch_count += 1;
+                    pool.submit(WorkerJob::FileTreeWatchDir { path: w });
+                }
+                if let Some(r) = req {
+                    expanded_count += 1;
+                    pending += 1;
+                    pool.submit(WorkerJob::FileTreeReadDir {
+                        node_id: r.node_id.0,
+                        path: r.path,
+                        ancestor_file_ids: r.ancestor_file_ids,
+                        generation: r.generation,
+                    });
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pending > 0 && Instant::now() < deadline {
+                if let Some(WorkerEvent::FileTreeDirLoaded {
+                    node_id,
+                    path,
+                    generation,
+                    dir_file_id,
+                    entries,
+                    symlink_cycle,
+                    error,
+                }) = pool.try_recv()
+                {
+                    pending -= 1;
+                    let effs = editor.dispatch(
+                        InputEvent::FileTreeDirLoaded {
+                            node_id,
+                            path,
+                            generation,
+                            dir_file_id,
+                            entries,
+                            symlink_cycle,
+                            error,
+                        },
+                        &measurer,
+                    );
+                    for eff in effs {
+                        match eff {
+                            CoreEffect::FileTreeWatchDir { path } => {
+                                watch_count += 1;
+                                pool.submit(WorkerJob::FileTreeWatchDir { path });
+                            }
+                            CoreEffect::FileTreeReadDir {
+                                node_id,
+                                path,
+                                ancestor_file_ids,
+                                generation,
+                            } => {
+                                expanded_count += 1;
+                                pending += 1;
+                                pool.submit(WorkerJob::FileTreeReadDir {
+                                    node_id,
+                                    path,
+                                    ancestor_file_ids,
+                                    generation,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        let expand_ms = t_expand.elapsed().as_secs_f64() * 1000.0;
+
+        // Mede filtro rápido inline `frizbee` + projeção de RenderFrame virtualizado.
+        let t_filter = Instant::now();
+        editor.file_tree_mut().start_filter();
+        editor.file_tree_mut().filter_input_mut().insert_str("editor");
+        editor.file_tree_mut().rebuild_filtered_rows();
+        let filter_us = t_filter.elapsed().as_micros();
+        let filter_hits = editor.file_tree().display_row_count();
+        editor.file_tree_mut().clear_filter();
+
+        let t_frame = Instant::now();
+        let frame = editor.build_render_frame((1280.0, 800.0), &measurer);
+        let sidebar_frame_us = t_frame.elapsed().as_micros();
+        let projected_sidebar_rows = frame.sidebar.as_ref().map_or(0, |s| s.rows.len());
+
+        let (ws2, pv2) = sample_rss_kib();
+        println!(
+            "PHASE6A_STAGE stage=2_sidebar_expanded dirs_expanded={expanded_count} watches_reg={watch_count} expand_ms={expand_ms:.2} arena_nodes={} arena_kib={:.2} visible_rows={} projected_rows={projected_sidebar_rows} filter_us={filter_us} filter_hits={filter_hits} frame_us={sidebar_frame_us} ws_mib={:.2} priv_mib={:.2}",
+            editor.file_tree().live_node_count(),
+            (editor.file_tree().arena_len() * std::mem::size_of::<koda_core::TreeNode>()) as f64
+                / 1024.0,
+            editor.file_tree().visible_rows().len(),
+            ws2 as f64 / 1024.0,
+            pv2 as f64 / 1024.0
+        );
+
+        // 3. Abre `editor.rs` (~6.600 linhas) + ativa gutter diffs (`imara-diff`) + inline blame.
+        let t_git = Instant::now();
+        let buf = TextBuffer::open_file(&large_file).expect("open editor.rs");
+        let file_bytes = buf.len();
+        let file_lines = buf.line_count();
+        let open_effs = editor.dispatch(
+            InputEvent::FileLoaded {
+                path: large_file.clone(),
+                buffer: buf,
+            },
+            &measurer,
+        );
+        for eff in open_effs {
+            if let CoreEffect::GitRefreshDocument {
+                doc_id,
+                path,
+                rev,
+                snapshot,
+                max_bytes,
+                max_line_bytes,
+                force_reload_base,
+            } = eff
+            {
+                pool.submit(WorkerJob::GitRefreshDocument {
+                    doc_id,
+                    path,
+                    rev,
+                    snapshot,
+                    max_bytes,
+                    max_line_bytes,
+                    force_reload_base,
+                });
+            }
+        }
+        let hunks_ev = wait_for_event(&pool, Duration::from_secs(10), |ev| match ev {
+            WorkerEvent::GitHunksUpdated { doc_id, rev, index } => Some((doc_id, rev, index)),
+            _ => None,
+        })
+        .expect("GitHunksUpdated");
+        let gutter_diff_ms = t_git.elapsed().as_secs_f64() * 1000.0;
+        let hunk_count = hunks_ev.2.as_ref().map_or(0, |idx| idx.hunks().len());
+        editor.dispatch(
+            InputEvent::GitHunksUpdated {
+                doc_id: hunks_ev.0,
+                rev: hunks_ev.1,
+                index: hunks_ev.2,
+            },
+            &measurer,
+        );
+
+        let t_blame = Instant::now();
+        let blame_effs = editor.dispatch(InputEvent::Action(Action::ToggleInlineBlame), &measurer);
+        for eff in blame_effs {
+            if let CoreEffect::GitRequestBlame {
+                doc_id,
+                path,
+                rev,
+                snapshot,
+                line_0based,
+            } = eff
+            {
+                pool.submit(WorkerJob::GitRequestBlame {
+                    doc_id,
+                    path,
+                    rev,
+                    snapshot,
+                    line_0based,
+                });
+            }
+        }
+        let blame_ev = wait_for_event(&pool, Duration::from_secs(10), |ev| match ev {
+            WorkerEvent::GitBlameReady {
+                doc_id,
+                rev,
+                line_0based,
+                blame,
+            } => Some((doc_id, rev, line_0based, blame)),
+            _ => None,
+        })
+        .expect("GitBlameReady");
+        let blame_ms = t_blame.elapsed().as_secs_f64() * 1000.0;
+        editor.dispatch(
+            InputEvent::GitBlameReady {
+                doc_id: blame_ev.0,
+                rev: blame_ev.1,
+                line_0based: blame_ev.2,
+                blame: blame_ev.3,
+            },
+            &measurer,
+        );
+
+        let (ws3, pv3) = sample_rss_kib();
+        println!(
+            "PHASE6A_STAGE stage=3_git_diff_and_blame file_bytes={file_bytes} file_lines={file_lines} hunks={hunk_count} gutter_diff_ms={gutter_diff_ms:.2} blame_ms={blame_ms:.2} ws_mib={:.2} priv_mib={:.2}",
+            ws3 as f64 / 1024.0,
+            pv3 as f64 / 1024.0
+        );
+
+        // 4. Dobra blocos aninhados (`FoldAll` + `FoldLevel(2)` + `build_render_frame`).
+        let t_fold = Instant::now();
+        editor.dispatch(InputEvent::Action(Action::FoldAll), &measurer);
+        let fold_all_us = t_fold.elapsed().as_micros();
+        let active_folds = editor
+            .workspace()
+            .active_document_id()
+            .and_then(|id| editor.workspace().document(id))
+            .map_or(0, |d| d.fold_snapshot().merged_folds().len());
+        let t_fold_frame = Instant::now();
+        let folded_frame = editor.build_render_frame((1280.0, 800.0), &measurer);
+        let folded_frame_us = t_fold_frame.elapsed().as_micros();
+        assert!(!folded_frame.panes.is_empty());
+
+        let (ws4, pv4) = sample_rss_kib();
+        println!(
+            "PHASE6A_STAGE stage=4_nested_folds merged_folds={active_folds} fold_all_us={fold_all_us} folded_frame_us={folded_frame_us} ws_mib={:.2} priv_mib={:.2}",
+            ws4 as f64 / 1024.0,
+            pv4 as f64 / 1024.0
+        );
+
+        // 5. Recolhe todas as pastas expandidas (validando emissão de unwatch) e encerra o pool.
+        let top_dirs: Vec<koda_core::NodeId> = editor
+            .file_tree()
+            .children_of(koda_core::NodeId::ROOT)
+            .to_vec();
+        let mut unwatch_count = 0usize;
+        for nid in top_dirs {
+            for path in editor.file_tree_mut().collapse_dir(nid) {
+                unwatch_count += 1;
+                pool.submit(WorkerJob::FileTreeUnwatchDir { path });
+            }
+        }
+        assert!(editor.file_tree().expanded_subdir_paths().is_empty());
+        pool.shutdown();
+        thread::sleep(Duration::from_millis(100));
+
+        let git_after = count_git_processes();
+        let (ws5, pv5) = sample_rss_kib();
+        println!(
+            "PHASE6A_STAGE stage=5_collapsed_shutdown unwatch_emitted={unwatch_count} git_procs_before={git_before} git_procs_after={git_after} ws_mib={:.2} priv_mib={:.2}",
+            ws5 as f64 / 1024.0,
+            pv5 as f64 / 1024.0
+        );
+        assert_eq!(
+            git_after, git_before,
+            "zero lingering git processes after shutdown"
+        );
     }
 
     fn wait_for_event<T>(

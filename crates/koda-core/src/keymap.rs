@@ -54,6 +54,8 @@ pub enum FocusTarget {
     /// Área de edição de texto do painel ativo.
     #[default]
     Editor,
+    /// Barra lateral do Explorador de Arquivos virtualizado (`SidebarDock`).
+    Sidebar,
     /// Barra de status.
     StatusBar,
     /// Sobreposição / diálogo / paleta.
@@ -599,6 +601,98 @@ impl KeyResolver {
             Action::ToggleInlineBlame,
         );
 
+        // Explorador de Arquivos Virtualizado e Layout Ortogonal (Etapa 6A.3)
+        r.bind(KeyStroke::char('b', ctrl), Action::ToggleSidebar);
+        r.bind(KeyStroke::char('0', ctrl), Action::FocusSidebar);
+        r.bind(KeyStroke::char('1', ctrl), Action::FocusEditor);
+
+        let sidebar_ctx = ContextMatcher::always().in_focus(FocusTarget::Sidebar);
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::ArrowDown, none),
+            sidebar_ctx,
+            Action::SidebarMoveSelection(1),
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::ArrowUp, none),
+            sidebar_ctx,
+            Action::SidebarMoveSelection(-1),
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::PageDown, none),
+            sidebar_ctx,
+            Action::SidebarMoveSelection(12),
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::PageUp, none),
+            sidebar_ctx,
+            Action::SidebarMoveSelection(-12),
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Home, none),
+            sidebar_ctx,
+            Action::SidebarSelectFirst,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::End, none),
+            sidebar_ctx,
+            Action::SidebarSelectLast,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::ArrowRight, none),
+            sidebar_ctx,
+            Action::SidebarExpandOrEnter,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::ArrowLeft, none),
+            sidebar_ctx,
+            Action::SidebarCollapseOrParent,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Enter, none),
+            sidebar_ctx,
+            Action::SidebarActivateSelected,
+        );
+        r.bind_with_context(
+            KeyStroke::char('/', none),
+            sidebar_ctx,
+            Action::SidebarStartFilter,
+        );
+        r.bind_with_context(
+            KeyStroke::char('a', none),
+            sidebar_ctx,
+            Action::SidebarPromptCreateFile,
+        );
+        r.bind_with_context(
+            KeyStroke::char('a', shift),
+            sidebar_ctx,
+            Action::SidebarPromptCreateDir,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::F(2), none),
+            sidebar_ctx,
+            Action::SidebarPromptRename,
+        );
+        r.bind_with_context(
+            KeyStroke::char('r', none),
+            sidebar_ctx,
+            Action::SidebarPromptRename,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Delete, none),
+            sidebar_ctx,
+            Action::SidebarPromptDeleteTrash,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Delete, shift),
+            sidebar_ctx,
+            Action::SidebarPromptDeletePermanent,
+        );
+        r.bind_with_context(
+            KeyStroke::named(NamedKey::Escape, none),
+            sidebar_ctx,
+            Action::FocusEditor,
+        );
+
         // Contexto SnippetActive (Tab / Shift+Tab / Escape — tem precedência sobre inserção de Tab)
         let snippet_ctx = ContextMatcher::always()
             .require_flags(ContextFlags::SNIPPET_ACTIVE)
@@ -970,6 +1064,7 @@ pub fn parse_context_matcher(raw: &str) -> Option<ContextMatcher> {
         };
         match name.as_str() {
             "editor" if !negated => matcher = matcher.in_focus(FocusTarget::Editor),
+            "sidebar" if !negated => matcher = matcher.in_focus(FocusTarget::Sidebar),
             "overlay" if !negated => matcher = matcher.in_focus(FocusTarget::Overlay),
             "status_bar" if !negated => matcher = matcher.in_focus(FocusTarget::StatusBar),
             "normal" if !negated => matcher = matcher.in_mode(EditorMode::Normal),

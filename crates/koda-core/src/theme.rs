@@ -292,13 +292,35 @@ pub enum ThemeRole {
     GitGutterDeleted,
     /// Cor esmaecida do texto de *inline blame* Git na linha ativa.
     GitInlineBlameFg,
+    /// Fundo principal da barra lateral do Explorador de Arquivos (`SidebarDock`).
+    SidebarBg,
+    /// Cor padrão do texto dos itens da barra lateral.
+    SidebarFg,
+    /// Cor de fundo da linha selecionada na barra lateral.
+    SidebarSelectedBg,
+    /// Cor de fundo sutil da linha sob o ponteiro do mouse (*hover*) na barra lateral.
+    SidebarHoverBg,
+    /// Cor esmaecida para entradas ignoradas pelo `.gitignore` na barra lateral.
+    SidebarIgnoredFg,
+    /// Cor do cabeçalho da barra lateral (nome da raiz do workspace).
+    SidebarHeaderFg,
+    /// Cor do badge Git `A` (Added) no explorador.
+    GitStatusAdded,
+    /// Cor do badge Git `M` (Modified) no explorador.
+    GitStatusModified,
+    /// Cor do badge Git `D` (Deleted) no explorador.
+    GitStatusDeleted,
+    /// Cor do badge Git `U` (Untracked) no explorador.
+    GitStatusUntracked,
+    /// Cor do badge Git `!` (Conflict) no explorador.
+    GitStatusConflict,
     /// Papel de destaque sintático indexado por `u16` (alinhado a [`syntax_role`]).
     Syntax(u16),
 }
 
 impl ThemeRole {
     /// Quantidade de papéis fixos de interface.
-    pub const UI_COUNT: usize = 48;
+    pub const UI_COUNT: usize = 59;
 
     /// Quantidade total de papéis (UI + sintaxe) suportados pelo [`Theme`].
     pub const COUNT: usize = Self::UI_COUNT + syntax_role::COUNT;
@@ -354,6 +376,17 @@ impl ThemeRole {
             Self::GitGutterModified => 45,
             Self::GitGutterDeleted => 46,
             Self::GitInlineBlameFg => 47,
+            Self::SidebarBg => 48,
+            Self::SidebarFg => 49,
+            Self::SidebarSelectedBg => 50,
+            Self::SidebarHoverBg => 51,
+            Self::SidebarIgnoredFg => 52,
+            Self::SidebarHeaderFg => 53,
+            Self::GitStatusAdded => 54,
+            Self::GitStatusModified => 55,
+            Self::GitStatusDeleted => 56,
+            Self::GitStatusUntracked => 57,
+            Self::GitStatusConflict => 58,
             Self::Syntax(_) => return None,
         })
     }
@@ -444,6 +477,17 @@ impl ThemeRole {
             "git_gutter_modified" => Self::GitGutterModified,
             "git_gutter_deleted" => Self::GitGutterDeleted,
             "git_inline_blame_fg" => Self::GitInlineBlameFg,
+            "sidebar_bg" => Self::SidebarBg,
+            "sidebar_fg" => Self::SidebarFg,
+            "sidebar_selected_bg" => Self::SidebarSelectedBg,
+            "sidebar_hover_bg" => Self::SidebarHoverBg,
+            "sidebar_ignored_fg" => Self::SidebarIgnoredFg,
+            "sidebar_header_fg" => Self::SidebarHeaderFg,
+            "git_status_added" => Self::GitStatusAdded,
+            "git_status_modified" => Self::GitStatusModified,
+            "git_status_deleted" => Self::GitStatusDeleted,
+            "git_status_untracked" => Self::GitStatusUntracked,
+            "git_status_conflict" => Self::GitStatusConflict,
             _ => return None,
         })
     }
@@ -586,6 +630,17 @@ impl Theme {
                 Style::fg(Rgba8::from_hex_rgb(0x3B82F6)),                                 // GitGutterModified
                 Style::fg(Rgba8::from_hex_rgb(0xEF4444)),                                 // GitGutterDeleted
                 Style::fg(Rgba8::from_hex_rgb(0x64748B)).with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)), // GitInlineBlameFg
+                Style::fg_bg(Rgba8::from_hex_rgb(0xCBD5E1), Rgba8::from_hex_rgb(0x111318)), // SidebarBg
+                Style::fg(Rgba8::from_hex_rgb(0xCBD5E1)),                                 // SidebarFg
+                Style::fg_bg(Rgba8::from_hex_rgb(0xF8FAFC), Rgba8::from_hex_rgb(0x243045)), // SidebarSelectedBg
+                Style::fg_bg(Rgba8::from_hex_rgb(0xE2E8F0), Rgba8::from_hex_rgb(0x1A1F2B)), // SidebarHoverBg
+                Style::fg(Rgba8::from_hex_rgb(0x5E6A7D)).with_attrs(StyleAttrs::DIM),     // SidebarIgnoredFg
+                Style::fg(Rgba8::from_hex_rgb(0x94A3B8)).with_attrs(StyleAttrs::BOLD),    // SidebarHeaderFg
+                Style::fg(Rgba8::from_hex_rgb(0x4ADE80)).with_attrs(StyleAttrs::BOLD),    // GitStatusAdded
+                Style::fg(Rgba8::from_hex_rgb(0x60A5FA)).with_attrs(StyleAttrs::BOLD),    // GitStatusModified
+                Style::fg(Rgba8::from_hex_rgb(0xF87171)).with_attrs(StyleAttrs::BOLD),    // GitStatusDeleted
+                Style::fg(Rgba8::from_hex_rgb(0x86EFAC)).with_attrs(StyleAttrs::BOLD),    // GitStatusUntracked
+                Style::fg(Rgba8::from_hex_rgb(0xFBBF24)).with_attrs(StyleAttrs::BOLD),    // GitStatusConflict
             ],
             syntax_styles: [
                 Style::fg(editor_fg),                                                     // 0: Plain
@@ -740,6 +795,17 @@ impl Theme {
                 Style::fg(Rgba8::from_hex_rgb(0x2563EB)),
                 Style::fg(Rgba8::from_hex_rgb(0xDC2626)),
                 Style::fg(Rgba8::from_hex_rgb(0x64748B)).with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)),
+                Style::fg_bg(Rgba8::from_hex_rgb(0x1E293B), Rgba8::from_hex_rgb(0xF1F5F9)),
+                Style::fg(Rgba8::from_hex_rgb(0x1E293B)),
+                Style::fg_bg(Rgba8::from_hex_rgb(0x0F172A), Rgba8::from_hex_rgb(0xDBEAFE)),
+                Style::fg_bg(Rgba8::from_hex_rgb(0x0F172A), Rgba8::from_hex_rgb(0xE2E8F0)),
+                Style::fg(Rgba8::from_hex_rgb(0x94A3B8)).with_attrs(StyleAttrs::DIM),
+                Style::fg(Rgba8::from_hex_rgb(0x475569)).with_attrs(StyleAttrs::BOLD),
+                Style::fg(Rgba8::from_hex_rgb(0x15803D)).with_attrs(StyleAttrs::BOLD),
+                Style::fg(Rgba8::from_hex_rgb(0x1D4ED8)).with_attrs(StyleAttrs::BOLD),
+                Style::fg(Rgba8::from_hex_rgb(0xDC2626)).with_attrs(StyleAttrs::BOLD),
+                Style::fg(Rgba8::from_hex_rgb(0x16A34A)).with_attrs(StyleAttrs::BOLD),
+                Style::fg(Rgba8::from_hex_rgb(0xD97706)).with_attrs(StyleAttrs::BOLD),
             ],
             syntax_styles: [
                 Style::fg(editor_fg),
@@ -847,6 +913,9 @@ impl Theme {
                         | ThemeRole::OverlayItemSelectedBg
                         | ThemeRole::InlayHintBg
                         | ThemeRole::HoverCodeBg
+                        | ThemeRole::SidebarBg
+                        | ThemeRole::SidebarSelectedBg
+                        | ThemeRole::SidebarHoverBg
                 ) {
                     current.bg = Some(color);
                     if matches!(

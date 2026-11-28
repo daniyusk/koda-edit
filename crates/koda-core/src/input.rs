@@ -16,6 +16,7 @@ use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::DocumentId;
 use crate::config::{ConfigDiagnostic, EditorConfig};
 use crate::effect::{FormatTrigger, PluginMarkBatch};
+use crate::file_tree::DirEntryData;
 use crate::git::{GitBlameInfo, GitHeadInfo, GitHunkIndex};
 use crate::lsp::{
     LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspResponsePayload,
@@ -95,6 +96,13 @@ pub enum InputEvent {
     },
     /// Pausa do ponteiro do mouse (*dwell* ~450 ms) sobre a área de texto para disparar `Hover`.
     PointerHoverDwell {
+        /// Coordenada horizontal em pixels no viewport.
+        x: f32,
+        /// Coordenada vertical em pixels no viewport.
+        y: f32,
+    },
+    /// Movimento leve do ponteiro (sem botão pressionado) para atualizar hover na barra lateral.
+    PointerMove {
         /// Coordenada horizontal em pixels no viewport.
         x: f32,
         /// Coordenada vertical em pixels no viewport.
@@ -373,6 +381,53 @@ pub enum InputEvent {
     },
     /// Disparo do timer de *debounce* (~200 ms) para recálculo de gutter diffs após edições.
     GitDiffDebounceTick,
+    /// Inicialização da raiz do Explorador de Arquivos com seus filhos imediatos.
+    FileTreeSetRoot {
+        /// Diretório raiz do workspace.
+        root: PathBuf,
+        /// Identidade `(dev, ino)` da raiz, se disponível.
+        root_file_id: Option<(u64, u64)>,
+        /// Filhos imediatos da raiz classificados via `IncrementalIgnore`.
+        entries: Vec<DirEntryData>,
+        /// Quando `true`, torna o `SidebarDock` visível automaticamente.
+        open_sidebar: bool,
+    },
+    /// Resultado assíncrono de leitura imediata de um diretório expandido na sidebar.
+    FileTreeDirLoaded {
+        /// Identificador do nó diretório na arena.
+        node_id: u32,
+        /// Caminho do diretório lido.
+        path: PathBuf,
+        /// Geração monotônica para descarte de respostas obsoletas.
+        generation: u64,
+        /// Identidade `(dev, ino)` do diretório lido, se disponível.
+        dir_file_id: Option<(u64, u64)>,
+        /// Filhos imediatos lidos.
+        entries: Vec<DirEntryData>,
+        /// `true` quando um ciclo de symlink `(dev, ino)` foi detectado e bloqueado.
+        symlink_cycle: bool,
+        /// Erro recuperável de I/O, se houver.
+        error: Option<CompactString>,
+    },
+    /// Notificação debounced do watcher adaptativo de que diretórios expandidos sofreram mudanças.
+    FileTreeDirsChanged {
+        /// Diretórios expandidos a recarregar.
+        dirs: Vec<PathBuf>,
+    },
+    /// Notificação de `Flag::Rescan` do `notify 9.0.0` (ou edição em `.gitignore`): recarrega apenas
+    /// os diretórios atualmente expandidos.
+    FileTreeRescanExpanded,
+    /// Conclusão de criação, renomeação ou exclusão de arquivo no worker OS.
+    FileTreeOpCompleted {
+        /// Nome curto da operação (`"create"`, `"rename"`, `"delete"`).
+        operation: CompactString,
+        /// Diretório pai afetado a recarregar.
+        affected_dir: PathBuf,
+        /// Caminho criado ou renomeado (para abrir/selecionar opcionalmente).
+        created_or_renamed_path: Option<PathBuf>,
+        /// Erro reportado pelo worker ou guarda de segurança, se houver.
+        error: Option<CompactString>,
+    },
     /// Redimensionamento do viewport da janela em pixels.
     Resize {
         /// Nova largura em pixels.

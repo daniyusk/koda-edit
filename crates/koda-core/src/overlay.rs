@@ -539,6 +539,14 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "git.prev_hunk", label: "Git: Previous Hunk", shortcut: "Shift+Alt+F5" },
     CommandSpec { id: "git.revert_hunk", label: "Git: Revert Hunk", shortcut: "Ctrl+K Ctrl+R" },
     CommandSpec { id: "git.toggle_inline_blame", label: "Git: Toggle Inline Blame", shortcut: "Ctrl+K Ctrl+B" },
+    CommandSpec { id: "view.toggle_sidebar", label: "View: Toggle File Explorer", shortcut: "Ctrl+B" },
+    CommandSpec { id: "view.focus_sidebar", label: "View: Focus File Explorer", shortcut: "Ctrl+0" },
+    CommandSpec { id: "explorer.new_file", label: "Explorer: New File", shortcut: "A (Sidebar)" },
+    CommandSpec { id: "explorer.new_folder", label: "Explorer: New Folder", shortcut: "Shift+A (Sidebar)" },
+    CommandSpec { id: "explorer.rename", label: "Explorer: Rename", shortcut: "F2 (Sidebar)" },
+    CommandSpec { id: "explorer.delete_trash", label: "Explorer: Move to Trash", shortcut: "Del (Sidebar)" },
+    CommandSpec { id: "explorer.delete_permanent", label: "Explorer: Delete Permanently", shortcut: "Shift+Del (Sidebar)" },
+    CommandSpec { id: "explorer.toggle_auto_fold_dirs", label: "Explorer: Toggle Compact Folders", shortcut: "" },
 ];
 
 /// Especificação dinâmica de um comando registrado declarativamente por uma extensão.
@@ -748,6 +756,62 @@ pub struct SignatureHelpState {
     pub data: LspSignatureHelpResult,
 }
 
+/// Operação de arquivo solicitada via prompt modal no Explorador de Arquivos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOpKind {
+    /// Criação de novo arquivo (`OpenOptions::create_new(true)`) dentro de `parent_dir`.
+    CreateFile {
+        /// Diretório pai onde o novo arquivo será criado.
+        parent_dir: std::path::PathBuf,
+    },
+    /// Criação de nova pasta dentro de `parent_dir`.
+    CreateDir {
+        /// Diretório pai onde a nova pasta será criada.
+        parent_dir: std::path::PathBuf,
+    },
+    /// Renomeação de arquivo ou pasta existente.
+    Rename {
+        /// Caminho atual completo em disco.
+        target_path: std::path::PathBuf,
+        /// `true` quando o alvo é um diretório.
+        is_dir: bool,
+    },
+    /// Confirmação para mover arquivo ou pasta para a lixeira nativa do SO (`trash 5.2`).
+    DeleteTrash {
+        /// Caminho completo a mover para a lixeira.
+        target_path: std::path::PathBuf,
+        /// `true` quando o alvo é um diretório.
+        is_dir: bool,
+        /// Nome legível exibido na mensagem de confirmação.
+        display_name: CompactString,
+    },
+    /// Confirmação em **2 passos explícitos** para exclusão permanente (`fs::remove_*`).
+    ///
+    /// - Passo `1`: confirmação explícita inicial.
+    /// - Passo `2`: exige digitar `"DELETE"` ou o nome exato do item no [`MiniInput`].
+    DeletePermanent {
+        /// Caminho completo a remover permanentemente.
+        target_path: std::path::PathBuf,
+        /// `true` quando o alvo é um diretório.
+        is_dir: bool,
+        /// Nome legível exibido na mensagem de confirmação.
+        display_name: CompactString,
+        /// Passo atual da dupla confirmação (`1` ou `2`).
+        confirm_step: u8,
+    },
+}
+
+/// Estado do prompt modal de operações de arquivo do Explorador (`Create` / `Rename` / `Delete`).
+#[derive(Debug, Clone)]
+pub struct FileOpPromptState {
+    /// Modalidade e alvo da operação.
+    pub kind: FileOpKind,
+    /// Campo de entrada (nome do arquivo/pasta ou texto de confirmação do passo 2).
+    pub input: MiniInput,
+    /// Mensagem de validação/erro exibida inline no prompt, se houver.
+    pub error: Option<CompactString>,
+}
+
 /// Overlay modal atualmente com foco de teclado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActiveOverlay {
@@ -757,6 +821,8 @@ pub enum ActiveOverlay {
     Picker,
     /// Prompt inline de renomeação de símbolo (`F2`).
     Rename,
+    /// Prompt modal de criação, renomeação ou exclusão de arquivo no explorador.
+    FileOpPrompt,
 }
 
 #[cfg(test)]

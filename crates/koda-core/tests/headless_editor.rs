@@ -2270,3 +2270,201 @@ fn plugin_command_invocation_validates_rev_utf8_crlf_and_commits_marks_atomicall
     assert_eq!(out.len(), 1);
     assert_eq!(&initial[out[0].byte_range()], "TODO");
 }
+
+#[test]
+fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_delete() {
+    use koda_core::{DirEntryData, FocusTarget, GIT_STATUS_MODIFIED, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let measurer = MonospaceMeasurer::default();
+    let mut core = EditorCore::new();
+
+    // Cria split BSP com ratio 0.35 para provar ortogonalidade absoluta do SidebarDock.
+    core.dispatch(InputEvent::Action(Action::SplitPane(SplitAxis::Horizontal)), &measurer);
+    let root_bsp = core.workspace().root_node().expect("bsp split");
+    core.workspace_mut().set_split_ratio(root_bsp, 0.35);
+    let original_bsp = *core.workspace().bsp_node(root_bsp).expect("bsp");
+
+    // Inicializa raiz da árvore e abre a barra lateral.
+    core.dispatch(
+        InputEvent::FileTreeSetRoot {
+            root: PathBuf::from("/proj"),
+            root_file_id: Some((7, 1)),
+            entries: vec![
+                DirEntryData {
+                    name: CompactString::const_new("src"),
+                    is_dir: true,
+                    is_symlink: false,
+                    is_ignored: false,
+                    file_id: Some((7, 2)),
+                },
+                DirEntryData {
+                    name: CompactString::const_new("Cargo.toml"),
+                    is_dir: false,
+                    is_symlink: false,
+                    is_ignored: false,
+                    file_id: None,
+                },
+                DirEntryData {
+                    name: CompactString::const_new("README.md"),
+                    is_dir: false,
+                    is_symlink: false,
+                    is_ignored: false,
+                    file_id: None,
+                },
+            ],
+            open_sidebar: true,
+        },
+        &measurer,
+    );
+
+    let mut f_masks = HashMap::new();
+    f_masks.insert(PathBuf::from("Cargo.toml"), GIT_STATUS_MODIFIED);
+    core.dispatch(
+        InputEvent::GitStatusUpdated {
+            head: None,
+            file_masks: f_masks,
+            dir_masks: HashMap::new(),
+        },
+        &measurer,
+    );
+
+    // 1. Frame inicial: sidebar 240 px + divisor 1 px + BSP preservado.
+    let frame = core.build_render_frame((1200.0, 800.0), &measurer);
+    let sb = frame.sidebar.as_ref().expect("sidebar visible");
+    assert_eq!(sb.bounds.width, 240.0);
+    assert_eq!(sb.divider_rect.width, 1.0);
+    assert_eq!(frame.panes.len(), 2);
+    assert_eq!(frame.panes[0].bounds.x, 241.0);
+
+    // 2. Arrasta o divisor de 1 px (x=240.5) para 900.0 (clamp em 520.0) e para 40.0 (clamp em 160.0).
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: 240.5,
+            y: 200.0,
+            mods: Modifiers::empty(),
+            timestamp_ms: 100,
+        },
+        &measurer,
+    );
+    core.dispatch(InputEvent::PointerDrag { x: 900.0, y: 200.0 }, &measurer);
+    assert_eq!(core.sidebar_dock().width_logical_px, SIDEBAR_MAX_WIDTH_PX);
+    core.dispatch(InputEvent::PointerDrag { x: 40.0, y: 200.0 }, &measurer);
+    assert_eq!(core.sidebar_dock().width_logical_px, SIDEBAR_MIN_WIDTH_PX);
+    core.dispatch(InputEvent::PointerUp { x: 40.0, y: 200.0 }, &measurer);
+
+    // Proporção da árvore BSP permanece absolutamente intacta!
+    assert_eq!(*core.workspace().bsp_node(root_bsp).expect("bsp"), original_bsp);
+
+    // 3. Ctrl+B alterna visibilidade; Ctrl+0 revela e foca a sidebar.
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('b', Modifiers::CTRL),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(!core.sidebar_dock().visible);
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('0', Modifiers::CTRL),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(core.sidebar_dock().visible);
+    assert_eq!(core.focus(), FocusTarget::Sidebar);
+
+    // 4. Filtro rápido inline (`/`) via frizbee encontra `Cargo.toml` e Enter abre o arquivo.
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('/', Modifiers::empty()),
+            text: Some(CompactString::const_new("/")),
+        },
+        &measurer,
+    );
+    assert!(core.file_tree().is_filter_active());
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('c', Modifiers::empty()),
+            text: Some(CompactString::const_new("cargo")),
+        },
+        &measurer,
+    );
+    assert_eq!(core.file_tree().display_row_count(), 1);
+    let open_effs = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::Enter, Modifiers::empty()),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(
+        open_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::OpenFile { path } if path == &PathBuf::from("/proj/Cargo.toml")))
+    );
+    assert_eq!(core.focus(), FocusTarget::Editor);
+
+    // 5. Dupla confirmação explícita para exclusão permanente (`Shift+Delete` na sidebar).
+    core.dispatch(InputEvent::Action(Action::FocusSidebar), &measurer);
+    core.dispatch(InputEvent::Action(Action::SidebarPromptDeletePermanent), &measurer);
+    assert_eq!(core.focus(), FocusTarget::Overlay);
+
+    // Passo 1: 1º Enter apenas avança para o Passo 2 (NÃO emite FileTreeDelete!).
+    let step1_effs = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::Enter, Modifiers::empty()),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(step1_effs.is_empty());
+
+    // Passo 2 com texto errado: NÃO emite FileTreeDelete!
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('x', Modifiers::empty()),
+            text: Some(CompactString::const_new("wrong")),
+        },
+        &measurer,
+    );
+    let wrong_effs = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::Enter, Modifiers::empty()),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(wrong_effs.is_empty());
+
+    // Seleciona tudo, digita "DELETE" e confirma -> agora emite `FileTreeDelete { permanent: true }`.
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('a', Modifiers::CTRL),
+            text: None,
+        },
+        &measurer,
+    );
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('d', Modifiers::empty()),
+            text: Some(CompactString::const_new("DELETE")),
+        },
+        &measurer,
+    );
+    let step2_effs = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::Enter, Modifiers::empty()),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(
+        step2_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::FileTreeDelete { permanent: true, .. }))
+    );
+    assert_eq!(core.focus(), FocusTarget::Sidebar);
+}

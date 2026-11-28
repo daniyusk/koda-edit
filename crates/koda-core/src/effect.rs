@@ -376,4 +376,53 @@ pub enum CoreEffect {
         /// Atraso alvo em milissegundos (padrão `200`).
         delay_ms: u32,
     },
+    /// Solicita ao worker OS (`koda-filetree-worker`) ler apenas os filhos imediatos de `path`
+    /// classificando ignorados via `IncrementalIgnore` e verificando ciclos `(dev, ino)`.
+    FileTreeReadDir {
+        /// Nó diretório alvo na arena `FileTreeState`.
+        node_id: u32,
+        /// Caminho absoluto do diretório em disco.
+        path: PathBuf,
+        /// Cadeia de identidades `(dev, ino)` ancestrais para detecção de loops de symlink.
+        ancestor_file_ids: Vec<(u64, u64)>,
+        /// Geração monotônica para descartar resultados obsoletos.
+        generation: u64,
+    },
+    /// Registra `path` como diretório expandido no watcher adaptativo (`notify 9.0.0`).
+    /// No Linux adiciona `RecursiveMode::NonRecursive`; em Windows/macOS registra no filtro `O(1)`.
+    FileTreeWatchDir {
+        /// Caminho do diretório expandido.
+        path: PathBuf,
+    },
+    /// Remove `path` do conjunto de diretórios expandidos no watcher adaptativo (`notify 9.0.0`).
+    /// No Linux dispara `watcher.unwatch(path)` imediatamente evitando estourar `inotify`.
+    FileTreeUnwatchDir {
+        /// Caminho do diretório recolhido.
+        path: PathBuf,
+    },
+    /// Cria um novo arquivo no worker OS usando `OpenOptions::create_new(true)` (bloqueia `.git/**`).
+    FileTreeCreateFile {
+        /// Caminho absoluto do novo arquivo.
+        path: PathBuf,
+    },
+    /// Cria um novo diretório no worker OS (bloqueia `.git/**`).
+    FileTreeCreateDir {
+        /// Caminho absoluto do novo diretório.
+        path: PathBuf,
+    },
+    /// Renomeia um arquivo ou pasta no worker OS (bloqueia `.git/**` e sobrescrita).
+    FileTreeRename {
+        /// Caminho atual.
+        from: PathBuf,
+        /// Novo caminho de destino.
+        to: PathBuf,
+    },
+    /// Exclui um arquivo ou pasta no worker OS (`trash::delete` por padrão; `fs::remove_*`
+    /// apenas quando `permanent == true` após dupla confirmação explícita; bloqueia `.git/**`).
+    FileTreeDelete {
+        /// Caminho alvo.
+        path: PathBuf,
+        /// `false` = Lixeira do SO (`trash 5.2`); `true` = exclusão permanente.
+        permanent: bool,
+    },
 }

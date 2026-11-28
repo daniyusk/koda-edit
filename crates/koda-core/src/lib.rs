@@ -21,12 +21,15 @@ pub mod config;
 pub mod document;
 pub mod editor;
 mod editor_lsp;
+mod editor_sidebar;
 pub mod effect;
+pub mod file_tree;
 pub mod folding;
 pub mod git;
 pub mod hit_test;
 pub mod input;
 pub mod keymap;
+pub mod layout;
 pub mod lsp;
 pub mod overlay;
 pub mod render_frame;
@@ -51,13 +54,20 @@ pub use config::{
 pub use document::{Document, LineEnding, Tier2IndexingState};
 pub use editor::{AcceptedLspResponse, EditorCore};
 pub use effect::{CoreEffect, FormatTrigger, PluginMarkBatch};
+pub use file_tree::{
+    DirEntryData, DirReadRequest, FileTreeState, FilteredTreeRow, NodeId, TreeNode,
+    VisibleRowDisplay, compare_entries, natural_cmp_ignore_ascii_case, path_touches_git_dir,
+    tree_flags, validate_entry_name,
+};
 pub use folding::{
     DocumentFoldState, FoldIndicator, LINE_INDENT_MAX_BYTES, MAX_FOLD_REGIONS,
     compute_indent_fold_ranges, is_off_side_language,
 };
 pub use git::{
     BaseBlob, DEFAULT_MAX_GIT_DIFF_BYTES, DEFAULT_MAX_GIT_DIFF_LINE_BYTES, GIT_DIFF_DEBOUNCE_MS,
-    GitBlameInfo, GitHeadInfo, GitHunk, GitHunkIndex, GitHunkKind,
+    GIT_STATUS_ADDED, GIT_STATUS_CONFLICT, GIT_STATUS_DELETED, GIT_STATUS_MODIFIED,
+    GIT_STATUS_RENAMED, GIT_STATUS_UNTRACKED, GitBlameInfo, GitHeadInfo, GitHunk, GitHunkIndex,
+    GitHunkKind, GitStatusIndex,
 };
 pub use hit_test::{
     ClickTracker, DIVIDER_HIT_SLOP_PX, DragState, HitLayout, HitPaneRows, HitRow, HitSpan,
@@ -68,6 +78,10 @@ pub use input::{ImeEvent, InputEvent};
 pub use keymap::{
     BindingTarget, ContextFlags, ContextMatcher, EditorMode, FocusTarget, KeyContext,
     KeyResolution, KeyResolver, KeyTrie, KeyTrieEntry, parse_context_matcher, parse_key_sequence,
+};
+pub use layout::{
+    LayoutRoot, ResolvedLayout, SIDEBAR_DEFAULT_WIDTH_PX, SIDEBAR_DIVIDER_PX,
+    SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX, SidebarDock, resolve_sidebar_split,
 };
 pub use lsp::{
     DiagnosticCode, DiagnosticCounts, DiagnosticPayload, DiagnosticRelatedInfo, DiagnosticSeverity,
@@ -84,17 +98,19 @@ pub use lsp::{
     lsp_range_to_byte_range, snapshot_to_full_lsp_change, text_edits_to_lsp_changes,
 };
 pub use overlay::{
-    ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FindField, FindReplaceState, HoverCardState,
-    MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem, PickerKind, PickerState, RegisteredCommand,
-    RenamePromptState, SignatureHelpState, filter_picker_items_local,
+    ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FileOpKind, FileOpPromptState, FindField,
+    FindReplaceState, HoverCardState, MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem,
+    PickerKind, PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
+    filter_picker_items_local,
 };
 pub use render_frame::{
     CompletionItemVisual, CompletionOverlayFrame, CursorVisual, DiagnosticUndercurlRect,
-    FindReplaceOverlayFrame, GitGutterMarkerKind, GitGutterMarkerVisual, HoverCardFrame,
-    HoverLineVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual, OverlayButtonVisual,
-    OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenderFrame,
-    RenderRow, RenderSpan, RenameOverlayFrame, ScrollbarVisual, SearchHighlightRect, SelectionRect,
-    SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TabItemVisual,
+    FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind, GitGutterMarkerVisual,
+    HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual,
+    OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect,
+    RenderFrame, RenderRow, RenderSpan, RenameOverlayFrame, ScrollbarVisual, SearchHighlightRect,
+    SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame,
+    TabBarFrame, TabItemVisual,
 };
 pub use snippet::{
     DeclarativeSnippet, ParsedSnippet, ParsedTabStopGroup, SnippetCatalog, SnippetSession,

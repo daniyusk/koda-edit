@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use koda_core::{
     CoreEffect, DeclarativeSnippet, DocumentId, EditorConfig, EditorCore, FormatTrigger,
-    HighlightSpan as CoreHighlightSpan, InputEvent, Modifiers, PickerItem, Rect, RegisteredCommand,
-    SyntaxHighlighter, SyntaxMode, Theme, Tier2IndexingState, TrustState,
-    default_config_toml_template,
+    HighlightSpan as CoreHighlightSpan, HitTarget, InputEvent, Modifiers, PickerItem, Rect,
+    RegisteredCommand, SplitAxis, SyntaxHighlighter, SyntaxMode, Theme, Tier2IndexingState,
+    TrustState, default_config_toml_template,
 };
 use koda_git::GitTrust;
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, PluginRuntime, WorkspaceTrustState};
@@ -37,7 +37,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::window::{ImePurpose, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, ImePurpose, Window, WindowAttributes, WindowId};
 
 use crate::dirty::{CursorBlinkState, DirtyFlags, WakeHandle, WakeUp};
 use crate::input::{
@@ -333,6 +333,10 @@ impl KodaApp {
         workers.submit(WorkerJob::SetWorkspaceRoot {
             root: workspace_root.clone(),
         });
+        workers.submit(WorkerJob::FileTreeSetRoot {
+            root: workspace_root.clone(),
+            open_sidebar: base_config.sidebar_visible,
+        });
         workers.submit(WorkerJob::EvaluateWorkspaceTrust {
             workspace_root: workspace_root.clone(),
         });
@@ -443,6 +447,7 @@ impl KodaApp {
         scaled.gutter_padding_px = (BASE_GUTTER_PADDING_PX * sf).round();
         scaled.pane_divider_px = (BASE_PANE_DIVIDER_PX * sf).round().max(1.0);
         scaled.cursor_width_px = (BASE_CURSOR_WIDTH_PX * sf).round().max(1.0);
+        scaled.ui_scale_factor = sf;
 
         self.editor.apply_config(Arc::new(scaled));
         self.dirty |= DirtyFlags::all();
@@ -853,6 +858,38 @@ impl KodaApp {
                     } else {
                         self.git_diff_debounce_due = None;
                     }
+                }
+                CoreEffect::FileTreeReadDir {
+                    node_id,
+                    path,
+                    ancestor_file_ids,
+                    generation,
+                } => {
+                    self.workers.submit(WorkerJob::FileTreeReadDir {
+                        node_id,
+                        path,
+                        ancestor_file_ids,
+                        generation,
+                    });
+                }
+                CoreEffect::FileTreeWatchDir { path } => {
+                    self.workers.submit(WorkerJob::FileTreeWatchDir { path });
+                }
+                CoreEffect::FileTreeUnwatchDir { path } => {
+                    self.workers.submit(WorkerJob::FileTreeUnwatchDir { path });
+                }
+                CoreEffect::FileTreeCreateFile { path } => {
+                    self.workers.submit(WorkerJob::FileTreeCreateFile { path });
+                }
+                CoreEffect::FileTreeCreateDir { path } => {
+                    self.workers.submit(WorkerJob::FileTreeCreateDir { path });
+                }
+                CoreEffect::FileTreeRename { from, to } => {
+                    self.workers.submit(WorkerJob::FileTreeRename { from, to });
+                }
+                CoreEffect::FileTreeDelete { path, permanent } => {
+                    self.workers
+                        .submit(WorkerJob::FileTreeDelete { path, permanent });
                 }
             }
         }
@@ -1338,6 +1375,72 @@ impl KodaApp {
                         DirtyFlags::CONTENT,
                     );
                 }
+                WorkerEvent::FileTreeRootLoaded {
+                    root,
+                    root_file_id,
+                    entries,
+                    open_sidebar,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::FileTreeSetRoot {
+                            root,
+                            root_file_id,
+                            entries,
+                            open_sidebar,
+                        },
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+                    );
+                }
+                WorkerEvent::FileTreeDirLoaded {
+                    node_id,
+                    path,
+                    generation,
+                    dir_file_id,
+                    entries,
+                    symlink_cycle,
+                    error,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::FileTreeDirLoaded {
+                            node_id,
+                            path,
+                            generation,
+                            dir_file_id,
+                            entries,
+                            symlink_cycle,
+                            error,
+                        },
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+                    );
+                }
+                WorkerEvent::FileTreeDirsChanged { dirs } => {
+                    self.dispatch_core_event(
+                        InputEvent::FileTreeDirsChanged { dirs },
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::FileTreeRescanExpanded => {
+                    self.dispatch_core_event(
+                        InputEvent::FileTreeRescanExpanded,
+                        DirtyFlags::CONTENT,
+                    );
+                }
+                WorkerEvent::FileTreeOpCompleted {
+                    operation,
+                    affected_dir,
+                    created_or_renamed_path,
+                    error,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::FileTreeOpCompleted {
+                            operation,
+                            affected_dir,
+                            created_or_renamed_path,
+                            error,
+                        },
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+                    );
+                }
                 WorkerEvent::IoError {
                     operation,
                     path,
@@ -1788,8 +1891,62 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         DirtyFlags::SELECTION | DirtyFlags::CURSOR | DirtyFlags::LAYOUT,
                     );
                 } else if self.focused && !self.occluded {
-                    // Timer one-shot de 450 ms para `Hover` por pausa do mouse (retorna a Wait após disparar).
-                    self.hover_dwell_due = Some(now + HOVER_DWELL_DURATION);
+                    // Atualiza cursor nativo e estado de hover da sidebar sem redraws extras no editor.
+                    let hit = self
+                        .editor
+                        .hit_layout()
+                        .hit_test(self.cursor_pos_px.0, self.cursor_pos_px.1);
+                    if let Some(ref window) = self.window {
+                        let icon = match hit {
+                            Some(HitTarget::SidebarDivider { .. })
+                            | Some(HitTarget::PaneDivider {
+                                axis: SplitAxis::Horizontal,
+                                ..
+                            }) => CursorIcon::EwResize,
+                            Some(HitTarget::PaneDivider {
+                                axis: SplitAxis::Vertical,
+                                ..
+                            }) => CursorIcon::NsResize,
+                            Some(HitTarget::SidebarRow { .. })
+                            | Some(HitTarget::OverlayButton(_))
+                            | Some(HitTarget::TabItem { .. })
+                            | Some(HitTarget::TabClose { .. }) => CursorIcon::Pointer,
+                            Some(HitTarget::TextArea { .. })
+                            | Some(HitTarget::FindInput { .. })
+                            | Some(HitTarget::PickerInput { .. })
+                            | Some(HitTarget::RenameInput { .. })
+                            | Some(HitTarget::FileOpPromptInput { .. })
+                            | Some(HitTarget::SidebarFilterInput { .. }) => CursorIcon::Text,
+                            _ => CursorIcon::Default,
+                        };
+                        window.set_cursor(icon);
+                    }
+
+                    let prev_hover = self.editor.file_tree().hovered_row();
+                    let in_sidebar = self
+                        .editor
+                        .hit_layout()
+                        .sidebar_bounds()
+                        .is_some_and(|r| r.contains(self.cursor_pos_px.0, self.cursor_pos_px.1));
+                    if in_sidebar || prev_hover.is_some() {
+                        let _ = self.editor.dispatch(
+                            InputEvent::PointerMove {
+                                x: self.cursor_pos_px.0,
+                                y: self.cursor_pos_px.1,
+                            },
+                            &self.measurer,
+                        );
+                        if self.editor.file_tree().hovered_row() != prev_hover {
+                            self.dirty |= DirtyFlags::CONTENT;
+                        }
+                    }
+
+                    if matches!(hit, Some(HitTarget::TextArea { .. })) {
+                        // Timer one-shot de 450 ms para `Hover` por pausa do mouse (retorna a Wait após disparar).
+                        self.hover_dwell_due = Some(now + HOVER_DWELL_DURATION);
+                    } else {
+                        self.hover_dwell_due = None;
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {

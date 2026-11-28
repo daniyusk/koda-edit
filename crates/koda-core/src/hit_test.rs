@@ -43,6 +43,10 @@ pub enum OverlayButtonId {
     ReplaceAll,
     /// Fechar barra de busca.
     FindClose,
+    /// Confirmar operação de arquivo no prompt (`Create` / `Rename` / `Delete`).
+    FileOpConfirm,
+    /// Cancelar operação de arquivo no prompt.
+    FileOpCancel,
 }
 
 /// Alvo lógico resolvido por [`HitLayout::hit_test`] em ordem reversa de Z-order.
@@ -71,10 +75,48 @@ pub enum HitTarget {
         /// Retângulo interno de texto do campo.
         text_rect: Rect,
     },
+    /// Campo de entrada do prompt de operações de arquivo (`Create` / `Rename` / `DeletePermanent`).
+    FileOpPromptInput {
+        /// Retângulo interno de texto do campo.
+        text_rect: Rect,
+    },
     /// Área neutra de um painel de overlay (consome clique sem repassar ao editor).
     OverlayPanel,
     /// Clique fora do Picker modal (fecha o picker).
     PickerBackdrop,
+    /// Divisor vertical de `1 px` da barra lateral ortogonal (`SidebarDock`).
+    SidebarDivider {
+        /// Retângulo total do workspace (para calcular nova largura lógica durante arraste).
+        workspace_bounds: Rect,
+    },
+    /// Thumb da barra de rolagem vertical da barra lateral.
+    SidebarScrollbarThumb {
+        /// Retângulo da trilha completa.
+        track_rect: Rect,
+        /// Retângulo atual do thumb.
+        thumb_rect: Rect,
+    },
+    /// Trilha (fora do thumb) da barra de rolagem vertical da barra lateral.
+    SidebarScrollbarTrack {
+        /// Retângulo da trilha completa.
+        track_rect: Rect,
+    },
+    /// Campo de filtro rápido inline (`/`) dentro da barra lateral.
+    SidebarFilterInput {
+        /// Retângulo interno de texto do filtro.
+        text_rect: Rect,
+    },
+    /// Linha visível de arquivo/pasta na barra lateral.
+    SidebarRow {
+        /// Índice na lista atualmente projetada (`visible_rows` ou `filtered_rows`).
+        visible_index: usize,
+        /// Identificador do nó na arena [`crate::FileTreeState`].
+        node_id: u32,
+        /// `true` quando o clique incidiu diretamente sobre a região do chevron `▸`/`▾`.
+        is_chevron: bool,
+    },
+    /// Área livre da barra lateral (foca a sidebar sem ativar linha).
+    SidebarArea,
     /// Botão `×` de fechamento em uma aba de um painel BSP.
     TabClose {
         /// Painel folha dono da aba.
@@ -329,6 +371,8 @@ pub struct HitLayout {
     tab_regions: Vec<HitRegion>,
     divider_regions: Vec<HitRegion>,
     scrollbar_regions: Vec<HitRegion>,
+    sidebar_regions: Vec<HitRegion>,
+    sidebar_bounds: Option<Rect>,
     pane_rows: Vec<HitPaneRows>,
 }
 
@@ -339,7 +383,64 @@ impl HitLayout {
         self.tab_regions.clear();
         self.divider_regions.clear();
         self.scrollbar_regions.clear();
+        self.sidebar_regions.clear();
+        self.sidebar_bounds = None;
         self.pane_rows.clear();
+    }
+
+    /// Registra o retângulo externo da barra lateral (para roteamento de scroll/hover).
+    #[inline]
+    pub fn set_sidebar_bounds(&mut self, rect: Option<Rect>) {
+        self.sidebar_bounds = rect.filter(|r| !r.is_empty());
+    }
+
+    /// Retorna o retângulo externo atual da barra lateral, se visível.
+    #[inline]
+    #[must_use]
+    pub const fn sidebar_bounds(&self) -> Option<Rect> {
+        self.sidebar_bounds
+    }
+
+    /// Registra uma região interativa dentro da barra lateral.
+    pub fn push_sidebar(&mut self, rect: Rect, target: HitTarget) {
+        if !rect.is_empty() {
+            self.sidebar_regions.push(HitRegion { rect, target });
+        }
+    }
+
+    /// Registra o divisor vertical de `1 px` da barra lateral com margem de hit [`DIVIDER_HIT_SLOP_PX`].
+    pub fn push_sidebar_divider(&mut self, visual_rect: Rect, workspace_bounds: Rect) {
+        let hit_rect = Rect::new(
+            visual_rect.x - DIVIDER_HIT_SLOP_PX,
+            visual_rect.y,
+            visual_rect.width + DIVIDER_HIT_SLOP_PX * 2.0,
+            visual_rect.height,
+        );
+        if !hit_rect.is_empty() {
+            self.divider_regions.push(HitRegion {
+                rect: hit_rect,
+                target: HitTarget::SidebarDivider { workspace_bounds },
+            });
+        }
+    }
+
+    /// Registra trilha e thumb da scrollbar vertical da barra lateral.
+    pub fn push_sidebar_scrollbar(&mut self, track_rect: Rect, thumb_rect: Rect) {
+        if !track_rect.is_empty() {
+            self.scrollbar_regions.push(HitRegion {
+                rect: track_rect,
+                target: HitTarget::SidebarScrollbarTrack { track_rect },
+            });
+        }
+        if !thumb_rect.is_empty() {
+            self.scrollbar_regions.push(HitRegion {
+                rect: thumb_rect,
+                target: HitTarget::SidebarScrollbarThumb {
+                    track_rect,
+                    thumb_rect,
+                },
+            });
+        }
     }
 
     /// Registra uma região de overlay (camada mais alta).
@@ -481,6 +582,14 @@ impl HitLayout {
         {
             return Some(region.target);
         }
+        if let Some(region) = self
+            .sidebar_regions
+            .iter()
+            .rev()
+            .find(|r| r.rect.contains(x, y))
+        {
+            return Some(region.target);
+        }
         for pane in self.pane_rows.iter().rev() {
             if pane.gutter_rect.contains(x, y) {
                 return Some(HitTarget::Gutter {
@@ -597,6 +706,20 @@ pub enum DragState {
         /// Altura do thumb no início do arraste.
         thumb_height: f32,
         /// Deslocamento vertical entre o ponto clicado e o topo do thumb.
+        grab_offset_y: f32,
+    },
+    /// Arraste do divisor vertical de `1 px` da barra lateral ortogonal (`SidebarDock`).
+    SidebarDivider {
+        /// Retângulo total do workspace para calcular a largura lógica clamped em `[160, 520]`.
+        workspace_bounds: Rect,
+    },
+    /// Arraste do thumb da scrollbar vertical da barra lateral.
+    SidebarScrollbarThumb {
+        /// Retângulo da trilha vertical.
+        track_rect: Rect,
+        /// Altura do thumb no início do arraste.
+        thumb_height: f32,
+        /// Deslocamento vertical entre o clique e o topo do thumb.
         grab_offset_y: f32,
     },
     /// Arraste de um divisor BSP para redimensionar sub-árvores.

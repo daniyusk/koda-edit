@@ -511,6 +511,110 @@ pub struct RenameOverlayFrame {
     pub input: MiniInputVisual,
 }
 
+/// Prompt modal para operações de arquivo no Explorador (`Create` / `Rename` / `Trash` / `Permanent Delete`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileOpPromptFrame {
+    /// Retângulo externo opaco do prompt (usado para oclusão no Pass 2).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do painel.
+    pub bg: Rgba8,
+    /// Cor da borda SDF (vermelha em confirmação de exclusão permanente).
+    pub border_color: Rgba8,
+    /// Título do prompt.
+    pub title: CompactString,
+    /// Retângulo do título.
+    pub title_rect: Rect,
+    /// Cor do título.
+    pub title_fg: Rgba8,
+    /// Descrição / aviso contextual (ex.: caminho alvo ou instrução de dupla confirmação).
+    pub message: CompactString,
+    /// Retângulo da descrição.
+    pub message_rect: Rect,
+    /// Cor da descrição.
+    pub message_fg: Rgba8,
+    /// Campo de entrada opcional (`Create`, `Rename` ou passo 2 de `DeletePermanent`).
+    pub input: Option<MiniInputVisual>,
+    /// Mensagem de erro de validação inline, se houver.
+    pub error: Option<CompactString>,
+    /// Retângulo do erro inline.
+    pub error_rect: Option<Rect>,
+    /// Cor do erro inline.
+    pub error_fg: Rgba8,
+    /// Botões clicáveis (`Confirm` / `Cancel`).
+    pub buttons: Vec<OverlayButtonVisual>,
+}
+
+/// Linha individual visível projetada dentro da [`SidebarFrame`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarRowVisual {
+    /// Índice na lista ativa (`visible_rows` ou `filtered_rows`).
+    pub visible_index: usize,
+    /// Retângulo completo da linha na lista da sidebar.
+    pub rect: Rect,
+    /// Profundidade visual 0-based para indentação e guias verticais.
+    pub depth: u16,
+    /// Rótulo exibido (nome ou cadeia compactada `"src/workers"`).
+    pub label: CompactString,
+    /// Índices de caractere (0-based ordenados) casados pelo filtro `frizbee`.
+    pub match_indices: Vec<u32>,
+    /// `true` para diretório.
+    pub is_dir: bool,
+    /// `true` para diretório expandido (`▾`), `false` recolhido (`▸`).
+    pub is_expanded: bool,
+    /// `true` para link simbólico.
+    pub is_symlink: bool,
+    /// `true` quando bloqueado por ciclo `(dev, ino)`.
+    pub is_cycle: bool,
+    /// `true` quando classificado como ignorado (`.gitignore`).
+    pub is_ignored: bool,
+    /// `true` quando esta linha é o nó selecionado.
+    pub is_selected: bool,
+    /// `true` quando o ponteiro do mouse está sobre esta linha.
+    pub is_hovered: bool,
+    /// Badge opcional de status Git (`'M'`, `'A'`, `'D'`, `'U'`, `'!'`) com cor semântica.
+    pub git_badge: Option<(char, Rgba8)>,
+    /// Cor de fundo opcional da linha (seleção ou hover).
+    pub bg: Option<Rgba8>,
+    /// Cor do rótulo da linha.
+    pub fg: Rgba8,
+    /// Cor do chevron `▸`/`▾` ou indicador de symlink.
+    pub chevron_fg: Rgba8,
+}
+
+/// Quadro visual do Explorador de Arquivos Virtualizado (`SidebarDock`), projetado nos
+/// mesmos 2 draw calls GPU (`QuadInstance` 32 B + `GlyphInstance` 32 B) com `clip_rect` estrito.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarFrame {
+    /// Retângulo total da barra lateral.
+    pub bounds: Rect,
+    /// Retângulo do cabeçalho superior (nome do workspace).
+    pub header_rect: Rect,
+    /// Título do cabeçalho (ex.: `"KODA-EDIT"`).
+    pub header_title: CompactString,
+    /// Campo de filtro rápido inline (`/`), quando ativo.
+    pub filter_input: Option<MiniInputVisual>,
+    /// Retângulo da área rolável de linhas da árvore (clip rect estrito).
+    pub list_rect: Rect,
+    /// Retângulo do divisor vertical de `1 px` separando sidebar e área BSP.
+    pub divider_rect: Rect,
+    /// Cor de fundo da barra lateral.
+    pub background: Rgba8,
+    /// Cor do divisor e guias sutis de indentação.
+    pub divider_color: Rgba8,
+    /// Cor do título do cabeçalho.
+    pub header_fg: Rgba8,
+    /// Cor de destaque dos caracteres casados pelo `frizbee`.
+    pub match_fg: Rgba8,
+    /// Indica se o teclado está focado na barra lateral (`FocusTarget::Sidebar`).
+    pub is_focused: bool,
+    /// Cor de acento do indicador de foco no topo da sidebar.
+    pub accent_color: Rgba8,
+    /// Apenas as linhas visíveis no viewport (fatia `O(1)` de `visible_rows` / `filtered_rows`).
+    pub rows: Vec<SidebarRowVisual>,
+    /// Barra de rolagem vertical da sidebar, quando o conteúdo excede `list_rect.height`.
+    pub scrollbar_v: Option<ScrollbarVisual>,
+}
+
 /// Quadro visual de um overlay flutuante exportado em [`RenderFrame::overlays`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayFrame {
@@ -526,6 +630,8 @@ pub enum OverlayFrame {
     SignatureHelp(SignatureHelpCardFrame),
     /// Prompt inline de `Rename` (`F2`).
     Rename(RenameOverlayFrame),
+    /// Prompt modal de operações de arquivo do explorador (`Create` / `Rename` / `Delete`).
+    FileOpPrompt(FileOpPromptFrame),
 }
 
 impl OverlayFrame {
@@ -539,6 +645,7 @@ impl OverlayFrame {
             Self::Hover(h) => h.bounds,
             Self::SignatureHelp(s) => s.bounds,
             Self::Rename(r) => r.bounds,
+            Self::FileOpPrompt(fp) => fp.bounds,
         }
     }
 }
@@ -642,6 +749,8 @@ pub struct RenderFrame {
     pub clear_color: Rgba8,
     /// Cor dos divisores entre painéis BSP.
     pub divider_color: Rgba8,
+    /// Painel lateral ortogonal do Explorador de Arquivos Virtualizado (`SidebarDock`), quando visível.
+    pub sidebar: Option<SidebarFrame>,
     /// Retângulos dos divisores BSP entre painéis divididos.
     pub dividers: Vec<Rect>,
     /// Barras de abas por painel BSP folha.

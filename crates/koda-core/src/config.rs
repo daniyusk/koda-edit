@@ -131,6 +131,16 @@ pub struct EditorConfig {
     pub max_git_diff_line_bytes: usize,
     /// Habilita exibição inline esmaecida de `git blame` na linha do cursor (padrão `false`).
     pub git_inline_blame: bool,
+
+    // --- Explorador de Arquivos Virtualizado da Fase 6A (ADR-006) ---
+    /// Exibe a barra lateral automaticamente ao abrir um workspace no app desktop (padrão `true`).
+    pub sidebar_visible: bool,
+    /// Largura lógica inicial da barra lateral em pixels (`[160.0, 520.0]`, padrão `240.0`).
+    pub sidebar_width_px: f32,
+    /// Compacta cadeias de diretórios com filho único (`a/b/c`, padrão `true`).
+    pub auto_fold_dirs: bool,
+    /// Fator de escala DPI efetivo usado para converter dimensões lógicas (`160..=520 px`) em físicas.
+    pub ui_scale_factor: f32,
 }
 
 impl Default for EditorConfig {
@@ -165,6 +175,10 @@ impl Default for EditorConfig {
             max_git_diff_bytes: 4 * 1024 * 1024,
             max_git_diff_line_bytes: 32 * 1024,
             git_inline_blame: false,
+            sidebar_visible: true,
+            sidebar_width_px: 240.0,
+            auto_fold_dirs: true,
+            ui_scale_factor: 1.0,
         }
     }
 }
@@ -200,7 +214,11 @@ pub const fn default_config_toml_template() -> &'static str {
         "[git]\n",
         "max_diff_bytes = 4194304      # 4 MiB\n",
         "max_diff_line_bytes = 32768   # 32 KiB\n",
-        "inline_blame = false\n",
+        "inline_blame = false\n\n",
+        "[explorer]\n",
+        "sidebar_visible = true\n",
+        "sidebar_width_px = 240.0      # 160.0..=520.0\n",
+        "auto_fold_dirs = true\n",
     )
 }
 
@@ -288,6 +306,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [git]",
+                    &mut diagnostics,
+                ),
+            },
+            "explorer" => match item.as_table() {
+                Some(table) => parse_explorer_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [explorer]",
                     &mut diagnostics,
                 ),
             },
@@ -735,6 +762,57 @@ fn parse_git_section(
                 source,
                 key.span,
                 &format!("unknown key 'git.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
+fn parse_explorer_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "sidebar_visible" => match item.as_bool() {
+                Some(b) => cfg.sidebar_visible = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "explorer.sidebar_visible must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "sidebar_width_px" => match item_as_f32(item) {
+                Some(v) if (160.0..=520.0).contains(&v) => cfg.sidebar_width_px = v,
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "explorer.sidebar_width_px must be between 160.0 and 520.0",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "explorer.sidebar_width_px must be a number",
+                    diagnostics,
+                ),
+            },
+            "auto_fold_dirs" => match item.as_bool() {
+                Some(b) => cfg.auto_fold_dirs = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "explorer.auto_fold_dirs must be a boolean",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                &format!("unknown key 'explorer.{other}'"),
                 diagnostics,
             ),
         }

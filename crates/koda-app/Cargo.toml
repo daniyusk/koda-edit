@@ -15,12 +15,15 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["dogfood-langs"]
+default = ["dogfood-langs", "wasm-plugins", "desktop-trash"]
 dogfood-langs = [
     "koda-syntax/lang-rust",
     "koda-syntax/lang-toml",
     "koda-syntax/lang-json",
 ]
+wasm-plugins = ["koda-plugin/wasm-plugins"]
+desktop-trash = ["dep:trash"]
+wgpu-vulkan = ["koda-render/wgpu-vulkan"]
 stdio-msgpack = ["koda-plugin/stdio-msgpack"]
 script-luau = ["koda-plugin/script-luau"]
 
@@ -33,12 +36,17 @@ ignore = { workspace = true }
 koda-core = { path = "../koda-core" }
 koda-git = { path = "../koda-git" }
 koda-lsp = { path = "../koda-lsp" }
-koda-plugin = { path = "../koda-plugin" }
+koda-plugin = { path = "../koda-plugin", default-features = false }
 koda-render = { path = "../koda-render" }
 koda-syntax = { path = "../koda-syntax" }
 koda-text = { path = "../koda-text" }
 notify = { workspace = true }
 serde_json = { version = "1", features = ["raw_value"] }
-trash = { workspace = true }
-url = "2"
+trash = { workspace = true, optional = true }
 winit = "0.30.13"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = { version = "3.7", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }

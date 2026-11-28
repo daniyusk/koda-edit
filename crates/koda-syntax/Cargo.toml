@@ -20,8 +20,8 @@ lang-json = ["dep:tree-sitter-json"]
 [dependencies]
 compact_str = "0.8"
 koda-text = { path = "../koda-text" }
-libloading = { version = "0.9", optional = true }
-regex = { version = "1", default-features = false, features = ["std", "perf"] }
+libloading = { version = "0.8", optional = true }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "unicode-word-boundary"] }
 tree-sitter = "0.27.2"
 tree-sitter-json = { version = "0.24", optional = true }
 tree-sitter-language = "0.1"

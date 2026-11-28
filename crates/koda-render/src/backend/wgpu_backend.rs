@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use koda_core::Rgba8;
-use winit::window::Window;
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::primitives::{GlyphInstance, QuadInstance};
 
@@ -312,14 +312,18 @@ impl fmt::Debug for WgpuBackend {
 }
 
 impl WgpuBackend {
-    /// Inicializa o [`WgpuBackend`] para uma janela `winit` com fallback automático entre
-    /// backends primários (`DX12` / `Vulkan` / `Metal`).
-    pub fn new(
-        window: Arc<Window>,
+    /// Inicializa o [`WgpuBackend`] para qualquer janela compatível com
+    /// `raw-window-handle` (`HasWindowHandle + HasDisplayHandle`), utilizando
+    /// o backend GPU nativo da plataforma (`DX12` / `Metal` / `Vulkan`).
+    pub fn new<W>(
+        window: Arc<W>,
         width: u32,
         height: u32,
         scale_factor: f32,
-    ) -> Result<Self, RenderError> {
+    ) -> Result<Self, RenderError>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
         let mut last_err = RenderError::NoAdapter;
 
         for &backends in preferred_primary_backends() {
@@ -352,13 +356,16 @@ impl WgpuBackend {
         self.surface_config.format
     }
 
-    fn try_init_with_backend(
-        window: Arc<Window>,
+    fn try_init_with_backend<W>(
+        window: Arc<W>,
         width: u32,
         height: u32,
         scale_factor: f32,
         backends: wgpu::Backends,
-    ) -> Result<Self, RenderError> {
+    ) -> Result<Self, RenderError>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
         let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
         instance_desc.backends = backends;
         instance_desc.memory_budget_thresholds = wgpu::MemoryBudgetThresholds {
@@ -796,9 +803,13 @@ impl SurfaceBackend for WgpuBackend {
 
 /// Ordem de preferência de backends primários por plataforma com fallback automático.
 fn preferred_primary_backends() -> &'static [wgpu::Backends] {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "wgpu-vulkan"))]
     {
         &[wgpu::Backends::DX12, wgpu::Backends::VULKAN]
+    }
+    #[cfg(all(target_os = "windows", not(feature = "wgpu-vulkan")))]
+    {
+        &[wgpu::Backends::DX12]
     }
     #[cfg(target_vendor = "apple")]
     {

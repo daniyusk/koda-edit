@@ -156,7 +156,7 @@ Qualquer alteração na Fase 4 que quebre um dos 5 invariantes abaixo deve ser r
 2. **Transporte Próprio e Serialização Segura (`koda-lsp`):**
    - Implementar framing `Content-Length` próprio sobre pipes `stdin`/`stdout` em `std::thread` dedicadas, com drenagem obrigatória de `stderr` em paralelo (prevenindo *deadlock* por buffer cheio de pipe) e coordenador dirigido por `crossbeam-channel`.
    - Utilizar `serde_json` com `Box<RawValue>` no envelope JSON-RPC 2.0 para roteamento/despacho seguro e preguiçoso.
-   - É **estritamente proibido** utilizar `sonic-rs` e proibido utilizar o crate legado `lsp-types` com `fluent-uri`; URIs de documentos e workspace devem usar exclusivamente `url::Url`.
+   - É **estritamente proibido** utilizar `sonic-rs` e proibido utilizar o crate legado `lsp-types` com `fluent-uri`; URIs de documentos e workspace devem usar exclusivamente `koda_lsp::Uri` (conversor RFC 8089 `file://` dedicado, conforme [ADR-007](docs/architecture/ADR-007-lean-uri-and-dependency-hygiene.md), eliminando a dependência da crate `url` e da pilha ICU4X).
 
 3. **Gestão Segura de Processos Filhos:**
    - Iniciar servidores de linguagem estritamente sob demanda (*lazy start*) por linguagem aberta na sessão.

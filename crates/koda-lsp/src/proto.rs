@@ -8,7 +8,7 @@
 //! `codeAction`, `rename`, `inlayHint`, `workDoneProgress`).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use koda_text::{
     ByteOffset, DEFAULT_FOLD_PLACEHOLDER, FoldCandidate, FoldKind, FoldOrigin, Point, PointUtf16,
@@ -16,10 +16,13 @@ use koda_text::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
-use url::Url;
 
 use crate::LspError;
 use crate::transport::RequestId;
+pub use crate::uri::{Uri, file_path_to_url, url_to_file_path};
+#[cfg(test)]
+use crate::uri::strip_windows_verbatim;
+use crate::uri::Uri as Url;
 
 /// Constantes canônicas de métodos do protocolo LSP 3.17/3.18.
 pub mod methods {
@@ -79,37 +82,6 @@ pub mod methods {
     pub const RANGE_FORMATTING: &str = "textDocument/rangeFormatting";
     /// Requisição de faixas dobráveis (*code folding*).
     pub const FOLDING_RANGE: &str = "textDocument/foldingRange";
-}
-
-/// Converte um caminho de arquivo local para [`Url`] `file://` de forma determinística
-/// entre Unix e Windows (removendo prefixo verbatim `\\?\` quando aplicável).
-pub fn file_path_to_url(path: &Path) -> Result<Url, LspError> {
-    let normalized = strip_windows_verbatim(path);
-    Url::from_file_path(&normalized).map_err(|()| LspError::InvalidPathUri(path.to_path_buf()))
-}
-
-/// Converte uma [`Url`] `file://` de volta para [`PathBuf`] local.
-pub fn url_to_file_path(url: &Url) -> Result<PathBuf, LspError> {
-    url.to_file_path()
-        .map_err(|()| LspError::InvalidFileUrl(url.as_str().to_owned()))
-}
-
-#[cfg(windows)]
-fn strip_windows_verbatim(path: &Path) -> PathBuf {
-    if let Some(s) = path.to_str() {
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(path: &Path) -> PathBuf {
-    path.to_path_buf()
 }
 
 /// Codificação de coluna negociada no handshake LSP 3.17/3.18 (`positionEncodings`).

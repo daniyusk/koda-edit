@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, after, never, select, unbounded};
 use serde_json::value::RawValue;
-use url::Url;
+use crate::uri::Uri as Url;
 
 use crate::LspError;
 use crate::process::IsolatedChild;

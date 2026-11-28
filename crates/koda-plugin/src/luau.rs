@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::capability::CapabilityGuard;
 use crate::manifest::{MAX_WASM_MEMORY_BYTES, PluginCapabilities};
 use crate::trust::WorkspaceTrustState;
-use crate::wasm::{
+use crate::reader::{
     MAX_EDITS_PER_INVOCATION, MAX_INSERT_BYTES_PER_INVOCATION, MAX_MARK_MESSAGE_BYTES,
     MAX_READ_BUDGET_PER_CALL, MAX_RESPONSE_BYTES, MAX_SLICE_BYTES, PaginatedBufferReader,
     PaginatedReadError, STORE_RECYCLE_MEMORY_BYTES,

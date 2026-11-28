@@ -13,7 +13,6 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
-pub mod clipboard;
 pub mod primitives;
 pub mod scene;
 pub mod text;
@@ -22,7 +21,6 @@ pub use backend::{
     AtlasPatch, AtlasTarget, NullBackend, RecordedAtlasPatch, RenderError, SurfaceBackend,
     WgpuBackend,
 };
-pub use clipboard::{ClipboardError, SystemClipboard};
 pub use primitives::{
     GlyphAtlasKind, GlyphInstance, QUAD_FLAG_GIT_DELETE_TRIANGLE, QUAD_FLAG_UNDERCURL, QuadInstance,
 };

@@ -4,16 +4,17 @@
 //! (`Content-Length` sobre `stdin`/`stdout`/`stderr` em `std::thread` dedicadas +
 //! coordenador `crossbeam-channel`), a gestão segura de processos filhos
 //! (`process_group(0)` no Unix / Job Object no Windows + Workspace Trust) e a
-//! tipagem enxuta LSP 3.17/3.18 com `Box<RawValue>` e `url::Url` — sem qualquer
-//! dependência de UI, GPU, janela, `koda-core` ou runtime async (`tokio`/`smol`).
+//! tipagem enxuta LSP 3.17/3.18 com `Box<RawValue>` e [`Uri`] RFC 8089 dedicado — sem qualquer
+//! dependência de UI, GPU, janela, `koda-core`, `url`/ICU4X ou runtime async (`tokio`/`smol`).
 //!
-//! Consulte `AGENTS.md` e `docs/architecture/ADR-004-lsp-client-and-intelligence.md`
-//! para os invariantes arquiteturais obrigatórios da Fase 4.
+//! Consulte `AGENTS.md`, `docs/architecture/ADR-004-lsp-client-and-intelligence.md` e
+//! `docs/architecture/ADR-007-lean-uri-and-dependency-hygiene.md` para os invariantes obrigatórios.
 
 pub mod process;
 pub mod proto;
 pub mod supervisor;
 pub mod transport;
+pub mod uri;
 
 use core::fmt;
 use std::io;
@@ -44,9 +45,9 @@ pub use proto::{
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
     TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextEdit,
     VersionedTextDocumentIdentifier, WorkDoneProgressCreateParams, WorkDoneProgressValue,
-    WorkspaceEdit, WorkspaceFolder, file_path_to_url, folding_ranges_to_candidates, methods,
-    url_to_file_path,
+    WorkspaceEdit, WorkspaceFolder, folding_ranges_to_candidates, methods,
 };
+pub use uri::{Uri, file_path_to_url, url_to_file_path};
 pub use supervisor::{
     ConfigSource, LspSupervisor, ProgressSummary, ServerConfig, ServerConfigId, ServerKey,
     StopReason, SupervisorConfig, SupervisorEvent, WakeCallback, WorkspaceRoot, WorkspaceTrust,

@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod clipboard;
 mod dirty;
 mod input;
 mod workers;

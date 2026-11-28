@@ -8,6 +8,7 @@
 //! [`WorkerEvent::PluginResult`] via `WakeHandle`.
 
 use std::collections::HashMap;
+#[cfg(any(feature = "wasm-plugins", feature = "script-luau"))]
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -17,9 +18,11 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use koda_core::{DocumentId, PluginMarkBatch};
 #[cfg(feature = "script-luau")]
 use koda_plugin::{LuauCommandRequest, LuauPluginRuntime};
+#[cfg(feature = "wasm-plugins")]
+use koda_plugin::{WasmCommandRequest, WasmPluginRuntime};
 use koda_plugin::{
     ExtensionOrigin, PluginCapabilities, PluginRuntime, StdioBackend, StdioCommandRequest,
-    StdioProtocol, WasmCommandRequest, WasmPluginRuntime, WorkspaceTrustState,
+    StdioProtocol, WorkspaceTrustState,
 };
 use koda_text::{BufferSnapshot, PluginId};
 
@@ -93,6 +96,7 @@ fn run_plugin_worker_with_interval(
     idle_sweep_interval: Duration,
     idle_timeout_counter: Option<&std::sync::atomic::AtomicUsize>,
 ) {
+    #[cfg(feature = "wasm-plugins")]
     let mut wasm_runtime = WasmPluginRuntime::new();
     let mut stdio_backend = StdioBackend::new();
     #[cfg(feature = "script-luau")]
@@ -104,8 +108,16 @@ fn run_plugin_worker_with_interval(
         // (ou nenhum plugin registrado), bloqueia indefinidamente em `rx.recv()` para
         // garantir 0% CPU e 0 wakeups/min em repouso real.
         let has_active_pools = !plugins.is_empty()
-            && (wasm_runtime.warm_store_count() > 0
-                || stdio_backend.warm_process_count() > 0
+            && ({
+                #[cfg(feature = "wasm-plugins")]
+                {
+                    wasm_runtime.warm_store_count() > 0
+                }
+                #[cfg(not(feature = "wasm-plugins"))]
+                {
+                    false
+                }
+            } || stdio_backend.warm_process_count() > 0
                 || {
                     #[cfg(feature = "script-luau")]
                     {
@@ -133,6 +145,7 @@ fn run_plugin_worker_with_interval(
                     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let now = Instant::now();
+                #[cfg(feature = "wasm-plugins")]
                 wasm_runtime.recycle_idle_stores(now);
                 stdio_backend.recycle_idle(now);
                 #[cfg(feature = "script-luau")]
@@ -145,6 +158,7 @@ fn run_plugin_worker_with_interval(
                 }
                 for old_id in plugins.keys() {
                     if !next_map.contains_key(old_id) {
+                        #[cfg(feature = "wasm-plugins")]
                         wasm_runtime.evict_plugin_stores(old_id.as_str());
                         stdio_backend.evict_plugin(old_id.as_str());
                         #[cfg(feature = "script-luau")]
@@ -197,17 +211,37 @@ fn run_plugin_worker_with_interval(
                 }
 
                 let ev = match entry.runtime {
-                    PluginRuntime::Wasm => invoke_wasm(
-                        &mut wasm_runtime,
-                        entry,
-                        command_id,
-                        doc_id,
-                        expected_rev,
-                        workspace_root,
-                        trust_state,
-                        snapshot,
-                        selections,
-                    ),
+                    PluginRuntime::Wasm => {
+                        #[cfg(feature = "wasm-plugins")]
+                        {
+                            invoke_wasm(
+                                &mut wasm_runtime,
+                                entry,
+                                command_id,
+                                doc_id,
+                                expected_rev,
+                                workspace_root,
+                                trust_state,
+                                snapshot,
+                                selections,
+                            )
+                        }
+                        #[cfg(not(feature = "wasm-plugins"))]
+                        {
+                            WorkerEvent::PluginResult {
+                                plugin_id: entry.numeric_id,
+                                command_id,
+                                doc_id,
+                                expected_rev,
+                                edits: Vec::new(),
+                                marks: None,
+                                response_message: None,
+                                error: Some(CompactString::const_new(
+                                    "Wasm plugin runtime requires building koda with feature 'wasm-plugins'",
+                                )),
+                            }
+                        }
+                    }
                     PluginRuntime::Stdio => invoke_stdio(
                         &mut stdio_backend,
                         entry,
@@ -293,6 +327,7 @@ fn send_error(
     wake.wake();
 }
 
+#[cfg(feature = "wasm-plugins")]
 #[allow(clippy::too_many_arguments)]
 fn invoke_wasm(
     runtime: &mut WasmPluginRuntime,

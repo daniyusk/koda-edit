@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use crate::capability::{CapabilityError, CapabilityGuard, build_sanitized_env};
 use crate::manifest::{PluginCapabilities, is_forbidden_shell_or_batch};
 use crate::trust::WorkspaceTrustState;
-use crate::wasm::{
+use crate::reader::{
     ERR_CAPABILITY_DENIED, ERR_EXEC_DENIED, ERR_GIT_DENIED, ERR_INVALID_ARG, ERR_INVALID_UTF8,
     ERR_IO, ERR_LIMIT_EXCEEDED, ERR_READ_BUDGET_EXCEEDED, ERR_UNTRUSTED_WORKSPACE,
     MAX_EDITS_PER_INVOCATION, MAX_INSERT_BYTES_PER_INVOCATION, MAX_MARK_MESSAGE_BYTES,

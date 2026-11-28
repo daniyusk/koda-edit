@@ -41,13 +41,13 @@ use koda_lsp::{
     ServerConfigId, ServerKey, SignatureHelp, SignatureHelpContext, SignatureHelpParams,
     SignatureHelpTriggerKind, SupervisorConfig, SupervisorEvent, TextDocumentContentChangeEvent,
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncKind,
-    TextEdit as WireTextEdit, VersionedTextDocumentIdentifier, WorkspaceEdit, WorkspaceRoot,
-    WorkspaceTrust, file_path_to_url, folding_ranges_to_candidates, methods, url_to_file_path,
+    TextEdit as WireTextEdit, Uri as Url, VersionedTextDocumentIdentifier, WorkspaceEdit,
+    WorkspaceRoot, WorkspaceTrust, file_path_to_url, folding_ranges_to_candidates, methods,
+    url_to_file_path,
 };
 use koda_plugin::{ExtensionOrigin, ResolvedLspServer, refine_lsp_text_edits};
 use koda_text::BufferSnapshot;
 use serde_json::value::RawValue;
-use url::Url;
 
 use crate::dirty::WakeHandle;
 use crate::workers::WorkerEvent;

@@ -378,7 +378,17 @@ pub(crate) fn perform_delete(
 ) -> Result<(), String> {
     validate_workspace_target(canon_root, path, true)?;
     if !permanent {
-        return trash::delete(path).map_err(|e| e.to_string());
+        #[cfg(feature = "desktop-trash")]
+        {
+            return trash::delete(path).map_err(|e| e.to_string());
+        }
+        #[cfg(not(feature = "desktop-trash"))]
+        {
+            return Err(
+                "OS trash is disabled in this build (compile with feature 'desktop-trash' or use permanent delete)"
+                    .to_owned(),
+            );
+        }
     }
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {

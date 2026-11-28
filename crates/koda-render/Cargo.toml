@@ -10,21 +10,28 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+wgpu-vulkan = ["wgpu/vulkan"]
+
 [dependencies]
 koda-core = { path = "../koda-core" }
 koda-text = { path = "../koda-text" }
-winit = "0.30.13"
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }
+raw-window-handle = "0.6"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 fontique = "0.13"
-harfrust = "0.16"
-skrifa = "0.31"
+harfrust = "0.15"
+skrifa = "0.49"
 zeno = "0.3"
 etagere = "0.3"
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-arboard = { version = "3.7", default-features = false }
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }

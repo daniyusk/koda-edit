@@ -17,7 +17,7 @@ use std::sync::{Arc, RwLock};
 
 use compact_str::CompactString;
 use koda_text::{BufferSnapshot, ByteOffset};
-use regex::{Regex, RegexBuilder};
+use regex_automata::meta::{Builder as RegexBuilder, Config as RegexConfig, Regex};
 use tree_sitter::{LANGUAGE_VERSION, Language, MIN_COMPATIBLE_LANGUAGE_VERSION};
 
 use crate::SyntaxError;
@@ -647,9 +647,9 @@ impl GrammarProvider for HybridGrammarProvider {
     fn register_language(&self, reg: LanguageRegistration) -> Result<(), SyntaxError> {
         let compiled_pattern = match reg.first_line_pattern {
             Some(ref pat) => {
-                let re = RegexBuilder::new(pat)
-                    .size_limit(FIRST_LINE_REGEX_SIZE_LIMIT)
-                    .build()
+                let re = RegexBuilder::new()
+                    .configure(RegexConfig::new().nfa_size_limit(Some(FIRST_LINE_REGEX_SIZE_LIMIT)))
+                    .build(pat)
                     .map_err(|err| SyntaxError::InvalidFirstLinePattern {
                         language: reg.language_id.clone(),
                         pattern: pat.clone(),

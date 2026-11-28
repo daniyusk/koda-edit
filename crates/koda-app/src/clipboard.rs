@@ -8,7 +8,7 @@ use core::fmt;
 
 /// Erros ao acessar a área de transferência do sistema operacional.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClipboardError {
+pub(crate) struct ClipboardError {
     message: String,
 }
 
@@ -29,7 +29,7 @@ impl fmt::Display for ClipboardError {
 impl std::error::Error for ClipboardError {}
 
 /// Acesso textual seguro à área de transferência nativa via [`arboard::Clipboard`].
-pub struct SystemClipboard {
+pub(crate) struct SystemClipboard {
     inner: arboard::Clipboard,
 }
 
@@ -41,18 +41,18 @@ impl fmt::Debug for SystemClipboard {
 
 impl SystemClipboard {
     /// Inicializa a conexão com a área de transferência do sistema operacional.
-    pub fn new() -> Result<Self, ClipboardError> {
+    pub(crate) fn new() -> Result<Self, ClipboardError> {
         let inner = arboard::Clipboard::new().map_err(ClipboardError::new)?;
         Ok(Self { inner })
     }
 
     /// Lê o conteúdo textual atual da área de transferência.
-    pub fn get_text(&mut self) -> Result<String, ClipboardError> {
+    pub(crate) fn get_text(&mut self) -> Result<String, ClipboardError> {
         self.inner.get_text().map_err(ClipboardError::new)
     }
 
     /// Grava `text` na área de transferência do sistema.
-    pub fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+    pub(crate) fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
         self.inner.set_text(text).map_err(ClipboardError::new)
     }
 }

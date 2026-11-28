@@ -11,7 +11,8 @@ authors.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["wasm-plugins"]
+wasm-plugins = ["dep:wasmi"]
 stdio-msgpack = ["dep:rmp-serde"]
 script-luau = ["dep:mlua"]
 
@@ -28,7 +29,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 toml-spanner = { version = "1.0.3", default-features = false, features = ["from-toml"] }
-wasmi = { version = "2.0.3", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+wasmi = { version = "2.0.3", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"], optional = true }
 
 [dev-dependencies]
 proptest = "1.7"
@@ -40,3 +41,11 @@ harness = false
 [[test]]
 name = "stdio_integration"
 harness = false
+
+[[test]]
+name = "wasm_integration"
+required-features = ["wasm-plugins"]
+
+[[test]]
+name = "phase5_baseline"
+required-features = ["wasm-plugins"]

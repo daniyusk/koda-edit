@@ -28,9 +28,11 @@ use koda_core::{
 use koda_git::GitTrust;
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, PluginRuntime, WorkspaceTrustState};
 use koda_render::{
-    FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, SystemClipboard,
-    TextSystem, WgpuBackend,
+    FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, TextSystem,
+    WgpuBackend,
 };
+
+use crate::clipboard::SystemClipboard;
 use koda_syntax::{LanguageRegistration, ParsedTree, ViewportHighlighter};
 use koda_text::{BufferSnapshot, PluginId};
 use winit::application::ApplicationHandler;

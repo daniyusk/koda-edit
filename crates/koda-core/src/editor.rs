@@ -1394,7 +1394,9 @@ impl EditorCore {
     }
 
     /// Sincroniza na raiz local o progresso publicado pelos indexadores Tier 2
-    /// de todos os documentos abertos e atualiza os `DisplayMap`s afetados.
+    /// de todos os documentos abertos e atualiza os `DisplayMap`s afetados sem
+    /// destruir caches de wrap/syntax quando `updated_pieces == 0` ou durante
+    /// o avanço incremental da indexação.
     pub fn poll_all_indexing(&mut self) -> bool {
         let doc_ids: Vec<DocumentId> = self
             .workspace
@@ -1404,12 +1406,14 @@ impl EditorCore {
             .collect();
         let mut any_changed = false;
         for doc_id in doc_ids {
-            let changed = self
+            let (buffer_updated, state_changed) = self
                 .workspace
                 .document_mut(doc_id)
-                .is_some_and(|doc| doc.poll_indexing());
-            if changed {
-                self.workspace.reset_views_for_document(doc_id);
+                .map_or((false, false), crate::Document::poll_indexing_detailed);
+            if buffer_updated {
+                self.workspace.refresh_views_for_indexing(doc_id);
+                any_changed = true;
+            } else if state_changed {
                 any_changed = true;
             }
         }
@@ -2246,11 +2250,14 @@ impl EditorCore {
         else {
             return;
         };
-        let row = self
+        let Some(row) = self
             .workspace
             .document(doc_id)
-            .and_then(|d| d.buffer().try_byte_to_point(head).ok())
-            .map_or(0, |pt| pt.row);
+            .and_then(|d| d.buffer().try_byte_to_point_if_indexed(head).ok().flatten())
+            .map(|pt| pt.row)
+        else {
+            return;
+        };
         self.toggle_fold_at_row(doc_id, row);
     }
 
@@ -3578,25 +3585,31 @@ impl EditorCore {
             .workspace
             .view(view_id)
             .map(crate::View::display_line_count);
-        let target_scroll = {
+        let (target_scroll, byte_anchor) = {
             let Some(doc) = self.workspace.document(doc_id) else {
                 return;
             };
             let buf = doc.buffer();
             if !buf.is_fully_indexed() {
-                // Modo Tier 2 ainda indexando: posiciona por proporção `byte_offset / total_bytes`.
-                let target_byte = ((buf.len() as f64) * frac) as usize;
-                let row = buf
-                    .try_byte_to_point(ByteOffset(target_byte.min(buf.len())))
-                    .map_or(0, |p| p.row);
-                crate::VerticalScroll::at_row(u64::from(row))
+                // Modo Tier 2 ainda indexando: posiciona por estimativa proporcional de byte
+                // offset sem jamais disparar leitura síncrona do arquivo inteiro na UI.
+                let raw_byte = ((buf.len() as f64) * frac) as usize;
+                let target_byte = buf
+                    .try_floor_char_boundary(ByteOffset(raw_byte.min(buf.len())))
+                    .unwrap_or(ByteOffset::ZERO);
+                let (pt, is_exact) = buf
+                    .try_estimate_point_for_byte(target_byte)
+                    .unwrap_or((koda_text::Point::ZERO, false));
+                let anchor = (!is_exact).then_some((target_byte, pt.row, frac >= 0.999));
+                (crate::VerticalScroll::at_row(u64::from(pt.row)), anchor)
             } else {
                 let total_lines = total_display_lines.unwrap_or_else(|| buf.line_count());
-                crate::VerticalScroll::from_fraction(frac, lh, total_lines)
+                (crate::VerticalScroll::from_fraction(frac, lh, total_lines), None)
             }
         };
         if let Some(view) = self.workspace.view_mut(view_id) {
             view.scroll = target_scroll;
+            view.set_unindexed_byte_anchor(byte_anchor);
         }
     }
 
@@ -3905,14 +3918,24 @@ impl EditorCore {
                 MoveHorizKind::WordRight => {
                     try_next_word_boundary(buf, r.head).unwrap_or(r.head)
                 }
-                MoveHorizKind::LineStart => buf
-                    .try_byte_to_point(r.head)
-                    .and_then(|pt| buf.try_line_byte_range(pt.row))
-                    .map_or(r.head, |range| range.start),
-                MoveHorizKind::LineEnd => buf
-                    .try_byte_to_point(r.head)
-                    .and_then(|pt| buf.try_line_byte_range(pt.row))
-                    .map_or(r.head, |range| range.end),
+                MoveHorizKind::LineStart => {
+                    if let Ok(Some(pt)) = buf.try_byte_to_point_if_indexed(r.head) {
+                        buf.try_line_byte_range(pt.row)
+                            .map_or(r.head, |range| range.start)
+                    } else {
+                        buf.try_local_line_range_at(r.head, 64 * 1024)
+                            .map_or(r.head, |range| range.start)
+                    }
+                }
+                MoveHorizKind::LineEnd => {
+                    if let Ok(Some(pt)) = buf.try_byte_to_point_if_indexed(r.head) {
+                        buf.try_line_byte_range(pt.row)
+                            .map_or(r.head, |range| range.end)
+                    } else {
+                        buf.try_local_line_range_at(r.head, 64 * 1024)
+                            .map_or(r.head, |range| range.end)
+                    }
+                }
                 MoveHorizKind::DocStart => ByteOffset::ZERO,
                 MoveHorizKind::DocEnd => ByteOffset(buf.len()),
             };
@@ -3937,9 +3960,100 @@ impl EditorCore {
             return;
         };
         doc.break_history_coalesce();
-        let total_lines = view.display_line_count();
-        let total_len = doc.buffer().len();
+        let buf = doc.buffer();
+        let total_len = buf.len();
         let primary_idx = view.selections.primary_idx();
+
+        // Fast-path não-bloqueante em Tier 2 ainda em indexação: se qualquer cursor
+        // estiver em região não indexada, navega linha a linha via varredura local
+        // limitada sem acionar indexação síncrona do arquivo inteiro na thread de UI.
+        if !buf.is_fully_indexed()
+            && view
+                .selections
+                .ranges()
+                .iter()
+                .any(|r| buf.try_byte_to_point_if_indexed(r.head).ok().flatten().is_none())
+        {
+            let steps = row_delta.unsigned_abs().min(128);
+            let mut next_ranges = Vec::with_capacity(view.selections.len());
+            for &r in view.selections.ranges() {
+                let mut cur = r.head;
+                let init_line = buf
+                    .try_local_line_range_at(cur, 64 * 1024)
+                    .unwrap_or(cur..cur);
+                let target_col = cur.0.saturating_sub(init_line.start.0);
+                for _ in 0..steps {
+                    let line = buf
+                        .try_local_line_range_at(cur, 64 * 1024)
+                        .unwrap_or(cur..cur);
+                    if row_delta < 0 {
+                        if line.start.0 == 0 {
+                            cur = ByteOffset::ZERO;
+                            break;
+                        }
+                        let mut prev_probe = line.start.0.saturating_sub(1);
+                        if prev_probe > 0
+                            && let Ok(mut chunks) =
+                                buf.try_chunks_in_range(ByteOffset(prev_probe - 1)..ByteOffset(prev_probe))
+                            && let Some(Ok(ch)) = chunks.next()
+                            && ch.as_bytes().last() == Some(&b'\r')
+                        {
+                            prev_probe -= 1;
+                        }
+                        let prev_line = buf
+                            .try_local_line_range_at(ByteOffset(prev_probe), 64 * 1024)
+                            .unwrap_or(ByteOffset(prev_probe)..ByteOffset(prev_probe));
+                        let target = prev_line
+                            .start
+                            .0
+                            .saturating_add(target_col.min(prev_line.end.0 - prev_line.start.0));
+                        cur = buf
+                            .try_floor_char_boundary(ByteOffset(target))
+                            .unwrap_or(prev_line.start);
+                    } else {
+                        if line.end.0 >= total_len {
+                            cur = ByteOffset(total_len);
+                            break;
+                        }
+                        let mut next_start = line.end.0;
+                        if let Ok(mut chunks) = buf.try_chunks_in_range(
+                            ByteOffset(next_start)..ByteOffset((next_start + 2).min(total_len)),
+                        ) && let Some(Ok(ch)) = chunks.next()
+                        {
+                            let bytes = ch.as_bytes();
+                            if bytes.starts_with(b"\r\n") {
+                                next_start = (next_start + 2).min(total_len);
+                            } else if bytes.starts_with(b"\n") {
+                                next_start = (next_start + 1).min(total_len);
+                            }
+                        }
+                        let next_line = buf
+                            .try_local_line_range_at(ByteOffset(next_start), 64 * 1024)
+                            .unwrap_or(ByteOffset(next_start)..ByteOffset(next_start));
+                        let target = next_line
+                            .start
+                            .0
+                            .saturating_add(target_col.min(next_line.end.0 - next_line.start.0));
+                        cur = buf
+                            .try_floor_char_boundary(ByteOffset(target))
+                            .unwrap_or(next_line.start);
+                    }
+                }
+                let updated = if extend_selection {
+                    SelectionRange::new(r.anchor, cur)
+                } else {
+                    SelectionRange::point(cur)
+                };
+                next_ranges.push(updated);
+            }
+            if let Ok(sel) = SelectionSet::new(next_ranges, primary_idx) {
+                view.selections = sel;
+            }
+            view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
+            return;
+        }
+
+        let total_lines = view.display_line_count();
 
         let primary_target_x = match view.preferred_x {
             Some(px) => px,
@@ -4077,7 +4191,7 @@ impl EditorCore {
         let lh = self.config.line_height_px.max(1.0);
         let view = self.workspace.view_mut(layout.view_id)?;
         let head = view.selections.primary().head;
-        let dp = view.buffer_to_display(head, measurer).ok()?;
+        let dp = view.buffer_to_display_nonblocking(head, measurer).ok()?;
         let x = text_rect.x + (dp.x - view.scroll_x).max(0.0);
         let y = text_rect.y + view.scroll.row_top_offset_px(u64::from(dp.logical_row), lh);
         Some(Rect::new(x, y.max(text_rect.y), self.config.cursor_width_px, lh))
@@ -4226,8 +4340,8 @@ impl EditorCore {
             .display_map()
             .snapshot()
             .buffer()
-            .try_byte_to_point(primary_head)
-            .map_or(0, |p| p.row);
+            .try_estimate_point_for_byte(primary_head)
+            .map_or(0, |(p, _)| p.row);
 
         let ranges_snapshot: Vec<SelectionRange> = view.selections.ranges().to_vec();
         let ime_preedit_snapshot = view.ime_preedit.clone();
@@ -4240,7 +4354,7 @@ impl EditorCore {
         let mut cursor_display_points: Vec<(DisplayPoint, bool)> =
             Vec::with_capacity(ranges_snapshot.len());
         for (idx, r) in ranges_snapshot.iter().enumerate() {
-            if let Ok(dp) = view.buffer_to_display(r.head, measurer) {
+            if let Ok(dp) = view.buffer_to_display_nonblocking(r.head, measurer) {
                 cursor_display_points.push((dp, idx == primary_idx));
             }
         }
@@ -4415,9 +4529,13 @@ impl EditorCore {
                 });
             }
 
-            let line_range = snapshot_buf
-                .try_line_byte_range(vrow.logical_row)
-                .unwrap_or_else(|_| vrow.byte_range.clone());
+            let line_range = if snapshot_buf.is_fully_indexed() {
+                snapshot_buf
+                    .try_line_byte_range(vrow.logical_row)
+                    .unwrap_or_else(|_| vrow.byte_range.clone())
+            } else {
+                vrow.byte_range.clone()
+            };
 
             // Destaques de busca recortados ao viewport.
             for m in &visible_matches {
@@ -5069,7 +5187,10 @@ impl EditorCore {
             && let Some(doc) = self.workspace.document(view.doc_id())
         {
             let head = view.selections.primary().head;
-            let pt = doc.buffer().try_byte_to_point(head).unwrap_or_default();
+            let pt = doc
+                .buffer()
+                .try_estimate_point_for_byte(head)
+                .map_or(koda_text::Point::ZERO, |(pt, _)| pt);
             let lsp_status = if let Some(ref notice) = self.status_notice {
                 Some(notice.clone())
             } else if doc.lsp_status() == LspSyncStatus::OfflineLargeFile {
@@ -5404,14 +5525,14 @@ impl EditorCore {
             let Some(doc) = self.workspace.document(doc_id) else {
                 return;
             };
-            let current_row = doc
-                .buffer()
-                .try_byte_to_point(head)
-                .map_or(0, |pt| pt.row);
             let Some(index) = doc.git_hunks() else {
                 self.status_notice = Some(CompactString::const_new("No Git hunks in buffer"));
                 return;
             };
+            let current_row = doc
+                .buffer()
+                .try_byte_to_point(head)
+                .map_or(0, |pt| pt.row);
             let hunk = if next {
                 index.next_hunk_after(current_row)
             } else {
@@ -5446,14 +5567,14 @@ impl EditorCore {
             let Some(doc) = self.workspace.document(doc_id) else {
                 return;
             };
-            let current_row = doc
-                .buffer()
-                .try_byte_to_point(head)
-                .map_or(0, |pt| pt.row);
             let Some(index) = doc.git_hunks() else {
                 self.status_notice = Some(CompactString::const_new("No Git hunk at cursor"));
                 return;
             };
+            let current_row = doc
+                .buffer()
+                .try_byte_to_point(head)
+                .map_or(0, |pt| pt.row);
             let Some(hunk) = index.hunk_at_line(current_row) else {
                 self.status_notice = Some(CompactString::const_new("No Git hunk at cursor"));
                 return;

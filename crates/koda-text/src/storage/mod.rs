@@ -20,7 +20,8 @@ use crate::tree::summary::TextSummary;
 
 pub use cache::{CacheStats, DEFAULT_CACHE_BUDGET_BYTES, LruPageCache, PAGE_SIZE_BYTES, PageKey};
 pub use loader::{
-    DEFAULT_SYNC_PREFIX_BYTES, DEFAULT_WORKER_BATCH_BYTES, IndexingProgress, OpenConfig,
+    DEFAULT_SYNC_PREFIX_BYTES, DEFAULT_WORKER_BATCH_BYTES, IndexingObserver, IndexingProgress,
+    OpenConfig,
 };
 pub use reader::{FileId, MemoryReader, OsFileReader, PositionalReader};
 
@@ -362,9 +363,14 @@ impl Tier2Storage {
         }
 
         // Cache miss: I/O posicional executado estritamente FORA do lock do cache.
+        // Aloca diretamente um único bloco contíguo (`ArcInner` + `[u8; PAGE_SIZE_BYTES]`)
+        // via `Arc::new_zeroed_slice`, eliminando a alocação intermediária em `Vec<u8>`
+        // e a segunda cópia de 64 KiB por cache miss.
         let reader = self.get_reader(file_id)?;
-        let mut buf = vec![0u8; PAGE_SIZE_BYTES];
-        let read = reader.read_at_all(block_offset, &mut buf)?;
+        let mut page = alloc_zeroed_arc_slice(PAGE_SIZE_BYTES);
+        let buf = Arc::get_mut(&mut page)
+            .expect("Arc recém-alocado possui contagem forte única (1)");
+        let read = reader.read_at_all(block_offset, buf)?;
         if read < min_required_len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -375,8 +381,13 @@ impl Tier2Storage {
             ));
         }
 
-        buf.truncate(read);
-        let page: Arc<[u8]> = Arc::from(buf.into_boxed_slice());
+        let page = if read == PAGE_SIZE_BYTES {
+            page
+        } else {
+            // Apenas a última página parcial de EOF (no máximo 1 por arquivo)
+            // precisa ser ajustada ao comprimento real para preservar detecção de truncamento.
+            Arc::<[u8]>::from(&page[..read])
+        };
         self.cache.insert(key, Arc::clone(&page));
         Ok(page)
     }
@@ -475,4 +486,19 @@ impl Tier2Storage {
     pub fn cache_budget_bytes(&self) -> usize {
         self.cache.max_bytes()
     }
+}
+
+/// Aloca uma fatia zerada de `len` bytes em uma única alocação contígua
+/// (`ArcInner` + `[u8; len]`), eliminando o par `Vec<u8>` + `Arc::from(Box<[u8]>)`.
+///
+/// Utiliza `Arc::new_uninit_slice` (estável desde Rust 1.82, compatível com o
+/// MSRV 1.90 do workspace) + inicialização direta antes de `assume_init()`.
+#[inline]
+fn alloc_zeroed_arc_slice(len: usize) -> Arc<[u8]> {
+    let mut uninit: Arc<[core::mem::MaybeUninit<u8>]> = Arc::new_uninit_slice(len);
+    Arc::get_mut(&mut uninit)
+        .expect("Arc recém-alocado possui contagem forte única (1)")
+        .fill(core::mem::MaybeUninit::new(0));
+    // SAFETY: todos os `len` elementos de `uninit` foram inicializados com `0u8` acima.
+    unsafe { uninit.assume_init() }
 }

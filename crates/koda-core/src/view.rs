@@ -329,6 +329,9 @@ pub struct View {
     last_text_area_px: (f32, f32),
     /// Cache efêmero (~15 KiB) de spans sintáticos recortados ao viewport desta view.
     syntax_cache: ViewportHighlightCache,
+    /// Âncora provisória por byte offset usada enquanto um documento Tier 2 ainda
+    /// não terminou a indexação (`(byte_offset, estimated_row, align_bottom)`).
+    unindexed_byte_anchor: Option<(koda_text::ByteOffset, u32, bool)>,
 }
 
 impl View {
@@ -348,6 +351,7 @@ impl View {
             preferred_x: None,
             last_text_area_px: (800.0, 600.0),
             syntax_cache: ViewportHighlightCache::default(),
+            unindexed_byte_anchor: None,
         }
     }
 
@@ -463,11 +467,47 @@ impl View {
         self.syntax_cache.apply_edits_optimistic(events);
     }
 
+    /// Atualiza o snapshot do [`DisplayMap`] em `O(1)` após avanço incremental do
+    /// indexador Tier 2, preservando `WrapMap`, `syntax_cache`, seleções e dobras.
+    ///
+    /// Quando a indexação termina (`buffer.is_fully_indexed()`), converte qualquer
+    /// âncora provisória por byte offset (`unindexed_byte_anchor`) para sua linha
+    /// exata em $O(\log N)$ sem salto brusco de viewport.
+    pub fn refresh_indexing_snapshot(&mut self, buffer: &TextBuffer) {
+        self.display_map.sync_snapshot(buffer, &[]);
+        if buffer.is_fully_indexed()
+            && let Some((anchor_byte, _, align_bottom)) = self.unindexed_byte_anchor.take()
+            && let Ok(pt) = buffer.try_byte_to_point(anchor_byte)
+        {
+            if align_bottom {
+                let (_, view_h) = self.last_text_area_px;
+                let lh = sanitize_line_height(20.0);
+                let visible_rows = if view_h > 0.0 {
+                    (view_h / lh).floor().max(1.0) as u64
+                } else {
+                    1
+                };
+                let top_row = u64::from(pt.row).saturating_sub(visible_rows.saturating_sub(1));
+                self.scroll = VerticalScroll::at_row(top_row);
+            } else {
+                self.scroll = VerticalScroll::at_row(u64::from(pt.row));
+            }
+        }
+    }
+
+    /// Define ou limpa a âncora provisória por byte offset usada durante indexação
+    /// parcial Tier 2 (ex.: `Ctrl+End` ou arraste de scrollbar antes da indexação concluir).
+    #[inline]
+    pub fn set_unindexed_byte_anchor(&mut self, anchor: Option<(koda_text::ByteOffset, u32, bool)>) {
+        self.unindexed_byte_anchor = anchor;
+    }
+
     /// Reinicia o snapshot do [`DisplayMap`] (ex.: após reload completo do disco).
     #[inline]
     pub fn reset_snapshot(&mut self, buffer: &TextBuffer) {
         self.display_map.reset_snapshot(buffer);
         self.syntax_cache.clear();
+        self.unindexed_byte_anchor = None;
     }
 
     /// Projeta o [`SelectionSet`] desta view através de `changes` quando outra
@@ -552,11 +592,17 @@ impl View {
         let applied_dy = self
             .scroll
             .scroll_by_pixels(dy, lh, total_lines, is_fully_indexed);
+        if is_fully_indexed || self.scroll.anchor_row < u64::from(total_lines) {
+            self.unindexed_byte_anchor = None;
+        }
         (applied_dx, applied_dy)
     }
 
     /// Ajusta `scroll_x` e [`Self::scroll`] para manter o cursor primário visível na
     /// área de texto atual, em `O(log N + W_viewport)`.
+    ///
+    /// Em arquivos Tier 2 ainda em indexação, evita leitura síncrona do arquivo
+    /// inteiro posicionando a view por estimativa proporcional de byte offset.
     pub fn ensure_primary_cursor_visible(
         &mut self,
         line_height_px: f32,
@@ -569,9 +615,28 @@ impl View {
         }
 
         let primary_head = self.selections.primary().head;
-        let Ok(dp) = self.display_map.buffer_to_display(primary_head, &measurer) else {
+        let is_unindexed_target = {
+            let buf = self.display_map.snapshot().buffer();
+            !buf.is_fully_indexed()
+                && buf
+                    .try_byte_to_point_if_indexed(primary_head)
+                    .ok()
+                    .flatten()
+                    .is_none()
+        };
+
+        let Ok(dp) = self
+            .display_map
+            .buffer_to_display_nonblocking(primary_head, &measurer)
+        else {
             return;
         };
+
+        if is_unindexed_target {
+            self.unindexed_byte_anchor = Some((primary_head, dp.logical_row, true));
+        } else {
+            self.unindexed_byte_anchor = None;
+        }
 
         // Ajuste vertical usando diferença inteira relativa `(dp.logical_row - anchor_row)`.
         self.scroll
@@ -605,6 +670,9 @@ impl View {
 
         let total_lines = self.display_map.display_line_count();
         let is_fully_indexed = self.display_map.snapshot().buffer().is_fully_indexed();
+        if is_fully_indexed {
+            self.unindexed_byte_anchor = None;
+        }
         self.scroll
             .clamp_to_document(lh, total_lines, is_fully_indexed);
 
@@ -634,6 +702,20 @@ impl View {
             horizontal_overscan: overscan,
         };
 
+        if !is_fully_indexed
+            && let Some((anchor_byte, anchor_est_row, align_bottom)) = self.unindexed_byte_anchor
+        {
+            self.display_map.viewport_around_byte_into(
+                anchor_byte,
+                anchor_est_row,
+                align_bottom,
+                spec,
+                &measurer,
+                &mut self.viewport,
+            )?;
+            return Ok((&self.viewport, 0.0));
+        }
+
         self.display_map
             .viewport_into(spec, &measurer, &mut self.viewport)?;
         Ok((&self.viewport, subpixel_y))
@@ -648,6 +730,18 @@ impl View {
         measurer: &dyn TextMeasurer,
     ) -> io::Result<DisplayPoint> {
         self.display_map.buffer_to_display(offset, &measurer)
+    }
+
+    /// Converte `offset` para [`DisplayPoint`] de forma estritamente não-bloqueante
+    /// (estimativa proporcional em regiões Tier 2 ainda não indexadas).
+    #[inline]
+    pub fn buffer_to_display_nonblocking(
+        &mut self,
+        offset: koda_text::ByteOffset,
+        measurer: &dyn TextMeasurer,
+    ) -> io::Result<DisplayPoint> {
+        self.display_map
+            .buffer_to_display_nonblocking(offset, &measurer)
     }
 
     /// Converte um [`DisplayPoint`] visual de volta para [`koda_text::ByteOffset`].

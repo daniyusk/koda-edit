@@ -50,8 +50,8 @@ pub use search::{
     StreamReplaceOutcome, build_replace_all_changeset, stream_replace_all_to_writer,
 };
 pub use storage::{
-    CacheStats, FileId, IndexingProgress, LruPageCache, MemoryReader, OpenConfig, OsFileReader,
-    PositionalReader, TextChunk, Tier2Storage,
+    CacheStats, FileId, IndexingObserver, IndexingProgress, LruPageCache, MemoryReader, OpenConfig,
+    OsFileReader, PositionalReader, TextChunk, Tier2Storage,
 };
 pub use tree::{
     ByteOffset, Chunks, FILE_PIECE_BYTES, FilePiece, Point, PointUtf16, TIER2_THRESHOLD_BYTES,

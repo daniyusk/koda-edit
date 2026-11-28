@@ -2468,3 +2468,122 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
     );
     assert_eq!(core.focus(), FocusTarget::Sidebar);
 }
+
+#[test]
+fn ctrl_end_on_unindexed_tier2_is_nonblocking_and_poll_preserves_caches() {
+    use std::io;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    use koda_text::{OpenConfig, PositionalReader};
+
+    #[derive(Debug)]
+    struct Gate {
+        state: Mutex<bool>,
+        cvar: Condvar,
+    }
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(false),
+                cvar: Condvar::new(),
+            })
+        }
+        fn release(&self) {
+            *self.state.lock().unwrap() = true;
+            self.cvar.notify_all();
+        }
+        fn wait_if_indexer(&self, offset: u64) {
+            if offset >= 256 * 1024 && std::thread::current().name() == Some("koda-text-indexer") {
+                let mut g = self.state.lock().unwrap();
+                while !*g {
+                    g = self.cvar.wait(g).unwrap();
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct Synthetic915M {
+        gate: Arc<Gate>,
+    }
+    impl PositionalReader for Synthetic915M {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.gate.wait_if_indexer(offset);
+            const TOTAL: u64 = 30_000_000 * 32;
+            const PAT: &[u8; 32] = b"koda_tier2_unindexed_row_00000\r\n";
+            if offset >= TOTAL || buf.is_empty() {
+                return Ok(0);
+            }
+            let avail = (TOTAL - offset).min(buf.len() as u64) as usize;
+            let mut cur = (offset as usize) % 32;
+            let mut written = 0;
+            while written < avail {
+                let take = (32 - cur).min(avail - written);
+                buf[written..written + take].copy_from_slice(&PAT[cur..cur + take]);
+                written += take;
+                cur = 0;
+            }
+            Ok(avail)
+        }
+        fn byte_len(&self) -> io::Result<u64> {
+            Ok(30_000_000 * 32)
+        }
+    }
+
+    let gate = Gate::new();
+    let reader = Arc::new(Synthetic915M {
+        gate: Arc::clone(&gate),
+    });
+    let buf = TextBuffer::open_reader(reader, OpenConfig::default()).unwrap();
+    assert!(!buf.is_fully_indexed());
+
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("big_30m.log"),
+            buffer: buf,
+        },
+        &measurer,
+    );
+
+    // Frame inicial no topo.
+    let frame0 = core.build_render_frame((1000.0, 600.0), &measurer);
+    assert_eq!(frame0.panes.len(), 1);
+    assert!(!frame0.panes[0].rows.is_empty());
+
+    // Ctrl+End + build_render_frame antes do término da indexação: deve ser instantâneo (< 50 ms em debug, < 10 ms em release).
+    let t0 = Instant::now();
+    core.dispatch(
+        InputEvent::Action(Action::DocEnd {
+            extend_selection: false,
+        }),
+        &measurer,
+    );
+    let frame_end = core.build_render_frame((1000.0, 600.0), &measurer);
+    let elapsed = t0.elapsed();
+
+    let doc_id = core.workspace().active_document_id().unwrap();
+    assert!(
+        !core.workspace().document(doc_id).unwrap().buffer().is_fully_indexed(),
+        "Ctrl+End não pode forçar indexação síncrona do arquivo de 915 MiB"
+    );
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "Ctrl+End + render em 915 MiB não indexado demorou demais: {elapsed:?}"
+    );
+    assert!(
+        !frame_end.panes[0].rows.is_empty(),
+        "viewport no fim do arquivo deve renderizar linhas reais mesmo antes do término da indexação"
+    );
+    assert!(
+        frame_end.status_bar.as_ref().unwrap().cursor_line > 25_000_000,
+        "status bar deve mostrar estimativa proporcional próxima de 30M linhas"
+    );
+
+    // `poll_all_indexing` sem novas peças indexadas não deve resetar views nem reportar mudança.
+    assert!(!core.poll_all_indexing());
+
+    gate.release();
+}

@@ -497,3 +497,128 @@ fn lru_cache_respects_budget_and_grapheme_navigation_works_across_tier2_pieces()
         Some(ByteOffset(zwj_start))
     );
 }
+
+#[test]
+fn indexing_observer_weak_cancels_indexer_on_drop_without_retaining_buffer() {
+    const TOTAL_LINES: u64 = (32 * 1024 * 1024) / 64; // 32 MiB
+    let gate = WorkerGate::paused_from(256 * 1024);
+    let reader =
+        Arc::new(SyntheticPatternReader::new(TOTAL_LINES).with_worker_gate(Arc::clone(&gate)));
+
+    let config = OpenConfig::default()
+        .with_tier2_threshold(1024 * 1024)
+        .with_sync_prefix_bytes(256 * 1024);
+    let buf = TextBuffer::open_reader(reader, config).unwrap();
+    let observer = buf
+        .indexing_observer()
+        .expect("Tier 2 em indexação deve fornecer IndexingObserver");
+
+    assert!(observer.progress().is_some_and(|p| !p.is_complete));
+
+    // Descarta o único TextBuffer (simulando fechamento de aba): o observer fraco
+    // NÃO retém BackgroundIndexer, portanto o cancelamento ocorre imediatamente!
+    drop(buf);
+    assert!(
+        observer.progress().is_none(),
+        "IndexingObserver deve retornar None imediatamente após drop do TextBuffer"
+    );
+
+    // Libera o gate para que a thread encerre e descarte sua referência interna.
+    gate.release();
+    for _ in 0..50 {
+        if observer.progress().is_none() {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(observer.progress().is_none());
+}
+
+#[test]
+fn sync_indexing_skips_cow_clones_when_no_new_summaries_available() {
+    const TOTAL_LINES: u64 = (8 * 1024 * 1024) / 64; // 8 MiB
+    let gate = WorkerGate::paused_from(256 * 1024);
+    let reader =
+        Arc::new(SyntheticPatternReader::new(TOTAL_LINES).with_worker_gate(Arc::clone(&gate)));
+
+    let config = OpenConfig::default()
+        .with_tier2_threshold(1024 * 1024)
+        .with_sync_prefix_bytes(256 * 1024);
+    let mut buf = TextBuffer::open_reader(reader, config).unwrap();
+
+    // Edita no início enquanto o worker está pausado e retém um snapshot para forçar
+    // `Arc::strong_count > 1` nos nós internos compartilhados.
+    buf.try_insert(ByteOffset::ZERO, "live-edit\n").unwrap();
+    let shared_snap = buf.clone();
+
+    // Sem novos sumários no FileIndexState, `sync_indexing` deve retornar `false`
+    // sem realizar nenhum clone CoW.
+    assert!(!buf.sync_indexing().unwrap());
+    assert!(!buf.sync_indexing().unwrap());
+    assert_eq!(buf.summary(), shared_snap.summary());
+
+    gate.release();
+    buf.wait_for_indexing().unwrap();
+    assert!(buf.is_fully_indexed());
+}
+
+#[test]
+fn nonblocking_navigation_and_byte_viewport_avoid_full_file_read_when_unindexed() {
+    use koda_text::{DisplayMap, MonospaceMeasurer, Viewport2D, ViewportSpec};
+
+    // 512 MiB com worker pausado em 256 KiB.
+    const TOTAL_LINES_512MIB: u64 = (512 * 1024 * 1024) / 64;
+    let gate = WorkerGate::paused_from(256 * 1024);
+    let reader = Arc::new(
+        SyntheticPatternReader::new(TOTAL_LINES_512MIB).with_worker_gate(Arc::clone(&gate)),
+    );
+    let buf = TextBuffer::open_reader(reader, OpenConfig::default()).unwrap();
+    assert!(!buf.is_fully_indexed());
+
+    let eof = ByteOffset(buf.len());
+    let start = Instant::now();
+
+    // 1. `try_byte_to_point_if_indexed(EOF)` retorna None em O(log N) sem I/O.
+    assert_eq!(buf.try_byte_to_point_if_indexed(eof).unwrap(), None);
+
+    // 2. `try_estimate_point_for_byte(EOF)` estima ~8.388.608 linhas sem bloquear.
+    let (est_pt, is_exact) = buf.try_estimate_point_for_byte(eof).unwrap();
+    assert!(!is_exact);
+    assert!(
+        est_pt.row > 8_000_000,
+        "estimativa de EOF deve ser próxima de 8.388.608, obtida {}",
+        est_pt.row
+    );
+
+    // 3. `DisplayMap::buffer_to_display_nonblocking` + `viewport_around_byte_into`
+    //    renderizam as últimas linhas reais sem indexar os 512 MiB!
+    let measurer = MonospaceMeasurer::default();
+    let mut dm = DisplayMap::new(&buf);
+    let dp = dm.buffer_to_display_nonblocking(eof, &measurer).unwrap();
+    assert_eq!(dp.logical_row, est_pt.row);
+
+    let mut vp = Viewport2D::default();
+    let spec = ViewportSpec {
+        first_row: est_pt.row,
+        first_subrow: 0,
+        visible_rows: 40,
+        scroll_x: 0.0,
+        viewport_width: 800.0,
+        horizontal_overscan: 32.0,
+    };
+    dm.viewport_around_byte_into(eof, est_pt.row, true, spec, &measurer, &mut vp)
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "navegação não-bloqueante em 512 MiB demorou demais: {elapsed:?}"
+    );
+    assert!(
+        !buf.is_fully_indexed(),
+        "não pode ter acionado indexação síncrona do arquivo inteiro"
+    );
+    assert_eq!(vp.rows.len(), 40);
+    assert_eq!(vp.rows.last().unwrap().logical_row, est_pt.row);
+
+    gate.release();
+}

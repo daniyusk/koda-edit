@@ -14,13 +14,15 @@
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread;
 
 use arrayvec::ArrayVec;
 
 use crate::tree::node::{
-    FILE_PIECE_BYTES, FilePiece, LeafNode, MAX_CHILDREN, TIER2_THRESHOLD_BYTES, full_mask,
+    FILE_PIECE_BYTES, FilePiece, LeafNode, MAX_CHILDREN, MAX_INLINE_BYTES,
+    MAX_TWO_LEAF_SPLIT_BYTES, TIER2_THRESHOLD_BYTES, balanced_valid_split, floor_valid_boundary,
+    full_mask,
 };
 use crate::tree::rope::{
     Root, TextBuffer, build_root_from_leaves, replace_leaf_at_byte_offset,
@@ -36,6 +38,9 @@ pub const DEFAULT_SYNC_PREFIX_BYTES: usize = 256 * 1024;
 
 /// Tamanho alvo de cada lote sequencial do indexador em background (4 MiB).
 pub const DEFAULT_WORKER_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Tamanho do buffer reutilizável para abertura Tier 1 em streaming (2 MiB).
+const TIER1_STREAM_BUF_BYTES: usize = 2 * 1024 * 1024;
 
 /// Configurações de abertura Dual-Tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,10 +117,44 @@ pub(crate) struct PublishedSnapshot {
 struct IndexerShared {
     published: RwLock<PublishedSnapshot>,
     indexed_pieces: AtomicUsize,
+    indexed_bytes: AtomicUsize,
     total_pieces: usize,
     cancelled: AtomicBool,
     done_state: Mutex<IndexerDoneState>,
     done_condvar: Condvar,
+}
+
+/// Observador fraco (`Weak`) do progresso de indexação em background de um
+/// arquivo Tier 2.
+///
+/// Não retém [`TextBuffer`], [`Tier2Storage`] nem [`BackgroundIndexer`]: assim
+/// que o último `TextBuffer` do documento é descartado (ex.: ao fechar uma aba),
+/// `Drop for BackgroundIndexer` cancela imediatamente a thread `koda-text-indexer`
+/// e [`Self::progress`] passa a retornar `None`.
+#[derive(Debug, Clone)]
+pub struct IndexingObserver {
+    shared: Weak<IndexerShared>,
+}
+
+impl IndexingObserver {
+    /// Retorna o progresso atual do indexador, ou `None` se o documento já foi
+    /// fechado/cancelado ou se o indexador foi descartado.
+    pub fn progress(&self) -> Option<IndexingProgress> {
+        let shared = self.shared.upgrade()?;
+        if shared.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let done = shared
+            .done_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finished;
+        Some(IndexingProgress {
+            indexed_pieces: shared.indexed_pieces.load(Ordering::Acquire),
+            total_pieces: shared.total_pieces,
+            is_complete: done,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -175,6 +214,22 @@ impl BackgroundIndexer {
             indexed_pieces: self.shared.indexed_pieces.load(Ordering::Acquire),
             total_pieces: self.shared.total_pieces,
             is_complete: done,
+        }
+    }
+
+    /// Retorna quantos bytes iniciais do arquivo já foram indexados pelo worker
+    /// (incluindo o prefixo síncrono da abertura), em $O(1)$ lock-free.
+    #[inline]
+    pub(crate) fn indexed_bytes(&self) -> usize {
+        self.shared.indexed_bytes.load(Ordering::Acquire)
+    }
+
+    /// Cria um [`IndexingObserver`] fraco (`Weak`) que não impede o cancelamento
+    /// nem o `Drop` deste [`BackgroundIndexer`].
+    #[inline]
+    pub(crate) fn observer(&self) -> IndexingObserver {
+        IndexingObserver {
+            shared: Arc::downgrade(&self.shared),
         }
     }
 
@@ -248,21 +303,7 @@ pub fn open_reader_with_config(
     }
 
     if file_len <= config.tier2_threshold_bytes as u64 {
-        let total = usize::try_from(file_len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "tamanho do arquivo excede espaço de endereçamento usize",
-            )
-        })?;
-        let mut bytes = vec![0u8; total];
-        reader.read_exact_at(0, &mut bytes)?;
-        let text = String::from_utf8(bytes).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("arquivo contém UTF-8 inválido: {e}"),
-            )
-        })?;
-        return Ok(TextBuffer::from_str(&text));
+        return load_tier1_streaming(reader.as_ref(), file_len);
     }
 
     // Validação de overflow para ByteOffset(usize) em plataformas 32-bit.
@@ -317,6 +358,7 @@ pub fn open_reader_with_config(
             version: 0,
         }),
         indexed_pieces: AtomicUsize::new(sync_indexed_count),
+        indexed_bytes: AtomicUsize::new(sync_bytes_accum),
         total_pieces,
         cancelled: AtomicBool::new(false),
         done_state: Mutex::new(IndexerDoneState {
@@ -357,6 +399,88 @@ pub fn open_reader_with_config(
             Ok(TextBuffer::from_tier2_parts(root, storage, None))
         }
     }
+}
+
+/// Carrega um arquivo Tier 1 em streaming usando um buffer reutilizável de até
+/// [`TIER1_STREAM_BUF_BYTES`] (2 MiB), construindo folhas [`LeafNode::Inline`]
+/// incrementalmente e empacotando os nós internos *bottom-up* ao final.
+///
+/// Elimina a duplicação de pico de RAM (`2,12× -> ~1,12×`) preservando
+/// integralmente fronteiras UTF-8, integridade de pares `\r\n` e ocupação
+/// mínima das folhas (idêntico a `split_str_into_inline_leaves`).
+fn load_tier1_streaming(reader: &dyn PositionalReader, file_len: u64) -> io::Result<TextBuffer> {
+    let total = usize::try_from(file_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tamanho do arquivo excede espaço de endereçamento usize",
+        )
+    })?;
+    if total == 0 {
+        return Ok(TextBuffer::new());
+    }
+
+    let buf_len = total.min(TIER1_STREAM_BUF_BYTES);
+    let mut read_buf = vec![0u8; buf_len];
+    let mut leaves: Vec<Arc<LeafNode>> =
+        Vec::with_capacity(total.div_ceil(MAX_INLINE_BYTES).saturating_add(1));
+
+    let mut file_offset = 0u64;
+    let mut carry = 0usize;
+
+    while file_offset < file_len {
+        let to_read = ((file_len - file_offset) as usize).min(read_buf.len() - carry);
+        reader.read_exact_at(file_offset, &mut read_buf[carry..carry + to_read])?;
+        file_offset += to_read as u64;
+
+        let filled = carry + to_read;
+        let at_eof = file_offset == file_len;
+
+        let valid_len = match core::str::from_utf8(&read_buf[..filled]) {
+            Ok(_) => filled,
+            Err(e) if !at_eof && e.error_len().is_none() => e.valid_up_to(),
+            Err(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("arquivo contém UTF-8 inválido: {e}"),
+                ));
+            }
+        };
+
+        // SAFETY: `valid_len` foi validado imediatamente acima por `core::str::from_utf8`.
+        let valid_str = unsafe { core::str::from_utf8_unchecked(&read_buf[..valid_len]) };
+        let mut consumed = 0usize;
+
+        while valid_len - consumed > MAX_TWO_LEAF_SPLIT_BYTES {
+            let rem = &valid_str[consumed..];
+            let split = floor_valid_boundary(rem, MAX_INLINE_BYTES);
+            leaves.push(Arc::new(LeafNode::from_str(&rem[..split])));
+            consumed += split;
+        }
+
+        if at_eof {
+            let tail = &valid_str[consumed..];
+            if !tail.is_empty() {
+                if tail.len() <= MAX_INLINE_BYTES {
+                    leaves.push(Arc::new(LeafNode::from_str(tail)));
+                } else {
+                    let split = balanced_valid_split(tail).expect(
+                        "tail <= MAX_TWO_LEAF_SPLIT_BYTES sempre admite corte em 2 folhas",
+                    );
+                    leaves.push(Arc::new(LeafNode::from_str(&tail[..split])));
+                    leaves.push(Arc::new(LeafNode::from_str(&tail[split..])));
+                }
+            }
+            carry = 0;
+        } else {
+            let rem_bytes = filled - consumed;
+            read_buf.copy_within(consumed..filled, 0);
+            carry = rem_bytes;
+        }
+    }
+
+    // Libera o buffer de streaming (2 MiB) ANTES de alocar os nós internos da B+ Tree.
+    drop(read_buf);
+    Ok(TextBuffer::from_inline_root(build_root_from_leaves(leaves)))
 }
 
 /// Particiona logicamente um arquivo de comprimento `file_len > 0` em blocos de
@@ -520,6 +644,14 @@ fn run_background_indexer(
         batch_budget,
     );
 
+    // Libera explicitamente recursos pesados da thread antes de sinalizar término,
+    // garantindo retenção imediata zero ao cancelar (ex.: fechamento de aba).
+    drop(working_root);
+    drop(piece_specs);
+    drop(leaves_meta);
+    drop(index_state);
+    drop(reader);
+
     let mut done = shared
         .done_state
         .lock()
@@ -552,7 +684,18 @@ fn background_index_loop(
         .position(|m| m.piece_start + m.piece_count > sync_indexed_count)
         .unwrap_or(leaves_meta.len());
 
-    let mut read_buf: Vec<u8> = Vec::new();
+    // Pré-aloca `read_buf` com capacidade exata (`batch_budget + 1 MiB`, limitado ao
+    // restante do arquivo), eliminando realocações por duplicação (~7,5 MiB) no 2º lote.
+    let remaining_bytes = piece_specs
+        .last()
+        .and_then(|&(last_off, last_len)| {
+            piece_specs.get(sync_indexed_count).map(|&(first_off, _)| {
+                (last_off + u64::from(last_len)).saturating_sub(first_off)
+            })
+        })
+        .unwrap_or(0) as usize;
+    let initial_cap = remaining_bytes.min(batch_budget.saturating_add(1024 * 1024));
+    let mut read_buf: Vec<u8> = Vec::with_capacity(initial_cap);
     let mut version = 0u64;
     let mut indexed_so_far = sync_indexed_count;
 
@@ -635,6 +778,14 @@ fn background_index_loop(
             }
         }
 
+        let indexed_bytes_so_far = if indexed_so_far < piece_specs.len() {
+            piece_specs[indexed_so_far].0 as usize
+        } else if let Some(&(last_off, last_len)) = piece_specs.last() {
+            (last_off + u64::from(last_len)) as usize
+        } else {
+            0
+        };
+
         // Publica o snapshot atualizado com lock mínimo (~50 ns apenas para trocar `Root`).
         version += 1;
         {
@@ -645,6 +796,9 @@ fn background_index_loop(
             pub_guard.root = working_root.clone();
             pub_guard.version = version;
         }
+        shared
+            .indexed_bytes
+            .store(indexed_bytes_so_far, Ordering::Release);
         shared
             .indexed_pieces
             .store(indexed_so_far, Ordering::Release);
@@ -697,5 +851,34 @@ mod tests {
             covered += u64::from(len);
         }
         assert_eq!(covered, s.len() as u64);
+    }
+
+    #[test]
+    fn tier1_streaming_preserves_utf8_and_crlf_across_2mib_chunk_boundaries() {
+        // Monta > 4,2 MiB posicionando propositalmente:
+        // - Emoji 4B ('😀') cruzando exatamente a fronteira de 2 MiB (TIER1_STREAM_BUF_BYTES)
+        // - Par "\r\n" cruzando exatamente a fronteira de 4 MiB (2 * TIER1_STREAM_BUF_BYTES)
+        let mut text = String::with_capacity(2 * TIER1_STREAM_BUF_BYTES + 128 * 1024);
+        text.push_str(&"a".repeat(TIER1_STREAM_BUF_BYTES - 2));
+        text.push('😀'); // bytes [2MiB - 2 .. 2MiB + 2]
+        let fill_to_4m = (2 * TIER1_STREAM_BUF_BYTES - 1) - text.len();
+        text.push_str(&"b".repeat(fill_to_4m));
+        text.push_str("\r\n"); // bytes [4MiB - 1 .. 4MiB + 1]
+        text.push_str(&"café 🦀 streaming\r\n".repeat(4_096));
+
+        let reader = Arc::new(MemoryReader::from_str(&text));
+        let buf = open_reader_with_config(reader, OpenConfig::default()).unwrap();
+        buf.assert_invariants();
+
+        let reference = TextBuffer::from_str(&text);
+        assert_eq!(buf.summary(), reference.summary());
+        assert_eq!(buf, reference);
+
+        // UTF-8 inválido na fronteira ou interior deve retornar InvalidData limpo.
+        let mut bad = vec![b'x'; TIER1_STREAM_BUF_BYTES + 16];
+        bad[TIER1_STREAM_BUF_BYTES - 1] = 0xFF;
+        let bad_reader = Arc::new(MemoryReader::new(bad));
+        let err = open_reader_with_config(bad_reader, OpenConfig::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

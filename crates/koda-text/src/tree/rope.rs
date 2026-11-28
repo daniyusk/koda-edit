@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 use arrayvec::ArrayVec;
 
 use crate::storage::loader::{
-    BackgroundIndexer, IndexingProgress, OpenConfig, open_file_with_config,
+    BackgroundIndexer, IndexingObserver, IndexingProgress, OpenConfig, open_file_with_config,
     open_reader_with_config,
 };
 use crate::storage::reader::{FileId, PositionalReader};
@@ -231,6 +231,19 @@ impl TextBuffer {
         }
     }
 
+    /// Constrói um [`TextBuffer`] Tier 1 diretamente a partir de uma raiz
+    /// *bottom-up* já montada (ex.: carregamento Tier 1 em streaming).
+    #[inline]
+    pub(crate) const fn from_inline_root(root: Root) -> Self {
+        Self {
+            root,
+            storage: None,
+            indexer: None,
+            edited: false,
+            applied_version: 0,
+        }
+    }
+
     /// Constrói um [`TextBuffer`] Tier 2 a partir de seus componentes internos.
     pub(crate) fn from_tier2_parts(
         root: Root,
@@ -364,6 +377,43 @@ impl TextBuffer {
         self.indexer.as_ref().map(|idx| idx.progress())
     }
 
+    /// Cria um [`IndexingObserver`] fraco (`Weak`) para acompanhar o progresso do
+    /// indexador em background sem reter este [`TextBuffer`] nem impedir o
+    /// cancelamento imediato quando a aba/documento for fechado.
+    #[inline]
+    pub fn indexing_observer(&self) -> Option<IndexingObserver> {
+        self.indexer.as_ref().map(|idx| idx.observer())
+    }
+
+    /// Estima a contagem total de linhas lógicas em $O(1)$ sem bloquear em I/O.
+    ///
+    /// - Quando [`Self::is_fully_indexed`] é `true`, retorna exatamente [`Self::line_count`].
+    /// - Durante indexação parcial Tier 2, extrapola proporcionalmente a densidade
+    ///   observada no prefixo já indexado (`indexed_lines / indexed_bytes * total_bytes`).
+    #[inline]
+    pub fn estimated_line_count(&self) -> u32 {
+        let exact = self.line_count();
+        if self.is_fully_indexed() {
+            return exact;
+        }
+        let indexed_lines = self.summary().lines;
+        let indexed_bytes = self
+            .indexer
+            .as_ref()
+            .map_or(0, |idx| idx.indexed_bytes());
+        if indexed_lines == 0 || indexed_bytes == 0 {
+            return exact;
+        }
+        let total_bytes = self.len();
+        if indexed_bytes >= total_bytes {
+            return exact;
+        }
+        let est = ((f64::from(indexed_lines)) * (total_bytes as f64) / (indexed_bytes as f64))
+            .round()
+            .clamp(f64::from(indexed_lines), f64::from(u32::MAX - 1)) as u32;
+        est.saturating_add(1).max(exact)
+    }
+
     /// Retorna estatísticas do [`LruPageCache`] se o buffer possuir armazenamento Tier 2.
     #[inline]
     pub fn cache_stats(&self) -> Option<CacheStats> {
@@ -401,7 +451,7 @@ impl TextBuffer {
         let Some(ref storage) = self.storage else {
             return Ok(false);
         };
-        Ok(apply_cached_summaries_to_root(&mut self.root, storage))
+        Ok(apply_cached_summaries_to_root(&mut self.root, storage) > 0)
     }
 
     /// Aguarda a conclusão do indexador em background e sincroniza os sumários na árvore.
@@ -1124,6 +1174,191 @@ impl TextBuffer {
     pub fn byte_to_point(&self, offset: ByteOffset) -> Point {
         self.try_byte_to_point(offset)
             .expect("falha em byte_to_point; use try_byte_to_point para Tier 2")
+    }
+
+    /// Converte um [`ByteOffset`] em [`Point`] exato **somente** se todo o prefixo
+    /// anterior a `offset` já estiver indexado na árvore (ou presente no cache
+    /// lock-free de sumários), retornando `Ok(None)` em $O(\log N)$ sem executar
+    /// leitura síncrona de regiões Tier 2 não indexadas.
+    pub fn try_byte_to_point_if_indexed(&self, offset: ByteOffset) -> io::Result<Option<Point>> {
+        let root_ref = self.active_root();
+        let root = root_ref.as_root();
+        let total = root.summary().bytes;
+        if offset.0 > total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("offset fora dos limites: {} > {total}", offset.0),
+            ));
+        }
+
+        let mut remaining = offset.0;
+        let mut row = 0u32;
+        let mut col_byte = 0u32;
+
+        let leaf = match root {
+            Root::Leaf(leaf) => leaf.as_ref(),
+            Root::Internal(internal) => {
+                let mut cur = internal.as_ref();
+                loop {
+                    let mut chosen = cur.len() - 1;
+                    for (idx, s) in cur.child_summaries.iter().enumerate() {
+                        if remaining < s.bytes || idx + 1 == cur.len() {
+                            chosen = idx;
+                            break;
+                        }
+                        if !cur.child_is_fully_indexed(idx) {
+                            return Ok(None);
+                        }
+                        remaining -= s.bytes;
+                        advance_point_by_summary(&mut row, &mut col_byte, *s);
+                    }
+                    match &cur.children {
+                        ChildArray::Internal(nodes) => cur = nodes[chosen].as_ref(),
+                        ChildArray::Leaf(leaves) => break leaves[chosen].as_ref(),
+                    }
+                }
+            }
+        };
+
+        match leaf {
+            LeafNode::Inline { .. } => {
+                let text = leaf.as_inline_str().expect("variante Inline");
+                if !text.is_char_boundary(remaining) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("offset {} não é uma fronteira UTF-8 válida", offset.0),
+                    ));
+                }
+                let (leaf_lines, leaf_last_bytes, _) =
+                    byte_prefix_lines_and_last_cols(&text.as_bytes()[..remaining]);
+                Ok(Some(combine_point(row, col_byte, leaf_lines, leaf_last_bytes)))
+            }
+            LeafNode::FilePieces {
+                indexed_mask,
+                pieces,
+                ..
+            } => {
+                let storage = self.require_storage()?;
+                for (i, piece) in pieces.iter().enumerate() {
+                    if remaining < piece.len() || i + 1 == pieces.len() {
+                        let chunk = storage.read_piece_text(piece)?;
+                        let text = chunk.as_str();
+                        if !text.is_char_boundary(remaining) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("offset {} não é uma fronteira UTF-8 válida", offset.0),
+                            ));
+                        }
+                        let (p_lines, p_last_bytes, _) =
+                            byte_prefix_lines_and_last_cols(&text.as_bytes()[..remaining]);
+                        return Ok(Some(combine_point(row, col_byte, p_lines, p_last_bytes)));
+                    }
+                    remaining -= piece.len();
+                    let exact = if (indexed_mask & (1u16 << i)) != 0 {
+                        piece.summary
+                    } else if let Some(cached) = storage.lookup_cached_piece_summary(piece) {
+                        cached
+                    } else {
+                        return Ok(None);
+                    };
+                    advance_point_by_summary(&mut row, &mut col_byte, exact);
+                }
+                Ok(Some(Point::new(row, col_byte)))
+            }
+        }
+    }
+
+    /// Localiza o intervalo `[line_start, line_end)` da linha que contém `offset`
+    /// (excluindo `\n`/`\r\n`) varrendo no máximo `max_scan_bytes` para trás e
+    /// para frente a partir de `offset`, sem acionar indexação síncrona de
+    /// regiões Tier 2 ainda não indexadas.
+    pub fn try_local_line_range_at(
+        &self,
+        offset: ByteOffset,
+        max_scan_bytes: usize,
+    ) -> io::Result<Range<ByteOffset>> {
+        let total = self.len();
+        if total == 0 {
+            return Ok(ByteOffset::ZERO..ByteOffset::ZERO);
+        }
+        let clamped = self.try_floor_char_boundary(ByteOffset(offset.0.min(total)))?;
+        let scan_budget = max_scan_bytes.max(1);
+
+        // 1. Varre para trás em `[back_start..clamped)` procurando o último `\n`.
+        let back_raw = clamped.0.saturating_sub(scan_budget);
+        let back_start = self.try_ceil_char_boundary(ByteOffset(back_raw))?;
+        let mut line_start = back_start.0;
+        if back_start < clamped {
+            let mut pos = back_start.0;
+            for chunk_res in self.try_chunks_in_range(back_start..clamped)? {
+                let chunk = chunk_res?;
+                let bytes = chunk.as_bytes();
+                if let Some(rel) = memchr::memrchr(b'\n', bytes) {
+                    line_start = pos + rel + 1;
+                }
+                pos += bytes.len();
+            }
+        }
+
+        // 2. Varre para frente em `[clamped..fwd_end)` procurando o primeiro `\n`.
+        let fwd_raw = clamped.0.saturating_add(scan_budget).min(total);
+        let fwd_end = self.try_floor_char_boundary(ByteOffset(fwd_raw))?;
+        let mut line_end = fwd_end.0;
+        let mut prev_was_cr = false;
+        if clamped < fwd_end {
+            let mut pos = clamped.0;
+            for chunk_res in self.try_chunks_in_range(clamped..fwd_end)? {
+                let chunk = chunk_res?;
+                let bytes = chunk.as_bytes();
+                if let Some(rel) = memchr::memchr(b'\n', bytes) {
+                    let nl_abs = pos + rel;
+                    let ends_crlf = if rel > 0 {
+                        bytes[rel - 1] == b'\r'
+                    } else {
+                        prev_was_cr
+                    };
+                    line_end = if ends_crlf && nl_abs > line_start {
+                        nl_abs - 1
+                    } else {
+                        nl_abs
+                    };
+                    break;
+                }
+                prev_was_cr = bytes.last() == Some(&b'\r');
+                pos += bytes.len();
+            }
+        }
+
+        if line_end < line_start {
+            line_end = line_start;
+        }
+        Ok(ByteOffset(line_start)..ByteOffset(line_end))
+    }
+
+    /// Converte `offset` para `(Point, is_exact)` de forma estritamente não-bloqueante:
+    /// - Se o prefixo até `offset` já estiver indexado, retorna `(exact_point, true)`.
+    /// - Caso contrário (Tier 2 em indexação), estima `row` proporcionalmente por
+    ///   `offset / total_bytes` sobre [`Self::estimated_line_count`] e calcula `col_byte`
+    ///   localmente via [`Self::try_local_line_range_at`], retornando `(est_point, false)`
+    ///   sem jamais ler o arquivo inteiro na thread chamadora.
+    pub fn try_estimate_point_for_byte(&self, offset: ByteOffset) -> io::Result<(Point, bool)> {
+        let clamped = ByteOffset(offset.0.min(self.len()));
+        if let Some(exact) = self.try_byte_to_point_if_indexed(clamped)? {
+            return Ok((exact, true));
+        }
+
+        let est_total = self.estimated_line_count();
+        let max_row = est_total.saturating_sub(1);
+        let frac = (clamped.0 as f64) / (self.len().max(1) as f64);
+        let est_row = (frac * f64::from(max_row))
+            .round()
+            .clamp(0.0, f64::from(max_row)) as u32;
+        let local_line = self.try_local_line_range_at(clamped, 4096)?;
+        let col_byte = clamped
+            .0
+            .saturating_sub(local_line.start.0)
+            .min(u32::MAX as usize) as u32;
+        Ok((Point::new(est_row, col_byte), false))
     }
 
     /// Converte um [`Point`] (`row`, `col_byte`) em [`ByteOffset`] em $O(\log N)$
@@ -2399,9 +2634,9 @@ fn pack_internals_into_parent_level(
 // Helpers internos: sincronização e resolução sob demanda de peças Tier 2
 // ============================================================================
 
-fn apply_cached_summaries_to_root(root: &mut Root, storage: &Tier2Storage) -> bool {
+fn apply_cached_summaries_to_root(root: &mut Root, storage: &Tier2Storage) -> usize {
     if root.is_fully_indexed() {
-        return false;
+        return 0;
     }
     match root {
         Root::Leaf(leaf) => apply_cached_summaries_to_leaf(leaf, storage),
@@ -2409,30 +2644,34 @@ fn apply_cached_summaries_to_root(root: &mut Root, storage: &Tier2Storage) -> bo
     }
 }
 
-fn apply_cached_summaries_to_leaf(leaf_arc: &mut Arc<LeafNode>, storage: &Tier2Storage) -> bool {
-    if leaf_arc.is_fully_indexed() {
+/// Verifica *read-only* (sem clonar via `Arc::make_mut`) se a folha possui ao
+/// menos uma peça não indexada cujo sumário já se encontra em `FileIndexState`.
+fn leaf_has_cached_summaries(leaf: &LeafNode, storage: &Tier2Storage) -> bool {
+    if leaf.is_fully_indexed() {
         return false;
     }
     let LeafNode::FilePieces {
         indexed_mask,
         pieces,
         ..
-    } = leaf_arc.as_ref()
+    } = leaf
     else {
         return false;
     };
 
-    let mut any_new = false;
     for (i, piece) in pieces.iter().enumerate() {
         if (*indexed_mask & (1u16 << i)) == 0
             && storage.lookup_cached_piece_summary(piece).is_some()
         {
-            any_new = true;
-            break;
+            return true;
         }
     }
-    if !any_new {
-        return false;
+    false
+}
+
+fn apply_cached_summaries_to_leaf(leaf_arc: &mut Arc<LeafNode>, storage: &Tier2Storage) -> usize {
+    if !leaf_has_cached_summaries(leaf_arc.as_ref(), storage) {
+        return 0;
     }
 
     let leaf = Arc::make_mut(leaf_arc);
@@ -2442,46 +2681,89 @@ fn apply_cached_summaries_to_leaf(leaf_arc: &mut Arc<LeafNode>, storage: &Tier2S
         pieces,
     } = leaf
     else {
-        return false;
+        return 0;
     };
 
+    let mut updated_pieces = 0usize;
     for (i, piece) in pieces.iter_mut().enumerate() {
         if (*indexed_mask & (1u16 << i)) == 0
             && let Some(resolved) = storage.lookup_cached_piece_summary(piece)
         {
             piece.summary = resolved;
             *indexed_mask |= 1u16 << i;
+            updated_pieces += 1;
         }
     }
-    *summary = pieces.iter().map(|p| p.summary).sum();
-    true
+    if updated_pieces > 0 {
+        *summary = pieces.iter().map(|p| p.summary).sum();
+    }
+    updated_pieces
 }
 
 fn apply_cached_summaries_to_internal(
     node_arc: &mut Arc<InternalNode>,
     storage: &Tier2Storage,
-) -> bool {
+) -> usize {
     if node_arc.is_fully_indexed() {
-        return false;
+        return 0;
     }
-    let mut changed = false;
+    let mut updated_total = 0usize;
     let len = node_arc.len();
     for idx in 0..len {
         if node_arc.child_is_fully_indexed(idx) {
             continue;
         }
-        let child_changed = match &mut Arc::make_mut(node_arc).children {
-            ChildArray::Leaf(leaves) => apply_cached_summaries_to_leaf(&mut leaves[idx], storage),
-            ChildArray::Internal(nodes) => {
-                apply_cached_summaries_to_internal(&mut nodes[idx], storage)
+
+        // Fast-path: se já temos posse exclusiva deste nó (`strong_count == 1`),
+        // `Arc::make_mut` não realiza nenhum clone na heap.
+        if Arc::strong_count(node_arc) == 1 {
+            let node = Arc::make_mut(node_arc);
+            let child_updated = match &mut node.children {
+                ChildArray::Leaf(leaves) => apply_cached_summaries_to_leaf(&mut leaves[idx], storage),
+                ChildArray::Internal(nodes) => {
+                    apply_cached_summaries_to_internal(&mut nodes[idx], storage)
+                }
+            };
+            if child_updated > 0 {
+                node.refresh_child_summary(idx);
+                updated_total += child_updated;
             }
-        };
-        if child_changed {
-            Arc::make_mut(node_arc).refresh_child_summary(idx);
-            changed = true;
+            continue;
+        }
+
+        // Nó compartilhado (`strong_count > 1`): inspeciona o filho sem chamar
+        // `Arc::make_mut(node_arc)` antecipadamente, clonando este nó interno
+        // somente se algum descendente realmente recebeu sumário novo.
+        match &node_arc.children {
+            ChildArray::Leaf(leaves) => {
+                if !leaf_has_cached_summaries(&leaves[idx], storage) {
+                    continue;
+                }
+                let node = Arc::make_mut(node_arc);
+                if let ChildArray::Leaf(mut_leaves) = &mut node.children {
+                    let child_updated =
+                        apply_cached_summaries_to_leaf(&mut mut_leaves[idx], storage);
+                    if child_updated > 0 {
+                        node.refresh_child_summary(idx);
+                        updated_total += child_updated;
+                    }
+                }
+            }
+            ChildArray::Internal(nodes) => {
+                let mut child_arc = Arc::clone(&nodes[idx]);
+                let child_updated = apply_cached_summaries_to_internal(&mut child_arc, storage);
+                if child_updated > 0 {
+                    let node = Arc::make_mut(node_arc);
+                    if let ChildArray::Internal(mut_nodes) = &mut node.children {
+                        mut_nodes[idx] = child_arc;
+                        node.refresh_child_summary(idx);
+                        updated_total += child_updated;
+                    }
+                }
+            }
         }
     }
-    changed
+    updated_total
 }
 
 fn resolve_all_unindexed_in_root(root: &mut Root, storage: &Tier2Storage) -> io::Result<()> {

@@ -425,6 +425,218 @@ impl DisplayMap {
         Ok(())
     }
 
+    /// Projeta até `spec.visible_rows` linhas reais em torno de `anchor_byte`
+    /// lendo apenas uma janela local limitada (`~64 KiB`) via `leaf_cursor_at`,
+    /// **sem jamais acionar indexação síncrona** de peças Tier 2 anteriores.
+    ///
+    /// - `align_bottom == true` (ex.: `Ctrl+End` antes do término da indexação):
+    ///   exibe as últimas `visible_rows` linhas encerrando na linha de `anchor_byte`,
+    ///   atribuindo `logical_row = anchor_est_row` à linha de `anchor_byte`.
+    /// - `align_bottom == false` (ex.: arraste da scrollbar durante indexação):
+    ///   exibe até `visible_rows` linhas iniciando na linha de `anchor_byte`,
+    ///   atribuindo `logical_row = anchor_est_row` à primeira linha.
+    #[allow(clippy::too_many_arguments)]
+    pub fn viewport_around_byte_into<M: TextMeasurer>(
+        &mut self,
+        anchor_byte: ByteOffset,
+        anchor_est_row: u32,
+        align_bottom: bool,
+        spec: ViewportSpec,
+        measurer: &M,
+        out: &mut Viewport2D,
+    ) -> io::Result<()> {
+        const LOCAL_WINDOW_BYTES: usize = 64 * 1024;
+
+        let summary = self.snapshot.summary();
+        let total_logical_lines = self.snapshot.buffer().estimated_line_count();
+        let longest_row_bytes = summary.longest_row_bytes;
+
+        while let Some(row) = out.rows.pop() {
+            self.row_pool.push(row);
+        }
+
+        out.scroll_x = spec.scroll_x;
+        out.viewport_width = spec.viewport_width;
+        out.total_logical_lines = total_logical_lines;
+        out.longest_row_bytes = longest_row_bytes;
+        out.metrics = ViewportMetrics::default();
+
+        let max_rows = spec.visible_rows as usize;
+        if max_rows == 0 {
+            return Ok(());
+        }
+
+        let buf = self.snapshot.buffer();
+        let total_len = buf.len();
+        if total_len == 0 {
+            let mut visual_row = Self::take_recycled_row(&mut self.row_pool);
+            visual_row.logical_row = 0;
+            visual_row.fold_row = 0;
+            visual_row.wrap_subrow = 0;
+            visual_row.byte_range = ByteOffset::ZERO..ByteOffset::ZERO;
+            visual_row.x_start = 0.0;
+            visual_row.x_end = 0.0;
+            visual_row.spans.clear();
+            out.rows.push(visual_row);
+            return Ok(());
+        }
+
+        let clamped = buf.try_floor_char_boundary(ByteOffset(anchor_byte.0.min(total_len)))?;
+        let clip_start_x = (spec.scroll_x - spec.horizontal_overscan).max(0.0);
+        let clip_end_x = spec.scroll_x.max(0.0)
+            + spec.viewport_width.max(0.0)
+            + spec.horizontal_overscan.max(0.0);
+
+        // Coleta intervalos de linha `[start, end)` estritamente na vizinhança local.
+        let mut line_ranges: Vec<Range<ByteOffset>> = Vec::with_capacity(max_rows);
+        let first_logical_row: u32;
+
+        if align_bottom {
+            let anchor_line = buf.try_local_line_range_at(clamped, COMPACT_LINE_THRESHOLD_BYTES * 2)?;
+            let win_end = anchor_line.end;
+            let raw_win_start = anchor_line.start.0.saturating_sub(LOCAL_WINDOW_BYTES);
+            let win_start = buf.try_ceil_char_boundary(ByteOffset(raw_win_start))?;
+
+            self.scratch.clear();
+            buf.try_extract_bounded_str(win_start..win_end, &mut self.scratch)?;
+            out.metrics.bytes_extracted += self.scratch.len();
+
+            // Divide `scratch` em linhas de trás para frente até `max_rows` (mantendo a
+            // última linha alinhada com `anchor_line`).
+            let bytes = self.scratch.as_bytes();
+            let base = win_start.0;
+            let mut end_rel = bytes.len();
+            let mut rev_ranges: Vec<Range<ByteOffset>> = Vec::with_capacity(max_rows);
+
+            // Se o trecho anterior à janela começou no meio de uma linha, descartamos
+            // a linha parcial inicial apenas quando já coletamos outra linha.
+            loop {
+                let prev_nl = if end_rel == 0 {
+                    None
+                } else {
+                    memchr::memrchr(b'\n', &bytes[..end_rel])
+                };
+                let line_start_rel = prev_nl.map_or(0, |p| p + 1);
+                let mut line_end_rel = end_rel;
+                if line_end_rel > line_start_rel && bytes[line_end_rel - 1] == b'\r' {
+                    line_end_rel -= 1;
+                }
+                rev_ranges.push(ByteOffset(base + line_start_rel)..ByteOffset(base + line_end_rel));
+                if rev_ranges.len() >= max_rows || prev_nl.is_none() {
+                    break;
+                }
+                let nl_pos = prev_nl.expect("verificado acima");
+                if nl_pos == 0 {
+                    if win_start.0 == 0 && rev_ranges.len() < max_rows {
+                        rev_ranges.push(ByteOffset::ZERO..ByteOffset::ZERO);
+                    }
+                    break;
+                }
+                end_rel = nl_pos;
+                if end_rel > 0 && bytes[end_rel - 1] == b'\r' {
+                    end_rel -= 1;
+                }
+            }
+            rev_ranges.reverse();
+            let count_before_anchor = rev_ranges.len().saturating_sub(1) as u32;
+            first_logical_row = anchor_est_row.saturating_sub(count_before_anchor);
+            line_ranges = rev_ranges;
+        } else {
+            let anchor_line = buf.try_local_line_range_at(clamped, COMPACT_LINE_THRESHOLD_BYTES * 2)?;
+            let win_start = anchor_line.start;
+            let raw_win_end = win_start.0.saturating_add(LOCAL_WINDOW_BYTES).min(total_len);
+            let win_end = buf.try_floor_char_boundary(ByteOffset(raw_win_end))?;
+
+            self.scratch.clear();
+            buf.try_extract_bounded_str(win_start..win_end, &mut self.scratch)?;
+            out.metrics.bytes_extracted += self.scratch.len();
+
+            let bytes = self.scratch.as_bytes();
+            let base = win_start.0;
+            let mut cursor_rel = 0usize;
+            while line_ranges.len() < max_rows {
+                if let Some(rel_nl) = memchr::memchr(b'\n', &bytes[cursor_rel..]) {
+                    let nl_pos = cursor_rel + rel_nl;
+                    let content_end = if nl_pos > cursor_rel && bytes[nl_pos - 1] == b'\r' {
+                        nl_pos - 1
+                    } else {
+                        nl_pos
+                    };
+                    line_ranges.push(ByteOffset(base + cursor_rel)..ByteOffset(base + content_end));
+                    cursor_rel = nl_pos + 1;
+                    if cursor_rel >= bytes.len() {
+                        if win_end.0 == total_len && line_ranges.len() < max_rows {
+                            line_ranges.push(ByteOffset(total_len)..ByteOffset(total_len));
+                        }
+                        break;
+                    }
+                } else {
+                    let content_end = if bytes.len() > cursor_rel && bytes[bytes.len() - 1] == b'\r' {
+                        bytes.len() - 1
+                    } else {
+                        bytes.len()
+                    };
+                    line_ranges.push(ByteOffset(base + cursor_rel)..ByteOffset(base + content_end));
+                    break;
+                }
+            }
+            first_logical_row = anchor_est_row;
+        }
+
+        let tab_map = self.tab_map;
+        let row_pool = &mut self.row_pool;
+        let span_pool = &mut self.span_pool;
+        let scratch = &mut self.scratch;
+
+        for (i, line_range) in line_ranges.into_iter().enumerate() {
+            let logical_row = first_logical_row.saturating_add(i as u32);
+            let line_len = line_range.end.0.saturating_sub(line_range.start.0);
+            let mut visual_row = Self::take_recycled_row(row_pool);
+
+            if line_len <= COMPACT_LINE_THRESHOLD_BYTES {
+                scratch.clear();
+                buf.try_extract_bounded_str(line_range.clone(), scratch)?;
+                out.metrics.bytes_extracted += scratch.len();
+                let clipped = tab_map.clip_bounded_slice_into(
+                    scratch,
+                    line_range.start,
+                    0.0,
+                    clip_start_x,
+                    clip_end_x,
+                    measurer,
+                    &mut visual_row.spans,
+                    span_pool,
+                );
+                out.metrics.graphemes_measured += clipped.graphemes_measured;
+                visual_row.logical_row = logical_row;
+                visual_row.fold_row = logical_row;
+                visual_row.wrap_subrow = 0;
+                visual_row.byte_range = clipped.visible_byte_range;
+                visual_row.x_start = clipped.x_start;
+                visual_row.x_end = clipped.x_end;
+            } else {
+                out.metrics.giant_rows_virtualized += 1;
+                project_giant_nowrap_row_into(
+                    buf,
+                    tab_map,
+                    logical_row,
+                    logical_row,
+                    line_range,
+                    clip_start_x,
+                    clip_end_x,
+                    measurer,
+                    scratch,
+                    span_pool,
+                    &mut visual_row,
+                    &mut out.metrics,
+                )?;
+            }
+            out.rows.push(visual_row);
+        }
+
+        Ok(())
+    }
+
     #[inline]
     fn take_recycled_row(row_pool: &mut Vec<VisualRow>) -> VisualRow {
         row_pool.pop().unwrap_or_else(|| VisualRow {
@@ -778,6 +990,43 @@ impl DisplayMap {
         }
 
         Ok(())
+    }
+
+    /// Projeta `offset` para [`DisplayPoint`] de forma estritamente não-bloqueante:
+    /// - Se o documento já está indexado ou `offset` está no prefixo já indexado,
+    ///   delega para [`Self::buffer_to_display`] (coordenada exata).
+    /// - Caso contrário (região Tier 2 não indexada), usa estimativa proporcional
+    ///   por byte offset e varredura local limitada da linha, sem bloquear em I/O
+    ///   do arquivo inteiro.
+    pub fn buffer_to_display_nonblocking<M: TextMeasurer>(
+        &mut self,
+        offset: ByteOffset,
+        measurer: &M,
+    ) -> io::Result<DisplayPoint> {
+        let buf = self.snapshot.buffer();
+        if buf.is_fully_indexed() {
+            return self.buffer_to_display(offset, measurer);
+        }
+        let clamped = ByteOffset(offset.0.min(buf.len()));
+        let aligned = buf.try_floor_char_boundary(clamped)?;
+        if buf.try_byte_to_point_if_indexed(aligned)?.is_some() {
+            return self.buffer_to_display(aligned, measurer);
+        }
+
+        let (est_pt, _) = buf.try_estimate_point_for_byte(aligned)?;
+        let line_range = buf.try_local_line_range_at(aligned, COMPACT_LINE_THRESHOLD_BYTES * 2)?;
+        let col_bytes = aligned.0.saturating_sub(line_range.start.0);
+        let x = if col_bytes <= COMPACT_LINE_THRESHOLD_BYTES {
+            self.scratch.clear();
+            buf.try_extract_bounded_str(line_range.start..aligned, &mut self.scratch)?;
+            let (w, _) = self
+                .tab_map
+                .measure_bounded_width(&self.scratch, 0.0, measurer);
+            w
+        } else {
+            (col_bytes as f32) * measurer.nominal_cell_width().max(1e-3)
+        };
+        Ok(DisplayPoint::new(est_pt.row, 0, x))
     }
 
     /// Projeta uma posição canônica [`ByteOffset`] do buffer para [`DisplayPoint`]

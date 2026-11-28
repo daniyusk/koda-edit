@@ -684,6 +684,21 @@ impl Workspace {
         }
     }
 
+    /// Atualiza somente o snapshot de indexação (`DisplayMap::sync_snapshot(..., &[])`)
+    /// de todas as views de `doc_id` quando novas peças Tier 2 forem indexadas em
+    /// background, preservando caches de wrap, syntax, seleções, inlays e dobras.
+    pub fn refresh_views_for_indexing(&mut self, doc_id: DocumentId) {
+        let Some(buffer_clone) = self.documents.get(doc_id).map(|d| d.buffer().clone()) else {
+            return;
+        };
+        for (_, view) in self.views.iter_mut() {
+            if view.doc_id() != doc_id {
+                continue;
+            }
+            view.refresh_indexing_snapshot(&buffer_clone);
+        }
+    }
+
     /// Reinicia o `DisplayMap` e garante seleções válidas em todas as views de
     /// `doc_id` (ex.: após reload completo do disco ou `Replace All` em lote).
     pub fn reset_views_for_document(&mut self, doc_id: DocumentId) {

@@ -901,18 +901,27 @@ impl Document {
     /// Sincroniza na raiz local o progresso mais recente publicado pelo indexador
     /// Tier 2 em background, retornando `true` se houve avanço observável.
     pub fn poll_indexing(&mut self) -> bool {
+        let (buffer_updated, state_changed) = self.poll_indexing_detailed();
+        buffer_updated || state_changed
+    }
+
+    /// Sincroniza o indexador Tier 2 distinguindo se novas peças foram incorporadas
+    /// na raiz do buffer (`buffer_updated`) de transições apenas de status visual
+    /// (`state_changed`), permitindo ao `EditorCore` atualizar views somente quando
+    /// `updated_pieces > 0`.
+    pub(crate) fn poll_indexing_detailed(&mut self) -> (bool, bool) {
         match self.buffer.sync_indexing() {
             Ok(updated) => {
                 let next_state = Tier2IndexingState::from_buffer(&self.buffer);
-                let changed = updated || next_state != self.indexing_state;
+                let state_changed = next_state != self.indexing_state;
                 self.indexing_state = next_state;
-                changed
+                (updated, state_changed)
             }
             Err(err) => {
                 let next_state = Tier2IndexingState::Failed(CompactString::new(err.to_string()));
-                let changed = next_state != self.indexing_state;
+                let state_changed = next_state != self.indexing_state;
                 self.indexing_state = next_state;
-                changed
+                (false, state_changed)
             }
         }
     }

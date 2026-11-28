@@ -1781,10 +1781,11 @@ fn handle_open_file(
 ) {
     match TextBuffer::open_file(&path) {
         Ok(buffer) => {
-            let monitor_buf = buffer
+            let observer = buffer
                 .indexing_progress()
                 .is_some_and(|p| !p.is_complete)
-                .then(|| buffer.clone());
+                .then(|| buffer.indexing_observer())
+                .flatten();
 
             let event = match reload_doc {
                 Some(doc_id) => WorkerEvent::FileReloaded { doc_id, buffer },
@@ -1796,8 +1797,8 @@ fn handle_open_file(
             let _ = event_tx.send(event);
             wake.wake();
 
-            if let Some(mon_buf) = monitor_buf {
-                spawn_tier2_progress_monitor(mon_buf, event_tx.clone(), wake.clone());
+            if let Some(obs) = observer {
+                spawn_tier2_progress_monitor(obs, event_tx.clone(), wake.clone());
             }
         }
         Err(err) => {
@@ -1812,17 +1813,15 @@ fn handle_open_file(
 }
 
 fn spawn_tier2_progress_monitor(
-    buffer: TextBuffer,
+    observer: koda_text::IndexingObserver,
     event_tx: Sender<WorkerEvent>,
     wake: WakeHandle,
 ) {
     let _ = thread::Builder::new()
         .name("koda-index-monitor".to_owned())
         .spawn(move || {
-            let mut last_indexed = buffer
-                .indexing_progress()
-                .map_or(0, |p| p.indexed_pieces);
-            while let Some(progress) = buffer.indexing_progress() {
+            let mut last_indexed = observer.progress().map_or(0, |p| p.indexed_pieces);
+            while let Some(progress) = observer.progress() {
                 if progress.is_complete {
                     let _ = event_tx.send(WorkerEvent::IndexingUpdated);
                     wake.wake();

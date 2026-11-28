@@ -179,17 +179,13 @@ impl LayoutRoot {
         bsp_divider_px: f32,
         scale_factor: f32,
     ) -> ResolvedLayout {
-        let (sidebar_rect, sidebar_divider_rect, bsp_rect) =
-            resolve_sidebar_split(self.left_sidebar.as_ref(), bounds, scale_factor);
-
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
-        layout_pane_node(
-            self.bsp,
+        let (sidebar_rect, sidebar_divider_rect, bsp_rect) = self.resolve_into(
+            bounds,
             workspace,
-            workspace.bsp_nodes(),
-            bsp_rect,
-            bsp_divider_px.max(0.0),
+            bsp_divider_px,
+            scale_factor,
             &mut panes,
             &mut dividers,
         );
@@ -201,6 +197,34 @@ impl LayoutRoot {
             panes,
             dividers,
         }
+    }
+
+    /// Variante zero-alocação de [`Self::resolve`] preenchendo buffers reutilizáveis `panes` e `dividers`.
+    pub fn resolve_into(
+        &self,
+        bounds: Rect,
+        workspace: &Workspace,
+        bsp_divider_px: f32,
+        scale_factor: f32,
+        panes: &mut Vec<PaneLayout>,
+        dividers: &mut Vec<DividerLayout>,
+    ) -> (Option<Rect>, Option<Rect>, Rect) {
+        let (sidebar_rect, sidebar_divider_rect, bsp_rect) =
+            resolve_sidebar_split(self.left_sidebar.as_ref(), bounds, scale_factor);
+
+        panes.clear();
+        dividers.clear();
+        layout_pane_node(
+            self.bsp,
+            workspace,
+            workspace.bsp_nodes(),
+            bsp_rect,
+            bsp_divider_px.max(0.0),
+            panes,
+            dividers,
+        );
+
+        (sidebar_rect, sidebar_divider_rect, bsp_rect)
     }
 }
 
@@ -243,12 +267,9 @@ fn layout_pane_node(
             first,
             second,
         } => {
-            // Identifica o BspNodeId correspondente procurando o nó pai na arena caso necessário
-            // ou delegando para o layout recursivo com BspNodeId real via Workspace::layout_panes.
-            let _ = (axis, ratio, first, second, bsp_nodes, divider_px);
-            let (ws_leaves, ws_dividers) = workspace.layout_panes(bounds, divider_px);
-            leaves.extend(ws_leaves);
-            dividers.extend(ws_dividers);
+            // Delega diretamente para o layout recursivo zero-alloc com BspNodeId real.
+            let _ = (axis, ratio, first, second, bsp_nodes);
+            workspace.layout_panes_into(bounds, divider_px, leaves, dividers);
         }
     }
 }

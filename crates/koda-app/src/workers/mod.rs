@@ -863,20 +863,110 @@ enum WatcherCmd {
 /// Mapa compartilhado de salvamentos próprios recentes para supressão de eco no watcher.
 type SelfSaveMap = Arc<Mutex<HashMap<PathBuf, Instant>>>;
 
+/// Canal opcional compartilhado com o watcher `notify` para encaminhamento apenas quando
+/// o respectivo worker sob demanda já estiver ativo.
+type SharedLazyTx<J> = Arc<Mutex<Option<Sender<J>>>>;
+
+/// Slot genérico de worker OS *lazy-spawned* no primeiro uso.
+#[derive(Debug)]
+struct LazyWorkerSlot<J> {
+    tx: Option<Sender<J>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl<J> Default for LazyWorkerSlot<J> {
+    fn default() -> Self {
+        Self {
+            tx: None,
+            handle: None,
+        }
+    }
+}
+
+impl<J> LazyWorkerSlot<J> {
+    #[cfg(test)]
+    #[inline]
+    fn is_spawned(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    fn ensure_spawned(&mut self, spawn_fn: impl FnOnce() -> (Sender<J>, Option<JoinHandle<()>>)) -> Option<&Sender<J>> {
+        if self.tx.is_none() {
+            let (tx, handle) = spawn_fn();
+            self.tx = Some(tx);
+            self.handle = handle;
+        }
+        self.tx.as_ref()
+    }
+}
+
+#[derive(Debug, Default)]
+struct SyntaxLazyState {
+    slot: LazyWorkerSlot<SyntaxJob>,
+    pending_languages: Vec<Vec<LanguageRegistration>>,
+}
+
+#[derive(Debug, Default)]
+struct PickerLazyState {
+    slot: LazyWorkerSlot<PickerJob>,
+    pending_root: Option<PathBuf>,
+    pending_extra_commands: Option<Vec<PickerItem>>,
+}
+
+#[derive(Debug, Default)]
+struct LspLazyState {
+    slot: LazyWorkerSlot<LspJob>,
+    pending_root: Option<PathBuf>,
+    pending_servers: Option<Vec<ResolvedLspServer>>,
+    pending_trust: Option<(PathBuf, bool)>,
+}
+
+#[derive(Debug, Default)]
+struct PluginLazyState {
+    slot: LazyWorkerSlot<PluginJob>,
+    pending_plugins: Option<Vec<RegisteredPlugin>>,
+}
+
+#[derive(Debug)]
+struct GitLazyState {
+    slot: LazyWorkerSlot<GitJob>,
+    pending_root: Option<PathBuf>,
+    pending_trust: GitTrust,
+}
+
+impl Default for GitLazyState {
+    fn default() -> Self {
+        Self {
+            slot: LazyWorkerSlot::default(),
+            pending_root: None,
+            pending_trust: GitTrust::Restricted,
+        }
+    }
+}
+
 /// Pool síncrono de workers OS com encerramento limpo (`RAII`).
+///
+/// Inicia apenas os workers essenciais (`2× io` + `1× watcher` = 3 threads OS) e
+/// realiza *lazy-spawn* no primeiro uso para os workers sob demanda (`search`, `syntax`,
+/// `picker`, `lsp`, `ws-edit`, `format`, `plugin`, `git` e `file-tree`).
 #[derive(Debug)]
 pub struct WorkerPool {
     io_tx: Option<Sender<WorkerJob>>,
     watch_tx: Option<Sender<WatcherCmd>>,
-    search_tx: Option<Sender<SearchJob>>,
-    picker_tx: Option<Sender<PickerJob>>,
-    syntax_tx: Option<Sender<SyntaxJob>>,
-    lsp_tx: Option<Sender<LspJob>>,
-    ws_edit_tx: Option<Sender<WorkspaceEditJob>>,
-    format_tx: Option<Sender<FormatJob>>,
-    plugin_tx: Option<Sender<PluginJob>>,
-    git_tx: Option<Sender<GitJob>>,
-    file_tree_tx: Option<Sender<FileTreeJob>>,
+    event_tx: Sender<WorkerEvent>,
+    wake: WakeHandle,
+    shutting_down: AtomicBool,
+    search_slot: Mutex<LazyWorkerSlot<SearchJob>>,
+    picker_slot: Mutex<PickerLazyState>,
+    syntax_slot: Mutex<SyntaxLazyState>,
+    lsp_slot: Mutex<LspLazyState>,
+    ws_edit_slot: Mutex<LazyWorkerSlot<WorkspaceEditJob>>,
+    format_slot: Mutex<LazyWorkerSlot<FormatJob>>,
+    plugin_slot: Mutex<PluginLazyState>,
+    git_slot: Mutex<GitLazyState>,
+    file_tree_slot: Mutex<LazyWorkerSlot<FileTreeJob>>,
+    watch_ft_tx: SharedLazyTx<FileTreeJob>,
+    watch_git_tx: SharedLazyTx<GitJob>,
     active_search_gen: Arc<AtomicU64>,
     active_picker_gen: Arc<AtomicU64>,
     syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
@@ -884,36 +974,24 @@ pub struct WorkerPool {
     event_rx: Receiver<WorkerEvent>,
     io_threads: Vec<JoinHandle<()>>,
     watcher_thread: Option<JoinHandle<()>>,
-    search_thread: Option<JoinHandle<()>>,
-    picker_thread: Option<JoinHandle<()>>,
-    syntax_thread: Option<JoinHandle<()>>,
-    lsp_thread: Option<JoinHandle<()>>,
-    ws_edit_thread: Option<JoinHandle<()>>,
-    format_thread: Option<JoinHandle<()>>,
-    plugin_thread: Option<JoinHandle<()>>,
-    git_thread: Option<JoinHandle<()>>,
-    file_tree_thread: Option<JoinHandle<()>>,
     self_saves: SelfSaveMap,
 }
 
 impl WorkerPool {
     /// Inicia o pool enxuto de workers OS conectado ao [`WakeHandle`] da UI.
+    ///
+    /// Spawna apenas `2× koda-io-worker` e `1× koda-fs-watcher` (`<= 4` threads iniciais);
+    /// todos os demais workers (`lsp`, `ws-edit`, `format`, `plugin`, `git`, `search`,
+    /// `syntax`, `picker`, `file-tree`) são iniciados sob demanda no primeiro uso.
     pub fn start(wake: WakeHandle) -> Self {
         let (io_tx, io_rx) = unbounded::<WorkerJob>();
         let (watch_tx, watch_rx) = unbounded::<WatcherCmd>();
-        let (search_tx, search_rx) = unbounded::<SearchJob>();
-        let (picker_tx, picker_rx) = unbounded::<PickerJob>();
-        let (syntax_tx, syntax_rx) = unbounded::<SyntaxJob>();
-        let (lsp_tx, lsp_rx) = unbounded::<LspJob>();
-        let (ws_edit_tx, ws_edit_rx) = unbounded::<WorkspaceEditJob>();
-        let (format_tx, format_rx) = unbounded::<FormatJob>();
-        let (plugin_tx, plugin_rx) = unbounded::<PluginJob>();
-        let (git_tx, git_rx) = unbounded::<GitJob>();
-        let (file_tree_tx, file_tree_rx) = unbounded::<FileTreeJob>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
         let active_picker_gen = Arc::new(AtomicU64::new(0));
+        let watch_ft_tx: SharedLazyTx<FileTreeJob> = Arc::new(Mutex::new(None));
+        let watch_git_tx: SharedLazyTx<GitJob> = Arc::new(Mutex::new(None));
 
         let mut io_threads = Vec::with_capacity(IO_WORKER_COUNT);
         for idx in 0..IO_WORKER_COUNT {
@@ -932,8 +1010,8 @@ impl WorkerPool {
         let watch_event_tx = event_tx.clone();
         let watch_wake = wake.clone();
         let watch_saves = Arc::clone(&self_saves);
-        let watch_ft_tx = file_tree_tx.clone();
-        let watch_git_tx = git_tx.clone();
+        let watcher_ft_tx = Arc::clone(&watch_ft_tx);
+        let watcher_git_tx = Arc::clone(&watch_git_tx);
         let watcher_thread = thread::Builder::new()
             .name("koda-fs-watcher".to_owned())
             .spawn(move || {
@@ -942,85 +1020,8 @@ impl WorkerPool {
                     watch_event_tx,
                     watch_wake,
                     watch_saves,
-                    watch_ft_tx,
-                    watch_git_tx,
-                )
-            })
-            .ok();
-
-        let search_event_tx = event_tx.clone();
-        let search_wake = wake.clone();
-        let search_gen_clone = Arc::clone(&active_search_gen);
-        let search_thread = thread::Builder::new()
-            .name("koda-search-worker".to_owned())
-            .spawn(move || run_search_worker(search_rx, search_event_tx, search_wake, search_gen_clone))
-            .ok();
-
-        let syntax_event_tx = event_tx.clone();
-        let syntax_wake = wake.clone();
-        let syntax_thread = thread::Builder::new()
-            .name("koda-syntax-worker".to_owned())
-            .spawn(move || run_syntax_worker(syntax_rx, syntax_event_tx, syntax_wake))
-            .ok();
-
-        let lsp_event_tx = event_tx.clone();
-        let lsp_wake = wake.clone();
-        let lsp_thread = thread::Builder::new()
-            .name("koda-lsp-bridge".to_owned())
-            .spawn(move || run_lsp_bridge(lsp_rx, lsp_event_tx, lsp_wake))
-            .ok();
-
-        let ws_edit_event_tx = event_tx.clone();
-        let ws_edit_wake = wake.clone();
-        let ws_edit_saves = Arc::clone(&self_saves);
-        let ws_edit_thread = thread::Builder::new()
-            .name("koda-ws-edit-worker".to_owned())
-            .spawn(move || {
-                run_workspace_edit_worker(ws_edit_rx, ws_edit_event_tx, ws_edit_wake, ws_edit_saves)
-            })
-            .ok();
-
-        let format_event_tx = event_tx.clone();
-        let format_wake = wake.clone();
-        let format_thread = thread::Builder::new()
-            .name("koda-format-worker".to_owned())
-            .spawn(move || run_format_worker(format_rx, format_event_tx, format_wake))
-            .ok();
-
-        let plugin_event_tx = event_tx.clone();
-        let plugin_wake = wake.clone();
-        let plugin_thread = thread::Builder::new()
-            .name("koda-plugin-worker".to_owned())
-            .spawn(move || run_plugin_worker(plugin_rx, plugin_event_tx, plugin_wake))
-            .ok();
-
-        let git_event_tx = event_tx.clone();
-        let git_wake = wake.clone();
-        let git_thread = thread::Builder::new()
-            .name("koda-git-worker".to_owned())
-            .spawn(move || run_git_worker(git_rx, git_event_tx, git_wake))
-            .ok();
-
-        let ft_event_tx = event_tx.clone();
-        let ft_wake = wake.clone();
-        let file_tree_thread = thread::Builder::new()
-            .name("koda-filetree-worker".to_owned())
-            .spawn(move || run_file_tree_worker(file_tree_rx, ft_event_tx, ft_wake))
-            .ok();
-
-        let picker_self_tx = picker_tx.clone();
-        let picker_event_tx = event_tx;
-        let picker_wake = wake;
-        let picker_gen_clone = Arc::clone(&active_picker_gen);
-        let picker_thread = thread::Builder::new()
-            .name("koda-picker-worker".to_owned())
-            .spawn(move || {
-                run_picker_worker(
-                    picker_rx,
-                    picker_self_tx,
-                    picker_event_tx,
-                    picker_wake,
-                    picker_gen_clone,
+                    watcher_ft_tx,
+                    watcher_git_tx,
                 )
             })
             .ok();
@@ -1028,15 +1029,20 @@ impl WorkerPool {
         Self {
             io_tx: Some(io_tx),
             watch_tx: Some(watch_tx),
-            search_tx: Some(search_tx),
-            picker_tx: Some(picker_tx),
-            syntax_tx: Some(syntax_tx),
-            lsp_tx: Some(lsp_tx),
-            ws_edit_tx: Some(ws_edit_tx),
-            format_tx: Some(format_tx),
-            plugin_tx: Some(plugin_tx),
-            git_tx: Some(git_tx),
-            file_tree_tx: Some(file_tree_tx),
+            event_tx,
+            wake,
+            shutting_down: AtomicBool::new(false),
+            search_slot: Mutex::new(LazyWorkerSlot::default()),
+            picker_slot: Mutex::new(PickerLazyState::default()),
+            syntax_slot: Mutex::new(SyntaxLazyState::default()),
+            lsp_slot: Mutex::new(LspLazyState::default()),
+            ws_edit_slot: Mutex::new(LazyWorkerSlot::default()),
+            format_slot: Mutex::new(LazyWorkerSlot::default()),
+            plugin_slot: Mutex::new(PluginLazyState::default()),
+            git_slot: Mutex::new(GitLazyState::default()),
+            file_tree_slot: Mutex::new(LazyWorkerSlot::default()),
+            watch_ft_tx,
+            watch_git_tx,
             active_search_gen,
             active_picker_gen,
             syntax_cancels: Mutex::new(HashMap::new()),
@@ -1044,16 +1050,351 @@ impl WorkerPool {
             event_rx,
             io_threads,
             watcher_thread,
-            search_thread,
-            picker_thread,
-            syntax_thread,
-            lsp_thread,
-            ws_edit_thread,
-            format_thread,
-            plugin_thread,
-            git_thread,
-            file_tree_thread,
             self_saves,
+        }
+    }
+
+    /// Quantidade atual de threads OS efetivamente spawnadas neste [`WorkerPool`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn spawned_thread_count(&self) -> usize {
+        let mut count = self.io_threads.len() + usize::from(self.watcher_thread.is_some());
+        if self.search_slot.lock().is_ok_and(|g| g.is_spawned()) {
+            count += 1;
+        }
+        if self.picker_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
+            count += 1;
+        }
+        if self.syntax_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
+            count += 1;
+        }
+        if self.lsp_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
+            count += 1;
+        }
+        if self.ws_edit_slot.lock().is_ok_and(|g| g.is_spawned()) {
+            count += 1;
+        }
+        if self.format_slot.lock().is_ok_and(|g| g.is_spawned()) {
+            count += 1;
+        }
+        if self.plugin_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
+            count += 1;
+        }
+        if self.git_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
+            count += 1;
+        }
+        if self.file_tree_slot.lock().is_ok_and(|g| g.is_spawned()) {
+            count += 1;
+        }
+        count
+    }
+
+    fn send_search(&self, job: SearchJob) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut slot) = self.search_slot.lock() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let gen_arc = Arc::clone(&self.active_search_gen);
+        if let Some(tx) = slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<SearchJob>();
+            let handle = thread::Builder::new()
+                .name("koda-search-worker".to_owned())
+                .spawn(move || run_search_worker(rx, event_tx, wake, gen_arc))
+                .ok();
+            (tx, handle)
+        }) {
+            let _ = tx.send(job);
+        }
+    }
+
+    fn send_syntax(&self, job: SyntaxJob, spawn_if_needed: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut state) = self.syntax_slot.lock() else {
+            return;
+        };
+        if !spawn_if_needed {
+            if let Some(ref tx) = state.slot.tx {
+                let _ = tx.send(job);
+            }
+            return;
+        }
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let was_unspawned = state.slot.tx.is_none();
+        let pending_langs = if was_unspawned {
+            core::mem::take(&mut state.pending_languages)
+        } else {
+            Vec::new()
+        };
+        if let Some(tx) = state.slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<SyntaxJob>();
+            let handle = thread::Builder::new()
+                .name("koda-syntax-worker".to_owned())
+                .spawn(move || run_syntax_worker(rx, event_tx, wake))
+                .ok();
+            (tx, handle)
+        }) {
+            for langs in pending_langs {
+                let _ = tx.send(SyntaxJob::RegisterLanguages(langs));
+            }
+            let _ = tx.send(job);
+        }
+    }
+
+    fn send_picker(&self, job: PickerJob) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut state) = self.picker_slot.lock() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let gen_arc = Arc::clone(&self.active_picker_gen);
+        let was_unspawned = state.slot.tx.is_none();
+        let pending_root = if was_unspawned {
+            state.pending_root.take()
+        } else {
+            None
+        };
+        let pending_cmds = if was_unspawned {
+            state.pending_extra_commands.take()
+        } else {
+            None
+        };
+        if let Some(tx) = state.slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<PickerJob>();
+            let self_tx = tx.clone();
+            let handle = thread::Builder::new()
+                .name("koda-picker-worker".to_owned())
+                .spawn(move || run_picker_worker(rx, self_tx, event_tx, wake, gen_arc))
+                .ok();
+            (tx, handle)
+        }) {
+            if let Some(root) = pending_root {
+                let _ = tx.send(PickerJob::SetWorkspaceRoot(root));
+            }
+            if let Some(cmds) = pending_cmds {
+                let _ = tx.send(PickerJob::SetExtraCommands(cmds));
+            }
+            let _ = tx.send(job);
+        }
+    }
+
+    fn send_lsp(&self, job: LspJob, spawn_if_needed: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut state) = self.lsp_slot.lock() else {
+            return;
+        };
+        if !spawn_if_needed {
+            if let Some(ref tx) = state.slot.tx {
+                let _ = tx.send(job);
+            }
+            return;
+        }
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let was_unspawned = state.slot.tx.is_none();
+        let pending_root = if was_unspawned {
+            state.pending_root.take()
+        } else {
+            None
+        };
+        let pending_servers = if was_unspawned {
+            state.pending_servers.take()
+        } else {
+            None
+        };
+        let pending_trust = if was_unspawned {
+            state.pending_trust.take()
+        } else {
+            None
+        };
+        if let Some(tx) = state.slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<LspJob>();
+            let handle = thread::Builder::new()
+                .name("koda-lsp-bridge".to_owned())
+                .spawn(move || run_lsp_bridge(rx, event_tx, wake))
+                .ok();
+            (tx, handle)
+        }) {
+            if let Some(root) = pending_root {
+                let _ = tx.send(LspJob::SetWorkspaceRoot(root));
+            }
+            if let Some(servers) = pending_servers {
+                let _ = tx.send(LspJob::RegisterServers(servers));
+            }
+            if let Some((workspace_root, trusted)) = pending_trust {
+                let _ = tx.send(LspJob::SetWorkspaceTrust {
+                    workspace_root,
+                    trusted,
+                });
+            }
+            let _ = tx.send(job);
+        }
+    }
+
+    fn send_ws_edit(&self, job: WorkspaceEditJob, spawn_if_needed: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut slot) = self.ws_edit_slot.lock() else {
+            return;
+        };
+        if !spawn_if_needed {
+            if let Some(ref tx) = slot.tx {
+                let _ = tx.send(job);
+            }
+            return;
+        }
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let saves = Arc::clone(&self.self_saves);
+        if let Some(tx) = slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<WorkspaceEditJob>();
+            let handle = thread::Builder::new()
+                .name("koda-ws-edit-worker".to_owned())
+                .spawn(move || run_workspace_edit_worker(rx, event_tx, wake, saves))
+                .ok();
+            (tx, handle)
+        }) {
+            let _ = tx.send(job);
+        }
+    }
+
+    fn send_format(&self, job: FormatJob) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut slot) = self.format_slot.lock() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        if let Some(tx) = slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<FormatJob>();
+            let handle = thread::Builder::new()
+                .name("koda-format-worker".to_owned())
+                .spawn(move || run_format_worker(rx, event_tx, wake))
+                .ok();
+            (tx, handle)
+        }) {
+            let _ = tx.send(job);
+        }
+    }
+
+    fn send_plugin(&self, job: PluginJob, spawn_if_needed: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut state) = self.plugin_slot.lock() else {
+            return;
+        };
+        if !spawn_if_needed {
+            if let Some(ref tx) = state.slot.tx {
+                let _ = tx.send(job);
+            }
+            return;
+        }
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let was_unspawned = state.slot.tx.is_none();
+        let pending_plugins = if was_unspawned {
+            state.pending_plugins.take()
+        } else {
+            None
+        };
+        if let Some(tx) = state.slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<PluginJob>();
+            let handle = thread::Builder::new()
+                .name("koda-plugin-worker".to_owned())
+                .spawn(move || run_plugin_worker(rx, event_tx, wake))
+                .ok();
+            (tx, handle)
+        }) {
+            if let Some(list) = pending_plugins {
+                let _ = tx.send(PluginJob::RegisterPlugins(list));
+            }
+            let _ = tx.send(job);
+        }
+    }
+
+    fn send_git(&self, job: GitJob, spawn_if_needed: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut state) = self.git_slot.lock() else {
+            return;
+        };
+        if !spawn_if_needed {
+            if let Some(ref tx) = state.slot.tx {
+                let _ = tx.send(job);
+            }
+            return;
+        }
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let was_unspawned = state.slot.tx.is_none();
+        let pending_root = if was_unspawned {
+            state.pending_root.take()
+        } else {
+            None
+        };
+        let pending_trust = state.pending_trust;
+        if let Some(tx) = state.slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<GitJob>();
+            if let Ok(mut wtx) = self.watch_git_tx.lock() {
+                *wtx = Some(tx.clone());
+            }
+            let handle = thread::Builder::new()
+                .name("koda-git-worker".to_owned())
+                .spawn(move || run_git_worker(rx, event_tx, wake))
+                .ok();
+            (tx, handle)
+        }) {
+            if was_unspawned {
+                if pending_trust.is_trusted() {
+                    let _ = tx.send(GitJob::SetTrust {
+                        trust: pending_trust,
+                    });
+                }
+                if let Some(root) = pending_root {
+                    let _ = tx.send(GitJob::SetWorkspaceRoot { root });
+                }
+            }
+            let _ = tx.send(job);
+        }
+    }
+
+    fn send_file_tree(&self, job: FileTreeJob) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut slot) = self.file_tree_slot.lock() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        if let Some(tx) = slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<FileTreeJob>();
+            if let Ok(mut wtx) = self.watch_ft_tx.lock() {
+                *wtx = Some(tx.clone());
+            }
+            let handle = thread::Builder::new()
+                .name("koda-filetree-worker".to_owned())
+                .spawn(move || run_file_tree_worker(rx, event_tx, wake))
+                .ok();
+            (tx, handle)
+        }) {
+            let _ = tx.send(job);
         }
     }
 
@@ -1094,17 +1435,15 @@ impl WorkerPool {
                 max_matches,
             } => {
                 self.active_search_gen.store(generation, Ordering::Relaxed);
-                if let Some(ref tx) = self.search_tx {
-                    let _ = tx.send(SearchJob::Search {
-                        generation,
-                        doc_id,
-                        snapshot,
-                        pattern,
-                        case_sensitive,
-                        use_regex,
-                        max_matches,
-                    });
-                }
+                self.send_search(SearchJob::Search {
+                    generation,
+                    doc_id,
+                    snapshot,
+                    pattern,
+                    case_sensitive,
+                    use_regex,
+                    max_matches,
+                });
             }
             WorkerJob::CancelSearch { generation } => {
                 self.active_search_gen.store(generation, Ordering::Relaxed);
@@ -1121,34 +1460,55 @@ impl WorkerPool {
                 ram_budget_bytes,
             } => {
                 self.active_search_gen.store(generation, Ordering::Relaxed);
-                if let Some(ref tx) = self.search_tx {
-                    let _ = tx.send(SearchJob::ReplaceAll {
-                        generation,
-                        doc_id,
-                        doc_rev,
-                        snapshot,
-                        pattern,
-                        replacement,
-                        case_sensitive,
-                        use_regex,
-                        ram_budget_bytes,
-                    });
-                }
+                self.send_search(SearchJob::ReplaceAll {
+                    generation,
+                    doc_id,
+                    doc_rev,
+                    snapshot,
+                    pattern,
+                    replacement,
+                    case_sensitive,
+                    use_regex,
+                    ram_budget_bytes,
+                });
             }
             WorkerJob::SetWorkspaceRoot { root } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::SetWorkspaceRoot(root.clone()));
+                if let Ok(mut lsp) = self.lsp_slot.lock() {
+                    if let Some(ref tx) = lsp.slot.tx {
+                        let _ = tx.send(LspJob::SetWorkspaceRoot(root.clone()));
+                    } else {
+                        lsp.pending_root = Some(root.clone());
+                    }
                 }
                 if let Some(ref tx) = self.watch_tx {
                     let _ = tx.send(WatcherCmd::WatchWorkspaceTrust {
                         workspace_root: root.clone(),
                     });
                 }
-                if let Some(ref tx) = self.git_tx {
-                    let _ = tx.send(GitJob::SetWorkspaceRoot { root: root.clone() });
+                let git_already_spawned = if let Ok(mut git) = self.git_slot.lock() {
+                    if let Some(ref tx) = git.slot.tx {
+                        let _ = tx.send(GitJob::SetWorkspaceRoot { root: root.clone() });
+                        true
+                    } else {
+                        git.pending_root = Some(root.clone());
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !git_already_spawned {
+                    // Em modo Restricted (ou antes do primeiro uso Git), lê `.git/HEAD`
+                    // passivamente no pool de I/O já ativo sem spawnar `koda-git-worker`.
+                    if let Some(ref tx) = self.io_tx {
+                        let _ = tx.send(WorkerJob::SetWorkspaceRoot { root: root.clone() });
+                    }
                 }
-                if let Some(ref tx) = self.picker_tx {
-                    let _ = tx.send(PickerJob::SetWorkspaceRoot(root));
+                if let Ok(mut picker) = self.picker_slot.lock() {
+                    if let Some(ref tx) = picker.slot.tx {
+                        let _ = tx.send(PickerJob::SetWorkspaceRoot(root));
+                    } else {
+                        picker.pending_root = Some(root);
+                    }
                 }
             }
             WorkerJob::FilterPicker {
@@ -1158,14 +1518,12 @@ impl WorkerPool {
                 max_visible,
             } => {
                 self.active_picker_gen.store(generation, Ordering::Relaxed);
-                if let Some(ref tx) = self.picker_tx {
-                    let _ = tx.send(PickerJob::Filter {
-                        generation,
-                        kind,
-                        query,
-                        max_visible,
-                    });
-                }
+                self.send_picker(PickerJob::Filter {
+                    generation,
+                    kind,
+                    query,
+                    max_visible,
+                });
             }
             WorkerJob::UpdateSyntax {
                 doc_id,
@@ -1184,8 +1542,8 @@ impl WorkerPool {
                     // Camada 2: cancela imediatamente o parse obsoleto em andamento.
                     prev.store(true, Ordering::Relaxed);
                 }
-                if let Some(ref tx) = self.syntax_tx {
-                    let _ = tx.send(SyntaxJob::Parse {
+                self.send_syntax(
+                    SyntaxJob::Parse {
                         doc_id,
                         path,
                         rev,
@@ -1195,8 +1553,9 @@ impl WorkerPool {
                         max_bytes,
                         max_line_bytes,
                         cancel,
-                    });
-                }
+                    },
+                    true,
+                );
             }
             WorkerJob::CloseSyntax { doc_id } => {
                 if let Ok(mut guard) = self.syntax_cancels.lock()
@@ -1204,14 +1563,10 @@ impl WorkerPool {
                 {
                     prev.store(true, Ordering::Relaxed);
                 }
-                if let Some(ref tx) = self.syntax_tx {
-                    let _ = tx.send(SyntaxJob::CloseDoc { doc_id });
-                }
+                self.send_syntax(SyntaxJob::CloseDoc { doc_id }, false);
             }
             WorkerJob::DropSyntaxTree(tree) => {
-                if let Some(ref tx) = self.syntax_tx {
-                    let _ = tx.send(SyntaxJob::DropTree(tree));
-                }
+                self.send_syntax(SyntaxJob::DropTree(tree), false);
             }
             WorkerJob::LspOpen {
                 doc_id,
@@ -1220,15 +1575,16 @@ impl WorkerPool {
                 lsp_version,
                 snapshot,
             } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::Open {
+                self.send_lsp(
+                    LspJob::Open {
                         doc_id,
                         path,
                         language_id,
                         lsp_version,
                         snapshot,
-                    });
-                }
+                    },
+                    true,
+                );
             }
             WorkerJob::LspDidChange {
                 doc_id,
@@ -1236,24 +1592,21 @@ impl WorkerPool {
                 changes,
                 snapshot,
             } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::DidChange {
+                self.send_lsp(
+                    LspJob::DidChange {
                         doc_id,
                         lsp_version,
                         changes,
                         snapshot,
-                    });
-                }
+                    },
+                    false,
+                );
             }
             WorkerJob::LspDidSave { doc_id } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::DidSave { doc_id });
-                }
+                self.send_lsp(LspJob::DidSave { doc_id }, false);
             }
             WorkerJob::LspClose { doc_id } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::Close { doc_id });
-                }
+                self.send_lsp(LspJob::Close { doc_id }, false);
             }
             WorkerJob::LspRequest {
                 doc_id,
@@ -1262,28 +1615,30 @@ impl WorkerPool {
                 kind,
                 payload,
             } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::Request {
+                self.send_lsp(
+                    LspJob::Request {
                         doc_id,
                         lsp_version,
                         generation,
                         kind,
                         payload,
-                    });
-                }
+                    },
+                    true,
+                );
             }
             WorkerJob::LspCancel {
                 doc_id,
                 kind,
                 generation,
             } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::Cancel {
+                self.send_lsp(
+                    LspJob::Cancel {
                         doc_id,
                         kind,
                         generation,
-                    });
-                }
+                    },
+                    false,
+                );
             }
             WorkerJob::PrepareWorkspaceEdit {
                 tx_id,
@@ -1291,49 +1646,62 @@ impl WorkerPool {
                 closed_edits,
                 resource_ops,
             } => {
-                if let Some(ref tx) = self.ws_edit_tx {
-                    let _ = tx.send(WorkspaceEditJob::Prepare {
+                self.send_ws_edit(
+                    WorkspaceEditJob::Prepare {
                         tx_id,
                         encoding,
                         closed_edits,
                         resource_ops,
-                    });
-                }
+                    },
+                    true,
+                );
             }
             WorkerJob::CommitWorkspaceEdit { tx_id } => {
-                if let Some(ref tx) = self.ws_edit_tx {
-                    let _ = tx.send(WorkspaceEditJob::Commit { tx_id });
-                }
+                self.send_ws_edit(WorkspaceEditJob::Commit { tx_id }, false);
             }
             WorkerJob::AbortWorkspaceEdit { tx_id } => {
-                if let Some(ref tx) = self.ws_edit_tx {
-                    let _ = tx.send(WorkspaceEditJob::Abort { tx_id });
-                }
+                self.send_ws_edit(WorkspaceEditJob::Abort { tx_id }, false);
             }
             WorkerJob::RegisterSyntaxLanguages { languages } => {
-                if let Some(ref tx) = self.syntax_tx {
-                    let _ = tx.send(SyntaxJob::RegisterLanguages(languages));
+                if let Ok(mut syn) = self.syntax_slot.lock() {
+                    if let Some(ref tx) = syn.slot.tx {
+                        let _ = tx.send(SyntaxJob::RegisterLanguages(languages));
+                    } else if !languages.is_empty() {
+                        syn.pending_languages.push(languages);
+                    }
                 }
             }
             WorkerJob::RegisterLspServers { servers } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::RegisterServers(servers));
+                if let Ok(mut lsp) = self.lsp_slot.lock() {
+                    if let Some(ref tx) = lsp.slot.tx {
+                        let _ = tx.send(LspJob::RegisterServers(servers));
+                    } else {
+                        lsp.pending_servers = Some(servers);
+                    }
                 }
             }
             WorkerJob::SetLspWorkspaceTrust {
                 workspace_root,
                 trusted,
             } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::SetWorkspaceTrust {
-                        workspace_root,
-                        trusted,
-                    });
+                if let Ok(mut lsp) = self.lsp_slot.lock() {
+                    if let Some(ref tx) = lsp.slot.tx {
+                        let _ = tx.send(LspJob::SetWorkspaceTrust {
+                            workspace_root,
+                            trusted,
+                        });
+                    } else {
+                        lsp.pending_trust = Some((workspace_root, trusted));
+                    }
                 }
             }
             WorkerJob::SetExtraPaletteCommands { commands } => {
-                if let Some(ref tx) = self.picker_tx {
-                    let _ = tx.send(PickerJob::SetExtraCommands(commands));
+                if let Ok(mut picker) = self.picker_slot.lock() {
+                    if let Some(ref tx) = picker.slot.tx {
+                        let _ = tx.send(PickerJob::SetExtraCommands(commands));
+                    } else {
+                        picker.pending_extra_commands = Some(commands);
+                    }
                 }
             }
             WorkerJob::FormatCli {
@@ -1358,24 +1726,22 @@ impl WorkerPool {
                     // Cancela imediatamente qualquer formatação anterior deste documento.
                     prev.store(true, Ordering::Relaxed);
                 }
-                if let Some(ref tx) = self.format_tx {
-                    let _ = tx.send(FormatJob::Run(Box::new(FormatRunTask {
-                        doc_id,
-                        expected_rev,
-                        spec,
-                        file_path,
-                        workspace_root,
-                        trust_state,
-                        snapshot,
-                        range,
-                        trigger,
-                        max_output_bytes,
-                        timeout_ms,
-                        tab_size,
-                        insert_spaces,
-                        cancel,
-                    })));
-                }
+                self.send_format(FormatJob::Run(Box::new(FormatRunTask {
+                    doc_id,
+                    expected_rev,
+                    spec,
+                    file_path,
+                    workspace_root,
+                    trust_state,
+                    snapshot,
+                    range,
+                    trigger,
+                    max_output_bytes,
+                    timeout_ms,
+                    tab_size,
+                    insert_spaces,
+                    cancel,
+                })));
             }
             WorkerJob::CancelFormat { doc_id } => {
                 if let Ok(mut guard) = self.format_cancels.lock()
@@ -1392,20 +1758,27 @@ impl WorkerPool {
                 tab_size,
                 insert_spaces,
             } => {
-                if let Some(ref tx) = self.lsp_tx {
-                    let _ = tx.send(LspJob::FormatFallback {
+                self.send_lsp(
+                    LspJob::FormatFallback {
                         doc_id,
                         expected_rev,
                         range,
                         trigger,
                         tab_size,
                         insert_spaces,
-                    });
-                }
+                    },
+                    true,
+                );
             }
             WorkerJob::RegisterPlugins { plugins } => {
-                if let Some(ref tx) = self.plugin_tx {
-                    let _ = tx.send(PluginJob::RegisterPlugins(plugins));
+                if let Ok(mut plug) = self.plugin_slot.lock() {
+                    if let Some(ref tx) = plug.slot.tx {
+                        let _ = tx.send(PluginJob::RegisterPlugins(plugins));
+                    } else if !plugins.is_empty() {
+                        plug.pending_plugins = Some(plugins);
+                    } else {
+                        plug.pending_plugins = None;
+                    }
                 }
             }
             WorkerJob::InvokePluginCommand {
@@ -1418,8 +1791,8 @@ impl WorkerPool {
                 snapshot,
                 selections,
             } => {
-                if let Some(ref tx) = self.plugin_tx {
-                    let _ = tx.send(PluginJob::Invoke(Box::new(PluginInvokeTask {
+                self.send_plugin(
+                    PluginJob::Invoke(Box::new(PluginInvokeTask {
                         plugin_id,
                         command_id,
                         doc_id,
@@ -1428,12 +1801,19 @@ impl WorkerPool {
                         trust_state,
                         snapshot,
                         selections,
-                    })));
-                }
+                    })),
+                    true,
+                );
             }
             WorkerJob::GitSetTrust { trust } => {
-                if let Some(ref tx) = self.git_tx {
-                    let _ = tx.send(GitJob::SetTrust { trust });
+                let should_spawn = if let Ok(mut git) = self.git_slot.lock() {
+                    git.pending_trust = trust;
+                    git.slot.tx.is_some() || trust.is_trusted()
+                } else {
+                    false
+                };
+                if should_spawn {
+                    self.send_git(GitJob::SetTrust { trust }, true);
                 }
             }
             WorkerJob::GitRefreshDocument {
@@ -1445,8 +1825,8 @@ impl WorkerPool {
                 max_line_bytes,
                 force_reload_base,
             } => {
-                if let Some(ref tx) = self.git_tx {
-                    let _ = tx.send(GitJob::RefreshDocument {
+                self.send_git(
+                    GitJob::RefreshDocument {
                         doc_id,
                         path,
                         rev,
@@ -1454,13 +1834,12 @@ impl WorkerPool {
                         max_bytes,
                         max_line_bytes,
                         force_reload_base,
-                    });
-                }
+                    },
+                    true,
+                );
             }
             WorkerJob::GitCloseDocument { doc_id } => {
-                if let Some(ref tx) = self.git_tx {
-                    let _ = tx.send(GitJob::CloseDocument { doc_id });
-                }
+                self.send_git(GitJob::CloseDocument { doc_id }, false);
             }
             WorkerJob::GitRequestBlame {
                 doc_id,
@@ -1469,28 +1848,25 @@ impl WorkerPool {
                 snapshot,
                 line_0based,
             } => {
-                if let Some(ref tx) = self.git_tx {
-                    let _ = tx.send(GitJob::RequestBlame {
+                self.send_git(
+                    GitJob::RequestBlame {
                         doc_id,
                         path,
                         rev,
                         snapshot,
                         line_0based,
-                    });
-                }
+                    },
+                    true,
+                );
             }
             WorkerJob::GitRefreshStatus => {
-                if let Some(ref tx) = self.git_tx {
-                    let _ = tx.send(GitJob::RefreshStatus);
-                }
+                self.send_git(GitJob::RefreshStatus, true);
             }
             WorkerJob::FileTreeSetRoot { root, open_sidebar } => {
                 if let Some(ref tx) = self.watch_tx {
                     let _ = tx.send(WatcherCmd::SetTreeRoot { root: root.clone() });
                 }
-                if let Some(ref tx) = self.file_tree_tx {
-                    let _ = tx.send(FileTreeJob::SetRoot { root, open_sidebar });
-                }
+                self.send_file_tree(FileTreeJob::SetRoot { root, open_sidebar });
             }
             WorkerJob::FileTreeReadDir {
                 node_id,
@@ -1498,14 +1874,12 @@ impl WorkerPool {
                 ancestor_file_ids,
                 generation,
             } => {
-                if let Some(ref tx) = self.file_tree_tx {
-                    let _ = tx.send(FileTreeJob::ReadDir {
-                        node_id,
-                        path,
-                        ancestor_file_ids,
-                        generation,
-                    });
-                }
+                self.send_file_tree(FileTreeJob::ReadDir {
+                    node_id,
+                    path,
+                    ancestor_file_ids,
+                    generation,
+                });
             }
             WorkerJob::FileTreeWatchDir { path } => {
                 if let Some(ref tx) = self.watch_tx {
@@ -1518,24 +1892,16 @@ impl WorkerPool {
                 }
             }
             WorkerJob::FileTreeCreateFile { path } => {
-                if let Some(ref tx) = self.file_tree_tx {
-                    let _ = tx.send(FileTreeJob::CreateFile { path });
-                }
+                self.send_file_tree(FileTreeJob::CreateFile { path });
             }
             WorkerJob::FileTreeCreateDir { path } => {
-                if let Some(ref tx) = self.file_tree_tx {
-                    let _ = tx.send(FileTreeJob::CreateDir { path });
-                }
+                self.send_file_tree(FileTreeJob::CreateDir { path });
             }
             WorkerJob::FileTreeRename { from, to } => {
-                if let Some(ref tx) = self.file_tree_tx {
-                    let _ = tx.send(FileTreeJob::Rename { from, to });
-                }
+                self.send_file_tree(FileTreeJob::Rename { from, to });
             }
             WorkerJob::FileTreeDelete { path, permanent } => {
-                if let Some(ref tx) = self.file_tree_tx {
-                    let _ = tx.send(FileTreeJob::Delete { path, permanent });
-                }
+                self.send_file_tree(FileTreeJob::Delete { path, permanent });
             }
             other => {
                 if let Some(ref tx) = self.io_tx {
@@ -1553,6 +1919,7 @@ impl WorkerPool {
 
     /// Encerra canais, cancela buscas/pickers/parsers em curso, derruba o watcher `notify` e aguarda threads OS.
     pub fn shutdown(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
         self.active_search_gen.fetch_add(1, Ordering::Relaxed);
         self.active_picker_gen.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.syntax_cancels.lock() {
@@ -1567,66 +1934,90 @@ impl WorkerPool {
             }
             guard.clear();
         }
+        if let Ok(mut wtx) = self.watch_ft_tx.lock() {
+            *wtx = None;
+        }
+        if let Ok(mut wtx) = self.watch_git_tx.lock() {
+            *wtx = None;
+        }
         self.io_tx.take();
-        self.search_tx.take();
-        if let Some(tx) = self.syntax_tx.take() {
-            let _ = tx.send(SyntaxJob::Shutdown);
-        }
-        if let Some(tx) = self.picker_tx.take() {
-            let _ = tx.send(PickerJob::Shutdown);
-        }
         if let Some(tx) = self.watch_tx.take() {
             let _ = tx.send(WatcherCmd::Shutdown);
         }
-        if let Some(tx) = self.lsp_tx.take() {
-            let _ = tx.send(LspJob::Shutdown);
-        }
-        if let Some(tx) = self.ws_edit_tx.take() {
-            let _ = tx.send(WorkspaceEditJob::Shutdown);
-        }
-        if let Some(tx) = self.format_tx.take() {
-            let _ = tx.send(FormatJob::Shutdown);
-        }
-        if let Some(tx) = self.plugin_tx.take() {
-            let _ = tx.send(PluginJob::Shutdown);
-        }
-        if let Some(tx) = self.git_tx.take() {
-            let _ = tx.send(GitJob::Shutdown);
-        }
-        if let Some(tx) = self.file_tree_tx.take() {
-            let _ = tx.send(FileTreeJob::Shutdown);
-        }
+
+        let search_handle = self.search_slot.lock().ok().and_then(|mut s| {
+            s.tx.take();
+            s.handle.take()
+        });
+        let syntax_handle = self.syntax_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.slot.tx.take() {
+                let _ = tx.send(SyntaxJob::Shutdown);
+            }
+            s.slot.handle.take()
+        });
+        let picker_handle = self.picker_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.slot.tx.take() {
+                let _ = tx.send(PickerJob::Shutdown);
+            }
+            s.slot.handle.take()
+        });
+        let lsp_handle = self.lsp_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.slot.tx.take() {
+                let _ = tx.send(LspJob::Shutdown);
+            }
+            s.slot.handle.take()
+        });
+        let ws_edit_handle = self.ws_edit_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.tx.take() {
+                let _ = tx.send(WorkspaceEditJob::Shutdown);
+            }
+            s.handle.take()
+        });
+        let format_handle = self.format_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.tx.take() {
+                let _ = tx.send(FormatJob::Shutdown);
+            }
+            s.handle.take()
+        });
+        let plugin_handle = self.plugin_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.slot.tx.take() {
+                let _ = tx.send(PluginJob::Shutdown);
+            }
+            s.slot.handle.take()
+        });
+        let git_handle = self.git_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.slot.tx.take() {
+                let _ = tx.send(GitJob::Shutdown);
+            }
+            s.slot.handle.take()
+        });
+        let file_tree_handle = self.file_tree_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.tx.take() {
+                let _ = tx.send(FileTreeJob::Shutdown);
+            }
+            s.handle.take()
+        });
+
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
         }
         if let Some(handle) = self.watcher_thread.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.search_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.syntax_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.picker_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.lsp_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.ws_edit_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.format_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.plugin_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.git_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.file_tree_thread.take() {
+        for handle in [
+            search_handle,
+            syntax_handle,
+            picker_handle,
+            lsp_handle,
+            ws_edit_handle,
+            format_handle,
+            plugin_handle,
+            git_handle,
+            file_tree_handle,
+        ]
+        .into_iter()
+        .flatten()
+        {
             let _ = handle.join();
         }
         if let Ok(mut map) = self.self_saves.lock() {
@@ -1705,9 +2096,25 @@ fn run_io_worker(
                 }
                 evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);
             }
+            WorkerJob::SetWorkspaceRoot { root } => {
+                let head = read_passive_git_head(&root);
+                let _ = event_tx.send(WorkerEvent::GitHeadUpdated { head });
+                wake.wake();
+            }
             _ => {}
         }
     }
+}
+
+fn read_passive_git_head(root: &Path) -> Option<GitHeadInfo> {
+    let repo = koda_git::discover_git_root(root).ok().flatten()?;
+    let head = koda_git::read_head_passive(&repo).ok()?;
+    Some(match head {
+        koda_git::GitHeadInfo::Branch(name) => GitHeadInfo::Branch(CompactString::new(name)),
+        koda_git::GitHeadInfo::Detached { short_oid, .. } => {
+            GitHeadInfo::Detached(CompactString::new(short_oid))
+        }
+    })
 }
 
 fn map_trust_state(state: WorkspaceTrustState) -> TrustState {
@@ -1852,8 +2259,8 @@ fn run_watcher_thread(
     event_tx: Sender<WorkerEvent>,
     wake: WakeHandle,
     self_saves: SelfSaveMap,
-    file_tree_tx: Sender<FileTreeJob>,
-    git_tx: Sender<GitJob>,
+    file_tree_tx: SharedLazyTx<FileTreeJob>,
+    git_tx: SharedLazyTx<GitJob>,
 ) {
     let (raw_tx, raw_rx) = unbounded::<notify::Result<Event>>();
     let mut watcher: Option<RecommendedWatcher> =
@@ -2126,7 +2533,11 @@ fn run_watcher_thread(
             pending_tree_dirs.clear();
             if pending_gitignore_rebuild {
                 pending_gitignore_rebuild = false;
-                let _ = file_tree_tx.send(FileTreeJob::RebuildIgnoreMatcher);
+                if let Ok(guard) = file_tree_tx.lock()
+                    && let Some(ref tx) = *guard
+                {
+                    let _ = tx.send(FileTreeJob::RebuildIgnoreMatcher);
+                }
             }
             let _ = event_tx.send(WorkerEvent::FileTreeRescanExpanded);
             wake.wake();
@@ -2152,7 +2563,21 @@ fn run_watcher_thread(
             && now >= due
         {
             pending_git_status_refresh = None;
-            let _ = git_tx.send(GitJob::RefreshStatus);
+            let sent_to_worker = if let Ok(guard) = git_tx.lock()
+                && let Some(ref tx) = *guard
+            {
+                let _ = tx.send(GitJob::RefreshStatus);
+                true
+            } else {
+                false
+            };
+            if !sent_to_worker
+                && let Some(ref root) = tree_root
+            {
+                let head = read_passive_git_head(root);
+                let _ = event_tx.send(WorkerEvent::GitHeadUpdated { head });
+                wake.wake();
+            }
         }
     }
 
@@ -2990,6 +3415,74 @@ mod tests {
             git_after, git_before,
             "zero lingering git processes after shutdown"
         );
+    }
+
+    #[test]
+    fn etapa4_lazy_workers_keep_startup_threads_at_or_below_four_and_base_blob_shares_arc() {
+        let wake = WakeHandle::for_test(Arc::new(AtomicUsize::new(0)));
+        let mut pool = WorkerPool::start(wake);
+
+        // No arranque: apenas `2× io` + `1× watcher` = 3 threads OS (<= 4).
+        assert!(
+            pool.spawned_thread_count() <= 4,
+            "esperado <= 4 threads iniciais, obtido {}",
+            pool.spawned_thread_count()
+        );
+        assert_eq!(pool.spawned_thread_count(), 3);
+
+        // Submeter configurações passivas de inicialização não deve spawnar workers sob demanda.
+        let tmp_dir = std::env::temp_dir();
+        pool.submit(WorkerJob::SetWorkspaceRoot {
+            root: tmp_dir.clone(),
+        });
+        pool.submit(WorkerJob::RegisterPlugins {
+            plugins: Vec::new(),
+        });
+        pool.submit(WorkerJob::RegisterLspServers {
+            servers: Vec::new(),
+        });
+        pool.submit(WorkerJob::SetLspWorkspaceTrust {
+            workspace_root: tmp_dir,
+            trusted: false,
+        });
+        assert_eq!(
+            pool.spawned_thread_count(),
+            3,
+            "configurações passivas não devem spawnar lsp/git/plugin/picker/search/format/ws-edit"
+        );
+
+        // Primeiro uso real de busca spawna `koda-search-worker` sob demanda.
+        let buf = TextBuffer::from_str("hello world\n");
+        let snap = BufferSnapshot::from_buffer(&buf, 1);
+        let docs = koda_core::EditorCore::new();
+        let doc_id = docs.workspace().active_document_id().expect("doc");
+        pool.submit(WorkerJob::StartSearch {
+            generation: 1,
+            doc_id,
+            snapshot: snap,
+            pattern: "hello".to_owned(),
+            case_sensitive: true,
+            use_regex: false,
+            max_matches: 16,
+        });
+        assert_eq!(pool.spawned_thread_count(), 4);
+        let found = wait_for_event(&pool, Duration::from_secs(3), |ev| match ev {
+            WorkerEvent::SearchResults { matches, .. } => Some(matches),
+            _ => None,
+        })
+        .expect("lazy search worker must respond");
+        assert_eq!(found.len(), 1);
+
+        // Compartilhamento zero-copy `Arc<str>` entre `koda_git::BaseBlob` e `koda_core::BaseBlob`.
+        let git_blob = koda_git::BaseBlob::new("linha 1\nlinha 2\n".to_owned());
+        let core_blob = koda_core::BaseBlob::from_shared_parts(
+            git_blob.text_arc(),
+            git_blob.line_starts_arc(),
+        );
+        assert!(Arc::ptr_eq(&git_blob.text_arc(), &core_blob.text_arc()));
+        assert_eq!(git_blob.as_str(), core_blob.as_str());
+
+        pool.shutdown();
     }
 
     fn wait_for_event<T>(

@@ -10,9 +10,11 @@
 
 use core::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 use koda_text::TextMeasurer;
 
+use super::SharedFontManager;
 use super::font_manager::{FontConfig, FontManager, FontMetrics, FontStyleKey};
 use super::shaper::{ShapedGlyph, TextShaper};
 
@@ -28,7 +30,7 @@ struct HitCluster {
 }
 
 struct UnicodeMeasureCache {
-    fonts: FontManager,
+    fonts: SharedFontManager,
     shaper: TextShaper,
     entries: HashMap<String, f32>,
     order: VecDeque<String>,
@@ -51,7 +53,7 @@ impl core::fmt::Debug for UnicodeMeasureCache {
 }
 
 impl UnicodeMeasureCache {
-    fn new(fonts: FontManager, capacity: usize) -> Self {
+    fn new(fonts: SharedFontManager, capacity: usize) -> Self {
         Self {
             fonts,
             shaper: TextShaper::new(),
@@ -71,12 +73,15 @@ impl UnicodeMeasureCache {
             return width;
         }
         self.misses = self.misses.saturating_add(1);
-        let width = self.shaper.measure_cluster(
-            grapheme,
-            FontStyleKey::default(),
-            font_size_px,
-            &mut self.fonts,
-        );
+        let width = {
+            let mut fonts = self.fonts.borrow_mut();
+            self.shaper.measure_cluster(
+                grapheme,
+                FontStyleKey::default(),
+                font_size_px,
+                &mut fonts,
+            )
+        };
 
         if self.entries.len() >= self.capacity
             && let Some(oldest) = self.order.pop_front()
@@ -101,13 +106,17 @@ impl UnicodeMeasureCache {
         self.shaped_scratch.clear();
         self.cluster_scratch.clear();
 
-        let total_adv = self.shaper.shape_into(
-            segment,
-            FontStyleKey::default(),
-            font_size_px,
-            &mut self.fonts,
-            &mut self.shaped_scratch,
-        );
+        let (total_adv, fallback_cell) = {
+            let mut fonts = self.fonts.borrow_mut();
+            let adv = self.shaper.shape_into(
+                segment,
+                FontStyleKey::default(),
+                font_size_px,
+                &mut fonts,
+                &mut self.shaped_scratch,
+            );
+            (adv, fonts.metrics().cell_width.max(1.0))
+        };
 
         if target_x >= seg_start_x + total_adv {
             return (segment.len(), total_adv, false);
@@ -115,7 +124,7 @@ impl UnicodeMeasureCache {
 
         if self.shaped_scratch.is_empty() {
             // Fallback determinístico quando nenhuma fonte está carregada no ambiente.
-            let cell = self.fonts.metrics().cell_width.max(1.0);
+            let cell = fallback_cell;
             let mut x = seg_start_x;
             for (idx, g) in split_grapheme_indices(segment) {
                 let w = cell;
@@ -214,11 +223,23 @@ impl FontTextMeasurer {
     }
 
     /// Cria um [`FontTextMeasurer`] a partir de um [`FontManager`] já configurado.
-    pub fn from_font_manager(mut fonts: FontManager) -> Self {
-        let ascii_advances = fonts.build_ascii_advance_table();
-        let metrics = fonts.metrics();
-        let tab_size = fonts.config().tab_size.max(1);
-        let font_size_px = fonts.font_size_px();
+    pub fn from_font_manager(fonts: FontManager) -> Self {
+        Self::from_shared_fonts(Rc::new(RefCell::new(fonts)))
+    }
+
+    /// Cria um [`FontTextMeasurer`] compartilhando o mesmo [`SharedFontManager`] de
+    /// [`super::TextSystem`] (elimina duplicação de blobs de fonte e caches `fontique`).
+    pub fn from_shared_fonts(fonts: SharedFontManager) -> Self {
+        let (ascii_advances, metrics, tab_size, font_size_px, has_loaded_font) = {
+            let mut fm = fonts.borrow_mut();
+            (
+                fm.build_ascii_advance_table(),
+                fm.metrics(),
+                fm.config().tab_size.max(1),
+                fm.font_size_px(),
+                fm.loaded_face_count() > 0,
+            )
+        };
         let nominal_cell_width = if ascii_advances[b' ' as usize] > 0.0 {
             ascii_advances[b' ' as usize]
         } else {
@@ -226,7 +247,6 @@ impl FontTextMeasurer {
         };
         let is_uniform_monospace_ascii =
             check_uniform_monospace_ascii(&ascii_advances, nominal_cell_width);
-        let has_loaded_font = fonts.loaded_face_count() > 0;
 
         Self {
             ascii_advances,
@@ -263,23 +283,42 @@ impl FontTextMeasurer {
 
     /// Atualiza o tamanho da fonte e reconstrói a tabela ASCII e o cache LRU.
     pub fn set_font_size_px(&mut self, font_size_px: f32) {
-        self.unicode_cache.get_mut().fonts.set_font_size_px(font_size_px);
+        self.unicode_cache
+            .get_mut()
+            .fonts
+            .borrow_mut()
+            .set_font_size_px(font_size_px);
         self.refresh_from_cache();
     }
 
     /// Reconfigura famílias, tamanho de fonte e `tab_size` (ex.: hot-reload de `config.toml`).
     pub fn reconfigure(&mut self, config: FontConfig) {
-        self.unicode_cache.get_mut().fonts.reconfigure(config);
+        self.unicode_cache
+            .get_mut()
+            .fonts
+            .borrow_mut()
+            .reconfigure(config);
+        self.refresh_from_cache();
+    }
+
+    /// Sincroniza tabela ASCII, métricas e limpa cache LRU após o [`SharedFontManager`]
+    /// compartilhado ter sido reconfigurado pelo [`super::TextSystem`].
+    pub fn refresh_from_shared_fonts(&mut self) {
         self.refresh_from_cache();
     }
 
     fn refresh_from_cache(&mut self) {
         let cache = self.unicode_cache.get_mut();
-        let ascii_advances = cache.fonts.build_ascii_advance_table();
-        let metrics = cache.fonts.metrics();
-        let tab_size = cache.fonts.config().tab_size.max(1);
-        let font_size_px = cache.fonts.font_size_px();
-        let has_loaded_font = cache.fonts.loaded_face_count() > 0;
+        let (ascii_advances, metrics, tab_size, font_size_px, has_loaded_font) = {
+            let mut fm = cache.fonts.borrow_mut();
+            (
+                fm.build_ascii_advance_table(),
+                fm.metrics(),
+                fm.config().tab_size.max(1),
+                fm.font_size_px(),
+                fm.loaded_face_count() > 0,
+            )
+        };
         cache.entries.clear();
         cache.order.clear();
 
@@ -639,5 +678,30 @@ mod tests {
                 "hit_test_x deve sempre retornar fronteira UTF-8 válida (x={x}, off={off})"
             );
         }
+    }
+
+    #[test]
+    fn text_system_and_measurer_share_single_font_manager_instance() {
+        let cfg = FontConfig {
+            use_system_fonts: false,
+            font_size_px: 14.0,
+            tab_size: 4,
+            ..FontConfig::default()
+        };
+        let mut text_system = crate::text::TextSystem::new(cfg.clone());
+        let shared = text_system.shared_fonts();
+        let mut measurer = FontTextMeasurer::from_shared_fonts(Rc::clone(&shared));
+
+        // Mesmo ponteiro Rc<RefCell<FontManager>> compartilhado sem duplicação.
+        assert_eq!(Rc::strong_count(&shared), 3); // `shared` + `text_system` + `measurer`
+        assert!((measurer.metrics().font_size_px - 14.0).abs() < 1e-3);
+
+        // Reconfiguração única no TextSystem propaga para o measurer via refresh_from_shared_fonts.
+        let mut cfg2 = cfg;
+        cfg2.font_size_px = 20.0;
+        text_system.reconfigure(cfg2);
+        measurer.refresh_from_shared_fonts();
+        assert!((measurer.metrics().font_size_px - 20.0).abs() < 1e-3);
+        assert!((text_system.font_size_px() - 20.0).abs() < 1e-3);
     }
 }

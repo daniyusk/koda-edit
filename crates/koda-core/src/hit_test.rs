@@ -7,7 +7,6 @@
 
 use core::ops::Range;
 
-use compact_str::CompactString;
 use koda_text::{ByteOffset, TextMeasurer, VisualSpanKind};
 
 use crate::arena::{BspNodeId, PaneId, ViewId};
@@ -186,6 +185,9 @@ pub enum HitTarget {
 }
 
 /// Span horizontal recortado ao `Viewport2D` retido para `TextMeasurer::hit_test_x`.
+///
+/// Referencia sua fatia UTF-8 via `text_range` dentro de [`HitPaneRows::text_buf`],
+/// eliminando o clone duplicado de `CompactString` entre `RenderSpan` e `HitSpan`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HitSpan {
     /// Classificação do span (`Text`, `Tab`, etc.).
@@ -196,8 +198,8 @@ pub struct HitSpan {
     pub doc_x_start: f32,
     /// Posição horizontal final no documento.
     pub doc_x_end: f32,
-    /// Fatia UTF-8 estritamente recortada ao `Viewport2D`.
-    pub text: CompactString,
+    /// Faixa em bytes da fatia UTF-8 dentro de [`HitPaneRows::text_buf`].
+    pub text_range: Range<usize>,
 }
 
 /// Linha visual recortada retida no [`HitLayout`] para hit-testing preciso.
@@ -234,11 +236,20 @@ pub struct HitPaneRows {
     pub text_rect: Rect,
     /// Deslocamento horizontal (`scroll_x`) utilizado na projeção.
     pub scroll_x: f32,
+    /// Arena UTF-8 contígua compartilhada por todos os [`HitSpan`] deste painel (reutilizada entre frames).
+    pub text_buf: String,
     /// Linhas visíveis recortadas.
     pub rows: Vec<HitRow>,
 }
 
 impl HitPaneRows {
+    /// Retorna a fatia UTF-8 recortada associada a `span` a partir de [`Self::text_buf`].
+    #[inline]
+    #[must_use]
+    pub fn span_text(&self, span: &HitSpan) -> &str {
+        self.text_buf.get(span.text_range.clone()).unwrap_or("")
+    }
+
     /// Encontra a [`HitRow`] mais próxima de `y` (clamped para cima/baixo durante drag).
     pub fn row_at_y(&self, y: f32) -> Option<&HitRow> {
         if self.rows.is_empty() {
@@ -297,7 +308,7 @@ impl HitPaneRows {
                     };
                     return Some((row.logical_row, koda_text::HitTarget::Text(off)));
                 }
-                let rel = measurer.hit_test_x(&span.text, span.doc_x_start, doc_x);
+                let rel = measurer.hit_test_x(self.span_text(span), span.doc_x_start, doc_x);
                 let clamped_rel = rel.min(span.byte_range.end.0 - span.byte_range.start.0);
                 return Some((
                     row.logical_row,
@@ -344,7 +355,7 @@ impl HitPaneRows {
                     };
                     return Some((row.logical_row, off));
                 }
-                let rel = measurer.hit_test_x(&span.text, span.doc_x_start, doc_x);
+                let rel = measurer.hit_test_x(self.span_text(span), span.doc_x_start, doc_x);
                 let clamped_rel = rel.min(span.byte_range.end.0 - span.byte_range.start.0);
                 return Some((row.logical_row, ByteOffset(span.byte_range.start.0 + clamped_rel)));
             }
@@ -374,10 +385,13 @@ pub struct HitLayout {
     sidebar_regions: Vec<HitRegion>,
     sidebar_bounds: Option<Rect>,
     pane_rows: Vec<HitPaneRows>,
+    pane_rows_pool: Vec<HitPaneRows>,
+    row_pool: Vec<HitRow>,
 }
 
 impl HitLayout {
-    /// Limpa todas as camadas mantendo a capacidade alocada entre frames.
+    /// Limpa todas as camadas reciclando `HitPaneRows`, `HitRow` e suas arenas
+    /// (`text_buf` / `spans`) para zero alocações em regime estacionário.
     pub fn clear(&mut self) {
         self.overlay_regions.clear();
         self.tab_regions.clear();
@@ -385,7 +399,65 @@ impl HitLayout {
         self.scrollbar_regions.clear();
         self.sidebar_regions.clear();
         self.sidebar_bounds = None;
-        self.pane_rows.clear();
+        while let Some(mut pane) = self.pane_rows.pop() {
+            pane.text_buf.clear();
+            while let Some(mut row) = pane.rows.pop() {
+                row.spans.clear();
+                self.row_pool.push(row);
+            }
+            self.pane_rows_pool.push(pane);
+        }
+    }
+
+    /// Retira um [`HitPaneRows`] reciclado do pool (preservando capacidades de `rows` e `text_buf`).
+    pub(crate) fn take_recycled_pane_rows(
+        &mut self,
+        pane_id: PaneId,
+        view_id: ViewId,
+        gutter_rect: Rect,
+        text_rect: Rect,
+        scroll_x: f32,
+    ) -> HitPaneRows {
+        if let Some(mut pane) = self.pane_rows_pool.pop() {
+            pane.pane_id = pane_id;
+            pane.view_id = view_id;
+            pane.gutter_rect = gutter_rect;
+            pane.text_rect = text_rect;
+            pane.scroll_x = scroll_x;
+            pane.text_buf.clear();
+            pane.rows.clear();
+            pane
+        } else {
+            HitPaneRows {
+                pane_id,
+                view_id,
+                gutter_rect,
+                text_rect,
+                scroll_x,
+                text_buf: String::new(),
+                rows: Vec::new(),
+            }
+        }
+    }
+
+    /// Retira uma [`HitRow`] reciclada do pool (preservando capacidade de `spans`).
+    #[inline]
+    pub(crate) fn take_recycled_row(&mut self) -> HitRow {
+        if let Some(mut row) = self.row_pool.pop() {
+            row.spans.clear();
+            row
+        } else {
+            HitRow {
+                logical_row: 0,
+                wrap_subrow: 0,
+                y: 0.0,
+                height: 0.0,
+                byte_range: ByteOffset::ZERO..ByteOffset::ZERO,
+                doc_x_start: 0.0,
+                doc_x_end: 0.0,
+                spans: Vec::new(),
+            }
+        }
     }
 
     /// Registra o retângulo externo da barra lateral (para roteamento de scroll/hover).
@@ -782,6 +854,7 @@ mod tests {
             gutter_rect: Rect::new(0.0, 30.0, 40.0, 300.0),
             text_rect: Rect::new(40.0, 30.0, 500.0, 300.0),
             scroll_x: 0.0,
+            text_buf: String::new(),
             rows: Vec::new(),
         });
         layout.push_tab(

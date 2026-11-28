@@ -237,9 +237,14 @@ impl Document {
     /// Garante que os candidatos de dobra (incluindo fallback por indentação $O(L)$)
     /// estejam atualizados para a revisão atual do documento.
     pub fn ensure_fold_candidates(&mut self) {
-        let lang = self.effective_fold_language();
-        self.folds
-            .ensure_candidates(&self.buffer, self.revision, lang.as_deref());
+        let lang = match &self.syntax_mode {
+            SyntaxMode::Active(l) => Some(l.as_str()),
+            _ => self
+                .path
+                .as_deref()
+                .and_then(|p| p.extension().and_then(|e| e.to_str())),
+        };
+        self.folds.ensure_candidates(&self.buffer, self.revision, lang);
     }
 
     /// Indicador visual de dobra (`▾`/`▸`) para `row` na calha (gutter).
@@ -340,7 +345,7 @@ impl Document {
         self.path
             .as_deref()
             .and_then(|p| p.extension().and_then(|e| e.to_str()))
-            .map(|e| CompactString::new(e.to_ascii_lowercase()))
+            .map(CompactString::new)
     }
 
     /// Referência somente-leitura ao anel curto de revisões LSP para projeção de faixas.
@@ -928,9 +933,15 @@ impl Document {
 
     /// Nome curto de exibição do documento (nome do arquivo ou `"[untitled]"`).
     pub fn display_name(&self) -> CompactString {
+        CompactString::new(self.display_name_cow())
+    }
+
+    /// Nome curto de exibição do documento sem alocar cópia intermediária quando UTF-8 válido.
+    #[inline]
+    pub fn display_name_cow(&self) -> std::borrow::Cow<'_, str> {
         match self.path.as_deref().and_then(Path::file_name) {
-            Some(name) => CompactString::new(name.to_string_lossy()),
-            None => CompactString::const_new("[untitled]"),
+            Some(name) => name.to_string_lossy(),
+            None => std::borrow::Cow::Borrowed("[untitled]"),
         }
     }
 

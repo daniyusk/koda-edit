@@ -52,7 +52,7 @@ pub use config::{
     parse_editor_config_toml, span_to_line_col,
 };
 pub use document::{Document, LineEnding, Tier2IndexingState};
-pub use editor::{AcceptedLspResponse, EditorCore};
+pub use editor::{AcceptedLspResponse, EditorCore, MAX_REGEX_REPLACE_SELECTION_BYTES};
 pub use effect::{CoreEffect, FormatTrigger, PluginMarkBatch};
 pub use file_tree::{
     DirEntryData, DirReadRequest, FileTreeState, FilteredTreeRow, NodeId, TreeNode,

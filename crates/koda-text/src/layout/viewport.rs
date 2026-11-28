@@ -164,6 +164,8 @@ pub struct VisualRow {
     pub wrap_subrow: u32,
     /// Intervalo canônico de bytes visível/extraído nesta linha.
     pub byte_range: Range<ByteOffset>,
+    /// Intervalo completo de bytes da linha lógica (ou faixa dobrada) já resolvido pelo [`DisplayMap`].
+    pub line_range: Range<ByteOffset>,
     /// Coordenada horizontal inicial efetivamente coberta pelos spans.
     pub x_start: f32,
     /// Coordenada horizontal final efetivamente coberta pelos spans.
@@ -474,6 +476,7 @@ impl DisplayMap {
             visual_row.fold_row = 0;
             visual_row.wrap_subrow = 0;
             visual_row.byte_range = ByteOffset::ZERO..ByteOffset::ZERO;
+            visual_row.line_range = ByteOffset::ZERO..ByteOffset::ZERO;
             visual_row.x_start = 0.0;
             visual_row.x_end = 0.0;
             visual_row.spans.clear();
@@ -612,6 +615,7 @@ impl DisplayMap {
                 visual_row.fold_row = logical_row;
                 visual_row.wrap_subrow = 0;
                 visual_row.byte_range = clipped.visible_byte_range;
+                visual_row.line_range = line_range;
                 visual_row.x_start = clipped.x_start;
                 visual_row.x_end = clipped.x_end;
             } else {
@@ -644,6 +648,7 @@ impl DisplayMap {
             fold_row: 0,
             wrap_subrow: 0,
             byte_range: ByteOffset::ZERO..ByteOffset::ZERO,
+            line_range: ByteOffset::ZERO..ByteOffset::ZERO,
             x_start: 0.0,
             x_end: 0.0,
             spans: Vec::new(),
@@ -753,6 +758,7 @@ impl DisplayMap {
                 visual_row.fold_row = fold_row;
                 visual_row.wrap_subrow = 0;
                 visual_row.byte_range = clipped.visible_byte_range;
+                visual_row.line_range = line_range;
                 visual_row.x_start = clipped.x_start;
                 visual_row.x_end = clipped.x_end;
                 rows.push(visual_row);
@@ -852,6 +858,7 @@ impl DisplayMap {
                 scratch.clear();
                 buf.try_extract_bounded_str(line_range.clone(), scratch)?;
                 metrics.bytes_extracted += scratch.len();
+                let rows_before = rows.len();
                 let measured = inlay_map.project_wrapped_line_into(
                     logical_row,
                     fold_row,
@@ -865,6 +872,9 @@ impl DisplayMap {
                     row_pool,
                     span_pool,
                 );
+                for r in &mut rows[rows_before..] {
+                    r.line_range = line_range.clone();
+                }
                 metrics.graphemes_measured += measured;
                 skip_subrows = 0;
                 fold_row = fold_row.saturating_add(1);
@@ -876,7 +886,7 @@ impl DisplayMap {
                     let (cache_hit, extracted) = wrap_map.exact_subrows_into(
                         buf,
                         logical_row,
-                        line_range,
+                        line_range.clone(),
                         wrap_width,
                         measurer,
                         scratch,
@@ -913,6 +923,7 @@ impl DisplayMap {
                         visual_row.fold_row = fold_row;
                         visual_row.wrap_subrow = sub.subrow_index;
                         visual_row.byte_range = sub.byte_range.clone();
+                        visual_row.line_range = line_range.clone();
                         visual_row.x_start = clipped.x_start;
                         visual_row.x_end = clipped.x_end;
                         rows.push(visual_row);
@@ -973,6 +984,7 @@ impl DisplayMap {
                             visual_row.fold_row = fold_row;
                             visual_row.wrap_subrow = sub.subrow_index;
                             visual_row.byte_range = sub.byte_range.clone();
+                            visual_row.line_range = line_range.clone();
                             visual_row.x_start = clipped.x_start;
                             visual_row.x_end = clipped.x_end;
                             rows.push(visual_row);
@@ -1046,16 +1058,16 @@ impl DisplayMap {
         let mut aligned = buf.try_floor_char_boundary(clamped)?;
 
         let fold_active = self.fold_map.is_active();
-        let fold_row = if fold_active {
+        let (fold_row, point, line_range) = if fold_active {
             let fold_snap = self.fold_map.snapshot();
             if let Some((_, _, range)) = fold_snap.enclosing_fold_at_offset(aligned) {
                 aligned = range.start;
             }
             let pt = buf.try_byte_to_point(aligned)?;
-            let line_start = buf.try_line_byte_range(pt.row)?.start;
+            let lr = buf.try_line_byte_range(pt.row)?;
             let inlay_col = if self.inlay_map.is_active_for_doc(summary) {
                 self.inlay_map
-                    .buffer_col_to_inlay_col_on_line(line_start, aligned, true)
+                    .buffer_col_to_inlay_col_on_line(lr.start, aligned, true)
             } else {
                 pt.col_byte
             };
@@ -1071,13 +1083,13 @@ impl DisplayMap {
                     measurer,
                 );
             }
-            fold_pt.row
+            (fold_pt.row, pt, lr)
         } else {
-            buf.try_byte_to_point(aligned)?.row
+            let pt = buf.try_byte_to_point(aligned)?;
+            let lr = buf.try_line_byte_range(pt.row)?;
+            (pt.row, pt, lr)
         };
 
-        let point = buf.try_byte_to_point(aligned)?;
-        let line_range = buf.try_line_byte_range(point.row)?;
         let line_len = line_range.end.0 - line_range.start.0;
         let col_bytes = aligned.0.saturating_sub(line_range.start.0);
 
@@ -1735,6 +1747,7 @@ fn project_folded_nowrap_row_into<M: TextMeasurer>(
     out_row.fold_row = fold_row;
     out_row.wrap_subrow = 0;
     out_row.byte_range = final_start..final_end;
+    out_row.line_range = first_line_range.start..tail_line_range.end;
     out_row.x_start = row_x_start.unwrap_or(0.0);
     out_row.x_end = row_x_end;
     Ok(())
@@ -1786,6 +1799,7 @@ fn project_folded_wrapped_row_into<M: TextMeasurer>(
     let mut cur_byte_start: Option<ByteOffset> = None;
     let mut cur_byte_end = flat.byte_range.start;
 
+    let flat_line_range = flat.line_range.clone();
     let flush = |sub_idx: u32,
                  spans: &mut Vec<VisualSpan>,
                  b_start: &mut Option<ByteOffset>,
@@ -1804,6 +1818,7 @@ fn project_folded_wrapped_row_into<M: TextMeasurer>(
             vrow.fold_row = fold_row;
             vrow.wrap_subrow = sub_idx;
             vrow.byte_range = start..end;
+            vrow.line_range = flat_line_range.clone();
             vrow.x_start = 0.0;
             vrow.x_end = x_end;
             rows.push(vrow);
@@ -2169,6 +2184,7 @@ fn project_giant_nowrap_row_into<M: TextMeasurer>(
         out_row.fold_row = fold_row;
         out_row.wrap_subrow = 0;
         out_row.byte_range = line_range.end..line_range.end;
+        out_row.line_range = line_range;
         out_row.x_start = anchor_x;
         out_row.x_end = anchor_x;
         return Ok(());
@@ -2236,6 +2252,7 @@ fn project_giant_nowrap_row_into<M: TextMeasurer>(
     out_row.fold_row = fold_row;
     out_row.wrap_subrow = 0;
     out_row.byte_range = clipped.visible_byte_range;
+    out_row.line_range = line_range;
     out_row.x_start = clipped.x_start;
     out_row.x_end = clipped.x_end;
     Ok(())

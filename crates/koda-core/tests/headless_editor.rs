@@ -2587,3 +2587,118 @@ fn ctrl_end_on_unindexed_tier2_is_nonblocking_and_poll_preserves_caches() {
 
     gate.release();
 }
+
+#[test]
+fn etapa4_syntax_gate_blocks_update_syntax_in_core_and_regex_replace_caps_selection() {
+    use koda_core::{MAX_REGEX_REPLACE_SELECTION_BYTES, SyntaxMode};
+    use std::sync::Arc;
+
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+
+    // 1. Portão de sintaxe em `emit_update_syntax`: arquivo acima de `max_syntax_bytes`
+    // não deve emitir `CoreEffect::UpdateSyntax` na abertura nem ao digitar.
+    let mut cfg = (*core.config()).clone();
+    cfg.max_syntax_bytes = 256;
+    cfg.max_syntax_line_bytes = 128;
+    core.apply_config(Arc::new(cfg));
+
+    let large_text = "let alpha = 42;\n".repeat(40); // 640 B > 256 B
+    let open_effects = core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("large_gated.rs"),
+            buffer: TextBuffer::from_str(&large_text),
+        },
+        &measurer,
+    );
+    assert!(
+        !open_effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::UpdateSyntax { .. })),
+        "FileLoaded acima de max_syntax_bytes não deve despachar CoreEffect::UpdateSyntax"
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+    assert_eq!(
+        *core.workspace().document(doc_id).expect("doc").syntax_mode(),
+        SyntaxMode::PlainLargeFile
+    );
+
+    let edit_effects = core.dispatch(
+        InputEvent::Action(Action::InsertText(CompactString::const_new("x"))),
+        &measurer,
+    );
+    assert!(
+        !edit_effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::UpdateSyntax { .. })),
+        "digitar em arquivo acima de max_syntax_bytes não pode emitir CoreEffect::UpdateSyntax nem acordar worker"
+    );
+
+    // 2. Teto de 1 MiB em `replace_current_match` no modo regex.
+    let huge_len = MAX_REGEX_REPLACE_SELECTION_BYTES + 16;
+    let huge_line = "a".repeat(huge_len);
+    let mut core_re = EditorCore::new();
+    core_re.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("huge_regex.txt"),
+            buffer: TextBuffer::from_str(&huge_line),
+        },
+        &measurer,
+    );
+    let re_doc_id = core_re.workspace().active_document_id().expect("doc");
+    core_re.dispatch(InputEvent::Action(Action::OpenReplace), &measurer);
+    core_re.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('r', Modifiers::ALT),
+            text: None,
+        },
+        &measurer,
+    );
+    // Digita query `.*` e registra match cobrindo toda a linha (> 1 MiB).
+    core_re.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('.', Modifiers::empty()),
+            text: Some(CompactString::const_new(".*")),
+        },
+        &measurer,
+    );
+    core_re.dispatch(
+        InputEvent::SearchResults {
+            generation: core_re.find_state().generation,
+            doc_id: re_doc_id,
+            matches: vec![koda_text::MatchSpan {
+                start_byte: 0,
+                end_byte: huge_len,
+            }],
+            replace_existing: true,
+            total_matches: 1,
+            truncated: false,
+            finished: true,
+            error: None,
+        },
+        &measurer,
+    );
+    core_re.dispatch(InputEvent::Action(Action::SelectAll), &measurer);
+    core_re.dispatch(InputEvent::Action(Action::ReplaceCurrent), &measurer);
+
+    // Buffer deve permanecer intacto (expansão regex > 1 MiB recusada com segurança).
+    assert_eq!(
+        core_re
+            .workspace()
+            .document(re_doc_id)
+            .expect("doc")
+            .buffer()
+            .len(),
+        huge_len
+    );
+    let frame = core_re.build_render_frame((900.0, 400.0), &measurer);
+    let notice = frame
+        .status_bar
+        .as_ref()
+        .and_then(|s| s.lsp_status.as_deref())
+        .unwrap_or("");
+    assert!(
+        notice.contains("1 MiB"),
+        "esperado aviso de limite de 1 MiB na barra de status, obtido: {notice:?}"
+    );
+}

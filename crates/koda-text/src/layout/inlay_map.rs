@@ -14,6 +14,7 @@
 //! - `display_to_buffer` / `hit_test_x`: qualquer clique sobre um span virtual
 //!   `VisualSpanKind::Inlay` mapeia diretamente para o [`ByteOffset`] real da âncora.
 
+use core::cell::RefCell;
 use core::ops::Range;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -70,6 +71,7 @@ pub struct InlayMap {
     marks: Option<MarkTree>,
     labels: Option<SharedInlayLabels>,
     resolved_scratch: Vec<ResolvedSpan>,
+    query_scratch: RefCell<Vec<ResolvedSpan>>,
 }
 
 impl Default for InlayMap {
@@ -90,6 +92,7 @@ impl InlayMap {
             marks: None,
             labels: None,
             resolved_scratch: Vec::new(),
+            query_scratch: RefCell::new(Vec::new()),
         }
     }
 
@@ -135,6 +138,7 @@ impl InlayMap {
         self.marks = None;
         self.labels = None;
         self.resolved_scratch.clear();
+        self.query_scratch.get_mut().clear();
     }
 
     /// Portão $O(1)$ zero-alloc determinando se o [`InlayMap`] está ativo para o documento.
@@ -164,10 +168,11 @@ impl InlayMap {
         let (Some(marks), Some(labels)) = (self.marks.as_ref(), self.labels.as_ref()) else {
             return Vec::new();
         };
-        let mut spans = Vec::new();
+        let mut spans = self.query_scratch.borrow_mut();
+        spans.clear();
         marks.query_overlapping(0..usize::MAX, MARK_INLAY_LAYER_MASK, &mut spans);
         let mut out = Vec::with_capacity(spans.len());
-        for s in spans {
+        for s in spans.iter() {
             if let Some(text) = labels.get(&s.id)
                 && !text.is_empty()
             {
@@ -200,14 +205,15 @@ impl InlayMap {
         let (Some(marks), Some(labels)) = (self.marks.as_ref(), self.labels.as_ref()) else {
             return base_col as u32;
         };
-        let mut spans = Vec::new();
+        let mut spans = self.query_scratch.borrow_mut();
+        spans.clear();
         marks.query_overlapping(
             line_start.0..offset.0.saturating_add(1),
             MARK_INLAY_LAYER_MASK,
             &mut spans,
         );
         let mut extra = 0usize;
-        for s in spans {
+        for s in spans.iter() {
             if s.start < line_start.0 {
                 continue;
             }
@@ -227,7 +233,9 @@ impl InlayMap {
 
     /// Converte uma posição canônica `(offset, point)` do buffer para `(inlay_byte, InlayPoint)`.
     ///
-    /// Opera em *fast-path* $O(1)$ sem consultas quando o [`InlayMap`] não está ativo.
+    /// Opera em *fast-path* $O(1)$ sem consultas quando o [`InlayMap`] não está ativo,
+    /// e consulta exclusivamente o prefixo `0..=offset` reutilizando `query_scratch`
+    /// (sem varrer a `MarkTree` inteira nem ordenar todos os inlays).
     pub fn buffer_point_to_inlay(
         &self,
         buffer: &TextBuffer,
@@ -239,16 +247,35 @@ impl InlayMap {
             return Ok((offset.0, InlayPoint::new(point.row, point.col_byte)));
         }
         let line_start = buffer.try_line_byte_range(point.row)?.start;
-        let col = self.buffer_col_to_inlay_col_on_line(line_start, offset, true);
-        let all = self.collect_all_sorted_inlays();
+        let base_col = offset.0.saturating_sub(line_start.0);
+        let (Some(marks), Some(labels)) = (self.marks.as_ref(), self.labels.as_ref()) else {
+            return Ok((offset.0, InlayPoint::new(point.row, base_col.min(u32::MAX as usize) as u32)));
+        };
+
+        let mut spans = self.query_scratch.borrow_mut();
+        spans.clear();
+        marks.query_overlapping(
+            0..offset.0.saturating_add(1),
+            MARK_INLAY_LAYER_MASK,
+            &mut spans,
+        );
+
         let mut extra_total = 0usize;
-        for (pos, bias, len) in all {
-            if pos < offset.0 || (pos == offset.0 && bias == Bias::Left) {
+        let mut extra_line = 0usize;
+        for s in spans.iter() {
+            let before = s.start < offset.0 || (s.start == offset.0 && s.start_bias == Bias::Left);
+            if before
+                && let Some(label) = labels.get(&s.id)
+                && !label.is_empty()
+            {
+                let len = label.len();
                 extra_total = extra_total.saturating_add(len);
-            } else {
-                break;
+                if s.start >= line_start.0 {
+                    extra_line = extra_line.saturating_add(len);
+                }
             }
         }
+        let col = base_col.saturating_add(extra_line).min(u32::MAX as usize) as u32;
         Ok((offset.0.saturating_add(extra_total), InlayPoint::new(point.row, col)))
     }
 
@@ -277,7 +304,8 @@ impl InlayMap {
                 .min(line_range.end.0);
             return buffer.try_floor_char_boundary(ByteOffset(off));
         };
-        let mut spans = Vec::new();
+        let mut spans = self.query_scratch.borrow_mut();
+        spans.clear();
         marks.query_overlapping(
             line_range.start.0..line_range.end.0.saturating_add(1),
             MARK_INLAY_LAYER_MASK,
@@ -295,7 +323,7 @@ impl InlayMap {
         let target = point.col as usize;
         let mut cur_inlay_col = 0usize;
         let mut cur_buf_col = 0usize;
-        for s in spans {
+        for s in spans.iter() {
             let anchor_col = s.start.saturating_sub(line_range.start.0).min(line_len);
             let real_gap = anchor_col.saturating_sub(cur_buf_col);
             if target <= cur_inlay_col + real_gap {
@@ -329,13 +357,14 @@ impl InlayMap {
         let (Some(marks), Some(labels)) = (self.marks.as_ref(), self.labels.as_ref()) else {
             return;
         };
-        let mut spans = Vec::new();
+        let mut spans = self.query_scratch.borrow_mut();
+        spans.clear();
         marks.query_overlapping(
             seg_start.0..seg_end.0.saturating_add(1),
             MARK_INLAY_LAYER_MASK,
             &mut spans,
         );
-        for s in spans {
+        for s in spans.iter() {
             if s.start < seg_start.0 || s.start > seg_end.0 {
                 continue;
             }
@@ -557,6 +586,7 @@ impl InlayMap {
                     fold_row: 0,
                     wrap_subrow: 0,
                     byte_range: ByteOffset::ZERO..ByteOffset::ZERO,
+                    line_range: ByteOffset::ZERO..ByteOffset::ZERO,
                     x_start: 0.0,
                     x_end: 0.0,
                     spans: Vec::new(),

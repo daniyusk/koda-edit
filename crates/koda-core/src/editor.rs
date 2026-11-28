@@ -29,7 +29,7 @@ use crate::effect::{CoreEffect, FormatTrigger};
 use crate::file_tree::{FileTreeState, NodeId};
 use crate::git::{GIT_DIFF_DEBOUNCE_MS, GitHeadInfo, GitHunkKind, GitStatusIndex};
 use crate::hit_test::{
-    ClickTracker, DragState, HitLayout, HitPaneRows, HitRow, HitSpan, HitTarget, OverlayButtonId,
+    ClickTracker, DragState, HitLayout, HitSpan, HitTarget, OverlayButtonId,
     SelectionGranularity,
 };
 use crate::input::{ImeEvent, InputEvent};
@@ -61,11 +61,16 @@ use crate::theme::{Rgba8, Style, Theme, ThemeRole};
 use crate::trust::{
     CommandBlockReason, CommandOrigin, TrustState, authorize_command, is_privileged_command_id,
 };
-use crate::workspace::{PaneLayout, SplitAxis, Workspace};
+use crate::workspace::{DividerLayout, PaneLayout, SplitAxis, Workspace};
 
 /// Limite máximo de bytes copiados por operação de clipboard para evitar OOM
 /// acidental em seleções gigantescas sobre arquivos Tier 2.
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Limite máximo de bytes de uma seleção extraída para expansão de grupos de captura
+/// regex em [`EditorCore::replace_current_match`] (1 MiB), impedindo picos de RAM
+/// quando uma regex como `.*` casa dezenas de megabytes em linha minificada.
+pub const MAX_REGEX_REPLACE_SELECTION_BYTES: usize = 1024 * 1024;
 
 /// Intervalo padrão (ms) entre ticks de auto-scroll durante drag fora da viewport.
 const AUTO_SCROLL_INTERVAL_MS: u32 = 16;
@@ -111,6 +116,138 @@ pub struct AcceptedLspResponse {
     pub kind: LspRequestKind,
     /// Carga textual retornada, se houver.
     pub payload: Option<String>,
+}
+
+/// Buffers scratch e pools de reciclagem reutilizados entre frames por
+/// [`EditorCore::build_render_frame_with_syntax_into`] para atingir ~0 alocações
+/// na heap em regime estacionário.
+#[derive(Debug, Default)]
+struct FrameScratch {
+    pane_layouts: Vec<PaneLayout>,
+    divider_layouts: Vec<DividerLayout>,
+    ranges_snapshot: Vec<SelectionRange>,
+    cursor_display_points: Vec<(DisplayPoint, bool)>,
+    visible_matches: Vec<MatchSpan>,
+    visible_diag_spans: Vec<ResolvedSpan>,
+    row_fold_indices: Vec<(u32, u32)>,
+    pane_pool: Vec<PaneRenderFrame>,
+    row_pool: Vec<RenderRow>,
+    span_pool: Vec<RenderSpan>,
+    tab_bar_pool: Vec<TabBarFrame>,
+    tab_item_pool: Vec<TabItemVisual>,
+}
+
+impl FrameScratch {
+    /// Recicla os vetores e spans de `frame` nos pools internos preservando capacidades.
+    fn recycle_render_frame(&mut self, frame: &mut RenderFrame) {
+        frame.dividers.clear();
+        frame.overlays.clear();
+        frame.sidebar = None;
+        while let Some(mut tb) = frame.tab_bars.pop() {
+            while let Some(item) = tb.tabs.pop() {
+                self.tab_item_pool.push(item);
+            }
+            self.tab_bar_pool.push(tb);
+        }
+        while let Some(mut pane) = frame.panes.pop() {
+            pane.search_matches.clear();
+            pane.diagnostic_undercurls.clear();
+            pane.git_gutter_markers.clear();
+            pane.selections.clear();
+            pane.cursors.clear();
+            pane.inline_blame = None;
+            pane.ime_preedit = None;
+            pane.scrollbar_v = None;
+            while let Some(mut row) = pane.rows.pop() {
+                while let Some(span) = row.spans.pop() {
+                    self.span_pool.push(span);
+                }
+                self.row_pool.push(row);
+            }
+            self.pane_pool.push(pane);
+        }
+    }
+
+    #[inline]
+    fn take_tab_bar(&mut self, pane_id: PaneId) -> TabBarFrame {
+        if let Some(mut tb) = self.tab_bar_pool.pop() {
+            tb.pane_id = pane_id;
+            tb.tabs.clear();
+            tb
+        } else {
+            TabBarFrame {
+                pane_id,
+                is_focused: false,
+                rect: Rect::ZERO,
+                background: Rgba8::TRANSPARENT,
+                border_color: Rgba8::TRANSPARENT,
+                accent_color: Rgba8::TRANSPARENT,
+                tabs: Vec::new(),
+            }
+        }
+    }
+
+    #[inline]
+    fn take_pane_frame(&mut self, pane_id: PaneId, view_id: ViewId, doc_id: DocumentId) -> PaneRenderFrame {
+        if let Some(mut pane) = self.pane_pool.pop() {
+            pane.pane_id = pane_id;
+            pane.view_id = view_id;
+            pane.doc_id = doc_id;
+            pane.rows.clear();
+            pane.search_matches.clear();
+            pane.diagnostic_undercurls.clear();
+            pane.git_gutter_markers.clear();
+            pane.inline_blame = None;
+            pane.selections.clear();
+            pane.cursors.clear();
+            pane.ime_preedit = None;
+            pane.scrollbar_v = None;
+            pane
+        } else {
+            PaneRenderFrame {
+                pane_id,
+                view_id,
+                doc_id,
+                is_focused: false,
+                bounds: Rect::ZERO,
+                gutter_rect: Rect::ZERO,
+                text_rect: Rect::ZERO,
+                background: Rgba8::TRANSPARENT,
+                gutter_bg: Rgba8::TRANSPARENT,
+                gutter_fg: Rgba8::TRANSPARENT,
+                gutter_active_fg: Rgba8::TRANSPARENT,
+                active_line_bg: Rgba8::TRANSPARENT,
+                total_logical_lines: 0,
+                rows: Vec::new(),
+                search_matches: Vec::new(),
+                diagnostic_undercurls: Vec::new(),
+                git_gutter_markers: Vec::new(),
+                inline_blame: None,
+                selections: Vec::new(),
+                cursors: Vec::new(),
+                ime_preedit: None,
+                scrollbar_v: None,
+            }
+        }
+    }
+
+    #[inline]
+    fn take_render_row(&mut self) -> RenderRow {
+        if let Some(mut row) = self.row_pool.pop() {
+            row.spans.clear();
+            row
+        } else {
+            RenderRow {
+                logical_row: 0,
+                wrap_subrow: 0,
+                y: 0.0,
+                height: 0.0,
+                is_active_line: false,
+                fold_indicator: None,
+                spans: Vec::new(),
+            }
+        }
+    }
 }
 
 /// Orquestrador síncrono e headless do editor `koda-edit`.
@@ -198,6 +335,8 @@ pub struct EditorCore {
     pub(crate) last_pointer_px: (f32, f32),
     /// Deslocamento `(dx, dy)` efetivamente aplicado pelo último evento/ação de scroll.
     last_scroll_applied: (f32, f64),
+    /// Buffers scratch e pools de reciclagem para `build_render_frame_*_into`.
+    frame_scratch: FrameScratch,
 }
 
 impl Default for EditorCore {
@@ -282,6 +421,7 @@ impl EditorCore {
             file_op_prompt: None,
             last_pointer_px: (-1.0, -1.0),
             last_scroll_applied: (0.0, 0.0),
+            frame_scratch: FrameScratch::default(),
         }
     }
 
@@ -1430,6 +1570,16 @@ impl EditorCore {
         self.build_render_frame_with_syntax(viewport_px, measurer, None)
     }
 
+    /// Variante zero-alocação de [`Self::build_render_frame`] que reutiliza `out`.
+    pub fn build_render_frame_into(
+        &mut self,
+        viewport_px: (f32, f32),
+        measurer: &dyn TextMeasurer,
+        out: &mut RenderFrame,
+    ) {
+        self.build_render_frame_with_syntax_into(viewport_px, measurer, None, out);
+    }
+
     /// Constrói o [`RenderFrame`] completo consultando opcionalmente um
     /// [`SyntaxHighlighter`] restrito ao `Viewport2D` de cada painel BSP, com
     /// fallback automático para os spans deslocados otimisticamente (**Camada 5**).
@@ -1437,41 +1587,54 @@ impl EditorCore {
         &mut self,
         viewport_px: (f32, f32),
         measurer: &dyn TextMeasurer,
-        mut syntax: Option<&mut (dyn SyntaxHighlighter + 's)>,
+        syntax: Option<&mut (dyn SyntaxHighlighter + 's)>,
     ) -> RenderFrame {
+        let mut frame = RenderFrame::default();
+        self.build_render_frame_with_syntax_into(viewport_px, measurer, syntax, &mut frame);
+        frame
+    }
+
+    /// Preenche `out` in-place reutilizando integralmente os vetores internos de
+    /// [`RenderFrame`] e [`HitLayout`] entre frames (~0 alocações na heap em
+    /// regime estacionário).
+    pub fn build_render_frame_with_syntax_into<'s>(
+        &mut self,
+        viewport_px: (f32, f32),
+        measurer: &dyn TextMeasurer,
+        mut syntax: Option<&mut (dyn SyntaxHighlighter + 's)>,
+        out: &mut RenderFrame,
+    ) {
         let width = viewport_px.0.max(0.0);
         let height = viewport_px.1.max(0.0);
         self.viewport_px = (width, height);
         self.hit_layout.clear();
+        let recycled_status = out.status_bar.take();
+        self.frame_scratch.recycle_render_frame(out);
 
         let (workspace_rect, status_rect) = self.split_workspace_and_status_rects(width, height);
-        let (sidebar_rect, sidebar_divider_rect, bsp_rect, pane_layouts, divider_layouts) =
+        let (sidebar_rect, sidebar_divider_rect, bsp_rect) =
             if let Some(layout_root) =
                 LayoutRoot::from_workspace(Some(self.sidebar_dock), &self.workspace)
             {
-                let resolved = layout_root.resolve(
+                layout_root.resolve_into(
                     workspace_rect,
                     &self.workspace,
                     self.config.pane_divider_px,
                     self.config.ui_scale_factor,
-                );
-                (
-                    resolved.sidebar_rect,
-                    resolved.sidebar_divider_rect,
-                    resolved.bsp_rect,
-                    resolved.panes,
-                    resolved.dividers,
+                    &mut self.frame_scratch.pane_layouts,
+                    &mut self.frame_scratch.divider_layouts,
                 )
             } else {
-                let (sb, div, bsp) = resolve_sidebar_split(
+                self.frame_scratch.pane_layouts.clear();
+                self.frame_scratch.divider_layouts.clear();
+                resolve_sidebar_split(
                     Some(&self.sidebar_dock),
                     workspace_rect,
                     self.config.ui_scale_factor,
-                );
-                (sb, div, bsp, Vec::new(), Vec::new())
+                )
             };
 
-        let sidebar = if let (Some(sb_rect), Some(div_rect)) = (sidebar_rect, sidebar_divider_rect)
+        out.sidebar = if let (Some(sb_rect), Some(div_rect)) = (sidebar_rect, sidebar_divider_rect)
         {
             Some(self.build_sidebar_frame(sb_rect, div_rect, workspace_rect, measurer))
         } else {
@@ -1479,52 +1642,50 @@ impl EditorCore {
             None
         };
 
-        let mut dividers = Vec::with_capacity(divider_layouts.len());
-        for div in divider_layouts {
+        for idx in 0..self.frame_scratch.divider_layouts.len() {
+            let div = self.frame_scratch.divider_layouts[idx];
             self.hit_layout
                 .push_divider(div.rect, div.node_id, div.axis, div.split_bounds);
-            dividers.push(div.rect);
+            out.dividers.push(div.rect);
         }
 
         let active_pane = self.workspace.active_pane();
-        let mut panes = Vec::with_capacity(pane_layouts.len());
-        let mut tab_bars = Vec::with_capacity(pane_layouts.len());
+        let active_view_id = self.workspace.active_view_id();
+        let mut active_cursor_point: Option<Point> = None;
+        let pane_count = self.frame_scratch.pane_layouts.len();
 
-        for layout in pane_layouts {
+        for idx in 0..pane_count {
+            let layout = self.frame_scratch.pane_layouts[idx];
             let is_focused = active_pane == Some(layout.pane_id) && self.focus != FocusTarget::Sidebar;
             let (tab_bar_opt, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
             if let Some(tb_rect) = tab_bar_opt
                 && let Some(tab_bar) =
                     self.build_tab_bar_frame(layout.pane_id, is_focused, tb_rect, measurer)
             {
-                tab_bars.push(tab_bar);
+                out.tab_bars.push(tab_bar);
             }
 
-            if let Some(pane_frame) = self.build_pane_frame(
+            if let Some((pane_frame, primary_pt)) = self.build_pane_frame(
                 layout,
                 content_rect,
                 is_focused,
                 measurer,
                 syntax.as_deref_mut(),
             ) {
-                panes.push(pane_frame);
+                if active_view_id == Some(layout.view_id) {
+                    active_cursor_point = Some(primary_pt);
+                }
+                out.panes.push(pane_frame);
             }
         }
 
-        let status_bar = status_rect.map(|rect| self.build_status_bar(rect));
-        let overlays = self.build_overlays(bsp_rect, workspace_rect, measurer);
+        out.status_bar =
+            status_rect.map(|rect| self.build_status_bar(rect, active_cursor_point, recycled_status));
+        self.build_overlays_into(bsp_rect, workspace_rect, measurer, &mut out.overlays);
 
-        RenderFrame {
-            viewport_px: (width, height),
-            clear_color: self.theme.bg_or_fg(ThemeRole::EditorBg),
-            divider_color: self.theme.bg_or_fg(ThemeRole::PaneDivider),
-            sidebar,
-            dividers,
-            tab_bars,
-            panes,
-            status_bar,
-            overlays,
-        }
+        out.viewport_px = (width, height);
+        out.clear_color = self.theme.bg_or_fg(ThemeRole::EditorBg);
+        out.divider_color = self.theme.bg_or_fg(ThemeRole::PaneDivider);
     }
 
     // ========================================================================
@@ -2462,6 +2623,12 @@ impl EditorCore {
 
         let replacement = self.find_state.replace.text().to_owned();
         if self.find_state.use_regex {
+            if primary.len() > MAX_REGEX_REPLACE_SELECTION_BYTES {
+                self.status_notice = Some(CompactString::const_new(
+                    "Regex replace skipped: match exceeds 1 MiB limit",
+                ));
+                return;
+            }
             // Expande capturas regex apenas sobre a fatia selecionada (sem varrer o documento).
             let Some(doc) = self.workspace.document(doc_id) else {
                 return;
@@ -4208,20 +4375,23 @@ impl EditorCore {
         rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<TabBarFrame> {
-        let pane = self.workspace.pane(pane_id)?;
+        let workspace = &self.workspace;
+        let theme = &self.theme;
+        let hit_layout = &mut self.hit_layout;
+        let scratch = &mut self.frame_scratch;
+
+        let pane = workspace.pane(pane_id)?;
         let tab_scroll_x = pane.tab_scroll_x;
         let active_tab = pane.active_tab;
-        let tab_views: Vec<ViewId> = pane.tabs.clone();
 
-        let bar_bg = self.theme.bg_or_fg(ThemeRole::TabBarBg);
-        let active_bg = self.theme.bg_or_fg(ThemeRole::TabActiveBg);
-        let active_fg = self.theme.style(ThemeRole::TabActiveFg).fg;
-        let inactive_fg = self.theme.style(ThemeRole::TabInactiveFg).fg;
-        let accent = self.theme.style(ThemeRole::TabAccent).fg;
-        let border = self.theme.bg_or_fg(ThemeRole::PaneDivider);
+        let bar_bg = theme.bg_or_fg(ThemeRole::TabBarBg);
+        let active_bg = theme.bg_or_fg(ThemeRole::TabActiveBg);
+        let active_fg = theme.style(ThemeRole::TabActiveFg).fg;
+        let inactive_fg = theme.style(ThemeRole::TabInactiveFg).fg;
+        let accent = theme.style(ThemeRole::TabAccent).fg;
+        let border = theme.bg_or_fg(ThemeRole::PaneDivider);
 
-        self.hit_layout
-            .push_tab(rect, HitTarget::TabBar { pane_id });
+        hit_layout.push_tab(rect, HitTarget::TabBar { pane_id });
 
         let cell_w = measurer.nominal_cell_width().max(6.0);
         let pad_x = (cell_w * 1.4).round();
@@ -4229,20 +4399,26 @@ impl EditorCore {
         let min_tab_w = (cell_w * 12.0).max(96.0).round();
         let max_tab_w = (cell_w * 28.0).max(220.0).round();
 
+        let mut tab_bar = scratch.take_tab_bar(pane_id);
+        tab_bar.is_focused = is_focused;
+        tab_bar.rect = rect;
+        tab_bar.background = bar_bg;
+        tab_bar.border_color = border;
+        tab_bar.accent_color = accent;
+
         let mut x = rect.x - tab_scroll_x;
-        let mut tabs = Vec::with_capacity(tab_views.len());
 
-        for (index, view_id) in tab_views.into_iter().enumerate() {
-            let (title, is_modified) = self
-                .workspace
+        for (index, &view_id) in pane.tabs.iter().enumerate() {
+            let doc_opt = workspace
                 .view(view_id)
-                .and_then(|v| self.workspace.document(v.doc_id()))
-                .map_or_else(
-                    || (CompactString::const_new("[untitled]"), false),
-                    |d| (d.display_name(), d.is_modified()),
-                );
+                .and_then(|v| workspace.document(v.doc_id()));
+            let is_modified = doc_opt.is_some_and(crate::Document::is_modified);
+            let title_cow = doc_opt.map_or(
+                std::borrow::Cow::Borrowed("[untitled]"),
+                crate::Document::display_name_cow,
+            );
 
-            let label_chars = title.chars().count() + usize::from(is_modified) * 2;
+            let label_chars = title_cow.chars().count() + usize::from(is_modified) * 2;
             let tab_w = ((label_chars as f32) * cell_w + pad_x * 2.0 + close_w)
                 .clamp(min_tab_w, max_tab_w)
                 .round();
@@ -4257,7 +4433,7 @@ impl EditorCore {
 
             // Registra hit-testing recortado à barra de abas: corpo da aba e botão `×`.
             if let Some(vis_tab) = intersect_rect(tab_rect, rect) {
-                self.hit_layout.push_tab(
+                hit_layout.push_tab(
                     vis_tab,
                     HitTarget::TabItem {
                         pane_id,
@@ -4267,7 +4443,7 @@ impl EditorCore {
                 );
             }
             if let Some(vis_close) = intersect_rect(close_rect, rect) {
-                self.hit_layout.push_tab(
+                hit_layout.push_tab(
                     vis_close,
                     HitTarget::TabClose {
                         pane_id,
@@ -4276,29 +4452,36 @@ impl EditorCore {
                 );
             }
 
-            tabs.push(TabItemVisual {
-                index,
-                view_id,
-                rect: tab_rect,
-                close_rect,
-                title,
-                is_modified,
-                is_active,
-                bg: if is_active { active_bg } else { bar_bg },
-                fg: if is_active { active_fg } else { inactive_fg },
-            });
+            let mut item = if let Some(mut recycled) = scratch.tab_item_pool.pop() {
+                recycled.title.clear();
+                recycled.title.push_str(&title_cow);
+                recycled
+            } else {
+                TabItemVisual {
+                    index,
+                    view_id,
+                    rect: tab_rect,
+                    close_rect,
+                    title: CompactString::new(&title_cow),
+                    is_modified,
+                    is_active,
+                    bg: Rgba8::TRANSPARENT,
+                    fg: Rgba8::TRANSPARENT,
+                }
+            };
+            item.index = index;
+            item.view_id = view_id;
+            item.rect = tab_rect;
+            item.close_rect = close_rect;
+            item.is_modified = is_modified;
+            item.is_active = is_active;
+            item.bg = if is_active { active_bg } else { bar_bg };
+            item.fg = if is_active { active_fg } else { inactive_fg };
+            tab_bar.tabs.push(item);
             x += tab_w;
         }
 
-        Some(TabBarFrame {
-            pane_id,
-            is_focused,
-            rect,
-            background: bar_bg,
-            border_color: border,
-            accent_color: accent,
-            tabs,
-        })
+        Some(tab_bar)
     }
 
     fn build_pane_frame<'s>(
@@ -4308,7 +4491,7 @@ impl EditorCore {
         is_focused: bool,
         measurer: &dyn TextMeasurer,
         syntax: Option<&mut (dyn SyntaxHighlighter + 's)>,
-    ) -> Option<PaneRenderFrame> {
+    ) -> Option<(PaneRenderFrame, Point)> {
         let doc_id = self.workspace.view(layout.view_id)?.doc_id();
         let (doc_rev, total_logical_lines) = {
             let doc = self.workspace.document_mut(doc_id)?;
@@ -4333,88 +4516,121 @@ impl EditorCore {
         let preedit_underline = self.theme.style(ThemeRole::PreeditUnderline).fg;
         let cursor_w = self.config.cursor_width_px.max(1.0);
 
-        let view = self.workspace.view_mut(layout.view_id)?;
-        let primary_head = view.selections.primary().head;
-        let primary_idx = view.selections.primary_idx();
-        let primary_logical_row = view
-            .display_map()
-            .snapshot()
-            .buffer()
-            .try_estimate_point_for_byte(primary_head)
-            .map_or(0, |(p, _)| p.row);
+        let (
+            primary_point,
+            ime_preedit_snapshot,
+            scroll_x,
+            snapshot,
+            vp_byte_range,
+            subpixel_y,
+        ) = {
+            let view = self.workspace.view_mut(layout.view_id)?;
+            let primary_head = view.selections.primary().head;
+            let primary_idx = view.selections.primary_idx();
+            let primary_point = view
+                .display_map()
+                .snapshot()
+                .buffer()
+                .try_estimate_point_for_byte(primary_head)
+                .map_or(Point::ZERO, |(p, _)| p);
 
-        let ranges_snapshot: Vec<SelectionRange> = view.selections.ranges().to_vec();
-        let ime_preedit_snapshot = view.ime_preedit.clone();
-        let scroll_x = if matches!(view.wrap_mode(), WrapMode::None) {
-            view.scroll_x
-        } else {
-            0.0
-        };
-
-        let mut cursor_display_points: Vec<(DisplayPoint, bool)> =
-            Vec::with_capacity(ranges_snapshot.len());
-        for (idx, r) in ranges_snapshot.iter().enumerate() {
-            if let Ok(dp) = view.buffer_to_display_nonblocking(r.head, measurer) {
-                cursor_display_points.push((dp, idx == primary_idx));
-            }
-        }
-
-        let snapshot = view.display_map().snapshot().clone();
-        let snapshot_buf = snapshot.buffer().clone();
-        let (vp_byte_range, subpixel_y) = {
-            let (viewport, sub_y) = view
-                .project_viewport((text_rect.width, text_rect.height), lh, measurer)
-                .ok()?;
-            let range = match (viewport.rows.first(), viewport.rows.last()) {
-                (Some(first), Some(last)) => first.byte_range.start..last.byte_range.end,
-                _ => ByteOffset::ZERO..ByteOffset::ZERO,
+            self.frame_scratch.ranges_snapshot.clear();
+            self.frame_scratch
+                .ranges_snapshot
+                .extend_from_slice(view.selections.ranges());
+            let ime_preedit_snapshot = view.ime_preedit.clone();
+            let scroll_x = if matches!(view.wrap_mode(), WrapMode::None) {
+                view.scroll_x
+            } else {
+                0.0
             };
-            (range, sub_y)
+
+            self.frame_scratch.cursor_display_points.clear();
+            for (idx, r) in self.frame_scratch.ranges_snapshot.iter().enumerate() {
+                if let Ok(dp) = view.buffer_to_display_nonblocking(r.head, measurer) {
+                    self.frame_scratch
+                        .cursor_display_points
+                        .push((dp, idx == primary_idx));
+                }
+            }
+
+            let snapshot = view.display_map().snapshot().clone();
+            let (vp_byte_range, subpixel_y) = {
+                let (viewport, sub_y) = view
+                    .project_viewport((text_rect.width, text_rect.height), lh, measurer)
+                    .ok()?;
+                let range = match (viewport.rows.first(), viewport.rows.last()) {
+                    (Some(first), Some(last)) => first.byte_range.start..last.byte_range.end,
+                    _ => ByteOffset::ZERO..ByteOffset::ZERO,
+                };
+                (range, sub_y)
+            };
+
+            // Atualiza cache efêmero de syntax highlighting (~15 KiB) estritamente para o
+            // `Viewport2D`; se o worker ainda estiver analisando `doc_rev`, preserva os spans
+            // deslocados otimisticamente pela Camada 5 (zero flicker na digitação rápida).
+            let vp_usize_range = vp_byte_range.start.0..vp_byte_range.end.0;
+            if let Some(hl) = syntax
+                && !view.syntax_cache().is_fresh(doc_rev, &vp_usize_range)
+                && hl.highlight_viewport(
+                    doc_id,
+                    doc_rev,
+                    &snapshot,
+                    vp_usize_range.clone(),
+                    view.syntax_cache_mut().spans_mut(),
+                )
+            {
+                view.syntax_cache_mut()
+                    .mark_fresh(doc_rev, vp_usize_range);
+            }
+
+            (
+                primary_point,
+                ime_preedit_snapshot,
+                scroll_x,
+                snapshot,
+                vp_byte_range,
+                subpixel_y,
+            )
         };
 
-        // Atualiza cache efêmero de syntax highlighting (~15 KiB) estritamente para o
-        // `Viewport2D`; se o worker ainda estiver analisando `doc_rev`, preserva os spans
-        // deslocados otimisticamente pela Camada 5 (zero flicker na digitação rápida).
+        let primary_logical_row = primary_point.row;
+        let snapshot_buf = snapshot.buffer();
         let vp_usize_range = vp_byte_range.start.0..vp_byte_range.end.0;
-        if let Some(hl) = syntax
-            && !view.syntax_cache().is_fresh(doc_rev, &vp_usize_range)
-            && hl.highlight_viewport(
-                doc_id,
-                doc_rev,
-                &snapshot,
-                vp_usize_range.clone(),
-                view.syntax_cache_mut().spans_mut(),
-            )
-        {
-            view.syntax_cache_mut()
-                .mark_fresh(doc_rev, vp_usize_range.clone());
-        }
 
-        let (visible_matches, current_match_span) =
-            collect_visible_search_matches(&self.find_state, doc_id, &snapshot_buf, vp_byte_range);
+        let current_match_span = collect_visible_search_matches_into(
+            &self.find_state,
+            doc_id,
+            snapshot_buf,
+            vp_byte_range,
+            &mut self.frame_scratch.visible_matches,
+        );
 
-        let mut visible_diag_spans: Vec<ResolvedSpan> = Vec::new();
+        self.frame_scratch.visible_diag_spans.clear();
         if let Some(doc) = self.workspace.document(doc_id)
             && !doc.marks().is_empty()
             && vp_usize_range.start < vp_usize_range.end
         {
             doc.marks().query_overlapping(
-                vp_usize_range.clone(),
+                vp_usize_range,
                 MARK_DIAG_LAYERS_MASK,
-                &mut visible_diag_spans,
+                &mut self.frame_scratch.visible_diag_spans,
             );
-            // Ordena por prioridade crescente (Hint -> Info -> Warning -> Error) para que
-            // severidades mais altas pintem por cima quando houver sobreposição.
-            visible_diag_spans.sort_by_key(|s| {
-                let order = DiagnosticSeverity::from_layer_id(s.layer_id)
-                    .map_or(0, DiagnosticSeverity::draw_order);
-                (order, s.start, s.end)
-            });
+            // Ordena por `(start, end)` para varredura monotônica `O(V_rows + V_diags)`;
+            // a ordem final de pintura por severidade é garantida logo após o loop.
+            self.frame_scratch
+                .visible_diag_spans
+                .sort_unstable_by_key(|s| (s.start, s.end));
         }
+
         let diag_error_color = self.theme.style(ThemeRole::DiagnosticError).fg;
         let diag_warning_color = self.theme.style(ThemeRole::DiagnosticWarning).fg;
         let diag_info_color = self.theme.style(ThemeRole::DiagnosticInfo).fg;
         let diag_hint_color = self.theme.style(ThemeRole::DiagnosticHint).fg;
+        let git_added_color = self.theme.style(ThemeRole::GitGutterAdded).fg;
+        let git_modified_color = self.theme.style(ThemeRole::GitGutterModified).fg;
+        let git_deleted_color = self.theme.style(ThemeRole::GitGutterDeleted).fg;
+        let git_blame_style = self.theme.style(ThemeRole::GitInlineBlameFg);
 
         let view = self.workspace.view(layout.view_id)?;
         let viewport = view.viewport();
@@ -4423,19 +4639,24 @@ impl EditorCore {
         let syntax_spans = view.syntax_cache().spans();
         let doc_ref = self.workspace.document(doc_id);
         let theme = &self.theme;
+        let inline_blame_enabled = self.inline_blame_enabled;
         let mut hl_cursor = 0usize;
+        let mut git_cursor = 0usize;
+        let mut match_cursor = 0usize;
+        let mut diag_cursor = 0usize;
 
-        let mut rows = Vec::with_capacity(viewport.rows.len());
-        let mut row_fold_indices: Vec<(u32, u32)> = Vec::with_capacity(viewport.rows.len());
-        let mut hit_rows = Vec::with_capacity(viewport.rows.len());
-        let mut selections = Vec::new();
-        let mut search_matches = Vec::new();
-        let mut diagnostic_undercurls = Vec::new();
-        let mut git_gutter_markers = Vec::new();
-        let git_added_color = self.theme.style(ThemeRole::GitGutterAdded).fg;
-        let git_modified_color = self.theme.style(ThemeRole::GitGutterModified).fg;
-        let git_deleted_color = self.theme.style(ThemeRole::GitGutterDeleted).fg;
-        let git_blame_style = self.theme.style(ThemeRole::GitInlineBlameFg);
+        let mut pane_frame = self
+            .frame_scratch
+            .take_pane_frame(layout.pane_id, layout.view_id, doc_id);
+        let mut hit_pane = self.hit_layout.take_recycled_pane_rows(
+            layout.pane_id,
+            layout.view_id,
+            gutter_rect,
+            text_rect,
+            scroll_x,
+        );
+        self.frame_scratch.row_fold_indices.clear();
+
         let visible_git_hunks = match (
             doc_ref.and_then(|d| d.git_hunks()),
             viewport.rows.first(),
@@ -4446,7 +4667,6 @@ impl EditorCore {
             }
             _ => &[],
         };
-        let mut inline_blame: Option<InlineBlameVisual> = None;
         let cell_w = measurer.nominal_cell_width().max(1.0);
 
         for (row_idx, vrow) in viewport.rows.iter().enumerate() {
@@ -4458,11 +4678,28 @@ impl EditorCore {
                 None
             };
 
-            // Marcadores de diff Git na borda direita da calha (O(log H + V) sem MarkTree).
+            // Marcadores de diff Git na borda direita da calha com cursor monotônico `O(V_rows + V_hunks)`.
             if vrow.wrap_subrow == 0 && !gutter_rect.is_empty() && !visible_git_hunks.is_empty() {
+                while git_cursor < visible_git_hunks.len() {
+                    let h = visible_git_hunks[git_cursor];
+                    let passed = match h.kind() {
+                        GitHunkKind::Added | GitHunkKind::Modified => {
+                            h.new_end() <= vrow.logical_row
+                        }
+                        GitHunkKind::Deleted => h.anchor_line() < vrow.logical_row,
+                    };
+                    if passed {
+                        git_cursor += 1;
+                    } else {
+                        break;
+                    }
+                }
                 let bar_w = 3.0f32.min(gutter_rect.width * 0.2).max(2.0);
                 let bar_x = (gutter_rect.right() - bar_w - 1.0).max(gutter_rect.x);
-                for hunk in visible_git_hunks {
+                for hunk in &visible_git_hunks[git_cursor..] {
+                    if hunk.anchor_line() > vrow.logical_row {
+                        break;
+                    }
                     match hunk.kind() {
                         GitHunkKind::Added | GitHunkKind::Modified => {
                             if vrow.logical_row >= hunk.new_start
@@ -4473,7 +4710,7 @@ impl EditorCore {
                                 } else {
                                     (GitGutterMarkerKind::Modified, git_modified_color)
                                 };
-                                git_gutter_markers.push(GitGutterMarkerVisual {
+                                pane_frame.git_gutter_markers.push(GitGutterMarkerVisual {
                                     rect: Rect::new(bar_x, row_y, bar_w, lh),
                                     kind,
                                     color,
@@ -4485,14 +4722,14 @@ impl EditorCore {
                             let tri_h = 8.0f32.min(lh * 0.6).max(5.0);
                             let tri_x = (gutter_rect.right() - tri_w - 1.0).max(gutter_rect.x);
                             if hunk.new_start == 0 && vrow.logical_row == 0 {
-                                git_gutter_markers.push(GitGutterMarkerVisual {
+                                pane_frame.git_gutter_markers.push(GitGutterMarkerVisual {
                                     rect: Rect::new(tri_x, row_y, tri_w, tri_h),
                                     kind: GitGutterMarkerKind::Deleted,
                                     color: git_deleted_color,
                                 });
                             } else if hunk.new_start > 0 && vrow.logical_row == hunk.new_start - 1 {
                                 let tri_y = (row_y + lh - tri_h * 0.5).max(row_y);
-                                git_gutter_markers.push(GitGutterMarkerVisual {
+                                pane_frame.git_gutter_markers.push(GitGutterMarkerVisual {
                                     rect: Rect::new(tri_x, tri_y, tri_w, tri_h),
                                     kind: GitGutterMarkerKind::Deleted,
                                     color: git_deleted_color,
@@ -4503,8 +4740,8 @@ impl EditorCore {
                 }
             }
 
-            let mut spans = Vec::with_capacity(vrow.spans.len());
-            let mut hit_spans = Vec::with_capacity(vrow.spans.len());
+            let mut render_row = self.frame_scratch.take_render_row();
+            let mut hit_row = self.hit_layout.take_recycled_row();
             for span in &vrow.spans {
                 emit_highlighted_render_spans(
                     span,
@@ -4518,28 +4755,36 @@ impl EditorCore {
                     fold_placeholder_style,
                     theme,
                     measurer,
-                    &mut spans,
+                    &mut render_row.spans,
+                    &mut self.frame_scratch.span_pool,
                 );
-                hit_spans.push(HitSpan {
+                let text_start = hit_pane.text_buf.len();
+                hit_pane.text_buf.push_str(&span.text);
+                let text_end = hit_pane.text_buf.len();
+                hit_row.spans.push(HitSpan {
                     kind: span.kind,
                     byte_range: span.byte_range.clone(),
                     doc_x_start: span.x_start,
                     doc_x_end: span.x_end,
-                    text: span.text.clone(),
+                    text_range: text_start..text_end,
                 });
             }
 
-            let line_range = if snapshot_buf.is_fully_indexed() {
-                snapshot_buf
-                    .try_line_byte_range(vrow.logical_row)
-                    .unwrap_or_else(|_| vrow.byte_range.clone())
-            } else {
-                vrow.byte_range.clone()
-            };
+            // Reaproveita o intervalo de bytes da linha já resolvido pelo `DisplayMap` (0 descidas O(log N)).
+            let line_range = vrow.line_range.clone();
 
-            // Destaques de busca recortados ao viewport.
-            for m in &visible_matches {
-                if m.end_byte < line_range.start.0 || m.start_byte > line_range.end.0 {
+            // Destaques de busca recortados ao viewport com cursor monotônico `O(V_rows + V_matches)`.
+            let visible_matches = &self.frame_scratch.visible_matches;
+            while match_cursor < visible_matches.len()
+                && visible_matches[match_cursor].end_byte < line_range.start.0
+            {
+                match_cursor += 1;
+            }
+            for &m in &visible_matches[match_cursor..] {
+                if m.start_byte > line_range.end.0 {
+                    break;
+                }
+                if m.end_byte < line_range.start.0 {
                     continue;
                 }
                 let m_sel = SelectionRange::new(ByteOffset(m.start_byte), ByteOffset(m.end_byte));
@@ -4554,8 +4799,8 @@ impl EditorCore {
                     cell_w,
                     measurer,
                 ) {
-                    let is_current = current_match_span == Some(*m);
-                    search_matches.push(SearchHighlightRect {
+                    let is_current = current_match_span == Some(m);
+                    pane_frame.search_matches.push(SearchHighlightRect {
                         rect: m_rect,
                         fill: if is_current {
                             search_cur_bg
@@ -4568,9 +4813,18 @@ impl EditorCore {
                 }
             }
 
-            // Diagnósticos LSP (MarkTree camadas 0..=3) recortados à linha visível em O(W_viewport).
-            for d in &visible_diag_spans {
-                if d.end < line_range.start.0 || d.start > line_range.end.0 {
+            // Diagnósticos LSP (MarkTree camadas 0..=3) com cursor monotônico `O(V_rows + V_diags)`.
+            let visible_diag_spans = &self.frame_scratch.visible_diag_spans;
+            while diag_cursor < visible_diag_spans.len()
+                && visible_diag_spans[diag_cursor].end < line_range.start.0
+            {
+                diag_cursor += 1;
+            }
+            for d in &visible_diag_spans[diag_cursor..] {
+                if d.start > line_range.end.0 {
+                    break;
+                }
+                if d.end < line_range.start.0 {
                     continue;
                 }
                 let Some(severity) = DiagnosticSeverity::from_layer_id(d.layer_id) else {
@@ -4593,16 +4847,18 @@ impl EditorCore {
                         DiagnosticSeverity::Information => diag_info_color,
                         DiagnosticSeverity::Hint => diag_hint_color,
                     };
-                    diagnostic_undercurls.push(DiagnosticUndercurlRect {
-                        rect: d_rect,
-                        color,
-                        severity,
-                    });
+                    pane_frame
+                        .diagnostic_undercurls
+                        .push(DiagnosticUndercurlRect {
+                            rect: d_rect,
+                            color,
+                            severity,
+                        });
                 }
             }
 
             // Seleções recortadas ao viewport.
-            for sel in &ranges_snapshot {
+            for sel in &self.frame_scratch.ranges_snapshot {
                 if sel.is_empty() {
                     continue;
                 }
@@ -4617,37 +4873,39 @@ impl EditorCore {
                     cell_w,
                     measurer,
                 ) {
-                    selections.push(SelectionRect {
+                    pane_frame.selections.push(SelectionRect {
                         rect: sel_rect,
                         color: selection_color,
                     });
                 }
             }
 
-            hit_rows.push(HitRow {
-                logical_row: vrow.logical_row,
-                wrap_subrow: vrow.wrap_subrow,
-                y: row_y,
-                height: lh,
-                byte_range: vrow.byte_range.clone(),
-                doc_x_start: vrow.x_start,
-                doc_x_end: vrow.x_end,
-                spans: hit_spans,
-            });
-            row_fold_indices.push((vrow.fold_row, vrow.wrap_subrow));
-            if self.inline_blame_enabled
+            hit_row.logical_row = vrow.logical_row;
+            hit_row.wrap_subrow = vrow.wrap_subrow;
+            hit_row.y = row_y;
+            hit_row.height = lh;
+            hit_row.byte_range = vrow.byte_range.clone();
+            hit_row.doc_x_start = vrow.x_start;
+            hit_row.doc_x_end = vrow.x_end;
+            hit_pane.rows.push(hit_row);
+
+            self.frame_scratch
+                .row_fold_indices
+                .push((vrow.fold_row, vrow.wrap_subrow));
+            if inline_blame_enabled
                 && is_focused
                 && is_active_line
                 && vrow.wrap_subrow == 0
-                && inline_blame.is_none()
+                && pane_frame.inline_blame.is_none()
                 && let Some(blame) = doc_ref.and_then(|d| d.inline_blame_for_line(vrow.logical_row))
             {
-                let end_x = spans
+                let end_x = render_row
+                    .spans
                     .last()
                     .map_or(text_rect.x - scroll_x, |s| s.x + s.width);
                 let blame_x = (end_x + cell_w * 3.0).max(text_rect.x);
                 if blame_x < text_rect.right() {
-                    inline_blame = Some(InlineBlameVisual {
+                    pane_frame.inline_blame = Some(InlineBlameVisual {
                         x: blame_x,
                         y: row_y,
                         height: lh,
@@ -4656,26 +4914,26 @@ impl EditorCore {
                     });
                 }
             }
-            rows.push(RenderRow {
-                logical_row: vrow.logical_row,
-                wrap_subrow: vrow.wrap_subrow,
-                y: row_y,
-                height: lh,
-                is_active_line,
-                fold_indicator,
-                spans,
-            });
+            render_row.logical_row = vrow.logical_row;
+            render_row.wrap_subrow = vrow.wrap_subrow;
+            render_row.y = row_y;
+            render_row.height = lh;
+            render_row.is_active_line = is_active_line;
+            render_row.fold_indicator = fold_indicator;
+            pane_frame.rows.push(render_row);
         }
 
-        // Garante ordem global de pintura por severidade (Hint -> Info -> Warning -> Error).
-        diagnostic_undercurls.sort_by_key(|c| c.severity.draw_order());
+        // Garante ordem global de pintura por severidade (Hint -> Info -> Warning -> Error) sem alocar.
+        pane_frame
+            .diagnostic_undercurls
+            .sort_unstable_by_key(|c| c.severity.draw_order());
 
         // Scrollbar vertical (usa `byte_offset / total_bytes` enquanto Tier 2 indexa!).
         let scrollbar_v = scrollbar_track.map(|track| {
             let byte_proportional = !snapshot_buf.is_fully_indexed();
             let (ratio, thumb_frac) = if byte_proportional {
-                let top_byte = hit_rows.first().map_or(0, |r| r.byte_range.start.0);
-                let end_byte = hit_rows.last().map_or(top_byte, |r| r.byte_range.end.0);
+                let top_byte = hit_pane.rows.first().map_or(0, |r| r.byte_range.start.0);
+                let end_byte = hit_pane.rows.last().map_or(top_byte, |r| r.byte_range.end.0);
                 let total_bytes = snapshot_buf.len().max(1) as f64;
                 let r = (top_byte as f64 / total_bytes).clamp(0.0, 1.0) as f32;
                 let vis = (end_byte.saturating_sub(top_byte) as f64 / total_bytes).clamp(0.0, 1.0)
@@ -4715,29 +4973,21 @@ impl EditorCore {
             }
         });
 
-        self.hit_layout.push_pane_rows(HitPaneRows {
-            pane_id: layout.pane_id,
-            view_id: layout.view_id,
-            gutter_rect,
-            text_rect,
-            scroll_x,
-            rows: hit_rows,
-        });
+        self.hit_layout.push_pane_rows(hit_pane);
 
         // Projeta cursores e preedit IME nas linhas visíveis (casando por `fold_row`).
-        let mut cursors = Vec::with_capacity(cursor_display_points.len());
-        let mut ime_preedit = None;
-
-        for (dp, is_primary) in cursor_display_points {
-            if let Some((idx, _)) = row_fold_indices
+        for &(dp, is_primary) in &self.frame_scratch.cursor_display_points {
+            if let Some((idx, _)) = self
+                .frame_scratch
+                .row_fold_indices
                 .iter()
                 .enumerate()
                 .find(|&(_, &(frow, wsub))| frow == dp.logical_row && wsub == dp.wrap_subrow)
-                && let Some(row) = rows.get(idx)
+                && let Some(row) = pane_frame.rows.get(idx)
             {
                 let cx = text_rect.x + (dp.x - scroll_x);
                 if cx + cursor_w >= text_rect.x && cx <= text_rect.right() {
-                    cursors.push(CursorVisual {
+                    pane_frame.cursors.push(CursorVisual {
                         rect: Rect::new(cx, row.y, cursor_w, row.height),
                         is_primary,
                         color: if is_primary {
@@ -4750,7 +5000,7 @@ impl EditorCore {
                 if is_primary
                     && let Some((ref preedit_text, cursor_bytes)) = ime_preedit_snapshot
                 {
-                    ime_preedit = Some(ImePreeditVisual {
+                    pane_frame.ime_preedit = Some(ImePreeditVisual {
                         origin_x: cx,
                         origin_y: row.y,
                         text: preedit_text.clone(),
@@ -4762,40 +5012,28 @@ impl EditorCore {
             }
         }
 
-        Some(PaneRenderFrame {
-            pane_id: layout.pane_id,
-            view_id: layout.view_id,
-            doc_id,
-            is_focused: is_focused && self.focus == FocusTarget::Editor,
-            bounds: layout.rect,
-            gutter_rect,
-            text_rect,
-            background: self.theme.bg_or_fg(ThemeRole::EditorBg),
-            gutter_bg: self.theme.bg_or_fg(ThemeRole::GutterBg),
-            gutter_fg: self.theme.style(ThemeRole::GutterFg).fg,
-            gutter_active_fg: self.theme.style(ThemeRole::GutterActiveFg).fg,
-            active_line_bg: self.theme.bg_or_fg(ThemeRole::ActiveLineBg),
-            total_logical_lines,
-            rows,
-            search_matches,
-            diagnostic_undercurls,
-            git_gutter_markers,
-            inline_blame,
-            selections,
-            cursors,
-            ime_preedit,
-            scrollbar_v,
-        })
+        pane_frame.is_focused = is_focused && self.focus == FocusTarget::Editor;
+        pane_frame.bounds = layout.rect;
+        pane_frame.gutter_rect = gutter_rect;
+        pane_frame.text_rect = text_rect;
+        pane_frame.background = self.theme.bg_or_fg(ThemeRole::EditorBg);
+        pane_frame.gutter_bg = self.theme.bg_or_fg(ThemeRole::GutterBg);
+        pane_frame.gutter_fg = self.theme.style(ThemeRole::GutterFg).fg;
+        pane_frame.gutter_active_fg = self.theme.style(ThemeRole::GutterActiveFg).fg;
+        pane_frame.active_line_bg = self.theme.bg_or_fg(ThemeRole::ActiveLineBg);
+        pane_frame.total_logical_lines = total_logical_lines;
+        pane_frame.scrollbar_v = scrollbar_v;
+
+        Some((pane_frame, primary_point))
     }
 
-    fn build_overlays(
+    fn build_overlays_into(
         &mut self,
         bsp_rect: Rect,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
-    ) -> Vec<OverlayFrame> {
-        let mut overlays = Vec::new();
-
+        overlays: &mut Vec<OverlayFrame>,
+    ) {
         if self.find_state.open
             && let Some(find_overlay) = self.build_find_overlay(bsp_rect, measurer)
         {
@@ -4814,9 +5052,7 @@ impl EditorCore {
             overlays.push(prompt_overlay);
         }
 
-        self.push_lsp_overlays(bsp_rect, measurer, &mut overlays);
-
-        overlays
+        self.push_lsp_overlays(bsp_rect, measurer, overlays);
     }
 
     fn build_find_overlay(
@@ -5168,7 +5404,12 @@ impl EditorCore {
         }
     }
 
-    fn build_status_bar(&self, rect: Rect) -> StatusBarFrame {
+    fn build_status_bar(
+        &self,
+        rect: Rect,
+        active_cursor_point: Option<Point>,
+        recycled: Option<StatusBarFrame>,
+    ) -> StatusBarFrame {
         let style = self.theme.style(ThemeRole::StatusBarFg);
         let error_fg = self.theme.style(ThemeRole::ErrorFg).fg;
         let warning_fg = self.theme.style(ThemeRole::DiagnosticWarning).fg;
@@ -5182,15 +5423,19 @@ impl EditorCore {
         let active_lsp_progress = self.lsp_progress.values().next().cloned();
         let git_branch = self.git_head.as_ref().map(GitHeadInfo::status_label);
 
+        let mut doc_name_buf = recycled.map_or_else(CompactString::default, |s| s.document_name);
+        doc_name_buf.clear();
+
         if let Some(view_id) = self.workspace.active_view_id()
             && let Some(view) = self.workspace.view(view_id)
             && let Some(doc) = self.workspace.document(view.doc_id())
         {
-            let head = view.selections.primary().head;
-            let pt = doc
-                .buffer()
-                .try_estimate_point_for_byte(head)
-                .map_or(koda_text::Point::ZERO, |(pt, _)| pt);
+            let pt = active_cursor_point.unwrap_or_else(|| {
+                let head = view.selections.primary().head;
+                doc.buffer()
+                    .try_estimate_point_for_byte(head)
+                    .map_or(koda_text::Point::ZERO, |(pt, _)| pt)
+            });
             let lsp_status = if let Some(ref notice) = self.status_notice {
                 Some(notice.clone())
             } else if doc.lsp_status() == LspSyncStatus::OfflineLargeFile {
@@ -5198,10 +5443,11 @@ impl EditorCore {
             } else {
                 active_lsp_progress
             };
+            doc_name_buf.push_str(&doc.display_name_cow());
             return StatusBarFrame {
                 rect,
                 style,
-                document_name: doc.display_name(),
+                document_name: doc_name_buf,
                 is_modified: doc.is_modified(),
                 cursor_line: pt.row.saturating_add(1),
                 cursor_col: pt.col_byte.saturating_add(1),
@@ -5220,10 +5466,11 @@ impl EditorCore {
             };
         }
 
+        doc_name_buf.push_str("[no document]");
         StatusBarFrame {
             rect,
             style,
-            document_name: CompactString::const_new("[no document]"),
+            document_name: doc_name_buf,
             is_modified: false,
             cursor_line: 1,
             cursor_col: 1,
@@ -5317,12 +5564,47 @@ impl EditorCore {
     }
 
     pub(crate) fn emit_update_syntax(
-        &self,
+        &mut self,
         doc_id: DocumentId,
         edits: Vec<TextEditEvent>,
         full_reparse: bool,
         effects: &mut Vec<CoreEffect>,
     ) {
+        let max_bytes = self.config.max_syntax_bytes;
+        let max_line_bytes = self.config.max_syntax_line_bytes;
+
+        let Some((exceeds_gate, was_active, is_plain_large)) =
+            self.workspace.document(doc_id).and_then(|doc| {
+                doc.path()?;
+                let summary = doc.buffer().summary();
+                let exceeds = summary.bytes > max_bytes
+                    || (summary.longest_row_bytes as usize) > max_line_bytes;
+                let active = !matches!(
+                    doc.syntax_mode(),
+                    SyntaxMode::Plain | SyntaxMode::PlainLargeFile
+                );
+                let plain_large = *doc.syntax_mode() == SyntaxMode::PlainLargeFile;
+                Some((exceeds, active, plain_large))
+            })
+        else {
+            return;
+        };
+
+        // Portão O(1) antes de alocar `PathBuf` ou acordar o `koda-syntax-worker`:
+        // zera wakeups inúteis ao digitar em arquivos grandes ou linhas minificadas.
+        if exceeds_gate {
+            if !is_plain_large
+                && let Some(doc_mut) = self.workspace.document_mut(doc_id)
+            {
+                doc_mut.set_syntax_mode(SyntaxMode::PlainLargeFile);
+            }
+            if was_active {
+                self.clear_syntax_caches_for_document(doc_id);
+                effects.push(CoreEffect::CloseSyntax { doc_id });
+            }
+            return;
+        }
+
         let Some(doc) = self.workspace.document(doc_id) else {
             return;
         };
@@ -5336,8 +5618,8 @@ impl EditorCore {
             snapshot: doc.snapshot(),
             edits,
             full_reparse,
-            max_bytes: self.config.max_syntax_bytes,
-            max_line_bytes: self.config.max_syntax_line_bytes,
+            max_bytes,
+            max_line_bytes,
         });
     }
 
@@ -6411,6 +6693,44 @@ impl EditorCore {
     }
 }
 
+/// Recicla um [`RenderSpan`] de `span_pool` preservando a capacidade do `CompactString`
+/// interno (zero alocações na heap em regime estacionário).
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emissão direta de RenderSpan reciclado sem alocações intermediárias"
+)]
+fn push_recycled_render_span(
+    out: &mut Vec<RenderSpan>,
+    span_pool: &mut Vec<RenderSpan>,
+    kind: VisualSpanKind,
+    byte_range: Range<ByteOffset>,
+    text: &str,
+    x: f32,
+    width: f32,
+    style: Style,
+) {
+    if let Some(mut recycled) = span_pool.pop() {
+        recycled.kind = kind;
+        recycled.byte_range = byte_range;
+        recycled.text.clear();
+        recycled.text.push_str(text);
+        recycled.x = x;
+        recycled.width = width;
+        recycled.style = style;
+        out.push(recycled);
+    } else {
+        out.push(RenderSpan {
+            kind,
+            byte_range,
+            text: CompactString::new(text),
+            x,
+            width,
+            style,
+        });
+    }
+}
+
 /// Divide `span` (`VisualSpan` já recortado ao `Viewport2D`) segundo os
 /// `HighlightSpan`s ordenados e disjuntos que o interceptam, emitindo
 /// [`RenderSpan`]s estilizados via `ThemeRole::Syntax(role_id)` em `O(V + H)`.
@@ -6431,6 +6751,7 @@ fn emit_highlighted_render_spans(
     theme: &Theme,
     measurer: &dyn TextMeasurer,
     out: &mut Vec<RenderSpan>,
+    span_pool: &mut Vec<RenderSpan>,
 ) {
     if span.kind.is_inlay()
         || span.kind.is_fold_placeholder()
@@ -6447,14 +6768,16 @@ fn emit_highlighted_render_spans(
         } else {
             editor_fg_style
         };
-        out.push(RenderSpan {
-            kind: span.kind,
-            byte_range: span.byte_range.clone(),
-            text: span.text.clone(),
-            x: text_rect_x + (span.x_start - scroll_x),
-            width: (span.x_end - span.x_start).max(0.0),
+        push_recycled_render_span(
+            out,
+            span_pool,
+            span.kind,
+            span.byte_range.clone(),
+            &span.text,
+            text_rect_x + (span.x_start - scroll_x),
+            (span.x_end - span.x_start).max(0.0),
             style,
-        });
+        );
         return;
     }
 
@@ -6471,14 +6794,16 @@ fn emit_highlighted_render_spans(
     }
 
     if *hl_cursor >= syntax_spans.len() || syntax_spans[*hl_cursor].start_byte >= span_end {
-        out.push(RenderSpan {
-            kind: span.kind,
-            byte_range: span.byte_range.clone(),
-            text: span.text.clone(),
-            x: text_rect_x + (span.x_start - scroll_x),
-            width: (span.x_end - span.x_start).max(0.0),
-            style: editor_fg_style,
-        });
+        push_recycled_render_span(
+            out,
+            span_pool,
+            span.kind,
+            span.byte_range.clone(),
+            &span.text,
+            text_rect_x + (span.x_start - scroll_x),
+            (span.x_end - span.x_start).max(0.0),
+            editor_fg_style,
+        );
         return;
     }
 
@@ -6509,6 +6834,7 @@ fn emit_highlighted_render_spans(
                 editor_fg_style,
                 measurer,
                 out,
+                span_pool,
             );
             cur_byte = seg_end;
             if cur_byte >= span_end {
@@ -6529,6 +6855,7 @@ fn emit_highlighted_render_spans(
             style,
             measurer,
             out,
+            span_pool,
         );
         cur_byte = seg_end;
         if hl.end_byte <= span_end {
@@ -6548,6 +6875,7 @@ fn emit_highlighted_render_spans(
             editor_fg_style,
             measurer,
             out,
+            span_pool,
         );
     }
 
@@ -6568,6 +6896,7 @@ fn push_sub_render_span(
     style: Style,
     measurer: &dyn TextMeasurer,
     out: &mut Vec<RenderSpan>,
+    span_pool: &mut Vec<RenderSpan>,
 ) {
     if abs_start >= abs_end {
         return;
@@ -6584,15 +6913,17 @@ fn push_sub_render_span(
     let (_, width) = measurer.fit_prefix(sub_str, *cur_doc_x, f32::INFINITY);
     let x = text_rect_x + (*cur_doc_x - scroll_x);
     *cur_doc_x += width;
-    out.push(RenderSpan {
-        kind: span.kind,
-        byte_range: ByteOffset(span.byte_range.start.0 + safe_start)
+    push_recycled_render_span(
+        out,
+        span_pool,
+        span.kind,
+        ByteOffset(span.byte_range.start.0 + safe_start)
             ..ByteOffset(span.byte_range.start.0 + safe_end),
-        text: CompactString::new(sub_str),
+        sub_str,
         x,
-        width: width.max(0.0),
+        width.max(0.0),
         style,
-    });
+    );
 }
 
 #[inline]
@@ -6639,18 +6970,20 @@ fn extract_bounded_range(buf: &TextBuffer, range: Range<ByteOffset>) -> Option<S
     Some(out)
 }
 
-fn collect_visible_search_matches(
+fn collect_visible_search_matches_into(
     find_state: &FindReplaceState,
     doc_id: DocumentId,
     buf: &TextBuffer,
     vp_range: Range<ByteOffset>,
-) -> (Vec<MatchSpan>, Option<MatchSpan>) {
+    out: &mut Vec<MatchSpan>,
+) -> Option<MatchSpan> {
+    out.clear();
     if !find_state.open
         || find_state.query.text().is_empty()
         || find_state.target_doc != Some(doc_id)
         || vp_range.start >= vp_range.end
     {
-        return (Vec::new(), None);
+        return None;
     }
 
     let current_span = find_state
@@ -6665,18 +6998,17 @@ fn collect_visible_search_matches(
         let start_idx = find_state
             .all_matches
             .partition_point(|m| m.end_byte <= vp_range.start.0);
-        let mut out = Vec::new();
         for &m in &find_state.all_matches[start_idx..] {
             if m.start_byte > vp_range.end.0 {
                 break;
             }
             out.push(m);
         }
-        return (out, current_span);
+        return current_span;
     }
 
-    let sync_matches = find_state.search_viewport_sync(buf, vp_range);
-    (sync_matches, current_span)
+    out.extend(find_state.search_viewport_sync(buf, vp_range));
+    current_span
 }
 
 /// Retorna o intervalo completo de bytes da linha lógica `row` (incluindo sua

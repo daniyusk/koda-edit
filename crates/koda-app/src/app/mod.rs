@@ -22,8 +22,8 @@ use compact_str::CompactString;
 use koda_core::{
     CoreEffect, DeclarativeSnippet, DocumentId, EditorConfig, EditorCore, FormatTrigger,
     HighlightSpan as CoreHighlightSpan, HitTarget, InputEvent, Modifiers, PickerItem, Rect,
-    RegisteredCommand, SplitAxis, SyntaxHighlighter, SyntaxMode, Theme, Tier2IndexingState,
-    TrustState, default_config_toml_template,
+    RegisteredCommand, RenderFrame, SplitAxis, SyntaxHighlighter, SyntaxMode, Theme,
+    Tier2IndexingState, TrustState, default_config_toml_template,
 };
 use koda_git::GitTrust;
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, PluginRuntime, WorkspaceTrustState};
@@ -250,6 +250,7 @@ pub struct KodaApp {
     editor: EditorCore,
     measurer: FontTextMeasurer,
     text_system: TextSystem,
+    render_frame: RenderFrame,
     scene: SceneBuilder,
     syntax_ui: SyntaxUiCache,
     window: Option<Arc<Window>>,
@@ -308,8 +309,10 @@ impl KodaApp {
     pub fn new(opts: LaunchOptions, wake: WakeHandle) -> Self {
         let base_config = Arc::new(EditorConfig::default());
         let font_config = build_font_config(&base_config, 1.0);
-        let measurer = FontTextMeasurer::new(font_config.clone());
+        // Compartilha uma única instância de `FontManager` entre `TextSystem` e
+        // `FontTextMeasurer`, cortando pela metade o cache de fontes/fontique/harfrust.
         let text_system = TextSystem::new(font_config);
+        let measurer = FontTextMeasurer::from_shared_fonts(text_system.shared_fonts());
         let mut editor = EditorCore::new();
         editor.config_mut().line_height_px = text_system.metrics().line_height.max(12.0);
 
@@ -380,6 +383,7 @@ impl KodaApp {
             editor,
             measurer,
             text_system,
+            render_frame: RenderFrame::default(),
             scene: SceneBuilder::new(),
             syntax_ui: SyntaxUiCache::default(),
             window: None,
@@ -435,8 +439,9 @@ impl KodaApp {
         self.base_config = Arc::clone(&base);
         let sf = self.scale_factor;
         let font_config = build_font_config(&base, sf);
-        self.measurer.reconfigure(font_config.clone());
+        // Reconfigura o `FontManager` compartilhado uma única vez e sincroniza o measurer.
         self.text_system.reconfigure(font_config);
+        self.measurer.refresh_from_shared_fonts();
 
         let line_height = self.text_system.metrics().line_height.max(12.0 * sf);
         let mut scaled = (*base).clone();
@@ -1675,17 +1680,18 @@ impl KodaApp {
 
         self.dirty = DirtyFlags::empty();
 
-        let frame = self.editor.build_render_frame_with_syntax(
+        self.editor.build_render_frame_with_syntax_into(
             (self.viewport_px.0 as f32, self.viewport_px.1 as f32),
             &self.measurer,
             Some(&mut self.syntax_ui),
+            &mut self.render_frame,
         );
         let cursor_vis = !self.base_config.cursor_blink || self.blink.is_visible();
         self.scene.set_cursor_visible(cursor_vis);
 
         match self
             .scene
-            .render_to_backend(&frame, &mut self.text_system, backend)
+            .render_to_backend(&self.render_frame, &mut self.text_system, backend)
         {
             Ok(()) => {
                 self.metrics.on_frame_presented(backend, &self.editor);

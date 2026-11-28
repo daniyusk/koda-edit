@@ -83,6 +83,16 @@ pub(super) fn run_plugin_worker(
     event_tx: Sender<WorkerEvent>,
     wake: WakeHandle,
 ) {
+    run_plugin_worker_with_interval(rx, event_tx, wake, IDLE_SWEEP_INTERVAL, None);
+}
+
+fn run_plugin_worker_with_interval(
+    rx: Receiver<PluginJob>,
+    event_tx: Sender<WorkerEvent>,
+    wake: WakeHandle,
+    idle_sweep_interval: Duration,
+    idle_timeout_counter: Option<&std::sync::atomic::AtomicUsize>,
+) {
     let mut wasm_runtime = WasmPluginRuntime::new();
     let mut stdio_backend = StdioBackend::new();
     #[cfg(feature = "script-luau")]
@@ -90,12 +100,38 @@ pub(super) fn run_plugin_worker(
     let mut plugins: HashMap<CompactString, RegisteredPlugin> = HashMap::new();
 
     loop {
-        match rx.recv_timeout(IDLE_SWEEP_INTERVAL) {
+        // Quando não há nenhum `Store` Wasm, processo `stdio` ou VM Luau quente ativo
+        // (ou nenhum plugin registrado), bloqueia indefinidamente em `rx.recv()` para
+        // garantir 0% CPU e 0 wakeups/min em repouso real.
+        let has_active_pools = !plugins.is_empty()
+            && (wasm_runtime.warm_store_count() > 0
+                || stdio_backend.warm_process_count() > 0
+                || {
+                    #[cfg(feature = "script-luau")]
+                    {
+                        luau_runtime.warm_vm_count() > 0
+                    }
+                    #[cfg(not(feature = "script-luau"))]
+                    {
+                        false
+                    }
+                });
+
+        let msg = if has_active_pools {
+            rx.recv_timeout(idle_sweep_interval)
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+
+        match msg {
             Ok(PluginJob::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 stdio_backend.shutdown_all();
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
+                if let Some(counter) = idle_timeout_counter {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 let now = Instant::now();
                 wasm_runtime.recycle_idle_stores(now);
                 stdio_backend.recycle_idle(now);
@@ -473,5 +509,45 @@ fn invoke_luau(
             response_message: None,
             error: Some(CompactString::new(err.to_string())),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn plugin_worker_performs_zero_idle_wakeups_when_pools_are_empty() {
+        let (job_tx, job_rx) = crossbeam_channel::unbounded::<PluginJob>();
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded::<WorkerEvent>();
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake = WakeHandle::for_test(Arc::clone(&wake_count));
+        let timeout_wakeups = Arc::new(AtomicUsize::new(0));
+        let timeout_wakeups_worker = Arc::clone(&timeout_wakeups);
+
+        // Usa intervalo curto (10 ms) para provar empiricamente que, quando não há
+        // `Store`/VM/`stdio` ativo, o worker bloqueia em `rx.recv()` e gera 0 wakeups.
+        let handle = std::thread::spawn(move || {
+            run_plugin_worker_with_interval(
+                job_rx,
+                event_tx,
+                wake,
+                Duration::from_millis(10),
+                Some(&timeout_wakeups_worker),
+            );
+        });
+
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            timeout_wakeups.load(Ordering::Relaxed),
+            0,
+            "plugin_worker não deve acordar em repouso quando pools estão vazios"
+        );
+        assert_eq!(wake_count.load(Ordering::Relaxed), 0);
+
+        let _ = job_tx.send(PluginJob::Shutdown);
+        handle.join().expect("plugin worker shutdown");
     }
 }

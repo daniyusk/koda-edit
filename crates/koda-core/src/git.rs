@@ -203,14 +203,16 @@ impl GitHunk {
 /// Blob base imutável (`:0:<path>` / `HEAD`) com índice `O(1)` de offsets de linha.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseBlob {
-    text: String,
-    line_starts: Vec<u32>,
+    text: Arc<str>,
+    line_starts: Arc<[u32]>,
 }
 
 impl BaseBlob {
-    /// Constrói um [`BaseBlob`] indexando inícios de linha em `O(N)`.
+    /// Constrói um [`BaseBlob`] a partir de `String`, `&str` ou `Arc<str>`,
+    /// indexando inícios de linha em `O(N)`.
     #[must_use]
-    pub fn new(text: String) -> Self {
+    pub fn new(text: impl Into<Arc<str>>) -> Self {
+        let text: Arc<str> = text.into();
         let mut line_starts = Vec::with_capacity((text.len() / 40).saturating_add(2));
         if !text.is_empty() {
             line_starts.push(0);
@@ -221,7 +223,25 @@ impl BaseBlob {
             }
         }
         line_starts.push(text.len() as u32);
+        Self {
+            text,
+            line_starts: Arc::from(line_starts),
+        }
+    }
+
+    /// Constrói um [`BaseBlob`] em `O(1)` compartilhando `Arc<str>` e tabela de linhas
+    /// já computada (ex.: diretamente de `koda_git::BaseBlob`, zero cópia).
+    #[inline]
+    #[must_use]
+    pub fn from_shared_parts(text: Arc<str>, line_starts: Arc<[u32]>) -> Self {
         Self { text, line_starts }
+    }
+
+    /// Referência compartilhada (`Arc<str>`) ao conteúdo UTF-8 integral do blob base.
+    #[inline]
+    #[must_use]
+    pub fn text_arc(&self) -> Arc<str> {
+        Arc::clone(&self.text)
     }
 
     /// Conteúdo UTF-8 integral do blob base.
@@ -444,8 +464,8 @@ impl GitHeadInfo {
     #[must_use]
     pub fn status_label(&self) -> CompactString {
         match self {
-            Self::Branch(b) => CompactString::new(format!("git:{b}")),
-            Self::Detached(sha) => CompactString::new(format!("git:{sha}")),
+            Self::Branch(b) => compact_str::format_compact!("git:{b}"),
+            Self::Detached(sha) => compact_str::format_compact!("git:{sha}"),
         }
     }
 }

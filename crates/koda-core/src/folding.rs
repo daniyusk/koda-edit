@@ -36,10 +36,23 @@ pub enum FoldIndicator {
 pub fn is_off_side_language(language_id: Option<&str>) -> bool {
     match language_id {
         None => true,
-        Some(lang) => matches!(
-            lang.to_ascii_lowercase().as_str(),
-            "python" | "py" | "yaml" | "yml" | "plaintext" | "plain" | "text" | "txt" | "markdown" | "md" | "nim" | "haskell" | "coffeescript"
-        ),
+        Some(lang) => [
+            "python",
+            "py",
+            "yaml",
+            "yml",
+            "plaintext",
+            "plain",
+            "text",
+            "txt",
+            "markdown",
+            "md",
+            "nim",
+            "haskell",
+            "coffeescript",
+        ]
+        .iter()
+        .any(|off_side| lang.eq_ignore_ascii_case(off_side)),
     }
 }
 

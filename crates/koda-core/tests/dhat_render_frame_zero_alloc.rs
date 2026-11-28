@@ -1,0 +1,215 @@
+//! Teste de integração com `dhat` validando **0 alocações na heap por frame**
+//! em regime estacionário no loop de renderização (`EditorCore::build_render_frame_with_syntax_into`),
+//! cobrindo:
+//! - Reuso integral de `RenderFrame`, `PaneRenderFrame`, `RenderRow`, `RenderSpan` (`CompactString` > 24 B) e `TabBarFrame`;
+//! - Reuso integral de `HitLayout` / `HitPaneRows` / `HitRow` / `HitSpan` via `text_buf` compartilhado (sem clone duplo de `CompactString`);
+//! - Reaproveitamento de `VisualRow::line_range` sem `try_line_byte_range` redundante;
+//! - Cursores monotônicos `O(V_rows + V_items)` sobre Git hunks, diagnósticos LSP e seleções;
+//! - Cálculo único da posição do cursor primário compartilhado com a barra de status;
+//! - Nome de arquivo > 24 B (`CompactString` heap) sem realocação em abas nem barra de status.
+
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use compact_str::CompactString;
+use koda_core::{
+    BaseBlob, DiagnosticSeverity, DocumentId, EditorCore, GitHeadInfo, GitHunk, GitHunkIndex,
+    HighlightSpan, InputEvent, LspDiagnosticInput, LspPosition, LspPositionEncoding, LspRange,
+    RenderFrame, SyntaxHighlighter, TrustState,
+};
+use koda_text::{BufferSnapshot, ByteOffset, MonospaceMeasurer, TextBuffer};
+
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
+struct StaticHighlighter {
+    spans: Vec<HighlightSpan>,
+}
+
+impl SyntaxHighlighter for StaticHighlighter {
+    fn highlight_viewport(
+        &mut self,
+        _doc_id: DocumentId,
+        _doc_rev: u64,
+        _snapshot: &BufferSnapshot,
+        viewport_bytes: Range<usize>,
+        out: &mut Vec<HighlightSpan>,
+    ) -> bool {
+        out.clear();
+        for &s in &self.spans {
+            if s.end_byte > viewport_bytes.start && s.start_byte < viewport_bytes.end {
+                out.push(s);
+            }
+        }
+        true
+    }
+}
+
+#[test]
+fn steady_state_render_frame_into_performs_zero_heap_allocations() {
+    let _profiler = dhat::Profiler::builder().testing().build();
+
+    let measurer = MonospaceMeasurer::new(9.0, 4);
+    let mut core = EditorCore::new();
+    core.set_trust_state(TrustState::Trusted);
+
+    // Linhas > 48 bytes garantem que `CompactString` precisaria de heap se não fosse reciclado.
+    let mut source = String::new();
+    for i in 0..200u32 {
+        source.push_str(&format!(
+            "fn koda_zero_alloc_frame_line_{i:04}(value: usize) -> usize {{ value + {i:04} }}\n"
+        ));
+    }
+
+    // Nome > 24 bytes força `CompactString` na heap para validar reciclagem em aba e status bar.
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("very_long_filename_exceeding_compact_str_inline_24b.rs"),
+            buffer: TextBuffer::from_str(&source),
+        },
+        &measurer,
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+    let rev = core.workspace().document(doc_id).expect("doc").revision();
+
+    // Registra Git HEAD + hunks de diff no viewport.
+    core.dispatch(
+        InputEvent::GitHeadUpdated {
+            head: Some(GitHeadInfo::Branch(CompactString::const_new("main"))),
+        },
+        &measurer,
+    );
+    let base_blob = Arc::new(BaseBlob::new(source.clone()));
+    let git_index = GitHunkIndex::new(
+        vec![
+            GitHunk::new(2, 1, 2, 1),
+            GitHunk::new(5, 0, 5, 3),
+            GitHunk::new(12, 2, 12, 0),
+            GitHunk::new(18, 1, 18, 2),
+        ],
+        base_blob,
+    );
+    core.dispatch(
+        InputEvent::GitHunksUpdated {
+            doc_id,
+            rev,
+            index: Some(git_index),
+        },
+        &measurer,
+    );
+
+    // Registra diagnósticos LSP no viewport.
+    core.dispatch(
+        InputEvent::LspDiagnostics {
+            doc_id,
+            server_id: CompactString::const_new("rust-analyzer"),
+            version: None,
+            encoding: LspPositionEncoding::Utf8,
+            diagnostics: vec![
+                LspDiagnosticInput {
+                    range: LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 28)),
+                    severity: DiagnosticSeverity::Warning,
+                    code: None,
+                    source: Some(CompactString::const_new("rustc")),
+                    message: "unused function".to_owned(),
+                    related_information: Vec::new(),
+                    raw_data: None,
+                },
+                LspDiagnosticInput {
+                    range: LspRange::new(LspPosition::new(4, 3), LspPosition::new(4, 32)),
+                    severity: DiagnosticSeverity::Error,
+                    code: None,
+                    source: Some(CompactString::const_new("rustc")),
+                    message: "type mismatch".to_owned(),
+                    related_information: Vec::new(),
+                    raw_data: None,
+                },
+            ],
+        },
+        &measurer,
+    );
+
+    // Spans sintáticos cobrindo palavras-chave nas linhas visíveis.
+    let mut hl_spans = Vec::new();
+    let mut off = 0usize;
+    for line in source.lines() {
+        hl_spans.push(HighlightSpan {
+            start_byte: off,
+            end_byte: off + 2,
+            role_id: 0,
+        });
+        hl_spans.push(HighlightSpan {
+            start_byte: off + 3,
+            end_byte: off + 33,
+            role_id: 1,
+        });
+        off += line.len() + 1;
+    }
+    let mut highlighter = StaticHighlighter { spans: hl_spans };
+
+    let mut frame = RenderFrame::default();
+    // 2 passagens de aquecimento estabilizam pools do DisplayMap, RenderFrame e HitLayout.
+    core.build_render_frame_with_syntax_into(
+        (1280.0, 800.0),
+        &measurer,
+        Some(&mut highlighter),
+        &mut frame,
+    );
+    core.build_render_frame_with_syntax_into(
+        (1280.0, 800.0),
+        &measurer,
+        Some(&mut highlighter),
+        &mut frame,
+    );
+
+    assert_eq!(frame.panes.len(), 1);
+    assert!(!frame.panes[0].rows.is_empty());
+    assert!(!frame.panes[0].git_gutter_markers.is_empty());
+    assert!(!frame.panes[0].diagnostic_undercurls.is_empty());
+
+    // Verifica que o HitLayout compartilhado via `text_buf` faz hit-test exato.
+    let pane_id = frame.panes[0].pane_id;
+    let first_row = &frame.panes[0].rows[0];
+    let hit = core
+        .hit_layout()
+        .pane_rows(pane_id)
+        .expect("hit pane")
+        .hit_test_text(
+            frame.panes[0].text_rect.x + 27.0,
+            first_row.y + first_row.height * 0.5,
+            &measurer,
+        );
+    assert_eq!(hit, Some((0, ByteOffset(3))));
+
+    // Mede 50 frames consecutivos em regime estacionário: exige exatamente 0 alocações na heap.
+    let before = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after = dhat::HeapStats::get();
+    let delta_blocks = after.total_blocks - before.total_blocks;
+    let delta_bytes = after.total_bytes - before.total_bytes;
+
+    assert_eq!(
+        delta_blocks, 0,
+        "build_render_frame_with_syntax_into deve executar com 0 alocações na heap em regime estacionário, mas observou {delta_blocks} blocos ({delta_bytes} bytes) em 50 frames"
+    );
+    assert_eq!(
+        delta_bytes, 0,
+        "build_render_frame_with_syntax_into deve executar com 0 bytes alocados em regime estacionário, mas observou {delta_bytes} bytes em 50 frames"
+    );
+
+    // Equivalência funcional exata com `build_render_frame_with_syntax`.
+    let fresh = core.build_render_frame_with_syntax(
+        (1280.0, 800.0),
+        &measurer,
+        Some(&mut highlighter),
+    );
+    assert_eq!(frame, fresh);
+}

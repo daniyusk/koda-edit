@@ -741,7 +741,7 @@ pub struct StatusBarFrame {
 }
 
 /// Quadro completo e independente de GPU produzido por [`crate::EditorCore::build_render_frame`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct RenderFrame {
     /// Dimensões totais do viewport em pixels `(width, height)`.
     pub viewport_px: (f32, f32),

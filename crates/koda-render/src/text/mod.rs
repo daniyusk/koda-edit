@@ -16,6 +16,9 @@ pub mod measurer;
 pub mod rasterizer;
 pub mod shaper;
 
+use core::cell::{Ref, RefCell, RefMut};
+use std::rc::Rc;
+
 use koda_core::Rgba8;
 
 use crate::backend::{RenderError, SurfaceBackend};
@@ -30,10 +33,15 @@ pub use measurer::FontTextMeasurer;
 pub use rasterizer::{GlyphRasterizer, RasterizedGlyph};
 pub use shaper::{ShapedGlyph, TextShaper};
 
+/// Referência compartilhada na thread de UI para um único [`FontManager`]
+/// dividido entre [`FontTextMeasurer`] e [`TextSystem`], eliminando duplicação
+/// de `fontique::Collection`, `SourceCache`, blobs de fontes e `fallback_cache`.
+pub type SharedFontManager = Rc<RefCell<FontManager>>;
+
 /// Fachada tipográfica coesa que coordena descoberta, shaping, rasterização e atlas.
 #[derive(Debug)]
 pub struct TextSystem {
-    fonts: FontManager,
+    fonts: SharedFontManager,
     shaper: TextShaper,
     rasterizer: GlyphRasterizer,
     atlas: GlyphAtlas,
@@ -42,29 +50,40 @@ pub struct TextSystem {
 impl TextSystem {
     /// Cria um [`TextSystem`] com a configuração tipográfica especificada.
     pub fn new(config: FontConfig) -> Self {
+        Self::with_shared_fonts(Rc::new(RefCell::new(FontManager::new(config))))
+    }
+
+    /// Cria um [`TextSystem`] compartilhando uma instância já inicializada de [`FontManager`].
+    pub fn with_shared_fonts(fonts: SharedFontManager) -> Self {
         Self {
-            fonts: FontManager::new(config),
+            fonts,
             shaper: TextShaper::new(),
             rasterizer: GlyphRasterizer::new(),
             atlas: GlyphAtlas::new(),
         }
     }
 
+    /// Retorna um handle compartilhado (`Rc<RefCell<FontManager>>`) para reuso no [`FontTextMeasurer`].
+    #[inline]
+    pub fn shared_fonts(&self) -> SharedFontManager {
+        Rc::clone(&self.fonts)
+    }
+
     /// Registra uma fonte em memória (TTF/OTF/TTC) no [`FontManager`].
     pub fn register_font_bytes(&mut self, bytes: Vec<u8>) -> Vec<fontique::FamilyId> {
-        self.fonts.register_font_bytes(bytes)
+        self.fonts.borrow_mut().register_font_bytes(bytes)
     }
 
     /// Acesso somente-leitura ao [`FontManager`].
     #[inline]
-    pub const fn fonts(&self) -> &FontManager {
-        &self.fonts
+    pub fn fonts(&self) -> Ref<'_, FontManager> {
+        self.fonts.borrow()
     }
 
     /// Acesso mutável ao [`FontManager`].
     #[inline]
-    pub fn fonts_mut(&mut self) -> &mut FontManager {
-        &mut self.fonts
+    pub fn fonts_mut(&mut self) -> RefMut<'_, FontManager> {
+        self.fonts.borrow_mut()
     }
 
     /// Acesso somente-leitura ao [`GlyphAtlas`].
@@ -75,24 +94,24 @@ impl TextSystem {
 
     /// Métricas da fonte primária no tamanho configurado.
     #[inline]
-    pub const fn metrics(&self) -> FontMetrics {
-        self.fonts.metrics()
+    pub fn metrics(&self) -> FontMetrics {
+        self.fonts.borrow().metrics()
     }
 
     /// Tamanho da fonte atual em pixels.
     #[inline]
-    pub const fn font_size_px(&self) -> f32 {
-        self.fonts.font_size_px()
+    pub fn font_size_px(&self) -> f32 {
+        self.fonts.borrow().font_size_px()
     }
 
     /// Atualiza o tamanho da fonte em pixels.
     pub fn set_font_size_px(&mut self, font_size_px: f32) {
-        self.fonts.set_font_size_px(font_size_px);
+        self.fonts.borrow_mut().set_font_size_px(font_size_px);
     }
 
     /// Reconfigura famílias, tamanho da fonte e `tab_size` (hot-reload de `config.toml`).
     pub fn reconfigure(&mut self, config: FontConfig) {
-        self.fonts.reconfigure(config);
+        self.fonts.borrow_mut().reconfigure(config);
     }
 
     /// Inicia um novo frame no [`GlyphAtlas`] para proteção LRU.
@@ -108,9 +127,9 @@ impl TextSystem {
         style: FontStyleKey,
         out: &mut Vec<ShapedGlyph>,
     ) -> f32 {
-        let size = self.fonts.font_size_px();
-        self.shaper
-            .shape_into(text, style, size, &mut self.fonts, out)
+        let mut fonts = self.fonts.borrow_mut();
+        let size = fonts.font_size_px();
+        self.shaper.shape_into(text, style, size, &mut fonts, out)
     }
 
     /// Obtém (ou rasteriza e insere sob demanda no [`GlyphAtlas`]) o glifo solicitado.
@@ -122,10 +141,11 @@ impl TextSystem {
         subpixel_lcd: bool,
         foreground: Rgba8,
     ) -> Option<CachedGlyph> {
-        let font_size_px = self.fonts.font_size_px();
+        let fonts = self.fonts.borrow();
+        let font_size_px = fonts.font_size_px();
         let size_q4 = GlyphKey::quantize_size(font_size_px);
         let (subpixel_bin, subpixel_x) = GlyphKey::quantize_subpixel_x(subpixel_x_pos);
-        let loaded = self.fonts.face(font_id)?;
+        let loaded = fonts.face(font_id)?;
 
         let expected_kind = if loaded.has_color_tables() {
             // Verifica primeiro cache colorido para faces com tabelas COLR/CBDT/sbix.

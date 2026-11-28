@@ -183,15 +183,17 @@ impl GitHunk {
 /// Blob base imutável (`:0:<path>` / `HEAD`) com índice `O(1)` de offsets de linha.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseBlob {
-    text: String,
+    text: Arc<str>,
     /// Offset em bytes UTF-8 do início de cada linha 0-based, seguido pela sentinela `text.len()`.
-    line_starts: Vec<u32>,
+    line_starts: Arc<[u32]>,
 }
 
 impl BaseBlob {
-    /// Constrói um [`BaseBlob`] a partir de uma `String` UTF-8, indexando inícios de linha em `O(N)`.
+    /// Constrói um [`BaseBlob`] a partir de um texto UTF-8 (`String`, `&str` ou `Arc<str>`),
+    /// indexando inícios de linha em `O(N)`.
     #[must_use]
-    pub fn new(text: String) -> Self {
+    pub fn new(text: impl Into<Arc<str>>) -> Self {
+        let text: Arc<str> = text.into();
         let mut line_starts = Vec::with_capacity((text.len() / 40).saturating_add(2));
         if !text.is_empty() {
             line_starts.push(0);
@@ -202,7 +204,24 @@ impl BaseBlob {
             }
         }
         line_starts.push(text.len() as u32);
-        Self { text, line_starts }
+        Self {
+            text,
+            line_starts: Arc::from(line_starts),
+        }
+    }
+
+    /// Referência compartilhada (`Arc<str>`) ao conteúdo UTF-8 integral do blob base.
+    #[inline]
+    #[must_use]
+    pub fn text_arc(&self) -> Arc<str> {
+        Arc::clone(&self.text)
+    }
+
+    /// Tabela compartilhada (`Arc<[u32]>`) dos offsets de início de linha.
+    #[inline]
+    #[must_use]
+    pub fn line_starts_arc(&self) -> Arc<[u32]> {
+        Arc::clone(&self.line_starts)
     }
 
     /// Conteúdo UTF-8 integral do blob base.

@@ -29,5 +29,6 @@ pub use primitives::{
 pub use scene::SceneBuilder;
 pub use text::{
     CachedGlyph, FontConfig, FontId, FontManager, FontMetrics, FontStyleKey, FontTextMeasurer,
-    GlyphAtlas, GlyphKey, GlyphRasterizer, RasterizedGlyph, ShapedGlyph, TextShaper, TextSystem,
+    GlyphAtlas, GlyphKey, GlyphRasterizer, RasterizedGlyph, ShapedGlyph, SharedFontManager,
+    TextShaper, TextSystem,
 };

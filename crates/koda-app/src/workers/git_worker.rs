@@ -237,7 +237,10 @@ pub(crate) fn run_git_worker(
                     entry.path = path.clone();
                     match backend.read_base_blob(&doc_repo, &rel_path, trust, max_bytes) {
                         Ok(Some(blob)) => {
-                            let core_blob = Arc::new(CoreBaseBlob::new(blob.as_str().to_owned()));
+                            let core_blob = Arc::new(CoreBaseBlob::from_shared_parts(
+                                blob.text_arc(),
+                                blob.line_starts_arc(),
+                            ));
                             entry.base_blob = Some(blob);
                             entry.core_base_blob = Some(core_blob);
                         }

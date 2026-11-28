@@ -631,11 +631,24 @@ impl Workspace {
     ) -> (Vec<PaneLayout>, Vec<DividerLayout>) {
         let mut leaves = Vec::new();
         let mut dividers = Vec::new();
+        self.layout_panes_into(bounds, divider_px, &mut leaves, &mut dividers);
+        (leaves, dividers)
+    }
+
+    /// Variante zero-alocação de [`Self::layout_panes`] reutilizando `leaves` e `dividers`.
+    pub fn layout_panes_into(
+        &self,
+        bounds: Rect,
+        divider_px: f32,
+        leaves: &mut Vec<PaneLayout>,
+        dividers: &mut Vec<DividerLayout>,
+    ) {
+        leaves.clear();
+        dividers.clear();
         if let Some(root) = self.root_node {
             let div = divider_px.max(0.0);
-            self.layout_node(root, bounds, div, &mut leaves, &mut dividers);
+            self.layout_node(root, bounds, div, leaves, dividers);
         }
-        (leaves, dividers)
     }
 
     /// Encontra qual painel folha contém o ponto `(x, y)` dentro de `bounds`.

@@ -11,9 +11,9 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-bitflags = "2"
+bitflags = { workspace = true }
 compact_str = "0.8"
-frizbee = { version = "0.13", default-features = false, features = ["std"] }
+frizbee = { workspace = true }
 koda-text = { path = "../koda-text" }
 toml-spanner = { version = "1.0.3", default-features = false, features = ["from-toml"] }
 

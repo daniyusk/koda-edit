@@ -1,0 +1,34 @@
+[package]
+name = "koda-tui"
+description = "Lightweight native terminal frontend (TUI) for koda-edit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "koda-tui"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+dogfood-langs = [
+    "koda-syntax/lang-rust",
+    "koda-syntax/lang-toml",
+    "koda-syntax/lang-json",
+]
+wasm-plugins = ["koda-runtime/wasm-plugins"]
+desktop-trash = ["koda-runtime/desktop-trash"]
+
+[dependencies]
+bitflags = { workspace = true }
+crossbeam-channel = { workspace = true }
+koda-core = { path = "../koda-core" }
+koda-runtime = { path = "../koda-runtime", default-features = false }
+koda-syntax = { path = "../koda-syntax" }
+koda-text = { path = "../koda-text" }
+termina = { workspace = true }

@@ -7,14 +7,20 @@ members = [
     "crates/koda-plugin",
     "crates/koda-git",
     "crates/koda-core",
+    "crates/koda-runtime",
     "crates/koda-render",
     "crates/koda-app",
+    "crates/koda-tui",
 ]
 
 [workspace.dependencies]
+bitflags = "2"
+crossbeam-channel = "0.5"
+frizbee = { version = "0.13", default-features = false, features = ["std"] }
 ignore = "0.4.35"
 imara-diff = "0.2.0"
 notify = "9.0.0"
+termina = "0.4.0"
 trash = "5.2"
 
 [workspace.package]

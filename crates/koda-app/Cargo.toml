@@ -28,10 +28,10 @@ stdio-msgpack = ["koda-plugin/stdio-msgpack"]
 script-luau = ["koda-plugin/script-luau"]
 
 [dependencies]
-bitflags = "2"
+bitflags = { workspace = true }
 compact_str = "0.8"
-crossbeam-channel = "0.5"
-frizbee = { version = "0.13", default-features = false, features = ["std"] }
+crossbeam-channel = { workspace = true }
+frizbee = { workspace = true }
 ignore = { workspace = true }
 koda-core = { path = "../koda-core" }
 koda-git = { path = "../koda-git" }

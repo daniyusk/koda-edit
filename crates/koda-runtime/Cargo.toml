@@ -1,0 +1,34 @@
+[package]
+name = "koda-runtime"
+description = "Headless OS worker pool, coalesced wakeups and platform ports shared by koda-edit frontends."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wasm-plugins = ["koda-plugin/wasm-plugins"]
+desktop-trash = ["dep:trash"]
+stdio-msgpack = ["koda-plugin/stdio-msgpack"]
+script-luau = ["koda-plugin/script-luau"]
+
+[dependencies]
+bitflags = { workspace = true }
+compact_str = "0.8"
+crossbeam-channel = { workspace = true }
+frizbee = { workspace = true }
+ignore = { workspace = true }
+koda-core = { path = "../koda-core" }
+koda-git = { path = "../koda-git" }
+koda-lsp = { path = "../koda-lsp" }
+koda-plugin = { path = "../koda-plugin", default-features = false }
+koda-syntax = { path = "../koda-syntax" }
+koda-text = { path = "../koda-text" }
+notify = { workspace = true }
+serde_json = { version = "1", features = ["raw_value"] }
+trash = { workspace = true, optional = true }

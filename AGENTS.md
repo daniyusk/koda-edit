@@ -17,9 +17,11 @@ Este arquivo define as regras obrigatórias para qualquer engenheiro humano ou a
   - `crates/koda-lsp` é o cliente headless do protocolo LSP 3.17/3.18 construído sobre `koda-text`, operando sobre `std::thread` dedicadas e `crossbeam-channel`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async (`tokio`/`smol`) dentro de `koda-lsp`.
   - `crates/koda-plugin` é o ecossistema headless de extensões declarativas (`plugin.toml` via `toml-spanner` sem `serde`), plugins programáveis sandboxed (`wasmi 2.0.3` com ABI `koda_env` ou *out-of-process* persistente via `stdio`), *Workspace Trust* fail-closed, `CapabilityGuard` e pipeline de formatação (`imara-diff 0.2.0`), construído sobre `koda-text` (e reutilizando supervisão/isolamento de processos da Fase 4). Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app`, `wasmi_wasi`, `wasmtime` ou runtimes async (`tokio`/`smol`) dentro de `koda-plugin`.
   - `crates/koda-git` é o subsistema headless de integração Git segura (*fail-closed* em modo restrito, execução endurecida de `git` em modo confiável, `GitHunkIndex` dedicado via `imara-diff` e cache LRU efêmero de blame), construído exclusivamente sobre `koda-text` e `imara-diff` em workers `std::thread`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app`, `libgit2`/`git2`, `gix` ou runtimes async (`tokio`/`smol`) dentro de `koda-git`.
-  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI, `koda-lsp`, `koda-plugin`, `koda-git`, `wasmi`, `wasmtime`, `imara-diff`, `serde_json`, `url`, `notify`, `ignore`, `trash` ou runtimes async dentro de `koda-core`.
+  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI (`termina`/`crossterm`/`ratatui`/`termwiz`), `koda-runtime`, `koda-lsp`, `koda-plugin`, `koda-git`, `wasmi`, `wasmtime`, `imara-diff`, `serde_json`, `url`, `notify`, `ignore`, `trash` ou runtimes async dentro de `koda-core`.
+  - `crates/koda-runtime` é o orquestrador headless compartilhado dos 11 workers OS (`io`, `watcher`, `search`, `syntax`, `picker`, `lsp`, `ws-edit`, `format`, `plugin`, `git`, `file-tree`), desacoplado de qualquer UI via `WakeSignal` (`CoalescedWaker` com `AtomicBool`) e `ClipboardPort`. Nunca introduza dependências de `winit`, `wgpu`, `koda-render`, `termina` ou runtimes async dentro de `koda-runtime`.
   - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, traduzindo `koda_core::RenderFrame` em instâncias GPU sem conhecer o loop de eventos (`ApplicationHandler`) nem mutar o estado de sessão de `koda-core`.
-  - `crates/koda-app` é a casca fina executável (`bin koda`) que conecta o loop `winit` ao `koda-core`, ao `koda-render`, ao `koda-syntax`, ao `koda-lsp`, ao `koda-plugin`, ao `koda-git` e às primitivas de SO (`notify`, `ignore`, `trash`).
+  - `crates/koda-app` é a casca fina executável desktop (`bin koda`) que conecta o loop `winit` ao `koda-core`, ao `koda-render` e ao `koda-runtime` (com clipboard nativo `arboard` e `desktop-trash`/`wasm-plugins` habilitados por padrão).
+  - `crates/koda-tui` é a casca fina executável terminal nativa (`bin koda-tui`) que conecta o backend TTY (`termina 0.4.0` atrás de `TtyBackend`), o renderizador em células (`Cell` 24 B) e o `koda-runtime` (com `wasm-plugins` e `desktop-trash` desabilitados por padrão) ao `koda-core`.
 
 ---
 
@@ -270,7 +272,39 @@ Qualquer alteração na Fase 6A que quebre um dos 4 invariantes abaixo deve ser 
 
 ---
 
-## 8. Disciplina de `unsafe` e Qualidade de Código
+## 8. Invariantes Inegociáveis da Fase 6B (`koda-runtime` e `koda-tui`)
+
+Qualquer alteração na Fase 6B que quebre um dos 5 invariantes abaixo deve ser rejeitada imediatamente:
+
+1. **Fronteira `koda-runtime`:**
+   - Todos os 11 workers OS (`io`, `watcher`, `search`, `syntax`, `picker`, `lsp`, `ws-edit`, `format`, `plugin`, `git`, `file-tree`) vivem em `crates/koda-runtime`, desacoplados da UI via `WakeSignal` (`CoalescedWaker` com `AtomicBool`) e `ClipboardPort`.
+   - As features `wasm-plugins` (`wasmi`) e `desktop-trash` (`trash`) devem permanecer desabilitadas por padrão no `koda-tui`.
+
+2. **Backend TTY e Probing Seguro:**
+   - Encapsular `termina 0.4.0` atrás da trait `TtyBackend` (estritamente proibido `crossterm`, `ratatui` e `termwiz`).
+   - Toda sondagem de startup (`CSI ? u`, `DECRQM 2026/2027`, `XTVERSION` + sentinela `CSI c`) deve rodar em um `termina::Parser` local descartável drenando até `ground` com deadline rígido (**150 ms** local / **400 ms** SSH).
+
+3. **0% CPU Idle e Armadilhas de SO:**
+   - Jamais usar polling periódico (`poll(16ms)`).
+   - Bloquear com timeout infinito em repouso (`select(2)` no macOS quando abrir `/dev/tty` devido ao `EINVAL` em `poll`/`kqueue`; `poll(2)` no Linux/BSD; `WaitForMultipleObjects` no Windows).
+   - Tratar `O_NONBLOCK` herdado em `stdout` e `BrokenPipe` sem pânico.
+
+4. **Teardown Blindado Sob `panic = "abort"`:**
+   - Instalar `restore_terminal_raw()` idempotente (`AtomicBool`) em `TerminalGuard::drop`, `std::panic::set_hook`, sinais Unix *async-signal-safe* (`write`/`tcsetattr` apenas, nunca `ioctl`) e `SetConsoleCtrlHandler` no Windows.
+   - Emitir estritamente na sequência: `CSI ? 2026 l` → `CSI < u` (antes de sair da *alternate screen*) → `CSI > 4 ; 0 m` → reset de paste/foco/mouse → `CSI 0 SP q` (nunca `2 SP q`) → `CSI ? 25 h` → `CSI ? 1049 l`.
+
+5. **Fidelidade Visual em Células (`Cell` 24 B `Copy`):**
+   - Travar contrato de compilação obrigatório:
+     ```rust
+     const _: () = assert!(core::mem::size_of::<Cell>() == 24);
+     ```
+   - Garantir limpeza de células `CONTINUATION` em wide chars, largura `1` em `U+FF9E`/`U+FF9F`, teto de 2 células por grafema e `CUP` forçado após `COMPLEX_GRAPHEME`.
+   - Emitir undercurls no formato exato `CSI 4:3 m` + `CSI 58:2::R:G:B m` (com fallback `CSI 4 m`).
+   - Usar OSC 52 apenas para escrita (teto `74_984` B + passthrough `tmux` configurável), usando Bracketed Paste (`2004`) com timeout para colagem.
+
+---
+
+## 9. Disciplina de `unsafe` e Qualidade de Código
 
 - `unsafe_op_in_unsafe_fn` e `clippy::undocumented_unsafe_blocks` estão configurados como **`deny`** no workspace.
 - Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/`, wrappers de I/O posicional, carregamento FFI via `libloading` em `koda-syntax` ou isolamento de processos filho via `process_group`/Job Object em `koda-lsp`) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
@@ -279,7 +313,7 @@ Qualquer alteração na Fase 6A que quebre um dos 4 invariantes abaixo deve ser 
 
 ---
 
-## 9. Anti-Patterns Proibidos
+## 10. Anti-Patterns Proibidos
 
 - `enum Node { Internal(InternalNode), Leaf(LeafNode) }` — viola o Invariante 2 de `koda-text`.
 - `memmap2` ou `mmap` retornando `&[u8]` no core — viola o Invariante 3 de `koda-text`.
@@ -313,11 +347,16 @@ Qualquer alteração na Fase 6A que quebre um dos 4 invariantes abaixo deve ser 
 - Adicionar `koda-git`, `trash`, `notify`, `ignore`, `libgit2`/`git2` ou `gix` em `koda-core`, ou persistir hunks de diff Git / blame na `MarkTree`, aumentar `size_of::<GitHunk>()` acima de 16 bytes ou executar diff/blame sem o portão $O(1)$ de `TextSummary` (`<= 4 MiB`, `longest_row_bytes <= 32 KiB`) — viola o Invariante 2 da Fase 6A.
 - Posicionar `FoldMap` fora do intervalo entre `InlayMap` e `TabMap` no `DisplayMap`, aumentar `size_of::<MergedFold>()` acima de 48 bytes, omitir o fast-path $O(1)$ para `F == 0` / Tier 2, permitir edições ou saltos de navegação dentro de folds fechados sem auto-abertura, ou mover cursores verticalmente em linhas lógicas em vez de `DisplayPoint` — viola o Invariante 3 da Fase 6A.
 - Varrer recursivamente todo o diretório do workspace na abertura do File Tree, auto-expandir symlinks ou omitir rastreamento de ciclos por `(dev, ino)`, aumentar `size_of::<TreeNode>()` acima de 48 bytes, usar `RecursiveMode::Recursive` no Linux com `notify 9.0.0` (ou omitir `unwatch()` ao recolher pastas no Linux), acoplar `SidebarDock` como folha da árvore BSP `PaneNode`, ou adicionar draw calls GPU extras para a sidebar — viola o Invariante 4 da Fase 6A.
+- Duplicar workers OS fora de `crates/koda-runtime`, acoplar `koda-runtime` a `winit`/`termina`/`arboard`, ou habilitar `wasm-plugins`/`desktop-trash` por padrão em `koda-tui` — viola o Invariante 1 da Fase 6B.
+- Usar `crossterm`, `ratatui` ou `termwiz`, vazar `termina` fora de `TtyBackend`, ou rodar sondagem de startup sem `termina::Parser` local descartável drenando até `ground` com deadline rígido (150 ms local / 400 ms SSH) — viola o Invariante 2 da Fase 6B.
+- Usar polling periódico (`poll(16ms)`), chamar `poll`/`kqueue` sobre `/dev/tty` no macOS em vez de `select(2)`, ignorar `O_NONBLOCK` herdado em `stdout` ou entrar em pânico em `BrokenPipe` — viola o Invariante 3 da Fase 6B.
+- Omitir `restore_terminal_raw()` idempotente no `Drop`, `panic::set_hook`, sinais Unix *async-signal-safe* (`write`/`tcsetattr`, nunca `ioctl`) ou `SetConsoleCtrlHandler`, ou emitir `CSI < u` após `CSI ? 1049 l` / usar `CSI 2 SP q` em vez de `CSI 0 SP q` — viola o Invariante 4 da Fase 6B.
+- Aumentar `size_of::<Cell>()` acima de 24 bytes, deixar células `CONTINUATION` órfãs, atribuir largura 2 a `U+FF9E`/`U+FF9F`, omitir `CUP` após `COMPLEX_GRAPHEME`, usar formato incorreto de undercurl SGR (`4:3` + `58:2::R:G:B`), ler clipboard via OSC 52 em vez de Bracketed Paste (`2004`) com timeout, ou exceder `74_984` B no OSC 52 — viola o Invariante 5 da Fase 6B.
 - `unwrap()` ou `expect()` em caminhos alcançáveis por entrada de usuário ou falhas de I/O.
 
 ---
 
-## 10. Skills e Validação Obrigatória
+## 11. Skills e Validação Obrigatória
 
 Consulte as skills instaladas em `.agents/skills/` para diretrizes idiomáticas de Rust, performance, segurança de memória, revisão de código, Clean Code, filosofia de design de software e SOLID.
 

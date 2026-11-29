@@ -1297,6 +1297,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "koda-runtime"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "compact_str",
+ "crossbeam-channel",
+ "frizbee",
+ "ignore",
+ "koda-core",
+ "koda-git",
+ "koda-lsp",
+ "koda-plugin",
+ "koda-syntax",
+ "koda-text",
+ "notify",
+ "serde_json",
+ "trash",
+]
+
+[[package]]
 name = "koda-syntax"
 version = "0.1.0"
 dependencies = [
@@ -1325,6 +1345,19 @@ dependencies = [
  "regex-cursor",
  "unicode-segmentation",
  "unicode-width",
+]
+
+[[package]]
+name = "koda-tui"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "crossbeam-channel",
+ "koda-core",
+ "koda-runtime",
+ "koda-syntax",
+ "koda-text",
+ "termina",
 ]
 
 [[package]]
@@ -2570,6 +2603,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2742,6 +2795,19 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.6",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "termina"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "881a7f20ade48167027822c52a0aeca879afa3174b15c71997827826bce669f9"
+dependencies = [
+ "bitflags 2.13.2",
+ "parking_lot",
+ "rustix 1.1.6",
+ "signal-hook",
  "windows-sys 0.61.2",
 ]
 

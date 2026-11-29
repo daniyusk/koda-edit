@@ -11,7 +11,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-crossbeam-channel = "0.5"
+crossbeam-channel = { workspace = true }
 koda-text = { path = "../koda-text" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

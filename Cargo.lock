@@ -1346,12 +1346,12 @@ name = "koda-tui"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
- "crossbeam-channel",
  "koda-core",
  "koda-runtime",
- "koda-syntax",
  "koda-text",
+ "libc",
  "termina",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

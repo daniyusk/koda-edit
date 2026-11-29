@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[lib]
+name = "koda_tui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "koda-tui"
 path = "src/main.rs"
@@ -16,19 +20,19 @@ workspace = true
 
 [features]
 default = []
-dogfood-langs = [
-    "koda-syntax/lang-rust",
-    "koda-syntax/lang-toml",
-    "koda-syntax/lang-json",
-]
 wasm-plugins = ["koda-runtime/wasm-plugins"]
 desktop-trash = ["koda-runtime/desktop-trash"]
 
 [dependencies]
 bitflags = { workspace = true }
-crossbeam-channel = { workspace = true }
 koda-core = { path = "../koda-core" }
 koda-runtime = { path = "../koda-runtime", default-features = false }
-koda-syntax = { path = "../koda-syntax" }
 koda-text = { path = "../koda-text" }
 termina = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+termina = { workspace = true, features = ["windows-legacy"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }

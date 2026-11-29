@@ -12,6 +12,11 @@ workspace = true
 
 [features]
 default = []
+dogfood-langs = [
+    "koda-syntax/lang-rust",
+    "koda-syntax/lang-toml",
+    "koda-syntax/lang-json",
+]
 wasm-plugins = ["koda-plugin/wasm-plugins"]
 desktop-trash = ["dep:trash"]
 stdio-msgpack = ["koda-plugin/stdio-msgpack"]

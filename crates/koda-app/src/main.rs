@@ -14,7 +14,6 @@ mod app;
 mod clipboard;
 mod dirty;
 mod input;
-mod workers;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,7 +22,7 @@ use std::time::Instant;
 use winit::event_loop::{ControlFlow, EventLoop};
 
 use app::{KodaApp, LaunchOptions};
-use dirty::{WakeHandle, WakeUp};
+use dirty::{WakeUp, winit_waker};
 
 fn parse_launch_options(process_start: Instant) -> LaunchOptions {
     let mut initial_file: Option<PathBuf> = None;
@@ -57,7 +56,7 @@ fn main() -> ExitCode {
     };
     event_loop.set_control_flow(ControlFlow::Wait);
 
-    let wake = WakeHandle::new(event_loop.create_proxy());
+    let wake = winit_waker(event_loop.create_proxy());
     let mut app = KodaApp::new(opts, wake);
 
     if let Err(err) = event_loop.run_app(&mut app) {

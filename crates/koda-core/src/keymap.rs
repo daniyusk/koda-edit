@@ -370,6 +370,7 @@ impl KeyResolver {
         r.bind(KeyStroke::named(NamedKey::Backspace, none), Action::Backspace);
         r.bind(KeyStroke::named(NamedKey::Delete, none), Action::Delete);
         r.bind(KeyStroke::named(NamedKey::Enter, none), Action::Newline);
+        r.bind(KeyStroke::char('j', ctrl), Action::Newline);
         r.bind(
             KeyStroke::named(NamedKey::Tab, none),
             Action::InsertText(CompactString::const_new("\t")),
@@ -518,6 +519,7 @@ impl KeyResolver {
         r.bind(KeyStroke::named(NamedKey::F(3), shift), Action::FindPrev);
         r.bind(KeyStroke::char('p', ctrl), Action::OpenQuickOpen);
         r.bind(KeyStroke::char('p', ctrl_shift), Action::OpenCommandPalette);
+        r.bind(KeyStroke::named(NamedKey::F(1), none), Action::OpenCommandPalette);
         r.bind(KeyStroke::char('z', Modifiers::ALT), Action::ToggleWordWrap);
         r.bind_with_context(
             KeyStroke::named(NamedKey::Escape, none),
@@ -1221,6 +1223,32 @@ mod tests {
         assert_eq!(
             resolver.resolve(non_latin_event, None, ctx),
             KeyResolution::Action(Action::Dynamic(CompactString::const_new("toggle_sidebar")))
+        );
+    }
+
+    #[test]
+    fn default_keymap_includes_non_colliding_tui_aliases() {
+        let mut resolver = KeyResolver::with_defaults();
+        let ctx = KeyContext::default();
+        let none = Modifiers::empty();
+        let ctrl = Modifiers::CTRL;
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+
+        assert_eq!(
+            resolver.resolve(KeyStroke::named(NamedKey::F(1), none), None, ctx),
+            KeyResolution::Action(Action::OpenCommandPalette)
+        );
+        assert_eq!(
+            resolver.resolve(KeyStroke::char('p', ctrl_shift), None, ctx),
+            KeyResolution::Action(Action::OpenCommandPalette)
+        );
+        assert_eq!(
+            resolver.resolve(KeyStroke::char('j', ctrl), None, ctx),
+            KeyResolution::Action(Action::Newline)
+        );
+        assert_eq!(
+            resolver.resolve(KeyStroke::named(NamedKey::Enter, none), None, ctx),
+            KeyResolution::Action(Action::Newline)
         );
     }
 }

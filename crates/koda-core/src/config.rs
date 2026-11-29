@@ -34,6 +34,75 @@ impl ThemePreset {
     }
 }
 
+/// Modo de renderização de sublinhado ondulado (*undercurl*) na TUI (`[tui].undercurl`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TuiUndercurlMode {
+    /// Detecta suporte via probing/capacidades do terminal, com fallback para `CSI 4 m`.
+    #[default]
+    Auto,
+    /// Emite sempre `CSI 4:3 m` + `CSI 58:2::R:G:B m`.
+    Force,
+    /// Usa sempre sublinhado simples `CSI 4 m`.
+    Off,
+}
+
+/// Profundidade de cor emitida pelo renderizador TUI (`[tui].color_mode`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TuiColorMode {
+    /// Detecta automaticamente `COLORTERM`/`TERM` (`truecolor`, `256` ou `16`).
+    #[default]
+    Auto,
+    /// RGB de 24 bits (`38;2;R;G;B` / `48;2;R;G;B`).
+    Truecolor,
+    /// Paleta xterm de 256 cores.
+    Color256,
+    /// Paleta ANSI básica de 16 cores.
+    Color16,
+}
+
+/// Estratégia de encapsulamento OSC 52 em sessões `tmux` (`[tui].osc52_tmux_passthrough`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Osc52TmuxPassthrough {
+    /// Detecta `$TMUX` e aplica encapsulamento DCS quando ativo.
+    #[default]
+    Auto,
+    /// Emite sequência OSC 52 crua sem encapsulamento DCS.
+    Raw,
+    /// Força encapsulamento DCS `\x1bPtmux;\x1b...\x1b\\`.
+    Dcs,
+}
+
+/// Configurações específicas do frontend terminal nativo (`[tui]` em `config.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TuiConfig {
+    /// Política de undercurl (`"auto" | "force" | "off"`, padrão `"auto"`).
+    pub undercurl: TuiUndercurlMode,
+    /// Profundidade de cor (`"auto" | "truecolor" | "256" | "16"`, padrão `"auto"`).
+    pub color_mode: TuiColorMode,
+    /// Timeout de desambiguação de tecla `ESC` solitária em ms (padrão `35`).
+    pub escape_timeout_ms: u64,
+    /// Habilita relatórios de movimento do mouse sem botão pressionado (padrão `false`).
+    pub mouse_hover: bool,
+    /// Limite máximo em bytes brutos antes da codificação Base64 no OSC 52 (padrão `74_984`).
+    pub osc52_max_bytes: usize,
+    /// Política de passthrough OSC 52 no `tmux` (`"auto" | "raw" | "dcs"`, padrão `"auto"`).
+    pub osc52_tmux_passthrough: Osc52TmuxPassthrough,
+}
+
+impl Default for TuiConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            undercurl: TuiUndercurlMode::Auto,
+            color_mode: TuiColorMode::Auto,
+            escape_timeout_ms: 35,
+            mouse_hover: false,
+            osc52_max_bytes: 74_984,
+            osc52_tmux_passthrough: Osc52TmuxPassthrough::Auto,
+        }
+    }
+}
+
 /// Diagnóstico preciso de erro/aviso encontrado ao analisar `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigDiagnostic {
@@ -141,6 +210,10 @@ pub struct EditorConfig {
     pub auto_fold_dirs: bool,
     /// Fator de escala DPI efetivo usado para converter dimensões lógicas (`160..=520 px`) em físicas.
     pub ui_scale_factor: f32,
+
+    // --- Frontend Terminal Nativo da Fase 6B (ADR-008) ---
+    /// Configurações do frontend TUI (`[tui]`).
+    pub tui: TuiConfig,
 }
 
 impl Default for EditorConfig {
@@ -179,6 +252,7 @@ impl Default for EditorConfig {
             sidebar_width_px: 240.0,
             auto_fold_dirs: true,
             ui_scale_factor: 1.0,
+            tui: TuiConfig::default(),
         }
     }
 }
@@ -218,7 +292,14 @@ pub const fn default_config_toml_template() -> &'static str {
         "[explorer]\n",
         "sidebar_visible = true\n",
         "sidebar_width_px = 240.0      # 160.0..=520.0\n",
-        "auto_fold_dirs = true\n",
+        "auto_fold_dirs = true\n\n",
+        "[tui]\n",
+        "undercurl = \"auto\"            # \"auto\" | \"force\" | \"off\"\n",
+        "color_mode = \"auto\"           # \"auto\" | \"truecolor\" | \"256\" | \"16\"\n",
+        "escape_timeout_ms = 35        # 5..=5000\n",
+        "mouse_hover = false\n",
+        "osc52_max_bytes = 74984       # 0..=1048576\n",
+        "osc52_tmux_passthrough = \"auto\" # \"auto\" | \"raw\" | \"dcs\"\n",
     )
 }
 
@@ -315,6 +396,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [explorer]",
+                    &mut diagnostics,
+                ),
+            },
+            "tui" => match item.as_table() {
+                Some(table) => parse_tui_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [tui]",
                     &mut diagnostics,
                 ),
             },
@@ -819,6 +909,135 @@ fn parse_explorer_section(
     }
 }
 
+fn parse_tui_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "undercurl" => match item.as_str() {
+                Some(s) if s.eq_ignore_ascii_case("auto") => {
+                    cfg.tui.undercurl = TuiUndercurlMode::Auto;
+                }
+                Some(s) if s.eq_ignore_ascii_case("force") => {
+                    cfg.tui.undercurl = TuiUndercurlMode::Force;
+                }
+                Some(s) if s.eq_ignore_ascii_case("off") => {
+                    cfg.tui.undercurl = TuiUndercurlMode::Off;
+                }
+                Some(other) => push_diag(
+                    source,
+                    item.span(),
+                    &format!("unknown tui.undercurl '{other}' (expected \"auto\", \"force\", or \"off\")"),
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "tui.undercurl must be a string",
+                    diagnostics,
+                ),
+            },
+            "color_mode" => match item.as_str() {
+                Some(s) if s.eq_ignore_ascii_case("auto") => {
+                    cfg.tui.color_mode = TuiColorMode::Auto;
+                }
+                Some(s) if s.eq_ignore_ascii_case("truecolor") => {
+                    cfg.tui.color_mode = TuiColorMode::Truecolor;
+                }
+                Some("256") => {
+                    cfg.tui.color_mode = TuiColorMode::Color256;
+                }
+                Some("16") => {
+                    cfg.tui.color_mode = TuiColorMode::Color16;
+                }
+                Some(other) => push_diag(
+                    source,
+                    item.span(),
+                    &format!("unknown tui.color_mode '{other}' (expected \"auto\", \"truecolor\", \"256\", or \"16\")"),
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "tui.color_mode must be a string",
+                    diagnostics,
+                ),
+            },
+            "escape_timeout_ms" => match item.as_i64() {
+                Some(v) if (5..=5_000).contains(&v) => cfg.tui.escape_timeout_ms = v as u64,
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "tui.escape_timeout_ms must be between 5 and 5000",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "tui.escape_timeout_ms must be an integer",
+                    diagnostics,
+                ),
+            },
+            "mouse_hover" => match item.as_bool() {
+                Some(b) => cfg.tui.mouse_hover = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "tui.mouse_hover must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "osc52_max_bytes" => match item.as_i64() {
+                Some(v) if (0..=1_048_576).contains(&v) => cfg.tui.osc52_max_bytes = v as usize,
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "tui.osc52_max_bytes must be between 0 and 1048576",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "tui.osc52_max_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            "osc52_tmux_passthrough" => match item.as_str() {
+                Some(s) if s.eq_ignore_ascii_case("auto") => {
+                    cfg.tui.osc52_tmux_passthrough = Osc52TmuxPassthrough::Auto;
+                }
+                Some(s) if s.eq_ignore_ascii_case("raw") => {
+                    cfg.tui.osc52_tmux_passthrough = Osc52TmuxPassthrough::Raw;
+                }
+                Some(s) if s.eq_ignore_ascii_case("dcs") => {
+                    cfg.tui.osc52_tmux_passthrough = Osc52TmuxPassthrough::Dcs;
+                }
+                Some(other) => push_diag(
+                    source,
+                    item.span(),
+                    &format!("unknown tui.osc52_tmux_passthrough '{other}' (expected \"auto\", \"raw\", or \"dcs\")"),
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "tui.osc52_tmux_passthrough must be a string",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                &format!("unknown key 'tui.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
 #[inline]
 fn item_as_f32(item: &Item<'_>) -> Option<f32> {
     match item.value() {
@@ -933,5 +1152,49 @@ size = \"large\"
         assert!(res.diagnostics.iter().any(|d| d.line == 3));
         assert!(res.diagnostics.iter().any(|d| d.line == 4));
         assert!(res.diagnostics.iter().any(|d| d.line == 6));
+    }
+
+    #[test]
+    fn parses_tui_section_defaults_overrides_and_diagnostics() {
+        let defaults = EditorConfig::default();
+        assert_eq!(defaults.tui.undercurl, TuiUndercurlMode::Auto);
+        assert_eq!(defaults.tui.color_mode, TuiColorMode::Auto);
+        assert_eq!(defaults.tui.escape_timeout_ms, 35);
+        assert!(!defaults.tui.mouse_hover);
+        assert_eq!(defaults.tui.osc52_max_bytes, 74_984);
+        assert_eq!(
+            defaults.tui.osc52_tmux_passthrough,
+            Osc52TmuxPassthrough::Auto
+        );
+
+        let valid = r#"
+[tui]
+undercurl = "force"
+color_mode = "256"
+escape_timeout_ms = 50
+mouse_hover = true
+osc52_max_bytes = 32768
+osc52_tmux_passthrough = "dcs"
+"#;
+        let parsed = parse_editor_config_toml(valid);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let cfg = parsed.config.expect("valid [tui] overrides");
+        assert_eq!(cfg.tui.undercurl, TuiUndercurlMode::Force);
+        assert_eq!(cfg.tui.color_mode, TuiColorMode::Color256);
+        assert_eq!(cfg.tui.escape_timeout_ms, 50);
+        assert!(cfg.tui.mouse_hover);
+        assert_eq!(cfg.tui.osc52_max_bytes, 32_768);
+        assert_eq!(cfg.tui.osc52_tmux_passthrough, Osc52TmuxPassthrough::Dcs);
+
+        let invalid = r#"
+[tui]
+undercurl = "wavy"
+color_mode = "8bit"
+escape_timeout_ms = 1
+osc52_tmux_passthrough = "wrap"
+"#;
+        let bad = parse_editor_config_toml(invalid);
+        assert!(bad.config.is_none());
+        assert_eq!(bad.diagnostics.len(), 4, "{:?}", bad.diagnostics);
     }
 }

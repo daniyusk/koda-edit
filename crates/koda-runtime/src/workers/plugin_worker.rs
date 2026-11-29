@@ -5,7 +5,7 @@
 //! - Scripting rápido Luau sandboxed (`LuauPluginRuntime`, atrás da feature opt-in `script-luau`).
 //!
 //! Realiza varredura periódica de reciclagem de ociosidade via `recv_timeout` e entrega
-//! [`WorkerEvent::PluginResult`] via `WakeHandle`.
+//! [`WorkerEvent::PluginResult`] via `CoalescedWaker`.
 
 use std::collections::HashMap;
 #[cfg(any(feature = "wasm-plugins", feature = "script-luau"))]
@@ -26,7 +26,7 @@ use koda_plugin::{
 };
 use koda_text::{BufferSnapshot, PluginId};
 
-use crate::dirty::WakeHandle;
+use crate::CoalescedWaker;
 use crate::workers::WorkerEvent;
 
 /// Intervalo de varredura para reciclagem de `Store`s, processos `stdio` e VMs Luau ociosos.
@@ -84,7 +84,7 @@ pub(super) enum PluginJob {
 pub(super) fn run_plugin_worker(
     rx: Receiver<PluginJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
 ) {
     run_plugin_worker_with_interval(rx, event_tx, wake, IDLE_SWEEP_INTERVAL, None);
 }
@@ -92,7 +92,7 @@ pub(super) fn run_plugin_worker(
 fn run_plugin_worker_with_interval(
     rx: Receiver<PluginJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
     idle_sweep_interval: Duration,
     idle_timeout_counter: Option<&std::sync::atomic::AtomicUsize>,
 ) {
@@ -307,7 +307,7 @@ fn run_plugin_worker_with_interval(
 
 fn send_error(
     event_tx: &Sender<WorkerEvent>,
-    wake: &WakeHandle,
+    wake: &CoalescedWaker,
     plugin_id: PluginId,
     command_id: CompactString,
     doc_id: DocumentId,
@@ -558,7 +558,7 @@ mod tests {
         let (job_tx, job_rx) = crossbeam_channel::unbounded::<PluginJob>();
         let (event_tx, _event_rx) = crossbeam_channel::unbounded::<WorkerEvent>();
         let wake_count = Arc::new(AtomicUsize::new(0));
-        let wake = WakeHandle::for_test(Arc::clone(&wake_count));
+        let wake = CoalescedWaker::for_test(Arc::clone(&wake_count));
         let timeout_wakeups = Arc::new(AtomicUsize::new(0));
         let timeout_wakeups_worker = Arc::clone(&timeout_wakeups);
 

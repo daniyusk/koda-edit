@@ -26,7 +26,7 @@ use koda_core::{
 };
 use koda_text::TextBuffer;
 
-use crate::dirty::WakeHandle;
+use crate::CoalescedWaker;
 use crate::workers::{SelfSaveMap, WorkerEvent, record_self_save};
 
 /// Comandos submetidos à thread `koda-ws-edit-worker`.
@@ -73,7 +73,7 @@ impl Drop for StagedTransaction {
 pub(super) fn run_workspace_edit_worker(
     rx: Receiver<WorkspaceEditJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
     self_saves: SelfSaveMap,
 ) {
     let mut staged: HashMap<u64, StagedTransaction> = HashMap::new();

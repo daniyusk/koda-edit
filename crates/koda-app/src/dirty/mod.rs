@@ -1,5 +1,5 @@
 //! Sinalizadores de invalidação (`DirtyFlags`), máquina de piscar do cursor
-//! (`CursorBlinkState`) e guarda atômica de despertar (`WakeHandle`).
+//! (`CursorBlinkState`) e adaptador `winit` para [`CoalescedWaker`].
 //!
 //! Projetado para manter **0% de uso de CPU em repouso**:
 //! - [`DirtyFlags`] acumula invalidações ao longo de um lote de eventos para
@@ -8,14 +8,14 @@
 //!   está focada, visível (`!occluded`), sem composição IME ativa e dentro da
 //!   janela de atividade; após inatividade ou perda de foco/oclusão retorna `None`
 //!   (devolvendo o loop a `ControlFlow::Wait`).
-//! - [`WakeHandle`] coalesciona múltiplos envios dos workers em um único evento
-//!   `WakeUp` no `EventLoopProxy` via `AtomicBool` com ordenação `SeqCst`.
+//! - [`WinitWakeSignal`] implementa [`WakeSignal`] sobre `EventLoopProxy<WakeUp>`
+//!   e delega o coalescimento via `AtomicBool` (`SeqCst`) ao [`CoalescedWaker`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bitflags::bitflags;
+use koda_runtime::{CoalescedWaker, WakeSignal};
 use winit::event_loop::EventLoopProxy;
 
 /// Semiperíodo padrão de piscar do cursor (alinhado ao padrão Windows ~530 ms).
@@ -56,87 +56,31 @@ impl DirtyFlags {
     }
 }
 
-/// Evento marcador zero-sized enviado pelo [`WakeHandle`] ao `EventLoopProxy`.
+/// Evento marcador zero-sized enviado pelo [`WinitWakeSignal`] ao `EventLoopProxy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WakeUp;
 
+/// Implementação de [`WakeSignal`] sobre o `EventLoopProxy<WakeUp>` do `winit`.
 #[derive(Clone)]
-enum WakeTarget {
-    Proxy(EventLoopProxy<WakeUp>),
-    #[cfg(test)]
-    TestCounter(Arc<std::sync::atomic::AtomicUsize>),
+pub struct WinitWakeSignal {
+    proxy: EventLoopProxy<WakeUp>,
 }
 
-impl core::fmt::Debug for WakeTarget {
+impl core::fmt::Debug for WinitWakeSignal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Proxy(_) => f.write_str("WakeTarget::Proxy"),
-            #[cfg(test)]
-            Self::TestCounter(c) => f
-                .debug_tuple("WakeTarget::TestCounter")
-                .field(&c.load(Ordering::Relaxed))
-                .finish(),
-        }
+        f.debug_struct("WinitWakeSignal").finish_non_exhaustive()
     }
 }
 
-/// Guarda atômica compartilhada entre threads workers para acordar a UI apenas
-/// uma vez por lote de eventos produzidos em background.
-#[derive(Debug, Clone)]
-pub struct WakeHandle {
-    target: WakeTarget,
-    wake_pending: Arc<AtomicBool>,
+impl WakeSignal for WinitWakeSignal {
+    fn signal(&self) {
+        let _ = self.proxy.send_event(WakeUp);
+    }
 }
 
-impl WakeHandle {
-    /// Cria um [`WakeHandle`] associado ao `EventLoopProxy` da janela principal.
-    pub fn new(proxy: EventLoopProxy<WakeUp>) -> Self {
-        Self {
-            target: WakeTarget::Proxy(proxy),
-            wake_pending: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        Self {
-            target: WakeTarget::TestCounter(counter),
-            wake_pending: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Acorda a thread principal caso nenhum despertar já esteja pendente.
-    ///
-    /// Deve ser chamado **após** publicar o evento no canal de saída do worker.
-    pub fn wake(&self) {
-        if !self.wake_pending.swap(true, Ordering::SeqCst) {
-            match &self.target {
-                WakeTarget::Proxy(proxy) => {
-                    let _ = proxy.send_event(WakeUp);
-                }
-                #[cfg(test)]
-                WakeTarget::TestCounter(counter) => {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        }
-    }
-
-    /// Limpa o sinalizador pendente **antes** de drenar a fila de eventos na UI.
-    ///
-    /// A ordenação `SeqCst` garante que qualquer worker que publique após este
-    /// ponto observará `false` e emitirá um novo despertar, eliminando *lost wakeups*.
-    #[inline]
-    pub fn acknowledge(&self) {
-        self.wake_pending.store(false, Ordering::SeqCst);
-    }
-
-    /// Retorna se existe um despertar pendente (útil para diagnósticos e testes).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn is_pending(&self) -> bool {
-        self.wake_pending.load(Ordering::SeqCst)
-    }
+/// Cria um [`CoalescedWaker`] conectado ao `EventLoopProxy` da janela principal.
+pub fn winit_waker(proxy: EventLoopProxy<WakeUp>) -> CoalescedWaker {
+    CoalescedWaker::new(Arc::new(WinitWakeSignal { proxy }))
 }
 
 /// Máquina de estados do piscar do cursor orientada a `ControlFlow::WaitUntil` / `Wait`.
@@ -301,7 +245,6 @@ impl CursorBlinkState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn dirty_flags_accumulate_and_report_ime_updates() {
@@ -315,24 +258,6 @@ mod tests {
 
         flags = DirtyFlags::empty();
         assert!(flags.is_empty());
-    }
-
-    #[test]
-    fn wake_handle_coalesces_bursts_and_resets_cleanly() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let handle = WakeHandle::for_test(Arc::clone(&count));
-
-        handle.wake();
-        handle.wake();
-        handle.wake();
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        assert!(handle.is_pending());
-
-        handle.acknowledge();
-        assert!(!handle.is_pending());
-
-        handle.wake();
-        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[test]

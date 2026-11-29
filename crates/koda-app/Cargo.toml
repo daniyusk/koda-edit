@@ -17,32 +17,27 @@ workspace = true
 [features]
 default = ["dogfood-langs", "wasm-plugins", "desktop-trash"]
 dogfood-langs = [
+    "koda-runtime/dogfood-langs",
     "koda-syntax/lang-rust",
     "koda-syntax/lang-toml",
     "koda-syntax/lang-json",
 ]
-wasm-plugins = ["koda-plugin/wasm-plugins"]
-desktop-trash = ["dep:trash"]
+wasm-plugins = ["koda-runtime/wasm-plugins", "koda-plugin/wasm-plugins"]
+desktop-trash = ["koda-runtime/desktop-trash"]
 wgpu-vulkan = ["koda-render/wgpu-vulkan"]
-stdio-msgpack = ["koda-plugin/stdio-msgpack"]
-script-luau = ["koda-plugin/script-luau"]
+stdio-msgpack = ["koda-runtime/stdio-msgpack", "koda-plugin/stdio-msgpack"]
+script-luau = ["koda-runtime/script-luau", "koda-plugin/script-luau"]
 
 [dependencies]
 bitflags = { workspace = true }
 compact_str = "0.8"
-crossbeam-channel = { workspace = true }
-frizbee = { workspace = true }
-ignore = { workspace = true }
 koda-core = { path = "../koda-core" }
 koda-git = { path = "../koda-git" }
-koda-lsp = { path = "../koda-lsp" }
 koda-plugin = { path = "../koda-plugin", default-features = false }
 koda-render = { path = "../koda-render" }
+koda-runtime = { path = "../koda-runtime", features = ["wasm-plugins", "desktop-trash"] }
 koda-syntax = { path = "../koda-syntax" }
 koda-text = { path = "../koda-text" }
-notify = { workspace = true }
-serde_json = { version = "1", features = ["raw_value"] }
-trash = { workspace = true, optional = true }
 winit = "0.30.13"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

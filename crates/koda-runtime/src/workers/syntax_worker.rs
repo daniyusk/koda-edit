@@ -25,7 +25,7 @@ use koda_syntax::{
 };
 use koda_text::{BufferSnapshot, TextEditEvent};
 
-use crate::dirty::WakeHandle;
+use crate::CoalescedWaker;
 
 use super::WorkerEvent;
 
@@ -67,7 +67,7 @@ struct WorkerDocState {
 pub(crate) fn run_syntax_worker(
     rx: Receiver<SyntaxJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
 ) {
     let provider = HybridGrammarProvider::new();
     run_syntax_worker_with_provider(rx, event_tx, wake, &provider);
@@ -76,7 +76,7 @@ pub(crate) fn run_syntax_worker(
 fn run_syntax_worker_with_provider(
     rx: Receiver<SyntaxJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
     provider: &dyn GrammarProvider,
 ) {
     let mut parser = Parser::new();
@@ -333,7 +333,7 @@ mod tests {
         let (tx, rx) = unbounded::<SyntaxJob>();
         let (ev_tx, ev_rx) = unbounded::<WorkerEvent>();
         let wake_count = Arc::new(AtomicUsize::new(0));
-        let wake = WakeHandle::for_test(Arc::clone(&wake_count));
+        let wake = CoalescedWaker::for_test(Arc::clone(&wake_count));
 
         let handle = thread::spawn(move || run_syntax_worker(rx, ev_tx, wake));
 

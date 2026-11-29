@@ -17,7 +17,7 @@ use koda_plugin::{
 };
 use koda_text::BufferSnapshot;
 
-use crate::dirty::WakeHandle;
+use crate::CoalescedWaker;
 use crate::workers::WorkerEvent;
 
 /// Parâmetros completos de uma tarefa de formatação CLI (alocados em `Box` para manter `FormatJob` enxuto).
@@ -51,7 +51,7 @@ pub(super) enum FormatJob {
 pub(super) fn run_format_worker(
     rx: Receiver<FormatJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
 ) {
     while let Ok(job) = rx.recv() {
         match job {

@@ -20,7 +20,7 @@ use frizbee::{Config as FrizbeeConfig, Matcher};
 use ignore::WalkBuilder;
 use koda_core::{BUILTIN_COMMANDS, PickerItem, PickerKind};
 
-use crate::dirty::WakeHandle;
+use crate::CoalescedWaker;
 use crate::workers::WorkerEvent;
 
 /// Diretórios ruidosos ignorados no indexador de Quick Open mesmo se não estiverem no `.gitignore`.
@@ -125,7 +125,7 @@ pub fn run_picker_worker(
     rx: Receiver<PickerJob>,
     self_tx: Sender<PickerJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
     active_gen: Arc<AtomicU64>,
 ) {
     let index = Arc::new(Mutex::new(WorkspaceIndex::default()));
@@ -388,7 +388,7 @@ fn run_quick_open_filter(
     max_visible: usize,
     index: &Arc<Mutex<WorkspaceIndex>>,
     event_tx: &Sender<WorkerEvent>,
-    wake: &WakeHandle,
+    wake: &CoalescedWaker,
 ) {
     let (items, total_candidates, indexing) = {
         let Ok(idx) = index.lock() else {

@@ -934,19 +934,10 @@ impl EditorCore {
                 self.handle_auto_scroll_tick(dt_ms, measurer, &mut effects);
             }
             InputEvent::ClipboardPaste(text) => {
-                if !text.is_empty() {
-                    if self.focus == FocusTarget::Overlay && self.active_overlay.is_some() {
-                        self.paste_into_active_overlay(&text, &mut effects);
-                    } else if self.focus == FocusTarget::Sidebar
-                        && self.file_tree.is_filter_active()
-                    {
-                        if self.file_tree.filter_input_mut().insert_str(&text) {
-                            self.file_tree.rebuild_filtered_rows();
-                        }
-                    } else {
-                        self.insert_str_at_active_view(&text, measurer, &mut effects);
-                    }
-                }
+                self.handle_paste_text(&text, measurer, &mut effects);
+            }
+            InputEvent::Paste(text) => {
+                self.handle_paste_text(&text, measurer, &mut effects);
             }
             InputEvent::SaveCompleted { doc_id, rev } => {
                 if let Some(doc) = self.workspace.document_mut(doc_id) {
@@ -3890,6 +3881,33 @@ impl EditorCore {
             view.selections = sel;
         }
         view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
+    }
+
+    fn handle_paste_text(
+        &mut self,
+        text: &str,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if self.focus == FocusTarget::Overlay && self.active_overlay.is_some() {
+            self.paste_into_active_overlay(text, effects);
+        } else if self.focus == FocusTarget::Sidebar && self.file_tree.is_filter_active() {
+            if self.file_tree.filter_input_mut().insert_str(text) {
+                self.file_tree.rebuild_filtered_rows();
+            }
+        } else {
+            self.apply_edit_tx(
+                |buf, sel| {
+                    Transaction::replace_selection(buf, sel, text)
+                        .map(|tx| tx.with_kind(koda_text::EditKind::Other))
+                },
+                measurer,
+                effects,
+            );
+        }
     }
 
     fn insert_str_at_active_view(
@@ -7340,3 +7358,40 @@ fn offset_to_x_in_visible_row(
 
 const _: fn(&EditorCore) -> Option<PaneId> = |core| core.workspace().active_pane();
 const _: fn(&EditorCore) -> Option<ViewId> = |core| core.workspace().active_view_id();
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+    use koda_text::MonospaceMeasurer;
+
+    #[test]
+    fn input_event_paste_is_single_atomic_history_node_without_auto_indent() {
+        let mut core = EditorCore::new();
+        let measurer = MonospaceMeasurer::terminal(4);
+
+        // Digita prefixo indentado antes da colagem.
+        core.dispatch(
+            InputEvent::Action(Action::InsertText(CompactString::const_new("    let x = "))),
+            &measurer,
+        );
+        let doc_id = core.workspace().active_document_id().expect("doc_id");
+        let rev_before_paste = core
+            .workspace()
+            .document(doc_id)
+            .expect("doc")
+            .revision();
+
+        // Cola texto multilinha contendo caracteres que poderiam disparar atalhos/auto-indent.
+        let pasted = CompactString::const_new("1;\nlet y = 2;\n:q");
+        core.dispatch(InputEvent::Paste(pasted), &measurer);
+
+        let doc = core.workspace().document(doc_id).expect("doc");
+        assert_eq!(doc.revision(), rev_before_paste + 1);
+        assert_eq!(doc.buffer().to_string(), "    let x = 1;\nlet y = 2;\n:q");
+
+        // Um único Undo desfaz toda a colagem atomicamente, preservando o texto digitado antes.
+        core.dispatch(InputEvent::Action(Action::Undo), &measurer);
+        let doc = core.workspace().document(doc_id).expect("doc");
+        assert_eq!(doc.buffer().to_string(), "    let x = ");
+    }
+}

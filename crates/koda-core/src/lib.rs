@@ -48,7 +48,8 @@ pub use completion::{
     extract_completion_prefix,
 };
 pub use config::{
-    ConfigDiagnostic, ConfigParseOutcome, EditorConfig, ThemePreset, default_config_toml_template,
+    ConfigDiagnostic, ConfigParseOutcome, EditorConfig, Osc52TmuxPassthrough, ThemePreset,
+    TuiColorMode, TuiConfig, TuiUndercurlMode, default_config_toml_template,
     parse_editor_config_toml, span_to_line_col,
 };
 pub use document::{Document, LineEnding, Tier2IndexingState};

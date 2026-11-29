@@ -116,6 +116,10 @@ pub enum InputEvent {
     },
     /// Texto entregue pelo host em resposta a [`crate::CoreEffect::RequestClipboardPaste`].
     ClipboardPaste(String),
+    /// Colagem atômica de primeira classe (ex.: *Bracketed Paste* do terminal),
+    /// inserida como uma única transação `ChangeSet` e um único nó no `History`,
+    /// sem disparar atalhos nem auto-indentação intermediária.
+    Paste(CompactString),
     /// Confirmação do host de que [`crate::CoreEffect::SaveSnapshot`] concluiu com sucesso.
     SaveCompleted {
         /// Documento salvo.

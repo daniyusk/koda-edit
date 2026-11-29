@@ -47,7 +47,7 @@ use koda_syntax::{LanguageRegistration, ParsedTree};
 use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, PluginId, TextBuffer, TextEditEvent};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::dirty::WakeHandle;
+use crate::CoalescedWaker;
 use file_tree_worker::{FileTreeJob, run_file_tree_worker};
 use format_worker::{FormatJob, FormatRunTask, run_format_worker};
 use git_worker::{GitJob, run_git_worker};
@@ -79,7 +79,7 @@ const INDEX_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Diretórios ruidosos ignorados pelo watcher do diretório pai.
 const IGNORED_PATH_COMPONENTS: &[&str] = &[".git", "target", "node_modules"];
 
-/// Trabalho submetido pela thread principal ao [`WorkerPool`].
+/// Trabalho submetido pela thread principal ao [`WorkerHub`].
 #[derive(Debug)]
 pub enum WorkerJob {
     /// Abre um arquivo em disco (Tier 1 ou Tier 2) via `TextBuffer::open_file`.
@@ -950,11 +950,11 @@ impl Default for GitLazyState {
 /// realiza *lazy-spawn* no primeiro uso para os workers sob demanda (`search`, `syntax`,
 /// `picker`, `lsp`, `ws-edit`, `format`, `plugin`, `git` e `file-tree`).
 #[derive(Debug)]
-pub struct WorkerPool {
+pub struct WorkerHub {
     io_tx: Option<Sender<WorkerJob>>,
     watch_tx: Option<Sender<WatcherCmd>>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
     shutting_down: AtomicBool,
     search_slot: Mutex<LazyWorkerSlot<SearchJob>>,
     picker_slot: Mutex<PickerLazyState>,
@@ -977,13 +977,13 @@ pub struct WorkerPool {
     self_saves: SelfSaveMap,
 }
 
-impl WorkerPool {
-    /// Inicia o pool enxuto de workers OS conectado ao [`WakeHandle`] da UI.
+impl WorkerHub {
+    /// Inicia o pool enxuto de workers OS conectado ao [`CoalescedWaker`] da UI.
     ///
     /// Spawna apenas `2× koda-io-worker` e `1× koda-fs-watcher` (`<= 4` threads iniciais);
     /// todos os demais workers (`lsp`, `ws-edit`, `format`, `plugin`, `git`, `search`,
     /// `syntax`, `picker`, `file-tree`) são iniciados sob demanda no primeiro uso.
-    pub fn start(wake: WakeHandle) -> Self {
+    pub fn start(wake: CoalescedWaker) -> Self {
         let (io_tx, io_rx) = unbounded::<WorkerJob>();
         let (watch_tx, watch_rx) = unbounded::<WatcherCmd>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
@@ -1054,7 +1054,7 @@ impl WorkerPool {
         }
     }
 
-    /// Quantidade atual de threads OS efetivamente spawnadas neste [`WorkerPool`].
+    /// Quantidade atual de threads OS efetivamente spawnadas neste [`WorkerHub`].
     #[cfg(test)]
     #[must_use]
     pub fn spawned_thread_count(&self) -> usize {
@@ -2026,7 +2026,7 @@ impl WorkerPool {
     }
 }
 
-impl Drop for WorkerPool {
+impl Drop for WorkerHub {
     fn drop(&mut self) {
         self.shutdown();
     }
@@ -2035,7 +2035,7 @@ impl Drop for WorkerPool {
 fn run_io_worker(
     rx: Receiver<WorkerJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
     self_saves: SelfSaveMap,
 ) {
     while let Ok(job) = rx.recv() {
@@ -2128,7 +2128,7 @@ fn map_trust_state(state: WorkspaceTrustState) -> TrustState {
 fn evaluate_trust_and_emit(
     workspace_root: &Path,
     event_tx: &Sender<WorkerEvent>,
-    wake: &WakeHandle,
+    wake: &CoalescedWaker,
 ) {
     let store = WorkspaceTrustStore::new();
     let eval = store.evaluate(workspace_root);
@@ -2145,7 +2145,7 @@ fn evaluate_trust_and_emit(
     wake.wake();
 }
 
-fn load_and_emit_config(path: &Path, event_tx: &Sender<WorkerEvent>, wake: &WakeHandle) {
+fn load_and_emit_config(path: &Path, event_tx: &Sender<WorkerEvent>, wake: &CoalescedWaker) {
     let raw = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(err) => {
@@ -2184,7 +2184,7 @@ fn handle_open_file(
     path: PathBuf,
     reload_doc: Option<DocumentId>,
     event_tx: &Sender<WorkerEvent>,
-    wake: &WakeHandle,
+    wake: &CoalescedWaker,
 ) {
     match TextBuffer::open_file(&path) {
         Ok(buffer) => {
@@ -2222,7 +2222,7 @@ fn handle_open_file(
 fn spawn_tier2_progress_monitor(
     observer: koda_text::IndexingObserver,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
 ) {
     let _ = thread::Builder::new()
         .name("koda-index-monitor".to_owned())
@@ -2257,7 +2257,7 @@ fn spawn_tier2_progress_monitor(
 fn run_watcher_thread(
     cmd_rx: Receiver<WatcherCmd>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
     self_saves: SelfSaveMap,
     file_tree_tx: SharedLazyTx<FileTreeJob>,
     git_tx: SharedLazyTx<GitJob>,
@@ -2672,7 +2672,7 @@ fn register_watch_dir(
     watched_dirs: &mut HashSet<PathBuf>,
     norm_dir: &Path,
     event_tx: &Sender<WorkerEvent>,
-    wake: &WakeHandle,
+    wake: &CoalescedWaker,
 ) {
     if watched_dirs.insert(norm_dir.to_path_buf())
         && let Some(w) = watcher.as_mut()
@@ -2820,8 +2820,8 @@ mod tests {
         std::fs::write(&file_path, "olá mundo\r\nlinha 2").expect("seed file");
 
         let wake_count = Arc::new(AtomicUsize::new(0));
-        let wake = WakeHandle::for_test(Arc::clone(&wake_count));
-        let mut pool = WorkerPool::start(wake.clone());
+        let wake = CoalescedWaker::for_test(Arc::clone(&wake_count));
+        let mut pool = WorkerHub::start(wake.clone());
 
         pool.submit(WorkerJob::OpenFile {
             path: file_path.clone(),
@@ -2888,8 +2888,8 @@ mod tests {
         let cfg_path = dir.join("config.toml");
         std::fs::write(&cfg_path, "[editor]\ntheme = \"dark\"\n").expect("seed config");
 
-        let wake = WakeHandle::for_test(Arc::new(AtomicUsize::new(0)));
-        let mut pool = WorkerPool::start(wake);
+        let wake = CoalescedWaker::for_test(Arc::new(AtomicUsize::new(0)));
+        let mut pool = WorkerHub::start(wake);
         pool.submit(WorkerJob::WatchConfig {
             parent_dir: dir.clone(),
             file_name: CompactString::const_new("config.toml"),
@@ -2931,8 +2931,8 @@ mod tests {
         std::fs::create_dir_all(&sub_b).expect("sub_b");
         std::fs::write(sub_a.join("one.rs"), "fn one() {}").expect("one");
 
-        let wake = WakeHandle::for_test(Arc::new(AtomicUsize::new(0)));
-        let mut pool = WorkerPool::start(wake);
+        let wake = CoalescedWaker::for_test(Arc::new(AtomicUsize::new(0)));
+        let mut pool = WorkerHub::start(wake);
 
         pool.submit(WorkerJob::FileTreeSetRoot {
             root: dir.clone(),
@@ -3068,8 +3068,8 @@ mod tests {
         let measurer = MonospaceMeasurer::default();
         let mut editor = EditorCore::new();
         editor.set_trust_state(TrustState::Trusted);
-        let wake = WakeHandle::for_test(Arc::new(AtomicUsize::new(0)));
-        let mut pool = WorkerPool::start(wake);
+        let wake = CoalescedWaker::for_test(Arc::new(AtomicUsize::new(0)));
+        let mut pool = WorkerHub::start(wake);
 
         // 1. Inicializa raiz do repositório real (`koda-edit`) + Git trusted.
         let t_root = Instant::now();
@@ -3419,8 +3419,8 @@ mod tests {
 
     #[test]
     fn etapa4_lazy_workers_keep_startup_threads_at_or_below_four_and_base_blob_shares_arc() {
-        let wake = WakeHandle::for_test(Arc::new(AtomicUsize::new(0)));
-        let mut pool = WorkerPool::start(wake);
+        let wake = CoalescedWaker::for_test(Arc::new(AtomicUsize::new(0)));
+        let mut pool = WorkerHub::start(wake);
 
         // No arranque: apenas `2× io` + `1× watcher` = 3 threads OS (<= 4).
         assert!(
@@ -3486,7 +3486,7 @@ mod tests {
     }
 
     fn wait_for_event<T>(
-        pool: &WorkerPool,
+        pool: &WorkerHub,
         timeout: Duration,
         mut matcher: impl FnMut(WorkerEvent) -> Option<T>,
     ) -> Option<T> {

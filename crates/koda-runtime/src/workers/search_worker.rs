@@ -21,7 +21,7 @@ use koda_text::{
     build_replace_all_changeset, stream_replace_all_to_writer,
 };
 
-use crate::dirty::WakeHandle;
+use crate::CoalescedWaker;
 use crate::workers::WorkerEvent;
 
 /// Tamanho da janela de streaming para envio progressivo de matches em arquivos grandes (16 MiB).
@@ -58,7 +58,7 @@ pub enum SearchJob {
 pub fn run_search_worker(
     rx: Receiver<SearchJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
     active_gen: Arc<AtomicU64>,
 ) {
     while let Ok(job) = rx.recv() {
@@ -142,7 +142,7 @@ fn execute_streaming_search(
     max_matches: usize,
     active_gen: &AtomicU64,
     event_tx: &Sender<WorkerEvent>,
-    wake: &WakeHandle,
+    wake: &CoalescedWaker,
 ) {
     let query = match compile_query(pattern, case_sensitive, use_regex) {
         Ok(q) => q,
@@ -327,7 +327,7 @@ fn execute_replace_all(
     ram_budget_bytes: usize,
     active_gen: &AtomicU64,
     event_tx: &Sender<WorkerEvent>,
-    wake: &WakeHandle,
+    wake: &CoalescedWaker,
 ) {
     let query = match compile_query(pattern, case_sensitive, use_regex) {
         Ok(q) => q,
@@ -472,7 +472,7 @@ fn report_replace_error(
     doc_id: DocumentId,
     message: String,
     event_tx: &Sender<WorkerEvent>,
-    wake: &WakeHandle,
+    wake: &CoalescedWaker,
 ) {
     let _ = event_tx.send(WorkerEvent::SearchResults {
         generation,
@@ -511,7 +511,7 @@ mod tests {
         let snapshot = arena.get(doc_id).expect("doc").snapshot();
 
         let (tx, rx) = crossbeam_channel::unbounded();
-        let wake = WakeHandle::for_test(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let wake = CoalescedWaker::for_test(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let active_gen = Arc::new(AtomicU64::new(7));
 
         // Orçamento de 64 KiB < 512 KiB tocados -> força fallback streaming em disco.

@@ -5,6 +5,7 @@
 //! clipboard como [`ClipboardError`].
 
 use core::fmt;
+use koda_runtime::{ClipboardPort, ClipboardPortError};
 
 /// Erros ao acessar a área de transferência do sistema operacional.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,5 +55,15 @@ impl SystemClipboard {
     /// Grava `text` na área de transferência do sistema.
     pub(crate) fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
         self.inner.set_text(text).map_err(ClipboardError::new)
+    }
+}
+
+impl ClipboardPort for SystemClipboard {
+    fn get_text(&mut self) -> Result<String, ClipboardPortError> {
+        Self::get_text(self).map_err(|e| ClipboardPortError::new(e.to_string()))
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), ClipboardPortError> {
+        Self::set_text(self, text).map_err(|e| ClipboardPortError::new(e.to_string()))
     }
 }

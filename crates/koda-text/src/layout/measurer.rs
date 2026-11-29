@@ -75,6 +75,7 @@ impl<T: TextMeasurer + ?Sized> TextMeasurer for &T {
 pub struct MonospaceMeasurer {
     cell_width: f32,
     tab_size: u8,
+    terminal_mode: bool,
 }
 
 impl Default for MonospaceMeasurer {
@@ -83,6 +84,7 @@ impl Default for MonospaceMeasurer {
         Self {
             cell_width: 1.0,
             tab_size: 4,
+            terminal_mode: false,
         }
     }
 }
@@ -101,6 +103,7 @@ impl MonospaceMeasurer {
                 1.0
             },
             tab_size: tab_size.max(1),
+            terminal_mode: false,
         }
     }
 
@@ -108,6 +111,30 @@ impl MonospaceMeasurer {
     #[inline]
     pub fn with_tab_size(tab_size: u8) -> Self {
         Self::new(1.0, tab_size)
+    }
+
+    /// Cria um [`MonospaceMeasurer`] em modo terminal (`cell_width = 1.0`), impondo
+    /// teto de 2 células por grafema UAX #29 e largura `1` explícita para `U+FF9E`/`U+FF9F`.
+    #[inline]
+    pub fn terminal(tab_size: u8) -> Self {
+        Self {
+            cell_width: 1.0,
+            tab_size: tab_size.max(1),
+            terminal_mode: true,
+        }
+    }
+
+    /// Habilita ou desabilita as regras estritas de largura para grid de terminal.
+    #[inline]
+    pub const fn with_terminal_mode(mut self, enabled: bool) -> Self {
+        self.terminal_mode = enabled;
+        self
+    }
+
+    /// Indica se este medidor aplica as restrições de largura do modo terminal.
+    #[inline]
+    pub const fn is_terminal_mode(&self) -> bool {
+        self.terminal_mode
     }
 
     /// Largura configurada de 1 célula.
@@ -158,7 +185,12 @@ impl TextMeasurer for MonospaceMeasurer {
 
         #[cfg(feature = "monospace")]
         {
-            (UnicodeWidthStr::width(grapheme) as f32) * self.cell_width
+            let cells = if self.terminal_mode {
+                terminal_grapheme_cells(grapheme)
+            } else {
+                UnicodeWidthStr::width(grapheme)
+            };
+            (cells as f32) * self.cell_width
         }
         #[cfg(not(feature = "monospace"))]
         {
@@ -243,6 +275,39 @@ impl TextMeasurer for MonospaceMeasurer {
     }
 }
 
+#[cfg(feature = "monospace")]
+#[inline]
+fn terminal_grapheme_cells(grapheme: &str) -> usize {
+    if grapheme == "\u{FF9E}" || grapheme == "\u{FF9F}" {
+        return 1;
+    }
+    let mut cells = 0usize;
+    let mut has_halfwidth_kana_mark = false;
+    for ch in grapheme.chars() {
+        if ch == '\u{FF9E}' || ch == '\u{FF9F}' {
+            has_halfwidth_kana_mark = true;
+            break;
+        }
+    }
+    if has_halfwidth_kana_mark {
+        // Soma por codepoint para kana meia-largura + U+FF9E/U+FF9F (largura 1 explícita),
+        // preservando o teto rígido de 2 células por grafema.
+        for ch in grapheme.chars() {
+            let cw = if ch == '\u{FF9E}' || ch == '\u{FF9F}' {
+                1
+            } else {
+                unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+            };
+            cells = cells.saturating_add(cw);
+            if cells >= 2 {
+                return 2;
+            }
+        }
+        return cells;
+    }
+    UnicodeWidthStr::width(grapheme).min(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +371,23 @@ mod tests {
         let (bytes, width) = m.fit_prefix(text, 0.0, 1.0);
         assert_eq!(bytes, "a\u{0301}".len());
         assert!((width - 1.0).abs() < 1e-4);
+    }
+
+    #[cfg(feature = "monospace")]
+    #[test]
+    fn terminal_mode_caps_grapheme_at_two_cells_and_gives_ff9e_ff9f_width_one() {
+        let tm = MonospaceMeasurer::terminal(4);
+        assert!(tm.is_terminal_mode());
+
+        // U+FF9E e U+FF9F isolados possuem largura explícita 1.
+        assert_eq!(tm.measure_grapheme("\u{FF9E}"), 1.0);
+        assert_eq!(tm.measure_grapheme("\u{FF9F}"), 1.0);
+
+        // Kana meia-largura + marca sonora ('ｶ' + 'ﾞ') permanece limitado a 2 células.
+        assert_eq!(tm.measure_grapheme("\u{FF76}\u{FF9E}"), 2.0);
+
+        // Qualquer grafema UAX #29 composto (ex.: bandeira/ZWJ) nunca ultrapassa 2 células.
+        assert!(tm.measure_grapheme("🇺🇸") <= 2.0);
+        assert!(tm.measure_grapheme("👨‍👩‍👧‍👦") <= 2.0);
     }
 }

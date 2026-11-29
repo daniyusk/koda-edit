@@ -41,11 +41,11 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{CursorIcon, ImePurpose, Window, WindowAttributes, WindowId};
 
-use crate::dirty::{CursorBlinkState, DirtyFlags, WakeHandle, WakeUp};
+use crate::dirty::{CursorBlinkState, DirtyFlags, WakeUp};
 use crate::input::{
     SmoothScroller, translate_ime_event, translate_keyboard_event, translate_modifiers,
 };
-use crate::workers::{RegisteredPlugin, WorkerEvent, WorkerJob, WorkerPool};
+use koda_runtime::{CoalescedWaker, RegisteredPlugin, WorkerEvent, WorkerHub, WorkerJob};
 
 /// Largura inicial da janela em pixels lógicos.
 const INITIAL_WINDOW_WIDTH: f64 = 1280.0;
@@ -258,8 +258,8 @@ pub struct KodaApp {
     window: Option<Arc<Window>>,
     backend: Option<WgpuBackend>,
     clipboard: Option<SystemClipboard>,
-    workers: WorkerPool,
-    wake: WakeHandle,
+    workers: WorkerHub,
+    wake: CoalescedWaker,
 
     app_start: Instant,
     workspace_root: PathBuf,
@@ -308,7 +308,7 @@ impl core::fmt::Debug for KodaApp {
 impl KodaApp {
     /// Cria a aplicação e dispara imediatamente a abertura do arquivo CLI (se existente),
     /// a descoberta do workspace e o watcher do diretório pai de `config.toml`.
-    pub fn new(opts: LaunchOptions, wake: WakeHandle) -> Self {
+    pub fn new(opts: LaunchOptions, wake: CoalescedWaker) -> Self {
         let base_config = Arc::new(EditorConfig::default());
         let font_config = build_font_config(&base_config, 1.0);
         // Compartilha uma única instância de `FontManager` entre `TextSystem` e
@@ -318,7 +318,7 @@ impl KodaApp {
         let mut editor = EditorCore::new();
         editor.config_mut().line_height_px = text_system.metrics().line_height.max(12.0);
 
-        let workers = WorkerPool::start(wake.clone());
+        let workers = WorkerHub::start(wake.clone());
 
         // Define a raiz do workspace para o Quick Open (`Ctrl+P`).
         let workspace_root = opts

@@ -18,7 +18,7 @@ use crossbeam_channel::{Receiver, Sender};
 use ignore::{IncrementalIgnore, WalkBuilder};
 use koda_core::{DirEntryData, path_touches_git_dir};
 
-use crate::dirty::WakeHandle;
+use crate::CoalescedWaker;
 use crate::workers::WorkerEvent;
 
 /// Comandos submetidos pela thread principal ou watcher para `koda-filetree-worker`.
@@ -51,7 +51,7 @@ pub(crate) enum FileTreeJob {
 pub(crate) fn run_file_tree_worker(
     rx: Receiver<FileTreeJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
 ) {
     let mut workspace_root: Option<PathBuf> = None;
     let mut canon_root: Option<PathBuf> = None;
@@ -270,7 +270,7 @@ pub(crate) fn file_identity(path: &Path) -> Option<(u64, u64)> {
 /// `GetFinalPathNameByHandleW` dentro da `std`, resolvendo symlinks e NTFS directory junctions
 /// para o caminho final canônico único do volume; convertemos `(volume, caminho_normalizado)`
 /// em um par determinístico `(dev, ino)` de 128 bits para detecção exata de ciclos mantendo
-/// `#![forbid(unsafe_code)]` em `koda-app`.
+/// `#![forbid(unsafe_code)]` em `koda-runtime`.
 #[cfg(windows)]
 pub(crate) fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::hash::{Hash, Hasher};

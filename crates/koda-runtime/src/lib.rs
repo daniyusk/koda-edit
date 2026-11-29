@@ -9,6 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod workers;
+
+pub use workers::{RegisteredPlugin, WorkerEvent, WorkerHub, WorkerJob};
+
 use core::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +52,17 @@ impl CoalescedWaker {
             signal,
             pending: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        struct CounterSignal(Arc<std::sync::atomic::AtomicUsize>);
+        impl WakeSignal for CounterSignal {
+            fn signal(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Self::new(Arc::new(CounterSignal(counter)))
     }
 
     /// Acorda a thread principal caso nenhum despertar já esteja pendente.

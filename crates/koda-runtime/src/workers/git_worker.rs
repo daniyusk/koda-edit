@@ -23,7 +23,7 @@ use koda_git::{
 };
 use koda_text::BufferSnapshot;
 
-use crate::dirty::WakeHandle;
+use crate::CoalescedWaker;
 
 use super::WorkerEvent;
 
@@ -72,7 +72,7 @@ struct CachedDocGit {
 pub(crate) fn run_git_worker(
     rx: Receiver<GitJob>,
     event_tx: Sender<WorkerEvent>,
-    wake: WakeHandle,
+    wake: CoalescedWaker,
 ) {
     let backend = HardenedGitCliBackend::new();
     let mut trust = GitTrust::Restricted;

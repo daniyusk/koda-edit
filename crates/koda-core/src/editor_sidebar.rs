@@ -30,10 +30,14 @@ use crate::theme::{Rgba8, ThemeRole};
 const SIDEBAR_MIN_THUMB_PX: f32 = 24.0;
 
 impl EditorCore {
-    /// Altura de cada linha do explorador de arquivos em pixels físicos.
+    /// Altura de cada linha do explorador de arquivos em pixels físicos (ou `1.0` em modo célula TUI).
     #[inline]
     pub(crate) fn sidebar_row_height_px(&self) -> f32 {
-        (self.config.line_height_px + 4.0).max(20.0).round()
+        if self.is_cell_mode() {
+            1.0
+        } else {
+            (self.config.line_height_px + 4.0).max(20.0).round()
+        }
     }
 
     /// Emite `CoreEffect::FileTreeReadDir` e `CoreEffect::FileTreeWatchDir` para uma lista de pedidos.
@@ -92,8 +96,13 @@ impl EditorCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         self.file_tree.set_auto_fold_dirs(self.config.auto_fold_dirs);
-        self.sidebar_dock
-            .set_width_logical(self.config.sidebar_width_px);
+        if self.is_cell_mode() {
+            self.sidebar_dock
+                .set_cell_unit_bounds(self.config.sidebar_width_px);
+        } else {
+            self.sidebar_dock
+                .set_width_logical(self.config.sidebar_width_px);
+        }
         if open_sidebar {
             self.sidebar_dock.set_visible(true);
         }
@@ -678,8 +687,13 @@ impl EditorCore {
         self.hit_layout
             .push_sidebar_divider(divider_rect, workspace_bounds);
 
+        let cell_mode = self.is_cell_mode();
         let sf = self.config.ui_scale_factor.max(1.0);
-        let header_h = self.config.tab_bar_height_px.max(26.0 * sf).round();
+        let header_h = if cell_mode {
+            1.0
+        } else {
+            self.config.tab_bar_height_px.max(26.0 * sf).round()
+        };
         let header_rect = Rect::new(
             sidebar_rect.x,
             sidebar_rect.y,
@@ -687,14 +701,18 @@ impl EditorCore {
             header_h.min(sidebar_rect.height),
         );
 
-        let pad = (6.0 * sf).round();
+        let pad = if cell_mode { 1.0 } else { (6.0 * sf).round() };
         let mut list_top = header_rect.bottom();
 
         let filter_input = if self.file_tree.is_filter_active() {
-            let filter_h = (self.config.line_height_px + 8.0).round();
+            let filter_h = if cell_mode {
+                1.0
+            } else {
+                (self.config.line_height_px + 8.0).round()
+            };
             let box_rect = Rect::new(
                 sidebar_rect.x + pad,
-                list_top + pad * 0.5,
+                list_top + if cell_mode { 0.0 } else { pad * 0.5 },
                 (sidebar_rect.width - pad * 2.0).max(0.0),
                 filter_h,
             );
@@ -718,13 +736,17 @@ impl EditorCore {
                     text_rect: visual.text_rect,
                 },
             );
-            list_top = box_rect.bottom() + pad * 0.5;
+            list_top = box_rect.bottom() + if cell_mode { 0.0 } else { pad * 0.5 };
             Some(visual)
         } else {
             None
         };
 
-        let sb_w = self.config.scrollbar_width_px.max(6.0);
+        let sb_w = if cell_mode {
+            self.config.scrollbar_width_px.max(0.0)
+        } else {
+            self.config.scrollbar_width_px.max(6.0)
+        };
         let list_h = (sidebar_rect.bottom() - list_top).max(0.0);
         self.file_tree.set_last_list_height_px(list_h);
 
@@ -757,8 +779,8 @@ impl EditorCore {
 
         let selected_node = self.file_tree.selected_node();
         let hovered_row = self.file_tree.hovered_row();
-        let indent_step = (14.0 * sf).round();
-        let chevron_w = (16.0 * sf).round();
+        let indent_step = if cell_mode { 2.0 } else { (14.0 * sf).round() };
+        let chevron_w = if cell_mode { 2.0 } else { (16.0 * sf).round() };
         let mut rows = Vec::with_capacity(end_idx.saturating_sub(first_idx));
 
         for idx in first_idx..end_idx {
@@ -909,15 +931,17 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
     ) -> Option<OverlayFrame> {
         let prompt = self.file_op_prompt.as_ref()?.clone();
-        if workspace_rect.width < 220.0 || workspace_rect.height < 120.0 {
+        let cell_mode = self.is_cell_mode();
+        let (min_w, min_h) = if cell_mode { (36.0, 7.0) } else { (220.0, 120.0) };
+        if workspace_rect.width < min_w || workspace_rect.height < min_h {
             return None;
         }
 
-        let lh = self.config.line_height_px.max(16.0);
-        let pad = 12.0;
-        let gap = 8.0;
-        let input_h = (lh + 10.0).round();
-        let btn_h = (lh + 8.0).round();
+        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
+        let pad = if cell_mode { 1.0 } else { 12.0 };
+        let gap = if cell_mode { 1.0 } else { 8.0 };
+        let input_h = if cell_mode { 1.0 } else { (lh + 10.0).round() };
+        let btn_h = if cell_mode { 1.0 } else { (lh + 8.0).round() };
 
         let (title, message, show_input, is_danger, confirm_label) = match &prompt.kind {
             FileOpKind::CreateFile { parent_dir } => (
@@ -986,16 +1010,20 @@ impl EditorCore {
             }
         };
 
-        let panel_w = (workspace_rect.width - 40.0).clamp(320.0, 480.0).round();
+        let panel_w = if cell_mode {
+            (workspace_rect.width - 4.0).clamp(32.0, 60.0).round()
+        } else {
+            (workspace_rect.width - 40.0).clamp(320.0, 480.0).round()
+        };
         let mut panel_h = pad * 2.0 + lh + gap + lh + gap + btn_h;
         if show_input {
             panel_h += input_h + gap;
         }
         if prompt.error.is_some() {
-            panel_h += lh + 4.0;
+            panel_h += lh + if cell_mode { 0.0 } else { 4.0 };
         }
         let panel_x = (workspace_rect.x + (workspace_rect.width - panel_w) * 0.5).round();
-        let panel_y = (workspace_rect.y + 48.0).round();
+        let panel_y = (workspace_rect.y + if cell_mode { 2.0 } else { 48.0 }).round();
         let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
         let bg = self.theme.bg_or_fg(ThemeRole::OverlayBg);
@@ -1054,10 +1082,14 @@ impl EditorCore {
             r
         });
 
-        let cancel_w = 84.0f32.round();
-        let confirm_w = ((confirm_label.len() as f32) * 8.5 + 24.0)
-            .clamp(96.0, 180.0)
-            .round();
+        let cancel_w = if cell_mode { 8.0 } else { 84.0f32.round() };
+        let confirm_w = if cell_mode {
+            ((confirm_label.len() as f32) + 2.0).clamp(8.0, 22.0).round()
+        } else {
+            ((confirm_label.len() as f32) * 8.5 + 24.0)
+                .clamp(96.0, 180.0)
+                .round()
+        };
         let confirm_rect = Rect::new(bounds.right() - pad - confirm_w, cursor_y, confirm_w, btn_h);
         let cancel_rect = Rect::new(confirm_rect.x - gap - cancel_w, cursor_y, cancel_w, btn_h);
 

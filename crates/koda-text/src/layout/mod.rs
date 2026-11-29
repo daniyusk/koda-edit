@@ -20,7 +20,10 @@ pub use fold_map::{
 pub use inlay_map::{
     DEFAULT_INLAY_MAX_BYTES, DEFAULT_INLAY_MAX_LINE_BYTES, InlayMap, InlayPoint, SharedInlayLabels,
 };
-pub use measurer::{MonospaceMeasurer, TextMeasurer};
+pub use measurer::{
+    MonospaceMeasurer, TextMeasurer, grapheme_cluster_indices, grapheme_clusters,
+    terminal_grapheme_width,
+};
 pub use tab_map::{TabMap, VisualSpan, VisualSpanKind};
 pub use viewport::{
     BufferSnapshot, COMPACT_LINE_THRESHOLD_BYTES, DisplayMap, DisplayPoint, MAX_LOCAL_QUERY_BYTES,

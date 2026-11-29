@@ -308,6 +308,39 @@ fn terminal_grapheme_cells(grapheme: &str) -> usize {
     UnicodeWidthStr::width(grapheme).min(2)
 }
 
+/// Iterador sobre clusters de grafema UAX #29 de `text` (sem alocação na heap).
+#[inline]
+pub fn grapheme_clusters(text: &str) -> impl Iterator<Item = &str> {
+    text.graphemes(true)
+}
+
+/// Iterador `(byte_idx, grapheme)` sobre clusters de grafema UAX #29 de `text`.
+#[inline]
+pub fn grapheme_cluster_indices(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.grapheme_indices(true)
+}
+
+/// Largura determinística em células de terminal (`0`, `1` ou `2`) de um grafema UAX #29.
+#[inline]
+pub fn terminal_grapheme_width(grapheme: &str) -> u8 {
+    let bytes = grapheme.as_bytes();
+    if bytes.is_empty() || bytes == b"\r\n" {
+        return 0;
+    }
+    if bytes.len() == 1 {
+        let b = bytes[0];
+        return if (0x20..=0x7E).contains(&b) { 1 } else { 0 };
+    }
+    #[cfg(feature = "monospace")]
+    {
+        terminal_grapheme_cells(grapheme).min(2) as u8
+    }
+    #[cfg(not(feature = "monospace"))]
+    {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

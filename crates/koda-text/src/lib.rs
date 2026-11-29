@@ -31,9 +31,9 @@ pub use layout::{
     FoldPoint, FoldSnapshot, HitTarget, InlayMap, InlayPoint, MAX_LOCAL_QUERY_BYTES, MergedFold,
     MonospaceMeasurer, SharedFoldMeta, SharedInlayLabels, TabMap, TextMeasurer, Viewport2D,
     ViewportMetrics, ViewportSpec, VisualRow, VisualSpan, VisualSpanKind, WrapMap, WrapMode,
-    WrapRegime, auto_unfold_for_changeset, clear_all_folds, insert_fold, prune_collapsed_folds,
-    remove_fold, try_next_word_boundary, try_prev_word_boundary, try_word_range_at,
-    unfold_enclosing_offset,
+    WrapRegime, auto_unfold_for_changeset, clear_all_folds, grapheme_cluster_indices,
+    grapheme_clusters, insert_fold, prune_collapsed_folds, remove_fold, terminal_grapheme_width,
+    try_next_word_boundary, try_prev_word_boundary, try_word_range_at, unfold_enclosing_offset,
 };
 pub use marks::{
     Bias, MARK_ALL_LAYERS, MARK_BOOKMARK_LAYER_MASK, MARK_DIAG_LAYERS_MASK, MARK_FOLD_LAYER_MASK,

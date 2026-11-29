@@ -1,0 +1,1638 @@
+//! Projetor zero-allocation de [`koda_core::RenderFrame`] para [`CellGrid`] (24 B).
+//!
+//! Traduz painéis BSP, calha de números/Git/folds, guias de indentação, seleções,
+//! destaques de busca, *undercurls* LSP, cursores primário/secundários, barra de abas,
+//! barra de status, barra lateral (*file tree*) e overlays flutuantes em coordenadas
+//! unitárias de terminal sem alocações na heap em *steady state*.
+
+use koda_core::{
+    CompletionOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame, FoldIndicator,
+    GitGutterMarkerKind, HoverCardFrame, MiniInputVisual, OverlayButtonVisual, OverlayFrame,
+    PaneRenderFrame, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, SidebarFrame,
+    SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TrustState,
+};
+use koda_text::VisualSpanKind;
+
+use super::boxes::{BoxMaskGrid, mask_to_box_char};
+use super::cell_grid::{CellFlags, CellGrid, PackedColor};
+use super::color::blend_over;
+
+/// Resultado leve da projeção de um [`RenderFrame`] em [`CellGrid`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectionOutput {
+    /// Posição `(col, row)` 0-based do cursor primário de hardware, se visível.
+    pub primary_cursor: Option<(u16, u16)>,
+}
+
+/// Projetor reutilizável de [`RenderFrame`] → [`CellGrid`].
+#[derive(Debug, Default)]
+pub struct FrameProjector {
+    box_grid: BoxMaskGrid,
+    scratch: String,
+}
+
+impl FrameProjector {
+    /// Cria um novo projetor com buffers internos reutilizáveis.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            box_grid: BoxMaskGrid::default(),
+            scratch: String::with_capacity(256),
+        }
+    }
+
+    /// Projeta `frame` integralmente dentro de `grid`, retornando a posição do cursor primário.
+    pub fn project(
+        &mut self,
+        frame: &RenderFrame,
+        grid: &mut CellGrid,
+        tab_size: u8,
+    ) -> ProjectionOutput {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        if cols == 0 || rows == 0 {
+            return ProjectionOutput::default();
+        }
+
+        let clear_bg = frame.clear_color;
+        grid.clear(PackedColor::rgb(clear_bg.r, clear_bg.g, clear_bg.b));
+        let mut out = ProjectionOutput::default();
+
+        if let Some(sidebar) = &frame.sidebar {
+            self.project_sidebar(sidebar, grid, &mut out);
+        }
+
+        self.project_dividers(frame, grid);
+
+        for tab_bar in &frame.tab_bars {
+            self.project_tab_bar(tab_bar, frame.clear_color, grid);
+        }
+
+        for pane in &frame.panes {
+            self.project_pane(pane, tab_size, grid, &mut out);
+        }
+
+        if let Some(status_bar) = &frame.status_bar {
+            self.project_status_bar(status_bar, frame.clear_color, grid);
+        }
+
+        for overlay in &frame.overlays {
+            self.project_overlay(overlay, frame.clear_color, grid, &mut out);
+        }
+
+        out
+    }
+
+    fn project_dividers(&mut self, frame: &RenderFrame, grid: &mut CellGrid) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        self.box_grid.reset(cols, rows);
+        if let Some(sidebar) = &frame.sidebar {
+            self.box_grid.add_divider_rect(sidebar.divider_rect);
+        }
+        for div in &frame.dividers {
+            self.box_grid.add_divider_rect(*div);
+        }
+        self.box_grid.fuse_adjacent_junctions();
+
+        let fg = PackedColor::from_rgba_on(frame.divider_color, frame.clear_color);
+        let bg = PackedColor::rgb(frame.clear_color.r, frame.clear_color.g, frame.clear_color.b);
+        let mut glyph_buf = [0u8; 4];
+        let masks = self.box_grid.as_slice();
+        for (idx, &mask) in masks.iter().enumerate() {
+            if mask == 0 {
+                continue;
+            }
+            if let Some(ch) = mask_to_box_char(mask) {
+                let col = (idx % usize::from(cols)) as u16;
+                let row = (idx / usize::from(cols)) as u16;
+                let s = ch.encode_utf8(&mut glyph_buf);
+                grid.write_text_clipped(col, row, col + 1, s, fg, Some(bg), PackedColor::DEFAULT, CellFlags::empty());
+            }
+        }
+    }
+
+    fn project_sidebar(
+        &mut self,
+        sidebar: &SidebarFrame,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (bx0, by0, bx1, by1) = rect_bounds(sidebar.bounds, cols, rows);
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+        let sb_bg = PackedColor::rgb(
+            sidebar.background.r,
+            sidebar.background.g,
+            sidebar.background.b,
+        );
+        let header_fg = PackedColor::from_rgba_on(sidebar.header_fg, sidebar.background);
+        grid.fill_rect(bx0, by0, bx1, by1, header_fg, sb_bg);
+
+        let (hx0, hy0, hx1, hy1) = rect_bounds(sidebar.header_rect, cols, rows);
+        if hx0 < hx1 && hy0 < hy1 {
+            let mut text_x = hx0;
+            if sidebar.is_focused {
+                let accent = PackedColor::from_rgba_on(sidebar.accent_color, sidebar.background);
+                grid.write_text_clipped(
+                    hx0,
+                    hy0,
+                    hx1,
+                    "▎",
+                    accent,
+                    Some(sb_bg),
+                    PackedColor::DEFAULT,
+                    CellFlags::empty(),
+                );
+                text_x = text_x.saturating_add(1);
+            }
+            grid.write_text_clipped(
+                text_x,
+                hy0,
+                hx1,
+                &sidebar.header_title,
+                header_fg,
+                Some(sb_bg),
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        }
+
+        if let Some(filter) = &sidebar.filter_input {
+            self.project_mini_input(filter, sidebar.background, grid, out);
+        }
+
+        let (lx0, ly0, lx1, ly1) = rect_bounds(sidebar.list_rect, cols, rows);
+        let guide_fg = PackedColor::from_rgba_on(sidebar.divider_color, sidebar.background);
+        let match_fg = PackedColor::from_rgba_on(sidebar.match_fg, sidebar.background);
+
+        for row in &sidebar.rows {
+            let ry = coord_round(row.rect.y, rows);
+            if ry < ly0 || ry >= ly1 {
+                continue;
+            }
+            let row_bg_rgba = row
+                .bg
+                .map(|b| blend_over(b, sidebar.background))
+                .unwrap_or(sidebar.background);
+            let row_bg = PackedColor::rgb(row_bg_rgba.r, row_bg_rgba.g, row_bg_rgba.b);
+            let fg = PackedColor::from_rgba_on(row.fg, row_bg_rgba);
+            if row.bg.is_some() {
+                grid.fill_rect(lx0, ry, lx1, ry + 1, fg, row_bg);
+            }
+
+            let max_depth = row.depth.min(lx1.saturating_sub(lx0) / 2);
+            for lvl in 0..max_depth {
+                let gx = lx0 + lvl * 2;
+                if gx < lx1 {
+                    grid.write_text_clipped(
+                        gx,
+                        ry,
+                        lx1,
+                        "▏",
+                        guide_fg,
+                        None,
+                        PackedColor::DEFAULT,
+                        CellFlags::empty(),
+                    );
+                }
+            }
+
+            let icon_col = lx0.saturating_add(max_depth * 2);
+            let mut label_col = icon_col;
+            if icon_col < lx1 {
+                let chevron_fg = PackedColor::from_rgba_on(row.chevron_fg, row_bg_rgba);
+                let icon = if row.is_cycle {
+                    "↺"
+                } else if row.is_symlink {
+                    "↪"
+                } else if row.is_dir {
+                    if row.is_expanded { "▾" } else { "▸" }
+                } else {
+                    " "
+                };
+                label_col = grid.write_text_clipped(
+                    icon_col,
+                    ry,
+                    lx1,
+                    icon,
+                    chevron_fg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::empty(),
+                );
+                if label_col < lx1 {
+                    label_col += 1;
+                }
+            }
+
+            let mut text_limit = lx1;
+            if let Some((badge, badge_rgba)) = row.git_badge
+                && text_limit >= label_col + 2
+            {
+                let bcol = text_limit - 1;
+                let mut buf = [0u8; 4];
+                let bstr = badge.encode_utf8(&mut buf);
+                let bfg = PackedColor::from_rgba_on(badge_rgba, row_bg_rgba);
+                grid.write_text_clipped(
+                    bcol,
+                    ry,
+                    text_limit,
+                    bstr,
+                    bfg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::BOLD,
+                );
+                text_limit = bcol.saturating_sub(1);
+            }
+
+            if label_col < text_limit {
+                write_matched_label(
+                    grid,
+                    label_col,
+                    ry,
+                    text_limit,
+                    &row.label,
+                    &row.match_indices,
+                    fg,
+                    match_fg,
+                    CellFlags::empty(),
+                );
+            }
+        }
+
+        if let Some(sb) = &sidebar.scrollbar_v {
+            self.project_scrollbar(sb, sidebar.background, grid);
+        }
+    }
+
+    fn project_tab_bar(
+        &self,
+        tab_bar: &TabBarFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (rx0, ry0, rx1, ry1) = rect_bounds(tab_bar.rect, cols, rows);
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return;
+        }
+        let bar_bg_rgba = blend_over(tab_bar.background, clear_bg);
+        let bar_bg = PackedColor::rgb(bar_bg_rgba.r, bar_bg_rgba.g, bar_bg_rgba.b);
+        grid.fill_rect(rx0, ry0, rx1, ry1, PackedColor::DEFAULT, bar_bg);
+
+        let accent = PackedColor::from_rgba_on(tab_bar.accent_color, bar_bg_rgba);
+
+        for tab in &tab_bar.tabs {
+            let tx0 = coord_round(tab.rect.x, cols).max(rx0);
+            let tx1 = coord_round(tab.rect.right(), cols).min(rx1);
+            if tx0 >= tx1 {
+                continue;
+            }
+            let tbg_rgba = blend_over(tab.bg, bar_bg_rgba);
+            let tbg = PackedColor::rgb(tbg_rgba.r, tbg_rgba.g, tbg_rgba.b);
+            let tfg = PackedColor::from_rgba_on(tab.fg, tbg_rgba);
+            grid.fill_rect(tx0, ry0, tx1, ry0 + 1, tfg, tbg);
+
+            let mut cur_x = tx0;
+            if tab.is_active && tab_bar.is_focused && cur_x < tx1 {
+                grid.write_text_clipped(
+                    cur_x,
+                    ry0,
+                    tx1,
+                    "▎",
+                    accent,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::empty(),
+                );
+                cur_x += 1;
+            } else if cur_x < tx1 {
+                cur_x += 1;
+            }
+
+            let close_x = coord_round(tab.close_rect.x, cols).min(tx1);
+            let title_limit = if close_x > cur_x + 1 && close_x < tx1 {
+                grid.write_text_clipped(
+                    close_x,
+                    ry0,
+                    tx1,
+                    "×",
+                    tfg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::empty(),
+                );
+                close_x.saturating_sub(1)
+            } else {
+                tx1
+            };
+
+            let flags = if tab.is_active {
+                CellFlags::BOLD
+            } else {
+                CellFlags::empty()
+            };
+            cur_x = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                title_limit,
+                &tab.title,
+                tfg,
+                None,
+                PackedColor::DEFAULT,
+                flags,
+            );
+            if tab.is_modified && cur_x < title_limit {
+                grid.write_text_clipped(
+                    cur_x,
+                    ry0,
+                    title_limit,
+                    "●",
+                    accent,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::empty(),
+                );
+            }
+        }
+    }
+
+    fn project_pane(
+        &self,
+        pane: &PaneRenderFrame,
+        tab_size: u8,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (gx0, gy0, gx1, gy1) = rect_bounds(pane.gutter_rect, cols, rows);
+        let (tx0, ty0, tx1, ty1) = rect_bounds(pane.text_rect, cols, rows);
+
+        let pane_bg = PackedColor::rgb(pane.background.r, pane.background.g, pane.background.b);
+        let gutter_bg = PackedColor::rgb(pane.gutter_bg.r, pane.gutter_bg.g, pane.gutter_bg.b);
+
+        if gx0 < gx1 && gy0 < gy1 {
+            grid.fill_rect(gx0, gy0, gx1, gy1, PackedColor::DEFAULT, gutter_bg);
+        }
+        if tx0 < tx1 && ty0 < ty1 {
+            grid.fill_rect(tx0, ty0, tx1, ty1, PackedColor::DEFAULT, pane_bg);
+        }
+
+        // Destaque da linha ativa.
+        let mut last_logical_row = u32::MAX;
+        for row in &pane.rows {
+            let ry = coord_round(row.y, rows);
+            if row.is_active_line && ry >= ty0 && ry < ty1 && tx0 < tx1 {
+                grid.tint_bg_rect(tx0, ry, tx1, ry + 1, pane.active_line_bg, pane.background);
+            }
+
+            if gx0 < gx1 && ry >= gy0 && ry < gy1 {
+                let is_first_subrow = row.logical_row != last_logical_row;
+                last_logical_row = row.logical_row;
+                if is_first_subrow {
+                    let fg = if row.is_active_line {
+                        PackedColor::from_rgba_on(pane.gutter_active_fg, pane.gutter_bg)
+                    } else {
+                        PackedColor::from_rgba_on(pane.gutter_fg, pane.gutter_bg)
+                    };
+                    let gutter_w = gx1 - gx0;
+                    let fold_reserved = u16::from(gutter_w >= 4) + u16::from(gutter_w >= 5);
+                    let num_right = gx1.saturating_sub(fold_reserved);
+                    let num_left = gx0.saturating_add(u16::from(gutter_w >= 5));
+                    if num_right > num_left {
+                        let mut num_buf = [b' '; 16];
+                        let num_str = format_u32_stack(row.logical_row + 1, &mut num_buf);
+                        let len_u16 = num_str.len() as u16;
+                        if num_right >= num_left + len_u16 {
+                            let start_col = num_right - len_u16;
+                            grid.write_text_clipped(
+                                start_col,
+                                ry,
+                                num_right,
+                                num_str,
+                                fg,
+                                None,
+                                PackedColor::DEFAULT,
+                                CellFlags::empty(),
+                            );
+                        }
+                    }
+
+                    if let Some(ind) = row.fold_indicator {
+                        let ind_col = gx1.saturating_sub(if gutter_w >= 5 { 2 } else { 1 });
+                        if ind_col >= gx0 && ind_col < gx1 {
+                            let sym = match ind {
+                                FoldIndicator::Expanded => "▾",
+                                FoldIndicator::Collapsed => "▸",
+                            };
+                            grid.write_text_clipped(
+                                ind_col,
+                                ry,
+                                gx1,
+                                sym,
+                                fg,
+                                None,
+                                PackedColor::DEFAULT,
+                                CellFlags::empty(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Marcadores de diff Git na calha.
+        if gx0 < gx1 && gy0 < gy1 {
+            for marker in &pane.git_gutter_markers {
+                let my = coord_round(marker.rect.y, rows);
+                if my < gy0 || my >= gy1 {
+                    continue;
+                }
+                let mx = coord_round(marker.rect.x, cols).clamp(gx0, gx1 - 1);
+                let glyph = match marker.kind {
+                    GitGutterMarkerKind::Added | GitGutterMarkerKind::Modified => "▎",
+                    GitGutterMarkerKind::Deleted => "▾",
+                };
+                let color = PackedColor::from_rgba_on(marker.color, pane.gutter_bg);
+                grid.write_text_clipped(
+                    mx,
+                    my,
+                    gx1,
+                    glyph,
+                    color,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::empty(),
+                );
+            }
+        }
+
+        // Seleções e ocorrências de busca.
+        if tx0 < tx1 && ty0 < ty1 {
+            for sel in &pane.selections {
+                let (sx0, sy0, sx1, sy1) = clip_rect_bounds(sel.rect, tx0, ty0, tx1, ty1);
+                if sx0 < sx1 && sy0 < sy1 {
+                    grid.tint_bg_rect(sx0, sy0, sx1, sy1, sel.color, pane.background);
+                }
+            }
+            for m in &pane.search_matches {
+                let (mx0, my0, mx1, my1) = clip_rect_bounds(m.rect, tx0, ty0, tx1, ty1);
+                if mx0 < mx1 && my0 < my1 {
+                    grid.tint_bg_rect(mx0, my0, mx1, my1, m.fill, pane.background);
+                }
+            }
+        }
+
+        // Conteúdo das linhas e guias de indentação (`▏`).
+        let tab_step = u16::from(tab_size.max(1));
+        let guide_fg = PackedColor::from_rgba_on(pane.gutter_fg, pane.background);
+        for row in &pane.rows {
+            let ry = coord_round(row.y, rows);
+            if ry < ty0 || ry >= ty1 || tx0 >= tx1 {
+                continue;
+            }
+
+            if row.wrap_subrow == 0 && !row.spans.is_empty() {
+                let mut leading_end_col = tx0;
+                let mut hit_code = false;
+                for span in &row.spans {
+                    let span_start = coord_round(span.x, cols);
+                    if matches!(span.kind, VisualSpanKind::Tab) {
+                        leading_end_col = coord_round(span.x + span.width, cols).min(tx1);
+                    } else if matches!(span.kind, VisualSpanKind::Text) {
+                        let ws_bytes = span
+                            .text
+                            .bytes()
+                            .take_while(|b| *b == b' ')
+                            .count();
+                        leading_end_col = span_start.saturating_add(ws_bytes as u16).min(tx1);
+                        if ws_bytes < span.text.len() {
+                            hit_code = true;
+                        }
+                    } else {
+                        hit_code = true;
+                    }
+                    if hit_code {
+                        break;
+                    }
+                }
+                if leading_end_col > tx0 + tab_step {
+                    let mut gcol = tx0 + tab_step;
+                    while gcol < leading_end_col {
+                        grid.write_text_clipped(
+                            gcol,
+                            ry,
+                            tx1,
+                            "▏",
+                            guide_fg,
+                            None,
+                            PackedColor::DEFAULT,
+                            CellFlags::DIM,
+                        );
+                        gcol = gcol.saturating_add(tab_step);
+                    }
+                }
+            }
+
+            for span in &row.spans {
+                if matches!(span.kind, VisualSpanKind::Tab) {
+                    continue;
+                }
+                let span_x_f = span.x.round();
+                if span_x_f >= f32::from(tx1) {
+                    continue;
+                }
+                let fg = PackedColor::from_rgba_on(span.style.fg, pane.background);
+                let bg = span
+                    .style
+                    .bg
+                    .map(|b| PackedColor::from_rgba_on(b, pane.background));
+                let mut flags = CellFlags::from_style_attrs(span.style.attrs);
+                if span.kind.is_fold_placeholder() {
+                    flags |= CellFlags::DIM;
+                }
+                write_pan_clipped_str(
+                    grid,
+                    span_x_f as i32,
+                    ry,
+                    tx0,
+                    tx1,
+                    &span.text,
+                    fg,
+                    bg,
+                    PackedColor::DEFAULT,
+                    flags,
+                );
+            }
+        }
+
+        // Undercurls de diagnóstico LSP.
+        if tx0 < tx1 && ty0 < ty1 {
+            for uc in &pane.diagnostic_undercurls {
+                let (ux0, uy0, ux1, uy1) = clip_rect_bounds(uc.rect, tx0, ty0, tx1, ty1);
+                if ux0 < ux1 && uy0 < uy1 {
+                    let ul = PackedColor::from_rgba_on(uc.color, pane.background);
+                    for r in uy0..uy1 {
+                        grid.apply_underline_span(ux0, ux1, r, ul, CellFlags::UNDERCURL);
+                    }
+                }
+            }
+        }
+
+        // Inline blame Git.
+        if let Some(blame) = &pane.inline_blame {
+            let ry = coord_round(blame.y, rows);
+            if ry >= ty0 && ry < ty1 && tx0 < tx1 {
+                let bx = blame.x.round() as i32;
+                let fg = PackedColor::from_rgba_on(blame.style.fg, pane.background);
+                let flags = CellFlags::from_style_attrs(blame.style.attrs) | CellFlags::DIM | CellFlags::ITALIC;
+                write_pan_clipped_str(
+                    grid,
+                    bx,
+                    ry,
+                    tx0,
+                    tx1,
+                    &blame.text,
+                    fg,
+                    None,
+                    PackedColor::DEFAULT,
+                    flags,
+                );
+            }
+        }
+
+        // Preedit IME.
+        if let Some(pre) = &pane.ime_preedit {
+            let ry = coord_round(pre.origin_y, rows);
+            if ry >= ty0 && ry < ty1 && tx0 < tx1 {
+                let px = pre.origin_x.round() as i32;
+                let fg = PackedColor::from_rgba_on(pre.style.fg, pane.background);
+                let ul = PackedColor::from_rgba_on(pre.underline_color, pane.background);
+                write_pan_clipped_str(
+                    grid,
+                    px,
+                    ry,
+                    tx0,
+                    tx1,
+                    &pre.text,
+                    fg,
+                    None,
+                    ul,
+                    CellFlags::UNDERLINE,
+                );
+            }
+        }
+
+        // Cursores: primário usa cursor de hardware; secundários usam vídeo reverso.
+        for cur in &pane.cursors {
+            let cy = coord_round(cur.rect.y, rows);
+            let cx_raw = cur.rect.x.round() as i32;
+            if cy < ty0 || cy >= ty1 || cx_raw < i32::from(tx0) || cx_raw >= i32::from(tx1) {
+                continue;
+            }
+            let cx = cx_raw as u16;
+            if cur.is_primary && pane.is_focused {
+                out.primary_cursor = Some((cx, cy));
+            } else if let Some(cell) = grid.cell_mut(cx, cy) {
+                cell.flags |= CellFlags::REVERSE;
+            }
+        }
+
+        if let Some(sb) = &pane.scrollbar_v {
+            self.project_scrollbar(sb, pane.background, grid);
+        }
+    }
+
+    fn project_scrollbar(
+        &self,
+        sb: &koda_core::ScrollbarVisual,
+        base_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (tx0, ty0, tx1, ty1) = rect_bounds(sb.track_rect, cols, rows);
+        if tx0 >= tx1 || ty0 >= ty1 {
+            return;
+        }
+        let col = tx0;
+        let track_fg = PackedColor::from_rgba_on(sb.track_color, base_bg);
+        let thumb_fg = PackedColor::from_rgba_on(sb.thumb_color, base_bg);
+        let h0 = coord_round(sb.thumb_rect.y, rows);
+        let h1 = coord_round(sb.thumb_rect.bottom(), rows).max(h0 + 1);
+
+        for r in ty0..ty1 {
+            let in_thumb = r >= h0 && r < h1;
+            let (glyph, fg) = if in_thumb {
+                ("█", thumb_fg)
+            } else {
+                ("│", track_fg)
+            };
+            grid.write_text_clipped(
+                col,
+                r,
+                tx1,
+                glyph,
+                fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+        }
+    }
+
+    fn project_status_bar(
+        &mut self,
+        sb: &StatusBarFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (rx0, ry0, rx1, ry1) = rect_bounds(sb.rect, cols, rows);
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return;
+        }
+        let bg_rgba = sb
+            .style
+            .bg
+            .map(|b| blend_over(b, clear_bg))
+            .unwrap_or(clear_bg);
+        let bg = PackedColor::rgb(bg_rgba.r, bg_rgba.g, bg_rgba.b);
+        let fg = PackedColor::from_rgba_on(sb.style.fg, bg_rgba);
+        let warn_fg = PackedColor::from_rgba_on(sb.warning_fg, bg_rgba);
+        let err_fg = PackedColor::from_rgba_on(sb.error_fg, bg_rgba);
+
+        grid.fill_rect(rx0, ry0, rx1, ry0 + 1, fg, bg);
+
+        let mut cur_x = rx0 + 1;
+        if cur_x >= rx1 {
+            return;
+        }
+
+        // Lado direito primeiro para saber o limite exato disponível ao lado esquerdo.
+        self.scratch.clear();
+        {
+            use std::fmt::Write as _;
+            let _ = write!(self.scratch, "Ln {}, Col {}", sb.cursor_line, sb.cursor_col);
+            if sb.cursor_count > 1 {
+                let _ = write!(self.scratch, " ({} cursors)", sb.cursor_count);
+            }
+            let eol = match sb.line_ending {
+                koda_core::LineEnding::Lf => "LF",
+                koda_core::LineEnding::CrLf => "CRLF",
+            };
+            let _ = write!(self.scratch, "  {eol}  {} ", sb.syntax_label);
+        }
+        let right_w = str_display_width(&self.scratch);
+        let right_start = rx1.saturating_sub(right_w).max(rx0);
+        if right_start < rx1 {
+            grid.write_text_clipped(
+                right_start,
+                ry0,
+                rx1,
+                &self.scratch,
+                fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+        }
+        let left_limit = right_start.saturating_sub(1);
+
+        // Trust badge.
+        match sb.trust_state {
+            TrustState::Restricted => {
+                cur_x = grid.write_text_clipped(
+                    cur_x,
+                    ry0,
+                    left_limit,
+                    "[Restricted] ",
+                    warn_fg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::BOLD,
+                );
+            }
+            TrustState::StaleConfig => {
+                cur_x = grid.write_text_clipped(
+                    cur_x,
+                    ry0,
+                    left_limit,
+                    "[Stale .koda] ",
+                    err_fg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::BOLD,
+                );
+            }
+            TrustState::Trusted => {}
+        }
+
+        if let Some(branch) = &sb.git_branch {
+            cur_x = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                branch,
+                fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+            cur_x = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                "  ",
+                fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+        }
+
+        cur_x = grid.write_text_clipped(
+            cur_x,
+            ry0,
+            left_limit,
+            &sb.document_name,
+            fg,
+            None,
+            PackedColor::DEFAULT,
+            CellFlags::BOLD,
+        );
+        if sb.is_modified {
+            cur_x = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                "*",
+                warn_fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        }
+
+        if sb.diagnostic_counts.errors > 0 || sb.diagnostic_counts.warnings > 0 {
+            self.scratch.clear();
+            {
+                use std::fmt::Write as _;
+                if sb.diagnostic_counts.errors > 0 {
+                    let _ = write!(self.scratch, "  E:{}", sb.diagnostic_counts.errors);
+                }
+                if sb.diagnostic_counts.warnings > 0 {
+                    let _ = write!(self.scratch, "  W:{}", sb.diagnostic_counts.warnings);
+                }
+            }
+            let d_fg = if sb.diagnostic_counts.errors > 0 {
+                err_fg
+            } else {
+                warn_fg
+            };
+            cur_x = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                &self.scratch,
+                d_fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+        }
+
+        if let Some(chord) = &sb.pending_chord {
+            cur_x = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                "  ",
+                fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+            let _ = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                chord,
+                warn_fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        } else if let Some(cfg_err) = &sb.config_error {
+            cur_x = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                "  ",
+                err_fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+            let _ = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                cfg_err,
+                err_fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+        } else if let Some(lsp) = &sb.lsp_status {
+            cur_x = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                "  ",
+                fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+            let _ = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                lsp,
+                fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::DIM,
+            );
+        }
+    }
+
+    fn project_overlay(
+        &self,
+        overlay: &OverlayFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        match overlay {
+            OverlayFrame::FindReplace(f) => self.project_find_replace(f, clear_bg, grid, out),
+            OverlayFrame::Picker(p) => self.project_picker(p, clear_bg, grid, out),
+            OverlayFrame::Completion(c) => self.project_completion(c, clear_bg, grid),
+            OverlayFrame::Hover(h) => self.project_hover(h, clear_bg, grid),
+            OverlayFrame::SignatureHelp(s) => self.project_signature_help(s, clear_bg, grid),
+            OverlayFrame::Rename(r) => self.project_rename(r, clear_bg, grid, out),
+            OverlayFrame::FileOpPrompt(fp) => self.project_file_op_prompt(fp, clear_bg, grid, out),
+        }
+    }
+
+    fn project_find_replace(
+        &self,
+        f: &FindReplaceOverlayFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        let Some(panel_bg) = draw_panel_box(grid, f.bounds, f.bg, f.border_color, clear_bg) else {
+            return;
+        };
+        self.project_mini_input(&f.query_input, panel_bg, grid, out);
+        if let Some(rep) = &f.replace_input {
+            self.project_mini_input(rep, panel_bg, grid, out);
+        }
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (cx0, cy0, cx1, cy1) = rect_bounds(f.counter_rect, cols, rows);
+        if cx0 < cx1 && cy0 < cy1 {
+            let cfg = PackedColor::from_rgba_on(f.counter_fg, panel_bg);
+            grid.write_text_clipped(
+                cx0,
+                cy0,
+                cx1,
+                &f.counter_text,
+                cfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+        }
+        for btn in &f.buttons {
+            self.project_button(btn, panel_bg, grid);
+        }
+    }
+
+    fn project_picker(
+        &self,
+        p: &PickerOverlayFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        let Some(panel_bg) = draw_panel_box(grid, p.bounds, p.bg, p.border_color, clear_bg) else {
+            return;
+        };
+        self.project_mini_input(&p.input, panel_bg, grid, out);
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (sx0, sy0, sx1, sy1) = rect_bounds(p.status_rect, cols, rows);
+        if sx0 < sx1 && sy0 < sy1 {
+            let sfg = PackedColor::from_rgba_on(p.status_fg, panel_bg);
+            grid.write_text_clipped(
+                sx0,
+                sy0,
+                sx1,
+                &p.status_text,
+                sfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::DIM,
+            );
+        }
+        for item in &p.items {
+            let (ix0, iy0, ix1, iy1) = rect_bounds(item.rect, cols, rows);
+            if ix0 >= ix1 || iy0 >= iy1 {
+                continue;
+            }
+            let row_bg_rgba = item.bg.map(|b| blend_over(b, panel_bg)).unwrap_or(panel_bg);
+            let row_bg = PackedColor::rgb(row_bg_rgba.r, row_bg_rgba.g, row_bg_rgba.b);
+            let fg = PackedColor::from_rgba_on(item.fg, row_bg_rgba);
+            let mfg = PackedColor::from_rgba_on(item.match_fg, row_bg_rgba);
+            if item.bg.is_some() {
+                grid.fill_rect(ix0, iy0, ix1, iy0 + 1, fg, row_bg);
+            }
+            let mut label_limit = ix1;
+            if let Some(detail) = &item.detail {
+                let dw = str_display_width(detail);
+                if ix1 > ix0 + dw + 2 {
+                    let dcol = ix1 - dw;
+                    let dfg = PackedColor::from_rgba_on(item.detail_fg, row_bg_rgba);
+                    grid.write_text_clipped(
+                        dcol,
+                        iy0,
+                        ix1,
+                        detail,
+                        dfg,
+                        None,
+                        PackedColor::DEFAULT,
+                        CellFlags::DIM,
+                    );
+                    label_limit = dcol.saturating_sub(1);
+                }
+            }
+            write_matched_label(
+                grid,
+                ix0,
+                iy0,
+                label_limit,
+                &item.label,
+                &item.match_indices,
+                fg,
+                mfg,
+                if item.is_selected {
+                    CellFlags::BOLD
+                } else {
+                    CellFlags::empty()
+                },
+            );
+        }
+    }
+
+    fn project_completion(
+        &self,
+        c: &CompletionOverlayFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+    ) {
+        let Some(panel_bg) = draw_panel_box(grid, c.bounds, c.bg, c.border_color, clear_bg) else {
+            return;
+        };
+        let cols = grid.cols();
+        let rows = grid.rows();
+        for item in &c.items {
+            let (ix0, iy0, ix1, iy1) = rect_bounds(item.rect, cols, rows);
+            if ix0 >= ix1 || iy0 >= iy1 {
+                continue;
+            }
+            let row_bg_rgba = item.bg.map(|b| blend_over(b, panel_bg)).unwrap_or(panel_bg);
+            let row_bg = PackedColor::rgb(row_bg_rgba.r, row_bg_rgba.g, row_bg_rgba.b);
+            let fg = PackedColor::from_rgba_on(item.fg, row_bg_rgba);
+            let mfg = PackedColor::from_rgba_on(item.match_fg, row_bg_rgba);
+            let bfg = PackedColor::from_rgba_on(item.badge_fg, row_bg_rgba);
+            if item.bg.is_some() {
+                grid.fill_rect(ix0, iy0, ix1, iy0 + 1, fg, row_bg);
+            }
+            let mut cur_x = grid.write_text_clipped(
+                ix0,
+                iy0,
+                ix1,
+                &item.kind_badge,
+                bfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::DIM,
+            );
+            if cur_x < ix1 {
+                cur_x += 1;
+            }
+            let mut label_limit = ix1;
+            if let Some(detail) = &item.detail {
+                let dw = str_display_width(detail);
+                if ix1 > cur_x + dw + 2 {
+                    let dcol = ix1 - dw;
+                    let dfg = PackedColor::from_rgba_on(item.detail_fg, row_bg_rgba);
+                    grid.write_text_clipped(
+                        dcol,
+                        iy0,
+                        ix1,
+                        detail,
+                        dfg,
+                        None,
+                        PackedColor::DEFAULT,
+                        CellFlags::DIM,
+                    );
+                    label_limit = dcol.saturating_sub(1);
+                }
+            }
+            write_matched_label(
+                grid,
+                cur_x,
+                iy0,
+                label_limit,
+                &item.label,
+                &item.match_indices,
+                fg,
+                mfg,
+                if item.is_selected {
+                    CellFlags::BOLD
+                } else {
+                    CellFlags::empty()
+                },
+            );
+        }
+        if let (Some(footer), Some(frect)) = (&c.footer_detail, c.footer_rect) {
+            let (fx0, fy0, fx1, fy1) = rect_bounds(frect, cols, rows);
+            if fx0 < fx1 && fy0 < fy1 {
+                let ffg = PackedColor::from_rgba_on(c.footer_fg, panel_bg);
+                grid.write_text_clipped(
+                    fx0,
+                    fy0,
+                    fx1,
+                    footer,
+                    ffg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::DIM,
+                );
+            }
+        }
+    }
+
+    fn project_hover(&self, h: &HoverCardFrame, clear_bg: koda_core::Rgba8, grid: &mut CellGrid) {
+        let Some(panel_bg) = draw_panel_box(grid, h.bounds, h.bg, h.border_color, clear_bg) else {
+            return;
+        };
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let code_bg_rgba = blend_over(h.code_bg, panel_bg);
+        let code_bg = PackedColor::rgb(code_bg_rgba.r, code_bg_rgba.g, code_bg_rgba.b);
+        for line in &h.lines {
+            let (lx0, ly0, lx1, ly1) = rect_bounds(line.rect, cols, rows);
+            if lx0 >= lx1 || ly0 >= ly1 {
+                continue;
+            }
+            let bg_ref = if line.is_code { code_bg_rgba } else { panel_bg };
+            let fg = PackedColor::from_rgba_on(line.fg, bg_ref);
+            let bg_opt = if line.is_code { Some(code_bg) } else { None };
+            if line.is_code {
+                grid.fill_rect(lx0, ly0, lx1, ly0 + 1, fg, code_bg);
+            }
+            grid.write_text_clipped(
+                lx0,
+                ly0,
+                lx1,
+                &line.text,
+                fg,
+                bg_opt,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+        }
+    }
+
+    fn project_signature_help(
+        &self,
+        s: &SignatureHelpCardFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+    ) {
+        let Some(panel_bg) = draw_panel_box(grid, s.bounds, s.bg, s.border_color, clear_bg) else {
+            return;
+        };
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (sx0, sy0, sx1, sy1) = rect_bounds(s.signature_rect, cols, rows);
+        if sx0 < sx1 && sy0 < sy1 {
+            let fg = PackedColor::from_rgba_on(s.fg, panel_bg);
+            let active_fg = PackedColor::from_rgba_on(s.active_param_fg, panel_bg);
+            match s.active_param_byte_range {
+                Some((a, b)) if a < b && b <= s.signature_label.len() => {
+                    let prefix = &s.signature_label[..a];
+                    let active = &s.signature_label[a..b];
+                    let suffix = &s.signature_label[b..];
+                    let mut x = grid.write_text_clipped(
+                        sx0,
+                        sy0,
+                        sx1,
+                        prefix,
+                        fg,
+                        None,
+                        PackedColor::DEFAULT,
+                        CellFlags::empty(),
+                    );
+                    x = grid.write_text_clipped(
+                        x,
+                        sy0,
+                        sx1,
+                        active,
+                        active_fg,
+                        None,
+                        PackedColor::DEFAULT,
+                        CellFlags::BOLD,
+                    );
+                    grid.write_text_clipped(
+                        x,
+                        sy0,
+                        sx1,
+                        suffix,
+                        fg,
+                        None,
+                        PackedColor::DEFAULT,
+                        CellFlags::empty(),
+                    );
+                }
+                _ => {
+                    grid.write_text_clipped(
+                        sx0,
+                        sy0,
+                        sx1,
+                        &s.signature_label,
+                        fg,
+                        None,
+                        PackedColor::DEFAULT,
+                        CellFlags::empty(),
+                    );
+                }
+            }
+        }
+        if let (Some(doc), Some(drect)) = (&s.doc_line, s.doc_rect) {
+            let (dx0, dy0, dx1, dy1) = rect_bounds(drect, cols, rows);
+            if dx0 < dx1 && dy0 < dy1 {
+                let dfg = PackedColor::from_rgba_on(s.doc_fg, panel_bg);
+                grid.write_text_clipped(
+                    dx0,
+                    dy0,
+                    dx1,
+                    doc,
+                    dfg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::DIM,
+                );
+            }
+        }
+    }
+
+    fn project_rename(
+        &self,
+        r: &RenameOverlayFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        let Some(panel_bg) = draw_panel_box(grid, r.bounds, r.bg, r.border_color, clear_bg) else {
+            return;
+        };
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (tx0, ty0, tx1, ty1) = rect_bounds(r.title_rect, cols, rows);
+        if tx0 < tx1 && ty0 < ty1 {
+            let tfg = PackedColor::from_rgba_on(r.title_fg, panel_bg);
+            grid.write_text_clipped(
+                tx0,
+                ty0,
+                tx1,
+                &r.title,
+                tfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        }
+        self.project_mini_input(&r.input, panel_bg, grid, out);
+    }
+
+    fn project_file_op_prompt(
+        &self,
+        fp: &FileOpPromptFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        let Some(panel_bg) = draw_panel_box(grid, fp.bounds, fp.bg, fp.border_color, clear_bg)
+        else {
+            return;
+        };
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (tx0, ty0, tx1, ty1) = rect_bounds(fp.title_rect, cols, rows);
+        if tx0 < tx1 && ty0 < ty1 {
+            let tfg = PackedColor::from_rgba_on(fp.title_fg, panel_bg);
+            grid.write_text_clipped(
+                tx0,
+                ty0,
+                tx1,
+                &fp.title,
+                tfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        }
+        let (mx0, my0, mx1, my1) = rect_bounds(fp.message_rect, cols, rows);
+        if mx0 < mx1 && my0 < my1 {
+            let mfg = PackedColor::from_rgba_on(fp.message_fg, panel_bg);
+            grid.write_text_clipped(
+                mx0,
+                my0,
+                mx1,
+                &fp.message,
+                mfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+        }
+        if let Some(input) = &fp.input {
+            self.project_mini_input(input, panel_bg, grid, out);
+        }
+        if let (Some(err), Some(erect)) = (&fp.error, fp.error_rect) {
+            let (ex0, ey0, ex1, ey1) = rect_bounds(erect, cols, rows);
+            if ex0 < ex1 && ey0 < ey1 {
+                let efg = PackedColor::from_rgba_on(fp.error_fg, panel_bg);
+                grid.write_text_clipped(
+                    ex0,
+                    ey0,
+                    ex1,
+                    err,
+                    efg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::BOLD,
+                );
+            }
+        }
+        for btn in &fp.buttons {
+            self.project_button(btn, panel_bg, grid);
+        }
+    }
+
+    fn project_mini_input(
+        &self,
+        input: &MiniInputVisual,
+        parent_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (bx0, by0, bx1, by1) = rect_bounds(input.box_rect, cols, rows);
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+        let bg_rgba = blend_over(input.bg, parent_bg);
+        let bg = PackedColor::rgb(bg_rgba.r, bg_rgba.g, bg_rgba.b);
+        let fg = PackedColor::from_rgba_on(input.fg, bg_rgba);
+        grid.fill_rect(bx0, by0, bx1, by1, fg, bg);
+
+        let (tx0, ty0, tx1, ty1) = rect_bounds(input.text_rect, cols, rows);
+        if tx0 < tx1 && ty0 < ty1 {
+            if let Some(sel) = input.selection_rect {
+                let (sx0, sy0, sx1, sy1) = clip_rect_bounds(sel, tx0, ty0, tx1, ty1);
+                if sx0 < sx1 && sy0 < sy1 {
+                    grid.tint_bg_rect(sx0, sy0, sx1, sy1, input.selection_color, bg_rgba);
+                }
+            }
+
+            if input.text.is_empty() {
+                let pfg = PackedColor::from_rgba_on(input.placeholder_fg, bg_rgba);
+                grid.write_text_clipped(
+                    tx0,
+                    ty0,
+                    tx1,
+                    &input.placeholder,
+                    pfg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::DIM,
+                );
+            } else {
+                grid.write_text_clipped(
+                    tx0,
+                    ty0,
+                    tx1,
+                    &input.text,
+                    fg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::empty(),
+                );
+            }
+
+            if input.is_focused
+                && let Some(cur) = input.cursor_rect
+            {
+                let cx = (cur.x.round() as i32).clamp(i32::from(tx0), i32::from(tx1)) as u16;
+                let cy = coord_round(cur.y, rows).clamp(ty0, ty1.saturating_sub(1));
+                out.primary_cursor = Some((cx, cy));
+            }
+        }
+    }
+
+    fn project_button(
+        &self,
+        btn: &OverlayButtonVisual,
+        parent_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (bx0, by0, bx1, by1) = rect_bounds(btn.rect, cols, rows);
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+        let bg_rgba = blend_over(btn.bg, parent_bg);
+        let bg = PackedColor::rgb(bg_rgba.r, bg_rgba.g, bg_rgba.b);
+        let fg = PackedColor::from_rgba_on(btn.fg, bg_rgba);
+        grid.fill_rect(bx0, by0, bx1, by0 + 1, fg, bg);
+        let flags = if btn.is_active {
+            CellFlags::BOLD | CellFlags::UNDERLINE
+        } else {
+            CellFlags::empty()
+        };
+        grid.write_text_clipped(
+            bx0,
+            by0,
+            bx1,
+            &btn.label,
+            fg,
+            None,
+            PackedColor::DEFAULT,
+            flags,
+        );
+    }
+}
+
+fn draw_panel_box(
+    grid: &mut CellGrid,
+    bounds: Rect,
+    bg_rgba: koda_core::Rgba8,
+    border_rgba: koda_core::Rgba8,
+    clear_bg: koda_core::Rgba8,
+) -> Option<koda_core::Rgba8> {
+    let cols = grid.cols();
+    let rows = grid.rows();
+    let (x0, y0, x1, y1) = rect_bounds(bounds, cols, rows);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let resolved_bg = blend_over(bg_rgba, clear_bg);
+    let bg = PackedColor::rgb(resolved_bg.r, resolved_bg.g, resolved_bg.b);
+    let border = PackedColor::from_rgba_on(border_rgba, resolved_bg);
+    grid.fill_rect(x0, y0, x1, y1, border, bg);
+
+    if x1 - x0 >= 2 && y1 - y0 >= 2 {
+        let xr = x1 - 1;
+        let yb = y1 - 1;
+        grid.write_text_clipped(x0, y0, x1, "┌", border, None, PackedColor::DEFAULT, CellFlags::empty());
+        grid.write_text_clipped(xr, y0, x1, "┐", border, None, PackedColor::DEFAULT, CellFlags::empty());
+        grid.write_text_clipped(x0, yb, x1, "└", border, None, PackedColor::DEFAULT, CellFlags::empty());
+        grid.write_text_clipped(xr, yb, x1, "┘", border, None, PackedColor::DEFAULT, CellFlags::empty());
+        for c in (x0 + 1)..xr {
+            grid.write_text_clipped(c, y0, x1, "─", border, None, PackedColor::DEFAULT, CellFlags::empty());
+            grid.write_text_clipped(c, yb, x1, "─", border, None, PackedColor::DEFAULT, CellFlags::empty());
+        }
+        for r in (y0 + 1)..yb {
+            grid.write_text_clipped(x0, r, x1, "│", border, None, PackedColor::DEFAULT, CellFlags::empty());
+            grid.write_text_clipped(xr, r, x1, "│", border, None, PackedColor::DEFAULT, CellFlags::empty());
+        }
+    }
+
+    Some(resolved_bg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_matched_label(
+    grid: &mut CellGrid,
+    mut col: u16,
+    row: u16,
+    limit: u16,
+    label: &str,
+    match_indices: &[u32],
+    normal_fg: PackedColor,
+    match_fg: PackedColor,
+    base_flags: CellFlags,
+) -> u16 {
+    let mut match_pos = 0usize;
+    for (char_idx, grapheme) in koda_text::grapheme_clusters(label).enumerate() {
+        if col >= limit {
+            break;
+        }
+        let width = koda_text::terminal_grapheme_width(grapheme);
+        if width == 0 {
+            continue;
+        }
+        while match_pos < match_indices.len() && (match_indices[match_pos] as usize) < char_idx {
+            match_pos += 1;
+        }
+        let is_match = match_indices
+            .get(match_pos)
+            .is_some_and(|&idx| idx as usize == char_idx);
+        let fg = if is_match { match_fg } else { normal_fg };
+        let flags = if is_match {
+            base_flags | CellFlags::BOLD
+        } else {
+            base_flags
+        };
+        col = grid.write_text_clipped(
+            col,
+            row,
+            limit,
+            grapheme,
+            fg,
+            None,
+            PackedColor::DEFAULT,
+            flags,
+        );
+    }
+    col
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_pan_clipped_str(
+    grid: &mut CellGrid,
+    start_col: i32,
+    row: u16,
+    clip_left: u16,
+    clip_right: u16,
+    text: &str,
+    fg: PackedColor,
+    override_bg: Option<PackedColor>,
+    ul: PackedColor,
+    flags: CellFlags,
+) {
+    if row >= grid.rows() || clip_left >= clip_right {
+        return;
+    }
+    let left_i = i32::from(clip_left);
+    let right_i = i32::from(clip_right.min(grid.cols()));
+    let mut cur = start_col;
+    for grapheme in koda_text::grapheme_clusters(text) {
+        if cur >= right_i {
+            break;
+        }
+        let width = koda_text::terminal_grapheme_width(grapheme);
+        if width == 0 {
+            continue;
+        }
+        let w_i = i32::from(width);
+        if cur + w_i <= left_i {
+            cur += w_i;
+            continue;
+        }
+        if cur < left_i {
+            // Grafema wide cortado na borda esquerda do clip rect vira espaço limpo em `clip_left`.
+            let bg = override_bg.unwrap_or_else(|| {
+                grid.cell(clip_left, row)
+                    .map(|c| c.bg)
+                    .unwrap_or(PackedColor::DEFAULT)
+            });
+            grid.set_space(clip_left, row, fg, bg);
+            cur += w_i;
+            continue;
+        }
+        let bg = override_bg.unwrap_or_else(|| {
+            grid.cell(cur as u16, row)
+                .map(|c| c.bg)
+                .unwrap_or(PackedColor::DEFAULT)
+        });
+        let adv = grid.set_grapheme(
+            cur as u16,
+            row,
+            grapheme,
+            width,
+            clip_right,
+            super::cell_grid::CellStyle { fg, bg, ul, flags },
+        );
+        cur += i32::from(adv.max(1));
+    }
+}
+
+#[inline]
+fn coord_round(v: f32, max: u16) -> u16 {
+    if !v.is_finite() || v <= 0.0 {
+        0
+    } else if v >= f32::from(max) {
+        max
+    } else {
+        v.round() as u16
+    }
+}
+
+#[inline]
+fn rect_bounds(rect: Rect, cols: u16, rows: u16) -> (u16, u16, u16, u16) {
+    (
+        coord_round(rect.x, cols),
+        coord_round(rect.y, rows),
+        coord_round(rect.right(), cols),
+        coord_round(rect.bottom(), rows),
+    )
+}
+
+#[inline]
+fn clip_rect_bounds(rect: Rect, cx0: u16, cy0: u16, cx1: u16, cy1: u16) -> (u16, u16, u16, u16) {
+    let (x0, y0, x1, y1) = rect_bounds(rect, cx1, cy1);
+    (x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1))
+}
+
+#[inline]
+fn format_u32_stack(mut val: u32, buf: &mut [u8; 16]) -> &str {
+    let mut pos = buf.len();
+    if val == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while val > 0 && pos > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (val % 10) as u8;
+            val /= 10;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+#[inline]
+fn str_display_width(s: &str) -> u16 {
+    let mut w = 0u16;
+    for g in koda_text::grapheme_clusters(s) {
+        w = w.saturating_add(u16::from(koda_text::terminal_grapheme_width(g)));
+    }
+    w
+}

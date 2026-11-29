@@ -7,6 +7,9 @@
 //!
 //! Consulte `AGENTS.md` (§8) e `docs/architecture/ADR-008-tui-and-shared-runtime.md`.
 
+pub mod app;
 pub mod backend;
+pub mod clipboard;
 pub mod input;
 pub mod probe;
+pub mod render;

@@ -122,6 +122,20 @@ impl TerminalCapabilities {
     pub const fn kitty_alternate_keys(&self) -> bool {
         (self.kitty_flags & 4) != 0
     }
+
+    /// Reaplica configurações `[tui]` após *hot-reload* preservando as flags sondadas no startup.
+    #[must_use]
+    pub fn apply_tui_config(&self, tui: TuiConfig, env: &ProbeEnv) -> Self {
+        let mut next = self.clone();
+        next.color_mode = resolve_color_mode(tui.color_mode, env, self.xtversion.as_deref());
+        next.undercurl = resolve_undercurl(tui.undercurl, env, self.xtversion.as_deref());
+        next.osc52_tmux_dcs = match tui.osc52_tmux_passthrough {
+            Osc52TmuxPassthrough::Auto => env.in_tmux,
+            Osc52TmuxPassthrough::Raw => false,
+            Osc52TmuxPassthrough::Dcs => true,
+        };
+        next
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

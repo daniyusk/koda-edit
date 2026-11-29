@@ -57,6 +57,18 @@ impl SidebarDock {
         }
     }
 
+    /// Configura limites em unidades de célula de terminal (`16..=60` colunas) para o frontend TUI.
+    #[inline]
+    pub fn set_cell_unit_bounds(&mut self, width_cells: f32) {
+        self.min_width_px = 16.0;
+        self.max_width_px = 60.0;
+        self.width_logical_px = if width_cells.is_finite() {
+            width_cells.clamp(16.0, 60.0)
+        } else {
+            28.0
+        };
+    }
+
     /// Alterna a visibilidade da barra lateral, retornando o novo estado (`true` = visível).
     #[inline]
     pub fn toggle(&mut self) -> bool {
@@ -98,7 +110,11 @@ impl SidebarDock {
         }
         let sf = sanitize_scale(scale_factor);
         let divider_w = (SIDEBAR_DIVIDER_PX * sf).round().max(1.0);
-        let min_bsp_w = (MIN_BSP_WIDTH_LOGICAL_PX * sf).round();
+        let min_bsp_w = if self.min_width_px < 100.0 {
+            20.0
+        } else {
+            (MIN_BSP_WIDTH_LOGICAL_PX * sf).round()
+        };
         let max_allowed = (bounds.width - divider_w - min_bsp_w).max(0.0);
         if max_allowed <= 0.0 {
             return (None, None, bounds);

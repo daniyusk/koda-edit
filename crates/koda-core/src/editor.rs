@@ -461,6 +461,32 @@ impl EditorCore {
         self.theme = theme;
     }
 
+    /// Indica se o editor opera com unidades de célula (`1.0 × 1.0`, frontend TUI).
+    #[inline]
+    pub(crate) fn is_cell_mode(&self) -> bool {
+        self.config.line_height_px <= 2.0
+    }
+
+    /// Ajusta métricas geométricas de [`EditorConfig`] e [`SidebarDock`] para
+    /// coordenadas unitárias (`1.0 × 1.0` célula) do frontend terminal TUI.
+    pub fn configure_tui_cell_metrics(&mut self) {
+        let cfg = Arc::make_mut(&mut self.config);
+        cfg.line_height_px = 1.0;
+        cfg.gutter_padding_px = 1.0;
+        cfg.status_bar_height_px = 1.0;
+        cfg.tab_bar_height_px = 1.0;
+        cfg.scrollbar_width_px = 1.0;
+        cfg.pane_divider_px = 1.0;
+        cfg.cursor_width_px = 1.0;
+        cfg.ui_scale_factor = 1.0;
+        cfg.smooth_scroll = false;
+        cfg.sidebar_width_px = 28.0;
+        let tab_size = cfg.tab_size;
+        let word_wrap = cfg.word_wrap;
+        self.sidebar_dock.set_cell_unit_bounds(28.0);
+        self.workspace.apply_view_preferences(tab_size, word_wrap);
+    }
+
     /// Referência somente-leitura à [`EditorConfig`] ativa.
     #[inline]
     pub fn config(&self) -> &EditorConfig {
@@ -4393,6 +4419,7 @@ impl EditorCore {
         rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<TabBarFrame> {
+        let cell_mode = self.is_cell_mode();
         let workspace = &self.workspace;
         let theme = &self.theme;
         let hit_layout = &mut self.hit_layout;
@@ -4411,11 +4438,27 @@ impl EditorCore {
 
         hit_layout.push_tab(rect, HitTarget::TabBar { pane_id });
 
-        let cell_w = measurer.nominal_cell_width().max(6.0);
-        let pad_x = (cell_w * 1.4).round();
-        let close_w = (cell_w * 2.2).max(18.0).round();
-        let min_tab_w = (cell_w * 12.0).max(96.0).round();
-        let max_tab_w = (cell_w * 28.0).max(220.0).round();
+        let cell_w = if cell_mode {
+            1.0
+        } else {
+            measurer.nominal_cell_width().max(6.0)
+        };
+        let pad_x = if cell_mode { 1.0 } else { (cell_w * 1.4).round() };
+        let close_w = if cell_mode {
+            2.0
+        } else {
+            (cell_w * 2.2).max(18.0).round()
+        };
+        let min_tab_w = if cell_mode {
+            10.0
+        } else {
+            (cell_w * 12.0).max(96.0).round()
+        };
+        let max_tab_w = if cell_mode {
+            28.0
+        } else {
+            (cell_w * 28.0).max(220.0).round()
+        };
 
         let mut tab_bar = scratch.take_tab_bar(pane_id);
         tab_bar.is_focused = is_focused;
@@ -5078,22 +5121,32 @@ impl EditorCore {
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<FindReplaceOverlayFrame> {
-        if workspace_rect.width < 180.0 || workspace_rect.height < 60.0 {
+        let cell_mode = self.is_cell_mode();
+        let (min_w, min_h) = if cell_mode { (40.0, 4.0) } else { (180.0, 60.0) };
+        if workspace_rect.width < min_w || workspace_rect.height < min_h {
             return None;
         }
-        let lh = self.config.line_height_px.max(16.0);
-        let row_h = (lh + 8.0).round();
-        let pad = 8.0;
-        let gap = 6.0;
+        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
+        let row_h = if cell_mode { 1.0 } else { (lh + 8.0).round() };
+        let pad = if cell_mode { 1.0 } else { 8.0 };
+        let gap = if cell_mode { 1.0 } else { 6.0 };
         let show_replace = self.find_state.show_replace;
-        let panel_w = (workspace_rect.width - 24.0).clamp(260.0, 520.0).round();
+        let panel_w = if cell_mode {
+            (workspace_rect.width - 4.0).clamp(36.0, 64.0).round()
+        } else {
+            (workspace_rect.width - 24.0).clamp(260.0, 520.0).round()
+        };
         let panel_h = if show_replace {
             pad * 2.0 + row_h * 2.0 + gap
         } else {
             pad * 2.0 + row_h
         };
-        let panel_x = (workspace_rect.right() - panel_w - 18.0).max(workspace_rect.x + 8.0);
-        let panel_y = workspace_rect.y + self.config.tab_bar_height_px + 8.0;
+        let panel_x = if cell_mode {
+            (workspace_rect.right() - panel_w - 1.0).max(workspace_rect.x + 1.0)
+        } else {
+            (workspace_rect.right() - panel_w - 18.0).max(workspace_rect.x + 8.0)
+        };
+        let panel_y = workspace_rect.y + self.config.tab_bar_height_px + if cell_mode { 0.0 } else { 8.0 };
         let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
         let bg = self.theme.bg_or_fg(ThemeRole::OverlayBg);
@@ -5108,10 +5161,10 @@ impl EditorCore {
 
         // Linha 1: Query input + contador + botões [Aa] [.*] [↑] [↓] [×]
         let btn_h = row_h;
-        let btn_w = (lh * 1.4).max(26.0).round();
-        let counter_w = (lh * 4.4).max(76.0).round();
+        let btn_w = if cell_mode { 2.0 } else { (lh * 1.4).max(26.0).round() };
+        let counter_w = if cell_mode { 8.0 } else { (lh * 4.4).max(76.0).round() };
         let right_controls_w = counter_w + btn_w * 5.0 + gap * 5.0;
-        let query_w = (panel_w - pad * 2.0 - right_controls_w - gap).max(90.0);
+        let query_w = (panel_w - pad * 2.0 - right_controls_w - gap).max(if cell_mode { 8.0 } else { 90.0 });
 
         let row1_y = panel_y + pad;
         let query_box = Rect::new(panel_x + pad, row1_y, query_w, row_h);
@@ -5176,9 +5229,10 @@ impl EditorCore {
         // Linha 2 (opcional): Replace input + botões [Replace] [All]
         let replace_input = if show_replace {
             let row2_y = row1_y + row_h + gap;
-            let repl_btn_w = (lh * 3.5).max(62.0).round();
-            let all_btn_w = (lh * 2.2).max(40.0).round();
-            let repl_input_w = (panel_w - pad * 2.0 - repl_btn_w - all_btn_w - gap * 2.0).max(90.0);
+            let repl_btn_w = if cell_mode { 7.0 } else { (lh * 3.5).max(62.0).round() };
+            let all_btn_w = if cell_mode { 3.0 } else { (lh * 2.2).max(40.0).round() };
+            let repl_input_w = (panel_w - pad * 2.0 - repl_btn_w - all_btn_w - gap * 2.0)
+                .max(if cell_mode { 8.0 } else { 90.0 });
             let repl_box = Rect::new(panel_x + pad, row2_y, repl_input_w, row_h);
             let repl_focused = self.focus == FocusTarget::Overlay
                 && self.active_overlay == Some(ActiveOverlay::FindReplace)
@@ -5250,25 +5304,38 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
     ) -> Option<PickerOverlayFrame> {
         let picker = self.picker_state.as_ref()?.clone();
-        if workspace_rect.width < 200.0 || workspace_rect.height < 100.0 {
+        let cell_mode = self.is_cell_mode();
+        let (min_w, min_h) = if cell_mode { (36.0, 6.0) } else { (200.0, 100.0) };
+        if workspace_rect.width < min_w || workspace_rect.height < min_h {
             return None;
         }
 
-        let lh = self.config.line_height_px.max(16.0);
-        let input_h = (lh + 10.0).round();
-        let item_h = (lh + 6.0).round();
-        let pad = 8.0;
+        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
+        let input_h = if cell_mode { 1.0 } else { (lh + 10.0).round() };
+        let item_h = if cell_mode { 1.0 } else { (lh + 6.0).round() };
+        let pad = if cell_mode { 1.0 } else { 8.0 };
         let visible_count = picker
             .items
             .len()
             .saturating_sub(picker.scroll_offset)
             .min(PickerState::MAX_VISIBLE_ROWS);
 
-        let panel_w = (workspace_rect.width - 40.0).clamp(280.0, 640.0).round();
-        let panel_h = (pad * 2.0 + input_h + if visible_count > 0 { 6.0 + (visible_count as f32) * item_h } else { 0.0 })
-            .min(workspace_rect.height - 24.0);
+        let list_gap = if cell_mode { 1.0 } else { 6.0 };
+        let panel_w = if cell_mode {
+            (workspace_rect.width - 8.0).clamp(32.0, 72.0).round()
+        } else {
+            (workspace_rect.width - 40.0).clamp(280.0, 640.0).round()
+        };
+        let panel_h = (pad * 2.0
+            + input_h
+            + if visible_count > 0 {
+                list_gap + (visible_count as f32) * item_h
+            } else {
+                0.0
+            })
+        .min((workspace_rect.height - if cell_mode { 2.0 } else { 24.0 }).max(3.0));
         let panel_x = (workspace_rect.x + (workspace_rect.width - panel_w) * 0.5).round();
-        let panel_y = (workspace_rect.y + 36.0).round();
+        let panel_y = (workspace_rect.y + if cell_mode { 1.0 } else { 36.0 }).round();
         let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
         let bg = self.theme.bg_or_fg(ThemeRole::OverlayBg);
@@ -5285,11 +5352,12 @@ impl EditorCore {
             .push_overlay(workspace_rect, HitTarget::PickerBackdrop);
         self.hit_layout.push_overlay(bounds, HitTarget::OverlayPanel);
 
-        let status_w = (lh * 5.0).max(88.0).round();
+        let status_w = if cell_mode { 12.0 } else { (lh * 5.0).max(88.0).round() };
         let input_box = Rect::new(
             panel_x + pad,
             panel_y + pad,
-            (panel_w - pad * 2.0 - status_w - 6.0).max(120.0),
+            (panel_w - pad * 2.0 - status_w - if cell_mode { 1.0 } else { 6.0 })
+                .max(if cell_mode { 10.0 } else { 120.0 }),
             input_h,
         );
         let input_visual = self.build_mini_input_visual(
@@ -5309,7 +5377,12 @@ impl EditorCore {
             },
         );
 
-        let status_rect = Rect::new(input_box.right() + 6.0, panel_y + pad, status_w, input_h);
+        let status_rect = Rect::new(
+            input_box.right() + if cell_mode { 1.0 } else { 6.0 },
+            panel_y + pad,
+            status_w,
+            input_h,
+        );
         let status_text = if picker.indexing {
             CompactString::new(format!("Indexing ({})", picker.total_candidates))
         } else {
@@ -5317,7 +5390,7 @@ impl EditorCore {
         };
 
         let mut items = Vec::with_capacity(visible_count);
-        let list_y = input_box.bottom() + 6.0;
+        let list_y = input_box.bottom() + list_gap;
         for row_i in 0..visible_count {
             let abs_idx = picker.scroll_offset + row_i;
             let Some(item) = picker.items.get(abs_idx) else {
@@ -5374,24 +5447,33 @@ impl EditorCore {
         placeholder_fg: Rgba8,
         measurer: &dyn TextMeasurer,
     ) -> MiniInputVisual {
-        let pad_x = 6.0;
+        let cell_mode = self.is_cell_mode();
+        let (pad_x, pad_y) = if cell_mode { (0.0, 0.0) } else { (6.0, 2.0) };
         let text_rect = Rect::new(
             box_rect.x + pad_x,
-            box_rect.y + 2.0,
+            box_rect.y + pad_y,
             (box_rect.width - pad_x * 2.0).max(0.0),
-            (box_rect.height - 4.0).max(0.0),
+            (box_rect.height - pad_y * 2.0).max(0.0),
         );
         let text = input.text();
-        let cursor_w = self.config.cursor_width_px.max(1.5);
+        let cursor_w = if cell_mode {
+            1.0
+        } else {
+            self.config.cursor_width_px.max(1.5)
+        };
         let cursor_prefix = &text[..input.cursor().min(text.len())];
         let (_, cursor_x_off) = measurer.fit_prefix(cursor_prefix, 0.0, f32::INFINITY);
 
         let cursor_rect = is_focused.then(|| {
             Rect::new(
-                (text_rect.x + cursor_x_off).min(text_rect.right() - cursor_w),
-                text_rect.y + 2.0,
+                (text_rect.x + cursor_x_off).min((text_rect.right() - cursor_w).max(text_rect.x)),
+                text_rect.y + pad_y,
                 cursor_w,
-                (text_rect.height - 4.0).max(4.0),
+                if cell_mode {
+                    1.0
+                } else {
+                    (text_rect.height - 4.0).max(4.0)
+                },
             )
         });
 
@@ -5401,7 +5483,16 @@ impl EditorCore {
             let left = (text_rect.x + x0).clamp(text_rect.x, text_rect.right());
             let right = (text_rect.x + x1).clamp(text_rect.x, text_rect.right());
             (right > left).then(|| {
-                Rect::new(left, text_rect.y + 2.0, right - left, (text_rect.height - 4.0).max(4.0))
+                Rect::new(
+                    left,
+                    text_rect.y + pad_y,
+                    right - left,
+                    if cell_mode {
+                        1.0
+                    } else {
+                        (text_rect.height - 4.0).max(4.0)
+                    },
+                )
             })
         });
 
@@ -5544,7 +5635,8 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
     ) -> (Rect, Rect, Option<Rect>) {
         let sb_w = self.config.scrollbar_width_px.max(0.0);
-        let (body_w, scrollbar_rect) = if sb_w > 0.0 && content_rect.width > sb_w + 40.0 {
+        let min_body_w = if self.is_cell_mode() { 10.0 } else { 40.0 };
+        let (body_w, scrollbar_rect) = if sb_w > 0.0 && content_rect.width > sb_w + min_body_w {
             let bw = content_rect.width - sb_w;
             (
                 bw,

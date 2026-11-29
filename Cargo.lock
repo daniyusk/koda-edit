@@ -1346,6 +1346,7 @@ name = "koda-tui"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "dhat",
  "koda-core",
  "koda-runtime",
  "koda-text",

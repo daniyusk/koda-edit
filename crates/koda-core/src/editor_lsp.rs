@@ -1890,8 +1890,9 @@ impl EditorCore {
         let (_, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
         let doc_id = self.workspace.view(view_id)?.doc_id();
         let total_lines = self.workspace.document(doc_id)?.buffer().line_count();
+        let cell_mode = self.is_cell_mode();
         let (_, text_rect, _) = self.pane_sub_rects(content_rect, total_lines, measurer);
-        let lh = self.config.line_height_px.max(16.0);
+        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
         let view = self.workspace.view_mut(view_id)?;
         let dp = view.buffer_to_display(anchor_offset, measurer).ok()?;
         let x = (text_rect.x + (dp.x - view.scroll_x)).clamp(text_rect.x, text_rect.right());
@@ -1906,15 +1907,16 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
     ) -> Option<CompletionOverlayFrame> {
         let session = self.completion_session.as_ref()?.clone();
-        if session.filtered.is_empty() || workspace_rect.width < 180.0 {
+        let cell_mode = self.is_cell_mode();
+        if session.filtered.is_empty() || workspace_rect.width < if cell_mode { 30.0 } else { 180.0 } {
             return None;
         }
         let anchor =
             self.anchor_screen_rect(session.view_id, session.trigger_offset, workspace_rect, measurer)?;
 
-        let lh = self.config.line_height_px.max(16.0);
-        let item_h = (lh + 4.0).round();
-        let pad = 6.0;
+        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
+        let item_h = if cell_mode { 1.0 } else { (lh + 4.0).round() };
+        let pad = if cell_mode { 1.0 } else { 6.0 };
         let visible_count = session
             .filtered
             .len()
@@ -1931,25 +1933,31 @@ impl EditorCore {
         });
 
         let footer_h = if selected_footer.is_some() {
-            item_h + 2.0
+            item_h + if cell_mode { 0.0 } else { 2.0 }
         } else {
             0.0
         };
-        let panel_w = (workspace_rect.width - 24.0).clamp(260.0, 460.0).round();
+        let panel_w = if cell_mode {
+            (workspace_rect.width - 2.0).clamp(24.0, 56.0).round()
+        } else {
+            (workspace_rect.width - 24.0).clamp(260.0, 460.0).round()
+        };
         let panel_h = (pad * 2.0 + (visible_count as f32) * item_h + footer_h)
-            .min(workspace_rect.height - 16.0);
+            .min((workspace_rect.height - if cell_mode { 2.0 } else { 16.0 }).max(3.0));
 
+        let margin = if cell_mode { 1.0 } else { 8.0 };
         let panel_x = anchor
             .x
-            .min(workspace_rect.right() - panel_w - 8.0)
-            .max(workspace_rect.x + 8.0)
+            .min(workspace_rect.right() - panel_w - margin)
+            .max(workspace_rect.x + margin)
             .round();
         // Posiciona abaixo do cursor; se faltar espaço, posiciona acima.
-        let below_y = anchor.bottom() + 2.0;
+        let gap_y = if cell_mode { 0.0 } else { 2.0 };
+        let below_y = anchor.bottom() + gap_y;
         let panel_y = if below_y + panel_h <= workspace_rect.bottom() {
             below_y
         } else {
-            (anchor.y - panel_h - 2.0).max(workspace_rect.y + 4.0)
+            (anchor.y - panel_h - gap_y).max(workspace_rect.y + if cell_mode { 0.0 } else { 4.0 })
         }
         .round();
         let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
@@ -2033,7 +2041,8 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
     ) -> Option<HoverCardFrame> {
         let hover = self.hover_card.as_ref()?.clone();
-        if hover.markdown.trim().is_empty() || workspace_rect.width < 180.0 {
+        let cell_mode = self.is_cell_mode();
+        if hover.markdown.trim().is_empty() || workspace_rect.width < if cell_mode { 30.0 } else { 180.0 } {
             return None;
         }
         let anchor =
@@ -2044,20 +2053,26 @@ impl EditorCore {
             return None;
         }
 
-        let lh = self.config.line_height_px.max(16.0);
-        let cell_w = measurer.nominal_cell_width().max(7.0);
-        let pad = 8.0;
+        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
+        let cell_w = if cell_mode { 1.0 } else { measurer.nominal_cell_width().max(7.0) };
+        let pad = if cell_mode { 1.0 } else { 8.0 };
         let max_chars = formatted
             .iter()
             .map(|(text, _)| text.chars().count())
             .max()
             .unwrap_or(16)
             .clamp(16, MAX_CARD_LINE_CHARS);
-        let panel_w = ((max_chars as f32) * cell_w + pad * 2.0 + 8.0)
-            .clamp(180.0, (workspace_rect.width - 24.0).min(560.0))
-            .round();
+        let panel_w = if cell_mode {
+            ((max_chars as f32) * cell_w + pad * 2.0)
+                .clamp(24.0, (workspace_rect.width - 2.0).max(24.0))
+                .round()
+        } else {
+            ((max_chars as f32) * cell_w + pad * 2.0 + 8.0)
+                .clamp(180.0, (workspace_rect.width - 24.0).min(560.0))
+                .round()
+        };
         let panel_h = (pad * 2.0 + (formatted.len() as f32) * lh)
-            .min(workspace_rect.height - 16.0)
+            .min((workspace_rect.height - if cell_mode { 2.0 } else { 16.0 }).max(3.0))
             .round();
 
         let panel_x = anchor
@@ -2138,9 +2153,10 @@ impl EditorCore {
             .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
             .map(|l| CompactString::new(truncate_chars(l.trim(), MAX_CARD_LINE_CHARS)));
 
-        let lh = self.config.line_height_px.max(16.0);
-        let cell_w = measurer.nominal_cell_width().max(7.0);
-        let pad = 8.0;
+        let cell_mode = self.is_cell_mode();
+        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
+        let cell_w = if cell_mode { 1.0 } else { measurer.nominal_cell_width().max(7.0) };
+        let pad = if cell_mode { 1.0 } else { 8.0 };
         let sig_label = CompactString::new(truncate_chars(&active_sig.label, MAX_CARD_LINE_CHARS));
         let clamped_range = active_param_byte_range.filter(|&(a, b)| {
             a < b && b <= sig_label.len() && sig_label.is_char_boundary(a) && sig_label.is_char_boundary(b)
@@ -2152,9 +2168,15 @@ impl EditorCore {
             .max(doc_line.as_ref().map_or(0, |d| d.chars().count()))
             .clamp(16, MAX_CARD_LINE_CHARS);
         let line_count = if doc_line.is_some() { 2 } else { 1 };
-        let panel_w = ((max_chars as f32) * cell_w + pad * 2.0 + 8.0)
-            .clamp(180.0, (workspace_rect.width - 24.0).min(580.0))
-            .round();
+        let panel_w = if cell_mode {
+            ((max_chars as f32) * cell_w + pad * 2.0)
+                .clamp(24.0, (workspace_rect.width - 2.0).max(24.0))
+                .round()
+        } else {
+            ((max_chars as f32) * cell_w + pad * 2.0 + 8.0)
+                .clamp(180.0, (workspace_rect.width - 24.0).min(580.0))
+                .round()
+        };
         let panel_h = (pad * 2.0 + (line_count as f32) * lh).round();
 
         let panel_x = anchor
@@ -2206,11 +2228,16 @@ impl EditorCore {
             .anchor_screen_rect(prompt.view_id, prompt.anchor_offset, workspace_rect, measurer)
             .unwrap_or_else(|| Rect::new(workspace_rect.x + 80.0, workspace_rect.y + 60.0, 2.0, 20.0));
 
-        let lh = self.config.line_height_px.max(16.0);
-        let input_h = (lh + 8.0).round();
-        let pad = 8.0;
-        let panel_w = 300.0f32.min((workspace_rect.width - 16.0).max(160.0));
-        let panel_h = (pad * 2.0 + lh + 4.0 + input_h).round();
+        let cell_mode = self.is_cell_mode();
+        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
+        let input_h = if cell_mode { 1.0 } else { (lh + 8.0).round() };
+        let pad = if cell_mode { 1.0 } else { 8.0 };
+        let panel_w = if cell_mode {
+            34.0f32.min((workspace_rect.width - 4.0).max(20.0))
+        } else {
+            300.0f32.min((workspace_rect.width - 16.0).max(160.0))
+        };
+        let panel_h = (pad * 2.0 + lh + if cell_mode { 0.0 } else { 4.0 } + input_h).round();
         let panel_x = anchor
             .x
             .min(workspace_rect.right() - panel_w - 8.0)

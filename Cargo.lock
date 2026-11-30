@@ -1331,7 +1331,11 @@ version = "0.1.0"
 dependencies = [
  "koda-core",
  "koda-text",
+ "parking_lot",
+ "proptest",
+ "rustix 1.1.6",
  "vte",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

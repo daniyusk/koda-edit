@@ -1,0 +1,17 @@
+PackageIdentifier: KodaEdit.Koda
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: koda-edit authors
+PublisherUrl: https://github.com/koda-edit/koda-edit
+PackageName: Koda
+PackageUrl: https://github.com/koda-edit/koda-edit
+License: MIT
+ShortDescription: High-performance GPU and terminal code editor built in Rust.
+Description: Koda is a privacy-first GPU and native terminal code editor built on a 2D-virtualized text engine with integrated PTY terminal and offline Tree-sitter language packs.
+Tags:
+  - editor
+  - code
+  - terminal
+  - rust
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

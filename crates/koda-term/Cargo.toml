@@ -34,4 +34,9 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+gungraun = "0.20.0"
 proptest = "1.7"
+
+[[bench]]
+name = "gungraun_benches"
+harness = false

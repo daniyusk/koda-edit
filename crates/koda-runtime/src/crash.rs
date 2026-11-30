@@ -226,7 +226,11 @@ fn write_panic_report(
     let _ = writeln!(body, "\nbacktrace:");
     let _ = writeln!(body, "{bt}");
 
-    write_rotated_crash_file(&state.crashes_dir, &format!("crash-{ts}-{pid}.txt"), body.as_bytes())
+    write_rotated_crash_file(
+        &state.crashes_dir,
+        &format!("crash-{ts}-{pid}.txt"),
+        body.as_bytes(),
+    )
 }
 
 fn write_rotated_crash_file(dir: &Path, filename: &str, raw_bytes: &[u8]) -> Option<PathBuf> {
@@ -588,7 +592,11 @@ mod platform {
             while val > 0 {
                 i -= 1;
                 let nib = (val & 0xf) as u8;
-                tmp[i] = if nib < 10 { b'0' + nib } else { b'a' + (nib - 10) };
+                tmp[i] = if nib < 10 {
+                    b'0' + nib
+                } else {
+                    b'a' + (nib - 10)
+                };
                 val >>= 4;
             }
         }
@@ -640,9 +648,7 @@ mod platform {
         }
     }
 
-    unsafe extern "system" fn windows_exception_filter(
-        info: *const EXCEPTION_POINTERS,
-    ) -> i32 {
+    unsafe extern "system" fn windows_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
         if CRASHING
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -663,7 +669,12 @@ mod platform {
             let rec = unsafe { (*info).ExceptionRecord };
             if !rec.is_null() {
                 // SAFETY: `ExceptionRecord` é não-nulo e válido para leitura.
-                unsafe { ((*rec).ExceptionCode as u32, (*rec).ExceptionAddress as usize) }
+                unsafe {
+                    (
+                        (*rec).ExceptionCode as u32,
+                        (*rec).ExceptionAddress as usize,
+                    )
+                }
             } else {
                 (0, 0)
             }
@@ -736,7 +747,8 @@ mod tests {
 
     #[test]
     fn unseen_crash_notice_triggers_once_per_new_report() {
-        let data_dir = std::env::temp_dir().join(format!("koda_crash_notice_{}", std::process::id()));
+        let data_dir =
+            std::env::temp_dir().join(format!("koda_crash_notice_{}", std::process::id()));
         let _ = fs::remove_dir_all(&data_dir);
         let cdir = crashes_dir_from(&data_dir);
         assert!(take_unseen_crash_notice(&data_dir).is_none());

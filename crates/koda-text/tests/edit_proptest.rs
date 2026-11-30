@@ -229,11 +229,12 @@ proptest! {
 
         let initial_sel = SelectionSet::point(ByteOffset::ZERO);
         let mut sel = initial_sel.clone();
+        let mut last_recorded_sel = initial_sel.clone();
         let mut history = History::with_coalesce_window(sel.clone(), Duration::from_millis(250));
         let mut now = Instant::now();
 
         for action in actions {
-            match action {
+            let rev_created = match action {
                 EditAction::MultiReplace {
                     raw_cursors,
                     primary_seed,
@@ -250,6 +251,7 @@ proptest! {
                         .apply_at(&mut buf, &mut sel, Some(&mut history), now)
                         .expect("apply replace");
                     apply_and_verify_events(&mut byte_shadow, &mut lsp_shadow, &res.events);
+                    res.revision.is_some()
                 }
                 EditAction::TypeAtCurrent { text, delay_ms } => {
                     now += Duration::from_millis(u64::from(delay_ms));
@@ -258,6 +260,7 @@ proptest! {
                         .apply_at(&mut buf, &mut sel, Some(&mut history), now)
                         .expect("apply type");
                     apply_and_verify_events(&mut byte_shadow, &mut lsp_shadow, &res.events);
+                    res.revision.is_some()
                 }
                 EditAction::DeleteBackward { delay_ms } => {
                     now += Duration::from_millis(u64::from(delay_ms));
@@ -266,6 +269,7 @@ proptest! {
                         .apply_at(&mut buf, &mut sel, Some(&mut history), now)
                         .expect("apply backspace");
                     apply_and_verify_events(&mut byte_shadow, &mut lsp_shadow, &res.events);
+                    res.revision.is_some()
                 }
                 EditAction::DeleteForward { delay_ms } => {
                     now += Duration::from_millis(u64::from(delay_ms));
@@ -274,17 +278,21 @@ proptest! {
                         .apply_at(&mut buf, &mut sel, Some(&mut history), now)
                         .expect("apply delete");
                     apply_and_verify_events(&mut byte_shadow, &mut lsp_shadow, &res.events);
+                    res.revision.is_some()
                 }
-            }
+            };
 
             assert_selection_invariants(&sel, &buf);
+            if rev_created {
+                last_recorded_sel = sel.clone();
+            }
             prop_assert_eq!(buf.to_string(), byte_shadow.clone());
             prop_assert_eq!(lsp_shadow.clone(), byte_shadow.clone());
         }
 
         let tip_text = buf.to_string();
         let tip_rev = history.current_revision();
-        let tip_sel = sel.clone();
+        let tip_sel = last_recorded_sel;
 
         // Guarda a seleção esperada ao atingir a raiz (se houve ao menos 1 revisão,
         // `undo` da primeira revisão restaura o `selection_before` da primeira revisão).

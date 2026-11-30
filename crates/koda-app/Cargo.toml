@@ -45,3 +45,84 @@ arboard = { version = "3.7", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+
+[package.metadata.deb]
+name = "koda-edit"
+maintainer = "koda-edit authors <maintainers@koda-edit.dev>"
+copyright = "2026, koda-edit authors"
+license-file = ["../../LICENSE", "0"]
+extended-description = "High-performance GPU and terminal code editor built on a 2D-virtualized Rust text engine with integrated native terminal and offline Tree-sitter language packs."
+section = "editors"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["../../target/dist/koda", "usr/bin/koda", "755"],
+    ["../../target/dist/koda-tui", "usr/bin/koda-tui", "755"],
+    ["../../packaging/linux/koda.desktop", "usr/share/applications/koda.desktop", "644"],
+    ["../../packaging/icons/koda.svg", "usr/share/icons/hicolor/scalable/apps/koda.svg", "644"],
+    ["../../extensions/rust/plugin.toml", "usr/share/koda/extensions/rust/plugin.toml", "644"],
+    ["../../extensions/rust/config.toml", "usr/share/koda/extensions/rust/config.toml", "644"],
+    ["../../extensions/rust/queries/highlights.scm", "usr/share/koda/extensions/rust/queries/highlights.scm", "644"],
+    ["../../extensions/rust/queries/folds.scm", "usr/share/koda/extensions/rust/queries/folds.scm", "644"],
+    ["../../extensions/python/plugin.toml", "usr/share/koda/extensions/python/plugin.toml", "644"],
+    ["../../extensions/python/config.toml", "usr/share/koda/extensions/python/config.toml", "644"],
+    ["../../extensions/python/queries/highlights.scm", "usr/share/koda/extensions/python/queries/highlights.scm", "644"],
+    ["../../extensions/python/queries/folds.scm", "usr/share/koda/extensions/python/queries/folds.scm", "644"],
+    ["../../extensions/typescript/plugin.toml", "usr/share/koda/extensions/typescript/plugin.toml", "644"],
+    ["../../extensions/typescript/config.toml", "usr/share/koda/extensions/typescript/config.toml", "644"],
+    ["../../extensions/typescript/queries/highlights.scm", "usr/share/koda/extensions/typescript/queries/highlights.scm", "644"],
+    ["../../extensions/typescript/queries/folds.scm", "usr/share/koda/extensions/typescript/queries/folds.scm", "644"],
+    ["../../extensions/cpp/plugin.toml", "usr/share/koda/extensions/cpp/plugin.toml", "644"],
+    ["../../extensions/cpp/config.toml", "usr/share/koda/extensions/cpp/config.toml", "644"],
+    ["../../extensions/cpp/queries/highlights.scm", "usr/share/koda/extensions/cpp/queries/highlights.scm", "644"],
+    ["../../extensions/cpp/queries/folds.scm", "usr/share/koda/extensions/cpp/queries/folds.scm", "644"],
+    ["../../extensions/markdown/plugin.toml", "usr/share/koda/extensions/markdown/plugin.toml", "644"],
+    ["../../extensions/markdown/config.toml", "usr/share/koda/extensions/markdown/config.toml", "644"],
+    ["../../extensions/markdown/queries/highlights.scm", "usr/share/koda/extensions/markdown/queries/highlights.scm", "644"],
+    ["../../extensions/markdown/queries/folds.scm", "usr/share/koda/extensions/markdown/queries/folds.scm", "644"],
+    ["../../extensions/toml/plugin.toml", "usr/share/koda/extensions/toml/plugin.toml", "644"],
+    ["../../extensions/toml/config.toml", "usr/share/koda/extensions/toml/config.toml", "644"],
+    ["../../extensions/toml/queries/highlights.scm", "usr/share/koda/extensions/toml/queries/highlights.scm", "644"],
+    ["../../extensions/toml/queries/folds.scm", "usr/share/koda/extensions/toml/queries/folds.scm", "644"],
+    ["../../extensions/json/plugin.toml", "usr/share/koda/extensions/json/plugin.toml", "644"],
+    ["../../extensions/json/config.toml", "usr/share/koda/extensions/json/config.toml", "644"],
+    ["../../extensions/json/queries/highlights.scm", "usr/share/koda/extensions/json/queries/highlights.scm", "644"],
+    ["../../extensions/json/queries/folds.scm", "usr/share/koda/extensions/json/queries/folds.scm", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "koda-edit"
+assets = [
+    { source = "../../target/dist/koda", dest = "/usr/bin/koda", mode = "0755" },
+    { source = "../../target/dist/koda-tui", dest = "/usr/bin/koda-tui", mode = "0755" },
+    { source = "../../packaging/linux/koda.desktop", dest = "/usr/share/applications/koda.desktop", mode = "0644" },
+    { source = "../../packaging/icons/koda.svg", dest = "/usr/share/icons/hicolor/scalable/apps/koda.svg", mode = "0644" },
+    { source = "../../extensions/rust/plugin.toml", dest = "/usr/share/koda/extensions/rust/plugin.toml", mode = "0644" },
+    { source = "../../extensions/rust/config.toml", dest = "/usr/share/koda/extensions/rust/config.toml", mode = "0644" },
+    { source = "../../extensions/rust/queries/highlights.scm", dest = "/usr/share/koda/extensions/rust/queries/highlights.scm", mode = "0644" },
+    { source = "../../extensions/rust/queries/folds.scm", dest = "/usr/share/koda/extensions/rust/queries/folds.scm", mode = "0644" },
+    { source = "../../extensions/python/plugin.toml", dest = "/usr/share/koda/extensions/python/plugin.toml", mode = "0644" },
+    { source = "../../extensions/python/config.toml", dest = "/usr/share/koda/extensions/python/config.toml", mode = "0644" },
+    { source = "../../extensions/python/queries/highlights.scm", dest = "/usr/share/koda/extensions/python/queries/highlights.scm", mode = "0644" },
+    { source = "../../extensions/python/queries/folds.scm", dest = "/usr/share/koda/extensions/python/queries/folds.scm", mode = "0644" },
+    { source = "../../extensions/typescript/plugin.toml", dest = "/usr/share/koda/extensions/typescript/plugin.toml", mode = "0644" },
+    { source = "../../extensions/typescript/config.toml", dest = "/usr/share/koda/extensions/typescript/config.toml", mode = "0644" },
+    { source = "../../extensions/typescript/queries/highlights.scm", dest = "/usr/share/koda/extensions/typescript/queries/highlights.scm", mode = "0644" },
+    { source = "../../extensions/typescript/queries/folds.scm", dest = "/usr/share/koda/extensions/typescript/queries/folds.scm", mode = "0644" },
+    { source = "../../extensions/cpp/plugin.toml", dest = "/usr/share/koda/extensions/cpp/plugin.toml", mode = "0644" },
+    { source = "../../extensions/cpp/config.toml", dest = "/usr/share/koda/extensions/cpp/config.toml", mode = "0644" },
+    { source = "../../extensions/cpp/queries/highlights.scm", dest = "/usr/share/koda/extensions/cpp/queries/highlights.scm", mode = "0644" },
+    { source = "../../extensions/cpp/queries/folds.scm", dest = "/usr/share/koda/extensions/cpp/queries/folds.scm", mode = "0644" },
+    { source = "../../extensions/markdown/plugin.toml", dest = "/usr/share/koda/extensions/markdown/plugin.toml", mode = "0644" },
+    { source = "../../extensions/markdown/config.toml", dest = "/usr/share/koda/extensions/markdown/config.toml", mode = "0644" },
+    { source = "../../extensions/markdown/queries/highlights.scm", dest = "/usr/share/koda/extensions/markdown/queries/highlights.scm", mode = "0644" },
+    { source = "../../extensions/markdown/queries/folds.scm", dest = "/usr/share/koda/extensions/markdown/queries/folds.scm", mode = "0644" },
+    { source = "../../extensions/toml/plugin.toml", dest = "/usr/share/koda/extensions/toml/plugin.toml", mode = "0644" },
+    { source = "../../extensions/toml/config.toml", dest = "/usr/share/koda/extensions/toml/config.toml", mode = "0644" },
+    { source = "../../extensions/toml/queries/highlights.scm", dest = "/usr/share/koda/extensions/toml/queries/highlights.scm", mode = "0644" },
+    { source = "../../extensions/toml/queries/folds.scm", dest = "/usr/share/koda/extensions/toml/queries/folds.scm", mode = "0644" },
+    { source = "../../extensions/json/plugin.toml", dest = "/usr/share/koda/extensions/json/plugin.toml", mode = "0644" },
+    { source = "../../extensions/json/config.toml", dest = "/usr/share/koda/extensions/json/config.toml", mode = "0644" },
+    { source = "../../extensions/json/queries/highlights.scm", dest = "/usr/share/koda/extensions/json/queries/highlights.scm", mode = "0644" },
+    { source = "../../extensions/json/queries/folds.scm", dest = "/usr/share/koda/extensions/json/queries/folds.scm", mode = "0644" },
+]

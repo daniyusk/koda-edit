@@ -161,7 +161,10 @@ pub fn run_grammar_verify(extra_dirs: &[PathBuf]) -> Result<Vec<String>, String>
         let entries = match fs::read_dir(&root) {
             Ok(rd) => rd,
             Err(err) => {
-                errors.push(format!("{}: falha ao listar diretório: {err}", root.display()));
+                errors.push(format!(
+                    "{}: falha ao listar diretório: {err}",
+                    root.display()
+                ));
                 continue;
             }
         };
@@ -248,7 +251,10 @@ fn verify_manifest_assets(
                         }
                     }
                 }
-                Err(err) => errors.push(format!("{}: falha ao ler config.toml: {err}", cfg_path.display())),
+                Err(err) => errors.push(format!(
+                    "{}: falha ao ler config.toml: {err}",
+                    cfg_path.display()
+                )),
             }
         }
 
@@ -285,10 +291,7 @@ fn verify_manifest_assets(
                             manifest.plugin.id, lang.id, target
                         ));
                     }
-                    Err(err) => errors.push(format!(
-                        "{} ({}): {err}",
-                        manifest.plugin.id, lang.id
-                    )),
+                    Err(err) => errors.push(format!("{} ({}): {err}", manifest.plugin.id, lang.id)),
                 }
             } else {
                 verified_lines.push(format!(
@@ -358,9 +361,15 @@ fn resolve_native_candidate(ext_dir: &Path, rel: &Path) -> PathBuf {
 /// Importa um pacote `.tar.zst` (ou `.tar`) 100% offline/air-gapped para `dest_extensions_dir`,
 /// validando contra traversal/symlinks, analisando `plugin.toml` e conferindo `[grammar.sha256]`
 /// **antes** da instalação atômica.
-pub fn run_grammar_import(archive_path: &Path, dest_extensions_dir: &Path) -> Result<String, String> {
+pub fn run_grammar_import(
+    archive_path: &Path,
+    dest_extensions_dir: &Path,
+) -> Result<String, String> {
     if !archive_path.is_file() {
-        return Err(format!("arquivo não encontrado: {}", archive_path.display()));
+        return Err(format!(
+            "arquivo não encontrado: {}",
+            archive_path.display()
+        ));
     }
 
     let tar_bytes = decompress_tar_archive(archive_path)?;
@@ -374,13 +383,9 @@ pub fn run_grammar_import(archive_path: &Path, dest_extensions_dir: &Path) -> Re
     fs::create_dir_all(dest_extensions_dir)
         .map_err(|err| format!("falha ao criar diretório de destino: {err}"))?;
 
-    let staging = dest_extensions_dir.join(format!(
-        ".staging-import-{}",
-        std::process::id()
-    ));
+    let staging = dest_extensions_dir.join(format!(".staging-import-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)
-        .map_err(|err| format!("falha ao criar staging: {err}"))?;
+    fs::create_dir_all(&staging).map_err(|err| format!("falha ao criar staging: {err}"))?;
 
     let result = import_from_staging(&tar_bytes, &staging, dest_extensions_dir);
     let _ = fs::remove_dir_all(&staging);
@@ -654,8 +659,9 @@ fn extract_safe_ustar(tar: &[u8], dest: &Path) -> Result<(), String> {
         let target_path = dest.join(&rel_path);
 
         if typeflag == b'5' || full_name.ends_with('/') {
-            fs::create_dir_all(&target_path)
-                .map_err(|err| format!("falha ao criar diretório {}: {err}", target_path.display()))?;
+            fs::create_dir_all(&target_path).map_err(|err| {
+                format!("falha ao criar diretório {}: {err}", target_path.display())
+            })?;
             continue;
         }
 
@@ -665,7 +671,9 @@ fn extract_safe_ustar(tar: &[u8], dest: &Path) -> Result<(), String> {
 
         file_count += 1;
         if file_count > MAX_TAR_FILES {
-            return Err(format!("pacote excede o limite de {MAX_TAR_FILES} arquivos"));
+            return Err(format!(
+                "pacote excede o limite de {MAX_TAR_FILES} arquivos"
+            ));
         }
         total_written = total_written.saturating_add(size);
         if total_written > MAX_TAR_ARCHIVE_BYTES {
@@ -805,7 +813,11 @@ fn append_tar_entry(name: &str, typeflag: u8, data: &[u8], tar: &mut Vec<u8>) ->
         ));
     }
     hdr[..name_bytes.len()].copy_from_slice(name_bytes);
-    hdr[100..108].copy_from_slice(if typeflag == b'5' { b"0000755\0" } else { b"0000644\0" });
+    hdr[100..108].copy_from_slice(if typeflag == b'5' {
+        b"0000755\0"
+    } else {
+        b"0000644\0"
+    });
     hdr[108..116].copy_from_slice(b"0000000\0");
     hdr[116..124].copy_from_slice(b"0000000\0");
     let size_str = format!("{:011o}\0", data.len());
@@ -931,16 +943,17 @@ mod tests {
 
     #[test]
     fn grammar_import_rejects_path_traversal_and_bad_sha256_before_install() {
-        let tmp = std::env::temp_dir().join(format!(
-            "koda_cli_import_test_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("koda_cli_import_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let src_dir = tmp.join("pkg");
         let dest_dir = tmp.join("dest_ext");
         fs::create_dir_all(src_dir.join("grammars")).expect("mkdir grammars");
         fs::create_dir_all(src_dir.join("queries")).expect("mkdir queries");
-        fs::write(src_dir.join("queries/highlights.scm"), "(identifier) @variable\n").expect("hl");
+        fs::write(
+            src_dir.join("queries/highlights.scm"),
+            "(identifier) @variable\n",
+        )
+        .expect("hl");
 
         let lib_name = format!("tree_sitter_fakepkg.{}", std::env::consts::DLL_EXTENSION);
         let lib_path = src_dir.join("grammars").join(&lib_name);
@@ -1012,10 +1025,7 @@ queries_dir = "queries"
         append_tar_entry("../evil.txt", b'0', b"pwned", &mut tar).expect("entry");
         tar.resize(tar.len() + 1024, 0);
 
-        let tmp = std::env::temp_dir().join(format!(
-            "koda_tar_traversal_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("koda_tar_traversal_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).expect("mkdir");
         let err = extract_safe_ustar(&tar, &tmp).expect_err("must block ../evil.txt");

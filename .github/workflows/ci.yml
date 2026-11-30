@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Linux Gates (fmt, clippy, nextest, deny, crate-count, dhat, PeakWS)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Install Linux desktop & Wayland/X11 system headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev pkg-config
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@8cbdedb5103daa674dcf46d3590fe06a76645684 # v2.8.0
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Enforce cargo-deny policy
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          arguments: check
+
+      - name: Enforce strict crate count ceilings
+        run: |
+          core_count=$(cargo tree -p koda-core --no-default-features --edges normal --prefix none | sed 's/ (\*)$//' | sort -u | wc -l)
+          tui_count=$(cargo tree -p koda-tui --no-default-features --edges normal --prefix none | sed 's/ (\*)$//' | sort -u | wc -l)
+          echo "koda-core --no-default-features unique crates: $core_count (max 55)"
+          echo "koda-tui  --no-default-features unique crates: $tui_count (max 85)"
+          test "$core_count" -le 55
+          test "$tui_count" -le 85
+
+      - name: Run full workspace tests via cargo-nextest (including differential proptests)
+        run: cargo nextest run --workspace
+
+      - name: Run dhat zero-allocation-per-frame guards (editor & 160x50 terminal)
+        run: |
+          cargo test -p koda-core --test dhat_render_frame_zero_alloc
+          cargo test -p koda-core --test dhat_terminal_160x50_zero_alloc
+          cargo test -p koda-tui --test tui_30m_e2e steady_state_tui_projection_and_diff_perform_zero_heap_allocations
+
+      - name: Enforce PeakWS (VmHWM <= 16 MiB) on 30M lines + active terminal
+        run: cargo test --release -p koda-tui --test memory_30m_terminal_guard -- --nocapture
+
+  cross-platform-tests:
+    name: ${{ matrix.os }} Nextest & PeakWS
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@8cbdedb5103daa674dcf46d3590fe06a76645684 # v2.8.0
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Run workspace nextest suite
+        run: cargo nextest run --workspace
+
+      - name: Enforce PeakWorkingSet <= 16 MiB (30M lines + terminal) on Windows
+        if: runner.os == 'Windows'
+        run: cargo test --release -p koda-tui --test memory_30m_terminal_guard -- --nocapture
+
+  gungraun-benchmarks:
+    name: Deterministic Benchmarks (gungraun 0.20 / Valgrind)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@8cbdedb5103daa674dcf46d3590fe06a76645684 # v2.8.0
+
+      - name: Setup gungraun 0.20 & Valgrind
+        uses: gungraun/setup-gungraun@62591572561bb2f4ed2ae300b8a8bea99ea8ddaf # v1.1.3
+        with:
+          version: 0.20.1
+
+      - name: Run deterministic gungraun benchmarks (koda-text)
+        run: cargo bench -p koda-text --bench gungraun_benches
+
+      - name: Run deterministic gungraun benchmarks (koda-term)
+        run: cargo bench -p koda-term --bench gungraun_benches

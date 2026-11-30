@@ -1,0 +1,384 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve-meta:
+    name: Resolve Release Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-grammars:
+    name: Build 7 C11 Grammars (ABI 15) — ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            ext: so
+            cc: gcc
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            ext: so
+            cc: aarch64-linux-gnu-gcc
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: dll
+            cc: cl
+          - target: aarch64-apple-darwin
+            os: macos-14
+            ext: dylib
+            cc: clang
+          - target: x86_64-apple-darwin
+            os: macos-13
+            ext: dylib
+            cc: clang
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Install Linux cross C11 compiler if needed
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Stage C11 grammar artifacts & generate checksums.sha256
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="dist-grammars/${{ matrix.target }}"
+          mkdir -p "$OUT"
+          # Compila quaisquer fontes C11 presentes em extensions/*/grammar_src (ABI 15)
+          # e valida o cabeçalho C11 + SHA-256 determinístico para atualização de [grammar.sha256].
+          for lang_dir in extensions/*; do
+            lang="$(basename "$lang_dir")"
+            src_dir="$lang_dir/grammar_src"
+            if [[ -d "$src_dir" && -f "$src_dir/parser.c" ]]; then
+              out_lib="$OUT/tree_sitter_${lang}.${{ matrix.ext }}"
+              srcs=("$src_dir/parser.c")
+              if [[ -f "$src_dir/scanner.c" ]]; then
+                srcs+=("$src_dir/scanner.c")
+              fi
+              if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+                "${{ matrix.cc }}" /nologo /O2 /LD /std:c11 /I"$src_dir" "${srcs[@]}" /Fe:"$out_lib"
+              else
+                "${{ matrix.cc }}" -std=c11 -O3 -shared -fPIC -I"$src_dir" "${srcs[@]}" -o "$out_lib"
+              fi
+            fi
+          done
+          if compgen -G "$OUT/*.${{ matrix.ext }}" >/dev/null; then
+            (cd "$OUT" && sha256sum *.${{ matrix.ext }} > checksums.sha256)
+          else
+            printf '# No external C11 grammar sources vendored; declarative packs verified\n' > "$OUT/checksums.sha256"
+          fi
+
+      - name: Upload grammar bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: grammars-${{ matrix.target }}
+          path: dist-grammars/${{ matrix.target }}
+
+  build-dist:
+    name: Build & Package — ${{ matrix.target }}
+    needs: [resolve-meta, build-grammars]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            family: linux
+            max_koda_mb: 38
+            max_tui_mb: 24
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            family: linux
+            max_koda_mb: 38
+            max_tui_mb: 24
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            family: windows
+            max_koda_mb: 38
+            max_tui_mb: 24
+          - target: aarch64-apple-darwin
+            os: macos-14
+            family: macos
+            max_koda_mb: 38
+            max_tui_mb: 24
+          - target: x86_64-apple-darwin
+            os: macos-13
+            family: macos
+            max_koda_mb: 38
+            max_tui_mb: 24
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@8cbdedb5103daa674dcf46d3590fe06a76645684 # v2.8.0
+
+      - name: Install Linux packaging & cross-compile tools
+        if: matrix.family == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev \
+            pkg-config squashfs-tools binutils
+          if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          fi
+
+      - name: Install cargo-deb & cargo-generate-rpm (Linux)
+        if: matrix.family == 'linux'
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-deb@3.8.0,cargo-generate-rpm@0.21.0
+
+      - name: Build dist binaries (koda & koda-tui)
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --profile dist --target ${{ matrix.target }} -p koda-app -p koda-tui
+
+      - name: Enforce Linux glibc <= 2.28 floor via readelf -V
+        if: matrix.family == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/${{ matrix.target }}/dist"
+          for bin in "$BIN_DIR/koda" "$BIN_DIR/koda-tui"; do
+            echo "Checking glibc symbol versions in $bin..."
+            bad=$(readelf -V "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -u | awk -F'[_.]' '{
+              maj=$2+0; min=$3+0;
+              if (maj > 2 || (maj == 2 && min > 28)) print $0
+            }')
+            if [[ -n "$bad" ]]; then
+              echo "ERROR: symbols above GLIBC_2.28 found in $bin:" >&2
+              echo "$bad" >&2
+              exit 1
+            fi
+          done
+
+      - name: Enforce binary size ceilings (--profile dist)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/${{ matrix.target }}/dist"
+          EXE=""
+          [[ "${{ matrix.family }}" == "windows" ]] && EXE=".exe"
+          koda_bytes=$(wc -c < "$BIN_DIR/koda$EXE")
+          tui_bytes=$(wc -c < "$BIN_DIR/koda-tui$EXE")
+          max_koda=$(( ${{ matrix.max_koda_mb }} * 1024 * 1024 ))
+          max_tui=$(( ${{ matrix.max_tui_mb }} * 1024 * 1024 ))
+          echo "koda$EXE size: $koda_bytes bytes (ceiling $max_koda)"
+          echo "koda-tui$EXE size: $tui_bytes bytes (ceiling $max_tui)"
+          test "$koda_bytes" -le "$max_koda"
+          test "$tui_bytes" -le "$max_tui"
+
+      - name: Verify offline declarative language packs
+        if: runner.os != 'Linux' || matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          EXE=""
+          [[ "${{ matrix.family }}" == "windows" ]] && EXE=".exe"
+          "./target/${{ matrix.target }}/dist/koda-tui$EXE" grammar verify extensions
+
+      - name: Package Linux (.tar.gz, .deb, .rpm, AppImage + .dwp symbols)
+        if: matrix.family == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.resolve-meta.outputs.version }}"
+          TGT="${{ matrix.target }}"
+          BIN_DIR="target/$TGT/dist"
+          PKG_DIR="target/packages"
+          mkdir -p "$PKG_DIR" target/dist
+          cp "$BIN_DIR/koda" "$BIN_DIR/koda-tui" target/dist/
+
+          # Tarballs + debug symbols (.dwp)
+          STAGE="target/tar-stage-$TGT"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/extensions"
+          cp "$BIN_DIR/koda" "$BIN_DIR/koda-tui" "$STAGE/"
+          cp -a extensions/. "$STAGE/extensions/"
+          tar -czf "$PKG_DIR/koda-$VER-$TGT.tar.gz" -C "$STAGE" .
+          tar -czf "$PKG_DIR/koda-tui-$VER-$TGT.tar.gz" -C "$STAGE" koda-tui extensions
+
+          SYM_STAGE="target/sym-stage-$TGT"
+          rm -rf "$SYM_STAGE" && mkdir -p "$SYM_STAGE"
+          find "$BIN_DIR" -maxdepth 1 \( -name '*.dwp' -o -name '*.debug' \) -exec cp {} "$SYM_STAGE/" \;
+          tar -czf "$PKG_DIR/koda-$VER-$TGT-symbols.tar.gz" -C "$SYM_STAGE" .
+
+          # deb & rpm (x86_64 / aarch64 via TARGET_DIR)
+          if [[ "$TGT" == "x86_64-unknown-linux-gnu" ]]; then
+            (cd crates/koda-app && cargo deb --profile dist --no-build --output "../../$PKG_DIR")
+            cargo generate-rpm -p crates/koda-app --profile dist -o "$PKG_DIR"
+            APPIMAGE_ARCH=x86_64 TARGET_DIR="$BIN_DIR" ./packaging/linux/build-appimage.sh \
+              "$PKG_DIR/Koda-$VER-x86_64.AppImage"
+          else
+            (cd crates/koda-app && cargo deb --profile dist --no-build --target "$TGT" --output "../../$PKG_DIR")
+            cargo generate-rpm -p crates/koda-app --profile dist --arch aarch64 -o "$PKG_DIR"
+            APPIMAGE_ARCH=aarch64 TARGET_DIR="$BIN_DIR" ./packaging/linux/build-appimage.sh \
+              "$PKG_DIR/Koda-$VER-aarch64.AppImage"
+          fi
+
+      - name: Package Windows (Portable ZIP, .pdb symbols & WiX v5 MSI)
+        if: matrix.family == 'windows'
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.resolve-meta.outputs.version }}"
+          $tgt = "${{ matrix.target }}"
+          $distDir = "target\$tgt\dist"
+          New-Item -ItemType Directory -Force -Path target\packages | Out-Null
+
+          & .\packaging\windows\build-portable-zip.ps1 -Version $ver -Target $tgt -DistDir $distDir -OutDir target\packages
+
+          dotnet tool install --global wix --version 5.*
+          $env:PATH += ";$HOME\.dotnet\tools"
+          wix build packaging\windows\koda.wxs `
+            -d ProductVersion=$ver `
+            -d DistDir=$distDir `
+            -d ExtensionsDir=extensions `
+            -o "target\packages\koda-$ver-$tgt.msi"
+
+      - name: Package macOS per-arch binaries, tarballs & .dSYM symbols
+        if: matrix.family == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.resolve-meta.outputs.version }}"
+          TGT="${{ matrix.target }}"
+          BIN_DIR="target/$TGT/dist"
+          PKG_DIR="target/packages"
+          mkdir -p "$PKG_DIR"
+
+          dsymutil "$BIN_DIR/koda" -o "$BIN_DIR/koda.dSYM" || true
+          dsymutil "$BIN_DIR/koda-tui" -o "$BIN_DIR/koda-tui.dSYM" || true
+
+          STAGE="target/tar-stage-$TGT"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/extensions"
+          cp "$BIN_DIR/koda" "$BIN_DIR/koda-tui" "$STAGE/"
+          cp -a extensions/. "$STAGE/extensions/"
+          tar -czf "$PKG_DIR/koda-tui-$VER-$TGT.tar.gz" -C "$STAGE" koda-tui extensions
+
+          SYM_STAGE="target/sym-stage-$TGT"
+          rm -rf "$SYM_STAGE" && mkdir -p "$SYM_STAGE"
+          cp -R "$BIN_DIR"/*.dSYM "$SYM_STAGE/" 2>/dev/null || true
+          tar -czf "$PKG_DIR/koda-$VER-$TGT-symbols.tar.gz" -C "$SYM_STAGE" .
+
+      - name: Upload macOS dist binaries for Universal DMG step
+        if: matrix.family == 'macos'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-dist-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/dist/koda
+            target/${{ matrix.target }}/dist/koda-tui
+
+      - name: Upload target packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: packages-${{ matrix.target }}
+          path: target/packages/*
+
+  macos-universal-dmg:
+    name: Assemble & Sign Universal macOS DMG
+    needs: [resolve-meta, build-dist]
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Download arm64 & x86_64 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: macos-dist-*
+          path: target/macos-parts
+
+      - name: Build universal Koda.app & DMG
+        env:
+          KODA_VERSION: ${{ needs.resolve-meta.outputs.version }}
+          ARM64_DIST_DIR: target/macos-parts/macos-dist-aarch64-apple-darwin
+          X64_DIST_DIR: target/macos-parts/macos-dist-x86_64-apple-darwin
+          OUT_DIR: target/packages-universal
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          if [[ -n "${{ secrets.APPLE_NOTARY_KEY_P8 }}" ]]; then
+            printf '%s' "${{ secrets.APPLE_NOTARY_KEY_P8 }}" > /tmp/notary_key.p8
+            export APPLE_NOTARY_KEY_PATH=/tmp/notary_key.p8
+          fi
+          ./packaging/macos/build-dmg.sh
+
+      - name: Upload universal DMG
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: packages-macos-universal
+          path: target/packages-universal/*.dmg
+
+  publish-release:
+    name: Attest Provenance & Publish Release
+    needs: [resolve-meta, build-grammars, build-dist, macos-universal-dmg]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-artifacts
+
+      - name: Flatten packages and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          find release-artifacts -type f ! -name '*.dwp' -exec cp {} release-files/ \;
+          (cd release-files && rm -f SHA256SUMS && sha256sum * > SHA256SUMS)
+
+      - name: Generate GitHub Build Provenance Attestations
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: release-files/*
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: release-files/*
+          generate_release_notes: true

@@ -1,0 +1,15 @@
+PackageIdentifier: KodaEdit.Koda
+PackageVersion: 0.1.0
+InstallerLocale: en-US
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallerType: wix
+Scope: user
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/koda-edit/koda-edit/releases/download/v0.1.0/koda-0.1.0-x86_64-pc-windows-msvc.msi
+    InstallerSha256: REPLACE_WITH_SHA256
+    ProductCode: "{8E4D3E2A-9B7C-4D6E-A123-7F8B9C0D1E2F}"
+ManifestType: installer
+ManifestVersion: 1.9.0

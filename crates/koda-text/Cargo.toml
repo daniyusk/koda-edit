@@ -26,6 +26,7 @@ unicode-width = { version = "0.2", optional = true }
 [dev-dependencies]
 dhat = "0.3"
 divan = "0.1.21"
+gungraun = "0.20.0"
 hdrhistogram = "7.6"
 proptest = "1.7"
 
@@ -35,4 +36,8 @@ harness = false
 
 [[bench]]
 name = "latency_and_rss"
+harness = false
+
+[[bench]]
+name = "gungraun_benches"
 harness = false

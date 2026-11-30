@@ -28,9 +28,8 @@ fn tty_restore_test_hook() {
 #[test]
 fn subprocess_panic_writes_privacy_safe_crash_report_restores_tty_and_clears_lock() {
     if std::env::var_os(CRASH_CHILD_FLAG_ENV).is_some() {
-        let data_dir = PathBuf::from(
-            std::env::var_os(CRASH_CHILD_DATA_ENV).expect("CRASH_CHILD_DATA_ENV"),
-        );
+        let data_dir =
+            PathBuf::from(std::env::var_os(CRASH_CHILD_DATA_ENV).expect("CRASH_CHILD_DATA_ENV"));
         let lock_path = session_lock_path_from(&data_dir);
         acquire_session_lock(&lock_path);
         install_crash_reporter(CrashReporterConfig {
@@ -44,10 +43,7 @@ fn subprocess_panic_writes_privacy_safe_crash_report_restores_tty_and_clears_loc
         panic!("controlled phase-6c3 crash test");
     }
 
-    let tmp = std::env::temp_dir().join(format!(
-        "koda_crash_subproc_{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("koda_crash_subproc_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let data_dir = tmp.join("koda_data");
     let tty_marker = tmp.join("tty_restored.flag");
@@ -65,10 +61,7 @@ fn subprocess_panic_writes_privacy_safe_crash_report_restores_tty_and_clears_loc
         .output()
         .expect("spawn crash child");
 
-    assert!(
-        !output.status.success(),
-        "subprocess must fail after panic"
-    );
+    assert!(!output.status.success(), "subprocess must fail after panic");
 
     // 1. TTY restore hook executou antes do encerramento.
     assert_eq!(
@@ -129,7 +122,11 @@ fn all_7_offline_language_packs_load_and_verify_cleanly() {
         .and_then(Path::parent)
         .expect("repo root");
     let ext_root = repo_root.join("extensions");
-    assert!(ext_root.is_dir(), "extensions dir missing at {}", ext_root.display());
+    assert!(
+        ext_root.is_dir(),
+        "extensions dir missing at {}",
+        ext_root.display()
+    );
 
     let mut catalog = DeclarativeCatalog::default();
     catalog.load_dir(&ext_root, ExtensionOrigin::UserGlobal);
@@ -156,13 +153,22 @@ fn all_7_offline_language_packs_load_and_verify_cleanly() {
             .iter()
             .find(|l| l.language_id == lang_id)
             .unwrap_or_else(|| panic!("missing language pack '{lang_id}'"));
-        assert_eq!(pack.off_side, expected_off_side, "off_side mismatch for {lang_id}");
+        assert_eq!(
+            pack.off_side, expected_off_side,
+            "off_side mismatch for {lang_id}"
+        );
         let qdir = pack
             .queries_dir
             .as_ref()
             .unwrap_or_else(|| panic!("missing queries_dir for {lang_id}"));
-        assert!(qdir.join("highlights.scm").is_file(), "missing highlights.scm for {lang_id}");
-        assert!(qdir.join("folds.scm").is_file(), "missing folds.scm for {lang_id}");
+        assert!(
+            qdir.join("highlights.scm").is_file(),
+            "missing highlights.scm for {lang_id}"
+        );
+        assert!(
+            qdir.join("folds.scm").is_file(),
+            "missing folds.scm for {lang_id}"
+        );
     }
 
     let expected_lsps = [

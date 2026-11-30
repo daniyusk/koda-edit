@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Koda"
+    Manufacturer="koda-edit authors"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8E4D3E2A-9B7C-4D6E-A123-7F8B9C0D1E2F"
+    Scope="perUser"
+    InstallerVersion="500">
+
+    <SummaryInformation
+      Description="Koda — High-performance GPU and terminal code editor"
+      Manufacturer="koda-edit authors" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Koda is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Feature Id="ProductFeature" Title="Koda Editor" Level="1">
+      <ComponentGroupRef Id="BinariesGroup" />
+      <ComponentGroupRef Id="ExtensionsGroup" />
+      <ComponentRef Id="PathEnvComponent" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+    </Feature>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="KodaEdit">
+          <Directory Id="BINFOLDER" Name="bin" />
+          <Directory Id="EXTENSIONSFOLDER" Name="extensions" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Koda" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="BinariesGroup" Directory="BINFOLDER">
+      <Component Id="KodaExe" Guid="3F6C2B9A-1234-4A5B-8C9D-001122334401">
+        <File Id="koda.exe" Source="$(var.DistDir)\koda.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="KodaTuiExe" Guid="3F6C2B9A-1234-4A5B-8C9D-001122334402">
+        <File Id="koda_tui.exe" Source="$(var.DistDir)\koda-tui.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ExtensionsGroup" Directory="EXTENSIONSFOLDER">
+      <Files Include="$(var.ExtensionsDir)\**" />
+    </ComponentGroup>
+
+    <Component Id="PathEnvComponent" Directory="BINFOLDER" Guid="3F6C2B9A-1234-4A5B-8C9D-001122334403">
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\KodaEdit"
+        Name="InstallBin"
+        Type="string"
+        Value="[BINFOLDER]"
+        KeyPath="yes" />
+      <Environment
+        Id="UserPathEnv"
+        Name="PATH"
+        Value="[BINFOLDER]"
+        Permanent="no"
+        Part="last"
+        Action="set"
+        System="no" />
+    </Component>
+
+    <Component Id="StartMenuShortcutComponent" Directory="ApplicationProgramsFolder" Guid="3F6C2B9A-1234-4A5B-8C9D-001122334404">
+      <Shortcut
+        Id="KodaStartMenuShortcut"
+        Name="Koda"
+        Description="Koda GPU Code Editor"
+        Target="[BINFOLDER]koda.exe"
+        WorkingDirectory="USERPROFILE" />
+      <RemoveFolder Id="CleanStartMenuFolder" On="uninstall" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\KodaEdit"
+        Name="StartMenuShortcut"
+        Type="integer"
+        Value="1"
+        KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

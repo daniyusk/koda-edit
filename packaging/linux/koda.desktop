@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Koda
+GenericName=Text Editor
+Comment=High-performance GPU text and code editor
+Exec=koda %F
+Icon=koda
+Terminal=false
+Categories=Development;TextEditor;Utility;
+MimeType=text/plain;text/x-csrc;text/x-c++src;text/x-python;text/x-rust;application/toml;application/json;
+StartupNotify=true
+StartupWMClass=koda
+Keywords=editor;code;text;ide;terminal;

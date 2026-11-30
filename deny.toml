@@ -1,0 +1,76 @@
+# cargo-deny 0.20.x configuration for koda-edit
+# Enforce permissive OSS licenses, RustSec advisories, crates.io-only sources,
+# and strict duplicate-crate hygiene (AGENTS.md §1, Phase 6C).
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+all-features = false
+
+[advisories]
+version = 2
+unmaintained = "workspace"
+yanked = "warn"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.90
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "tokio", use-instead = "std::thread + crossbeam-channel (AGENTS.md §1)" },
+    { crate = "smol", use-instead = "std::thread + crossbeam-channel (AGENTS.md §1)" },
+    { crate = "async-std", use-instead = "std::thread (AGENTS.md §1)" },
+    { crate = "rayon", use-instead = "bounded worker threads (AGENTS.md §4)" },
+    { crate = "ropey", use-instead = "koda-text (AGENTS.md §4)" },
+    { crate = "cosmic-text", use-instead = "fontique + harfrust + skrifa + zeno (AGENTS.md §3)" },
+    { crate = "swash", use-instead = "zeno + skrifa (AGENTS.md §3)" },
+    { crate = "crossterm", use-instead = "termina 0.4.0 (AGENTS.md §8)" },
+    { crate = "ratatui", use-instead = "koda-tui ScreenCell renderer (AGENTS.md §8)" },
+    { crate = "portable-pty", use-instead = "koda-term direct OS PTY (AGENTS.md §9)" },
+    { crate = "alacritty_terminal", use-instead = "koda-term VteGridEngine (AGENTS.md §9)" },
+    { crate = "wasmi_wasi", use-instead = "koda_env ABI (AGENTS.md §6)" },
+    { crate = "wasmtime", use-instead = "wasmi 2.0.3 (AGENTS.md §6)" },
+    { crate = "git2", use-instead = "koda-git hardened CLI + imara-diff (AGENTS.md §7)" },
+    { crate = "gix", use-instead = "koda-git hardened CLI + imara-diff (AGENTS.md §7)" },
+    { crate = "memmap2", use-instead = "koda-text positional I/O + LRU page cache (AGENTS.md §2)" },
+]
+
+# Documented upstream transitive version splits required by existing crates.io graphs:
+skip = [
+    { crate = "foldhash@0.1", reason = "imara-diff 0.2.0 depends on hashbrown 0.15 -> foldhash 0.1 while toml-spanner/wgpu/fontique use foldhash 0.2" },
+    { crate = "hashbrown@0.15", reason = "imara-diff 0.2.0 transitive dependency" },
+    { crate = "hashbrown@0.16", reason = "gpu-allocator 0.28.0 (wgpu-hal) transitive dependency" },
+    { crate = "syn@2", reason = "windows-core 0.62 and zerocopy-derive use syn 2.x alongside serde_derive/bytemuck_derive/thiserror 3.x" },
+    { crate = "windows-sys@0.52", reason = "winit 0.30.13 on Windows requires windows-sys 0.52 while runtime/term/termina use 0.61" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

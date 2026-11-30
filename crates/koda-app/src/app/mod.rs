@@ -268,7 +268,6 @@ pub struct KodaApp {
     config_path: PathBuf,
     config_watched: bool,
     base_config: Arc<EditorConfig>,
-    owned_temp_files: Vec<PathBuf>,
 
     dirty: DirtyFlags,
     blink: CursorBlinkState,
@@ -404,7 +403,6 @@ impl KodaApp {
             config_path,
             config_watched,
             base_config,
-            owned_temp_files: Vec::new(),
             dirty: DirtyFlags::all(),
             blink: CursorBlinkState::new(now),
             scroller: SmoothScroller::default(),
@@ -1052,9 +1050,17 @@ impl KodaApp {
                     }
                     self.metrics.on_indexing_polled(&self.editor);
                 }
-                WorkerEvent::SaveCompleted { doc_id, rev } => {
+                WorkerEvent::SaveCompleted {
+                    doc_id,
+                    rev,
+                    rebound_buffer,
+                } => {
                     self.dispatch_core_event(
-                        InputEvent::SaveCompleted { doc_id, rev },
+                        InputEvent::SaveCompleted {
+                            doc_id,
+                            rev,
+                            rebound_buffer,
+                        },
                         DirtyFlags::CONTENT,
                     );
                 }
@@ -1118,10 +1124,8 @@ impl KodaApp {
                     doc_id,
                     doc_rev,
                     buffer,
-                    temp_path,
                     replacement_count,
                 } => {
-                    self.owned_temp_files.push(temp_path);
                     self.dispatch_core_event(
                         InputEvent::ReplaceAllStreamed {
                             generation,
@@ -1810,11 +1814,8 @@ impl KodaApp {
             self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
         }
         self.workers.shutdown();
-        // Fecha documentos/buffers antes de remover arquivos temporários Tier 2 (Windows lock).
+        // Descarta buffers antes de sair para acionar limpeza RAII (`TempFileGuard` em `Tier2Storage`).
         self.editor = EditorCore::empty();
-        for tmp in self.owned_temp_files.drain(..) {
-            let _ = std::fs::remove_file(tmp);
-        }
     }
 
     fn handle_resize(&mut self, width: u32, height: u32) {

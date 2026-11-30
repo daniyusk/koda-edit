@@ -8,9 +8,9 @@
 use core::fmt;
 use std::fs::File;
 use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Identificador compacto de um arquivo de suporte (*backing file*) no Tier 2.
 #[repr(transparent)]
@@ -66,6 +66,31 @@ pub trait PositionalReader: Send + Sync + fmt::Debug {
         }
         Ok(())
     }
+
+    /// Libera temporariamente o descritor de arquivo se corresponder a `target_path`
+    /// (fallback Windows FAT32/exFAT/SMB caso `fs::rename` receba erro de compartilhamento).
+    /// Retorna `true` se o handle pertencia a `target_path` e foi fechado.
+    fn release_handle_for_path(&self, _target_path: &Path) -> bool {
+        false
+    }
+
+    /// Reabre o descritor previamente fechado por [`Self::release_handle_for_path`]
+    /// caso o rename atômico tenha falhado e precisemos preservar a leitura.
+    fn reopen_released_handle(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Compara dois caminhos considerando diferenças triviais de normalização (`.` / `..` /
+/// prefixos relativos vs absolutos) sem falhar caso o arquivo já tenha sido substituído.
+fn paths_refer_same_target(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 /// Leitor posicional sobre arquivo real do sistema operacional (`std::fs::File`).
@@ -73,26 +98,34 @@ pub trait PositionalReader: Send + Sync + fmt::Debug {
 /// Utiliza `read_at` no Unix e `seek_read` no Windows sem nenhum bloco `unsafe`.
 #[derive(Debug)]
 pub struct OsFileReader {
-    file: File,
+    file: RwLock<Option<File>>,
+    path: Option<PathBuf>,
 }
 
 impl OsFileReader {
     /// Abre `path` em modo somente-leitura para acesso posicional Tier 2.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let file = File::open(path)?;
-        Ok(Self { file })
+        let path_ref = path.as_ref();
+        let file = File::open(path_ref)?;
+        Ok(Self {
+            file: RwLock::new(Some(file)),
+            path: Some(path_ref.to_path_buf()),
+        })
     }
 
     /// Encapsula um [`File`] já aberto em modo de leitura.
     #[inline]
     pub const fn from_file(file: File) -> Self {
-        Self { file }
+        Self {
+            file: RwLock::new(Some(file)),
+            path: None,
+        }
     }
 
-    /// Devolve o [`File`] interno.
+    /// Devolve o [`File`] interno, se ainda estiver aberto.
     #[inline]
-    pub fn into_inner(self) -> File {
-        self.file
+    pub fn into_inner(self) -> Option<File> {
+        self.file.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -102,10 +135,18 @@ impl PositionalReader for OsFileReader {
             return Ok(0);
         }
 
+        let guard = self.file.read().unwrap_or_else(|e| e.into_inner());
+        let Some(ref file) = *guard else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "descritor Tier 2 fechado temporariamente durante save atômico",
+            ));
+        };
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            self.file.read_at(buf, offset)
+            file.read_at(buf, offset)
         }
 
         #[cfg(windows)]
@@ -113,12 +154,42 @@ impl PositionalReader for OsFileReader {
             use std::os::windows::fs::FileExt;
             // No Windows, `seek_read` invoca `ReadFile` com `OVERLAPPED` explícito
             // contendo o deslocamento, serializando no kernel por handle de forma segura.
-            self.file.seek_read(buf, offset)
+            file.seek_read(buf, offset)
         }
     }
 
     fn byte_len(&self) -> io::Result<u64> {
-        Ok(self.file.metadata()?.len())
+        let guard = self.file.read().unwrap_or_else(|e| e.into_inner());
+        let Some(ref file) = *guard else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "descritor Tier 2 fechado temporariamente durante save atômico",
+            ));
+        };
+        Ok(file.metadata()?.len())
+    }
+
+    fn release_handle_for_path(&self, target_path: &Path) -> bool {
+        let matches = self
+            .path
+            .as_deref()
+            .is_some_and(|p| paths_refer_same_target(p, target_path));
+        if !matches {
+            return false;
+        }
+        let mut guard = self.file.write().unwrap_or_else(|e| e.into_inner());
+        guard.take().is_some()
+    }
+
+    fn reopen_released_handle(&self) -> io::Result<()> {
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        let mut guard = self.file.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(File::open(path)?);
+        }
+        Ok(())
     }
 }
 
@@ -238,6 +309,32 @@ mod tests {
         // Leitura fora do fim deve retornar UnexpectedEof sem panic.
         let err = reader.read_exact_at(content.len() as u64, &mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        drop(reader);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn os_file_reader_releases_and_reopens_handle_for_target_path() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "koda_os_reader_release_test_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "abcdef").unwrap();
+
+        let reader = OsFileReader::open(&path).unwrap();
+        let unrelated = dir.join("koda_other_nonexistent.txt");
+        assert!(!reader.release_handle_for_path(&unrelated));
+
+        assert!(reader.release_handle_for_path(&path));
+        let mut buf = [0u8; 3];
+        let err = reader.read_exact_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        reader.reopen_released_handle().unwrap();
+        reader.read_exact_at(3, &mut buf).unwrap();
+        assert_eq!(&buf, b"def");
 
         drop(reader);
         let _ = std::fs::remove_file(&path);

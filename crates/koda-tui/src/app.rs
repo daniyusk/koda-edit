@@ -65,7 +65,6 @@ pub struct TuiApp {
     config_path: PathBuf,
     config_watched: bool,
     base_config: Arc<EditorConfig>,
-    owned_temp_files: Vec<PathBuf>,
 
     needs_redraw: bool,
     should_quit: bool,
@@ -227,7 +226,6 @@ impl TuiApp {
             config_path,
             config_watched,
             base_config,
-            owned_temp_files: Vec::new(),
             needs_redraw: true,
             should_quit: false,
             focused: true,
@@ -323,16 +321,13 @@ impl TuiApp {
         Ok(!self.should_quit)
     }
 
-    /// Encerra workers, devolve árvores Tree-sitter fora da thread principal e limpa temporários.
+    /// Encerra workers, devolve árvores Tree-sitter fora da thread principal e libera buffers.
     pub fn shutdown(&mut self) {
         for old_tree in self.syntax_ui.drain_all() {
             self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
         }
         self.workers.shutdown();
         self.editor = EditorCore::empty();
-        for tmp in self.owned_temp_files.drain(..) {
-            let _ = std::fs::remove_file(tmp);
-        }
     }
 
     fn send_terminal_setup(&mut self, backend: &mut dyn TtyBackend) -> io::Result<()> {
@@ -1147,8 +1142,16 @@ impl TuiApp {
                         self.emit_indexing_metric();
                     }
                 }
-                WorkerEvent::SaveCompleted { doc_id, rev } => {
-                    self.dispatch_core_event(InputEvent::SaveCompleted { doc_id, rev });
+                WorkerEvent::SaveCompleted {
+                    doc_id,
+                    rev,
+                    rebound_buffer,
+                } => {
+                    self.dispatch_core_event(InputEvent::SaveCompleted {
+                        doc_id,
+                        rev,
+                        rebound_buffer,
+                    });
                 }
                 WorkerEvent::ExternalFileChanged { doc_id, path } => {
                     let can_reload = self
@@ -1201,10 +1204,8 @@ impl TuiApp {
                     doc_id,
                     doc_rev,
                     buffer,
-                    temp_path,
                     replacement_count,
                 } => {
-                    self.owned_temp_files.push(temp_path);
                     self.dispatch_core_event(InputEvent::ReplaceAllStreamed {
                         generation,
                         doc_id,

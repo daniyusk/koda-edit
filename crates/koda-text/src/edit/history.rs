@@ -10,8 +10,10 @@
 //! Undo integralmente intacta.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::storage::Tier2Storage;
 use crate::tree::TextBuffer;
 
 use super::EditError;
@@ -717,6 +719,130 @@ impl History {
         }
     }
 
+    /// Retorna a sequência de [`ChangeSet`]s (emprestados sem clonagem) necessária
+    /// para transformar um buffer no estado da revisão `from` para o estado da
+    /// revisão `to` (subindo até o ancestral comum via `inverse` e descendo via `changes`).
+    pub fn path_changes_between(
+        &self,
+        from: RevisionId,
+        to: RevisionId,
+    ) -> Result<Vec<&ChangeSet>, EditError> {
+        if self.revision(from).is_none() {
+            return Err(EditError::InvalidRevision { id: from });
+        }
+        if self.revision(to).is_none() {
+            return Err(EditError::InvalidRevision { id: to });
+        }
+        if from == to {
+            return Ok(Vec::new());
+        }
+
+        let path_from = self.path_from_root(from);
+        let path_to = self.path_from_root(to);
+
+        let mut lca_depth = 0usize;
+        while lca_depth + 1 < path_from.len()
+            && lca_depth + 1 < path_to.len()
+            && path_from[lca_depth + 1] == path_to[lca_depth + 1]
+        {
+            lca_depth += 1;
+        }
+
+        let mut delta =
+            Vec::with_capacity((path_from.len() - lca_depth - 1) + (path_to.len() - lca_depth - 1));
+        for &rev_id in path_from[lca_depth + 1..].iter().rev() {
+            let rev = self
+                .revision(rev_id)
+                .ok_or(EditError::InvalidRevision { id: rev_id })?;
+            delta.push(&rev.inverse);
+        }
+        for &rev_id in &path_to[lca_depth + 1..] {
+            let rev = self
+                .revision(rev_id)
+                .ok_or(EditError::InvalidRevision { id: rev_id })?;
+            delta.push(&rev.changes);
+        }
+        Ok(delta)
+    }
+
+    /// Conta quantas gerações distintas de `Tier2Storage` pré-save (`!= active_storage`)
+    /// estão retidas atualmente por `SnapshotSlice`s nas revisões deste [`History`].
+    pub fn presave_storage_count(&self, active_storage: Option<&Arc<Tier2Storage>>) -> usize {
+        let active_ptr = active_storage.map(|s| Arc::as_ptr(s) as usize);
+        let mut ptrs = Vec::new();
+        for rev in self.revisions.iter().rev().flatten() {
+            rev.inverse.collect_presave_storage_ptrs(active_ptr, &mut ptrs);
+            rev.changes.collect_presave_storage_ptrs(active_ptr, &mut ptrs);
+        }
+        ptrs.len()
+    }
+
+    /// Impõe o teto de no máximo `max_presave_generations` (`1`) gerações distintas
+    /// de `Tier2Storage` pré-save vivas no [`History`] após rebind no `SaveCompleted`.
+    ///
+    /// Gerações mais antigas que excedam o teto são desvinculadas para payloads Tier 1
+    /// independentes (até `effective_memory_budget_bytes`) ou marcadas como elegíveis
+    /// para transbordo (`PendingSpill`), liberando o `Arc<Tier2Storage>` antigo sem
+    /// descartar `current.parent`.
+    pub fn enforce_presave_storage_limit(
+        &mut self,
+        active_storage: Option<&Arc<Tier2Storage>>,
+        max_presave_generations: usize,
+    ) {
+        let active_ptr = active_storage.map(|s| Arc::as_ptr(s) as usize);
+        let mut seen_presave = Vec::new();
+        for rev in self.revisions.iter().rev().flatten() {
+            rev.inverse
+                .collect_presave_storage_ptrs(active_ptr, &mut seen_presave);
+            rev.changes
+                .collect_presave_storage_ptrs(active_ptr, &mut seen_presave);
+        }
+        if seen_presave.len() <= max_presave_generations {
+            return;
+        }
+
+        let keep_ptrs = &seen_presave[..max_presave_generations];
+        let max_inline = self.max_inline_delete_bytes;
+        let max_extract = self.effective_memory_budget_bytes();
+        let mut new_total = 0usize;
+        let mut newly_pending = Vec::new();
+
+        for rev in self.revisions.iter_mut().flatten() {
+            let ok_inv = rev.inverse.detach_expired_storages(
+                active_ptr,
+                keep_ptrs,
+                max_inline,
+                max_extract,
+            );
+            let ok_chg = rev.changes.detach_expired_storages(
+                active_ptr,
+                keep_ptrs,
+                max_inline,
+                max_extract,
+            );
+            rev.retained_bytes = compute_revision_retained_bytes(
+                &rev.changes,
+                &rev.inverse,
+                &rev.selection_before,
+                &rev.selection_after,
+            );
+            if rev.spill_state == SpillState::InRam {
+                new_total = new_total.saturating_add(rev.retained_bytes);
+            }
+            if !(ok_inv && ok_chg) && rev.spill_state == SpillState::InRam {
+                rev.spill_state = SpillState::PendingSpill;
+                newly_pending.push(rev.id);
+            }
+        }
+        self.total_retained_bytes = new_total;
+        for id in newly_pending {
+            if !self.pending_spill.contains(&id) {
+                self.pending_spill.push(id);
+            }
+        }
+        self.enforce_memory_budget();
+    }
+
     fn mark_revision_pending_spill(&mut self, id: RevisionId, in_ram_bytes: &mut usize) {
         if let Some(rev) = self.revision_mut(id)
             && rev.spill_state == SpillState::InRam
@@ -1075,5 +1201,73 @@ mod tests {
         );
         history_16g.undo(&mut buf_16g).expect("undo 16g").expect("some");
         assert_eq!(buf_16g.len(), TOTAL_16G_PLUS as usize);
+    }
+
+    #[test]
+    fn enforce_presave_storage_limit_caps_history_to_at_most_one_presave_generation() {
+        use crate::storage::{OpenConfig, loader::open_reader_with_config, reader::MemoryReader};
+
+        let unit = "0123456789abcdef\n";
+        let full = unit.repeat(16_000); // ~272 KiB Tier 2
+        let cfg = OpenConfig::default()
+            .with_tier2_threshold(64 * 1024)
+            .with_sync_prefix_bytes(64 * 1024);
+
+        // Simula G0 -> delete >64 KiB -> G1 -> delete >64 KiB -> G2.
+        let mut g0 = open_reader_with_config(Arc::new(MemoryReader::from_str(&full)), cfg).unwrap();
+        g0.wait_for_indexing().unwrap();
+        let weak_g0 = Arc::downgrade(g0.storage_arc().expect("g0"));
+
+        let mut sel = SelectionSet::single(crate::edit::Range::new(
+            ByteOffset::ZERO,
+            ByteOffset(80 * 1024),
+        ));
+        let mut history = History::new(sel.clone());
+
+        let tx0 = Transaction::replace_selection(&g0, &sel, "").unwrap();
+        tx0.apply(&mut g0, &mut sel, Some(&mut history)).unwrap();
+        assert_eq!(history.presave_storage_count(g0.storage_arc()), 0);
+
+        // Save 1: G1 passa a ser o buffer ativo; G0 vira a 1ª geração pré-save permitida.
+        let g1_snap = open_reader_with_config(Arc::new(MemoryReader::from_str(&g0.to_string())), cfg)
+            .unwrap();
+        let mut g1 = g1_snap;
+        g1.wait_for_indexing().unwrap();
+        let weak_g1 = Arc::downgrade(g1.storage_arc().expect("g1"));
+        drop(g0);
+        history.enforce_presave_storage_limit(g1.storage_arc(), 1);
+        assert_eq!(history.presave_storage_count(g1.storage_arc()), 1);
+        assert!(weak_g0.upgrade().is_some(), "1 geração pré-save é permitida");
+
+        // Nova deleção >64 KiB sobre G1.
+        let mut sel1 = SelectionSet::single(crate::edit::Range::new(
+            ByteOffset::ZERO,
+            ByteOffset(80 * 1024),
+        ));
+        let tx1 = Transaction::replace_selection(&g1, &sel1, "").unwrap();
+        tx1.apply(&mut g1, &mut sel1, Some(&mut history)).unwrap();
+        history.enforce_presave_storage_limit(g1.storage_arc(), 1);
+        assert_eq!(history.presave_storage_count(g1.storage_arc()), 1);
+
+        // Save 2: G2 passa a ser ativo -> G1 fica como 1 pré-save e G0 DEVE ser liberada!
+        let mut g2 = open_reader_with_config(Arc::new(MemoryReader::from_str(&g1.to_string())), cfg)
+            .unwrap();
+        g2.wait_for_indexing().unwrap();
+        drop(g1);
+        history.enforce_presave_storage_limit(g2.storage_arc(), 1);
+        assert!(
+            history.presave_storage_count(g2.storage_arc()) <= 1,
+            "teto máximo de 1 geração pré-save no History"
+        );
+        assert!(weak_g1.upgrade().is_some(), "G1 mais recente permanece no máximo 1 pré-save");
+        assert!(
+            weak_g0.upgrade().is_none(),
+            "G0 mais antiga deve ser liberada (strong_count == 0) ao salvar G2"
+        );
+
+        // Undo das duas deleções continua 100% íntegro após liberar G0!
+        history.undo(&mut g2).unwrap().expect("undo rev 2");
+        history.undo(&mut g2).unwrap().expect("undo rev 1");
+        assert_eq!(g2.len(), full.len());
     }
 }

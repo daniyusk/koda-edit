@@ -248,6 +248,7 @@ fn full_headless_editor_workflow_typing_chords_undo_redo_bsp_save_and_render_fra
         InputEvent::SaveCompleted {
             doc_id,
             rev: saved_rev,
+            rebound_buffer: None,
         },
         &measurer,
     );
@@ -506,7 +507,14 @@ fn multi_cursor_add_select_all_drag_collapse_and_external_reload() {
 
     // Após SaveCompleted, ExternalFileReloaded recarrega normalmente.
     let rev = core.workspace().document(doc_id).expect("doc").revision();
-    core.dispatch(InputEvent::SaveCompleted { doc_id, rev }, &measurer);
+    core.dispatch(
+        InputEvent::SaveCompleted {
+            doc_id,
+            rev,
+            rebound_buffer: None,
+        },
+        &measurer,
+    );
     core.dispatch(
         InputEvent::ExternalFileReloaded {
             doc_id,

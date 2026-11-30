@@ -69,6 +69,28 @@ impl SnapshotSlice {
             .buffer()
             .inline_bytes_in_range(self.range.clone())
     }
+
+    /// Identidade opaca do `Arc<Tier2Storage>` subjacente a esta fatia, se houver.
+    #[inline]
+    pub(crate) fn storage_ptr(&self) -> Option<usize> {
+        self.snapshot
+            .buffer()
+            .storage_arc()
+            .map(|s| Arc::as_ptr(s) as usize)
+    }
+
+    /// Extrai o texto UTF-8 desta fatia em streaming de I/O posicional.
+    pub(crate) fn extract_text(&self) -> std::io::Result<String> {
+        let mut out = String::with_capacity(self.len());
+        for chunk in self
+            .snapshot
+            .buffer()
+            .try_chunks_in_range(ByteOffset(self.range.start)..ByteOffset(self.range.end))?
+        {
+            out.push_str(chunk?.as_str());
+        }
+        Ok(out)
+    }
 }
 
 impl PartialEq for SnapshotSlice {
@@ -548,6 +570,66 @@ impl ChangeSet {
         self.ops
             .iter()
             .any(|op| matches!(op, Operation::InsertSlice(_)))
+    }
+
+    /// Coleta em `out` os ponteiros opacos únicos de `Tier2Storage` retidos por
+    /// `InsertSlice` que difiram de `active_ptr`.
+    pub(crate) fn collect_presave_storage_ptrs(
+        &self,
+        active_ptr: Option<usize>,
+        out: &mut Vec<usize>,
+    ) {
+        for op in &self.ops {
+            if let Operation::InsertSlice(slice) = op
+                && let Some(ptr) = slice.storage_ptr()
+                && Some(ptr) != active_ptr
+                && !out.contains(&ptr)
+            {
+                out.push(ptr);
+            }
+        }
+    }
+
+    /// Desvincula fatias [`SnapshotSlice`] que referenciem gerações `Tier2Storage`
+    /// expiradas (`!= active_ptr` e fora de `keep_ptrs`), convertendo para payload
+    /// Tier 1 independente até `max_extract_bytes`. Retorna `true` se todas as
+    /// referências expiradas neste `ChangeSet` puderam ser liberadas.
+    pub(crate) fn detach_expired_storages(
+        &mut self,
+        active_ptr: Option<usize>,
+        keep_ptrs: &[usize],
+        max_inline_bytes: usize,
+        max_extract_bytes: usize,
+    ) -> bool {
+        let mut all_detached = true;
+        for op in &mut self.ops {
+            let Operation::InsertSlice(slice) = op else {
+                continue;
+            };
+            let Some(ptr) = slice.storage_ptr() else {
+                continue;
+            };
+            if Some(ptr) == active_ptr || keep_ptrs.contains(&ptr) {
+                continue;
+            }
+            if slice.len() > max_extract_bytes {
+                all_detached = false;
+                continue;
+            }
+            let Ok(text) = slice.extract_text() else {
+                all_detached = false;
+                continue;
+            };
+            if text.len() <= max_inline_bytes {
+                *op = Operation::Insert(CompactString::from(text));
+            } else {
+                let detached_buf = TextBuffer::from_str(&text);
+                let detached = Arc::new(BufferSnapshot::from_buffer(&detached_buf, 0));
+                let len = text.len();
+                **slice = SnapshotSlice::new(detached, 0..len);
+            }
+        }
+        all_detached
     }
 
     /// Conta a quantidade de hunks (edições contíguas) contidos neste [`ChangeSet`].

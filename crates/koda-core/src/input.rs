@@ -127,6 +127,9 @@ pub enum InputEvent {
         doc_id: DocumentId,
         /// Revisão que foi persistida em disco.
         rev: u64,
+        /// Nova geração imutável (`G+1`) já 100% indexada em passagem única
+        /// quando aplicável (documentos Tier 2 / acima do limiar).
+        rebound_buffer: Option<TextBuffer>,
     },
     /// Notificação do host de que um arquivo foi carregado do disco.
     FileLoaded {

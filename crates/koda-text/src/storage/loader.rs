@@ -31,7 +31,7 @@ use crate::tree::summary::{PieceSummary, TextSummary};
 
 use super::cache::DEFAULT_CACHE_BUDGET_BYTES;
 use super::reader::{FileId, OsFileReader, PositionalReader};
-use super::{FileIndexState, Tier2Storage};
+use super::{FileIndexState, TempFileGuard, Tier2Storage};
 
 /// Prefixo inicial indexado sincronamente na abertura Tier 2 (256 KiB).
 pub const DEFAULT_SYNC_PREFIX_BYTES: usize = 256 * 1024;
@@ -167,15 +167,28 @@ struct IndexerDoneState {
 ///
 /// Compartilhado entre snapshots [`TextBuffer`] via `Arc`: quando o último
 /// `TextBuffer` for descartado, [`Drop`] sinaliza cancelamento para encerrar
-/// a thread de background sem vazamentos.
+/// a thread de background sem vazamentos e aguarda o término caso o armazenamento
+/// gerencie um arquivo temporário com [`TempFileGuard`].
 #[derive(Debug)]
 pub(crate) struct BackgroundIndexer {
     shared: Arc<IndexerShared>,
+    storage: Weak<Tier2Storage>,
+    join_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl Drop for BackgroundIndexer {
     fn drop(&mut self) {
         self.shared.cancelled.store(true, Ordering::Release);
+        let is_temp = self.storage.upgrade().is_some_and(|s| s.has_temp_guard());
+        if is_temp
+            && let Some(handle) = self
+                .join_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -270,10 +283,33 @@ impl BackgroundIndexer {
 /// Metadados compactos de cada folha [`LeafNode::FilePieces`] criada na abertura,
 /// utilizados pelo worker em background para atualizar folhas em lotes sequenciais.
 #[derive(Debug, Clone, Copy)]
-struct InitialLeafMeta {
+pub(crate) struct InitialLeafMeta {
     leaf_byte_start: usize,
     piece_start: usize,
     piece_count: usize,
+}
+
+/// Abre um arquivo temporário gerenciado por [`TempFileGuard`] no Tier 1 ou Tier 2.
+///
+/// - Se carregado no Tier 2, a guarda RAII é transferida para dentro do `Arc<Tier2Storage>`
+///   (removendo o arquivo somente quando a última referência `Arc` encerrar e após fechar o `File`).
+/// - Se carregado integralmente no Tier 1 (arquivo menor que o limiar), a leitura já
+///   concluiu e o temporário é removido imediatamente antes de retornar.
+pub fn open_temp_file_with_config(
+    guard: TempFileGuard,
+    config: OpenConfig,
+) -> io::Result<TextBuffer> {
+    let path = guard
+        .path()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TempFileGuard já desarmada"))?
+        .to_path_buf();
+    let buffer = open_file_with_config(&path, config)?;
+    if let Some(storage) = buffer.storage() {
+        storage.attach_temp_guard(guard);
+    } else {
+        drop(guard);
+    }
+    Ok(buffer)
 }
 
 /// Abre um arquivo do sistema de arquivos utilizando configuração padrão.
@@ -370,6 +406,7 @@ pub fn open_reader_with_config(
 
     let worker_shared = Arc::clone(&shared);
     let worker_root = root.clone();
+    let worker_storage = Arc::clone(&storage);
     let batch_budget = config.worker_batch_bytes.max(FILE_PIECE_BYTES as usize);
 
     let spawn_result = thread::Builder::new()
@@ -378,6 +415,7 @@ pub fn open_reader_with_config(
             run_background_indexer(
                 worker_shared,
                 worker_root,
+                worker_storage,
                 reader,
                 file_id,
                 index_state,
@@ -389,8 +427,12 @@ pub fn open_reader_with_config(
         });
 
     match spawn_result {
-        Ok(_) => {
-            let indexer = Arc::new(BackgroundIndexer { shared });
+        Ok(handle) => {
+            let indexer = Arc::new(BackgroundIndexer {
+                shared,
+                storage: Arc::downgrade(&storage),
+                join_handle: Mutex::new(Some(handle)),
+            });
             Ok(TextBuffer::from_tier2_parts(root, storage, Some(indexer)))
         }
         Err(_) => {
@@ -567,7 +609,7 @@ const fn is_utf8_continuation(b: u8) -> bool {
 /// Empacota `all_pieces` em folhas [`LeafNode::FilePieces`] balanceadas (até
 /// [`MAX_CHILDREN`] peças por folha), retornando também metadados de localização
 /// para o indexador em background.
-fn pack_pieces_into_leaves(
+pub(crate) fn pack_pieces_into_leaves(
     all_pieces: &[FilePiece],
     sync_indexed_count: usize,
 ) -> (Vec<Arc<LeafNode>>, Vec<InitialLeafMeta>) {
@@ -624,6 +666,7 @@ fn pack_pieces_into_leaves(
 fn run_background_indexer(
     shared: Arc<IndexerShared>,
     mut working_root: Root,
+    storage_keepalive: Arc<Tier2Storage>,
     reader: Arc<dyn PositionalReader>,
     file_id: FileId,
     index_state: Arc<FileIndexState>,
@@ -644,13 +687,15 @@ fn run_background_indexer(
         batch_budget,
     );
 
-    // Libera explicitamente recursos pesados da thread antes de sinalizar término,
-    // garantindo retenção imediata zero ao cancelar (ex.: fechamento de aba).
+    // Libera explicitamente `reader` ANTES de `storage_keepalive` para que, se o
+    // último `TextBuffer` tiver sido descartado, nenhum handle `File` permaneça aberto
+    // quando `Tier2Storage::drop` executar `TempFileGuard::drop`.
     drop(working_root);
     drop(piece_specs);
     drop(leaves_meta);
     drop(index_state);
     drop(reader);
+    drop(storage_keepalive);
 
     let mut done = shared
         .done_state

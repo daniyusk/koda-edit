@@ -126,6 +126,7 @@ pub struct Document {
     lsp_revisions: LspRevisionRing,
     modified: bool,
     saved_history_rev: Option<RevisionId>,
+    pending_saves: Vec<(u64, RevisionId)>,
     indexing_state: Tier2IndexingState,
     syntax_mode: SyntaxMode,
     git_hunks: Option<GitHunkIndex>,
@@ -163,6 +164,7 @@ impl Document {
             lsp_revisions: LspRevisionRing::new(),
             modified: false,
             saved_history_rev: Some(RevisionId::ROOT),
+            pending_saves: Vec::new(),
             indexing_state,
             syntax_mode: SyntaxMode::Plain,
             git_hunks: None,
@@ -814,10 +816,81 @@ impl Document {
     /// segundo plano (`saved_rev != self.revision`), o estado `modified`
     /// permanece `true`.
     pub fn mark_saved(&mut self, saved_rev: u64) {
+        self.apply_save_completed(saved_rev, None);
+    }
+
+    /// Inicia uma operação assíncrona de salvamento inserindo barreira de
+    /// coalescência no [`History`] e registrando `(revision, history_rev)` para
+    /// permitir rebind seguro da geração `G+1` em [`Self::apply_save_completed`].
+    pub fn begin_save(&mut self) -> (BufferSnapshot, u64) {
+        self.history.break_coalesce();
+        let rev = self.revision;
+        let hist_rev = self.history.current_revision();
+        if self.pending_saves.len() >= 16 {
+            let excess = self.pending_saves.len() - 15;
+            self.pending_saves.drain(..excess);
+        }
+        self.pending_saves.push((rev, hist_rev));
+        (self.snapshot(), rev)
+    }
+
+    /// Conclui um salvamento assíncrono opcionalmente fazendo *rebind* do buffer
+    /// para a nova geração imutável [`TextBuffer`] (`G+1`) já 100% indexada.
+    ///
+    /// Quando o documento recebeu edições concorrentes enquanto o save estava em voo
+    /// (`self.revision > saved_rev`), os `ChangeSet`s intermediários são reaplicados
+    /// diretamente sobre `G+1`, mantendo no máximo `1` geração pré-save viva no [`History`].
+    pub fn apply_save_completed(&mut self, saved_rev: u64, rebound_buffer: Option<TextBuffer>) {
+        let saved_hist_rev = self
+            .pending_saves
+            .iter()
+            .rposition(|&(r, _)| r == saved_rev)
+            .map(|idx| {
+                let (_, hrev) = self.pending_saves[idx];
+                self.pending_saves.drain(..=idx);
+                hrev
+            })
+            .or_else(|| (self.revision == saved_rev).then(|| self.history.current_revision()));
+
+        if let Some(mut g_plus_1) = rebound_buffer {
+            let rebased_ok = if self.revision == saved_rev {
+                g_plus_1.summary().same_text_metrics(&self.buffer.summary())
+            } else if let Some(from_hrev) = saved_hist_rev {
+                let cur_hrev = self.history.current_revision();
+                match self.history.path_changes_between(from_hrev, cur_hrev) {
+                    Ok(changesets) => {
+                        let mut ok = true;
+                        for cs in changesets {
+                            if cs.apply(&mut g_plus_1).is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok && g_plus_1.summary().same_text_metrics(&self.buffer.summary())
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+
+            if rebased_ok {
+                self.buffer = g_plus_1;
+                self.indexing_state = Tier2IndexingState::from_buffer(&self.buffer);
+                self.history
+                    .update_doc_inline_bytes(self.buffer.summary().inline_bytes);
+                self.history
+                    .enforce_presave_storage_limit(self.buffer.storage_arc(), 1);
+            }
+        }
+
         if self.revision == saved_rev {
             self.saved_history_rev = Some(self.history.current_revision());
             self.modified = false;
             self.history.break_coalesce();
+        } else if let Some(from_hrev) = saved_hist_rev {
+            self.saved_history_rev = Some(from_hrev);
+            self.refresh_modified_from_history();
         }
     }
 
@@ -836,6 +909,7 @@ impl Document {
         self.revision = self.revision.saturating_add(1);
         self.lsp_version = self.lsp_version.saturating_add(1);
         self.saved_history_rev = Some(RevisionId::ROOT);
+        self.pending_saves.clear();
         self.modified = false;
         self.git_hunks = None;
         self.inline_blame = None;
@@ -900,6 +974,7 @@ impl Document {
         self.revision = self.revision.saturating_add(1);
         self.lsp_version = self.lsp_version.saturating_add(1);
         self.saved_history_rev = None;
+        self.pending_saves.clear();
         self.modified = true;
         self.git_hunks = None;
         self.inline_blame = None;
@@ -1041,5 +1116,91 @@ mod tests {
         assert!(doc.is_modified());
         doc.redo(&mut sel).expect("redo");
         assert!(!doc.is_modified());
+    }
+
+    #[test]
+    fn apply_save_completed_rebinds_tier2_generation_with_in_flight_edits() {
+        use koda_text::{OpenConfig, SelectionRange as EditRange};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("koda_doc_rebind_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("doc_rebind.txt");
+
+        let base = "linha_base_crlf_\r\n".repeat(12_000); // ~216 KiB
+        std::fs::write(&path, &base).unwrap();
+
+        let cfg = OpenConfig::default()
+            .with_tier2_threshold(64 * 1024)
+            .with_sync_prefix_bytes(64 * 1024);
+        let mut g0 = TextBuffer::open_file_with_config(&path, cfg).unwrap();
+        g0.wait_for_indexing().unwrap();
+        let weak_g0 = Arc::downgrade(g0.storage_arc().expect("g0 tier2"));
+
+        let mut arena: Arena<DocumentId, Document> = Arena::new();
+        let doc_id = arena.insert_with(|id| Document::from_buffer(id, g0, Some(path.clone())));
+        let doc = arena.get_mut(doc_id).expect("doc");
+
+        // Deleção > 64 KiB sobre G0 cria SnapshotSlice apontando para G0.
+        let mut sel = SelectionSet::single(EditRange::new(ByteOffset::ZERO, ByteOffset(80 * 1024)));
+        let tx0 = Transaction::replace_selection(doc.buffer(), &sel, "H0_").unwrap();
+        doc.apply_transaction(tx0, &mut sel).unwrap();
+
+        let (snap_s1, rev_s1) = doc.begin_save();
+
+        // Edição concorrente enquanto save G0 -> G1 ainda está em voo.
+        let tx_inflight = Transaction::replace_selection(doc.buffer(), &sel, "IN_FLIGHT_").unwrap();
+        doc.apply_transaction(tx_inflight, &mut sel).unwrap();
+        assert!(doc.revision() > rev_s1);
+
+        let g1 = snap_s1
+            .buffer()
+            .save_to_file_reindexed(&path, OpenConfig::default())
+            .unwrap()
+            .expect("G1");
+        drop(snap_s1);
+        let g1_ptr = Arc::as_ptr(g1.storage_arc().expect("g1")) as usize;
+        let weak_g1 = Arc::downgrade(g1.storage_arc().expect("g1"));
+
+        doc.apply_save_completed(rev_s1, Some(g1));
+        assert_eq!(
+            doc.buffer().storage_arc().map(|s| Arc::as_ptr(s) as usize),
+            Some(g1_ptr),
+            "buffer deve estar reboundado para G1"
+        );
+        assert!(doc.is_modified(), "edição concorrente deve manter dirty");
+        assert!(doc.buffer().to_string().starts_with("H0_IN_FLIGHT_"));
+        assert!(weak_g0.upgrade().is_some(), "G0 permanece como 1 pré-save no History");
+
+        // Desfaz edição em voo e confirma retorno limpo ao ponto salvo S1 (`!is_modified`).
+        doc.undo(&mut sel).unwrap();
+        assert!(!doc.is_modified());
+        assert!(doc.buffer().to_string().starts_with("H0_"));
+        doc.redo(&mut sel).unwrap();
+        assert!(doc.is_modified());
+
+        // Nova deleção > 64 KiB sobre G1 + segundo save (G1 -> G2) deve liberar G0.
+        let mut sel2 = SelectionSet::single(EditRange::new(ByteOffset::ZERO, ByteOffset(70 * 1024)));
+        let tx2 = Transaction::replace_selection(doc.buffer(), &sel2, "H2_").unwrap();
+        doc.apply_transaction(tx2, &mut sel2).unwrap();
+        let (snap_s2, rev_s2) = doc.begin_save();
+        let g2 = snap_s2
+            .buffer()
+            .save_to_file_reindexed(&path, OpenConfig::default())
+            .unwrap()
+            .expect("G2");
+        drop(snap_s2);
+        doc.apply_save_completed(rev_s2, Some(g2));
+
+        assert!(!doc.is_modified());
+        assert!(weak_g1.upgrade().is_some(), "G1 é a geração pré-save mais recente");
+        assert!(weak_g0.upgrade().is_none(), "G0 deve ser liberada ao salvar G2");
+        assert!(
+            doc.history().presave_storage_count(doc.buffer().storage_arc()) <= 1,
+            "teto rígido de 1 geração pré-save no History"
+        );
+
+        drop(arena);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

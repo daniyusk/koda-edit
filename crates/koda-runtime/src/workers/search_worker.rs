@@ -7,9 +7,8 @@
 //!   no orçamento de materialização em RAM, ou redireciona automaticamente para
 //!   streaming em arquivo temporário + reabertura Tier 2 (`stream_replace_all_to_writer`).
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,9 +16,12 @@ use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
 use koda_core::DocumentId;
 use koda_text::{
-    BufferSnapshot, ByteOffset, MatchSpan, SearchCancel, SearchOptions, SearchQuery, TextBuffer,
-    build_replace_all_changeset, stream_replace_all_to_writer,
+    BufferSnapshot, ByteOffset, MatchSpan, SearchCancel, SearchOptions, SearchQuery,
+    TempFileGuard, TextBuffer, build_replace_all_changeset, stream_replace_all_to_writer,
 };
+
+/// Sequenciador atômico para nomes únicos de arquivos temporários com `create_new(true)`.
+static REPLACE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::CoalescedWaker;
 use crate::workers::WorkerEvent;
@@ -404,10 +406,20 @@ fn execute_replace_all(
     }
 
     // Fallback streaming em arquivo temporário + reabertura Tier 2 (memória O(1), bypass LRU).
-    let temp_path = create_replace_temp_path(generation);
+    let (file, temp_guard) = match create_replace_temp_file(generation) {
+        Ok(pair) => pair,
+        Err(err) => {
+            report_replace_error(
+                generation,
+                doc_id,
+                format!("falha ao criar arquivo temporário de Replace All: {err}"),
+                event_tx,
+                wake,
+            );
+            return;
+        }
+    };
     let stream_result = (|| -> Result<usize, String> {
-        let file = File::create(&temp_path)
-            .map_err(|e| format!("falha ao criar arquivo temporário de Replace All: {e}"))?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let outcome = stream_replace_all_to_writer(buf, &query, replacement, &mut writer, cancel)
             .map_err(|e| e.to_string())?;
@@ -422,27 +434,28 @@ fn execute_replace_all(
             .map_err(|e| format!("falha ao finalizar escrita temporária: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("falha ao sincronizar arquivo temporário: {e}"))?;
+        // Fecha o handle de escrita antes da reabertura (obrigatório no Windows).
+        drop(file);
         Ok(outcome.replacement_count)
     })();
 
     match stream_result {
         Ok(usize::MAX) => {
-            let _ = std::fs::remove_file(&temp_path);
+            // `temp_guard` apaga automaticamente o arquivo ao sair de escopo.
+            drop(temp_guard);
         }
-        Ok(replacement_count) => match TextBuffer::open_file(&temp_path) {
+        Ok(replacement_count) => match TextBuffer::open_temp_file(temp_guard) {
             Ok(new_buffer) => {
                 let _ = event_tx.send(WorkerEvent::ReplaceAllStreamed {
                     generation,
                     doc_id,
                     doc_rev,
                     buffer: new_buffer,
-                    temp_path,
                     replacement_count,
                 });
                 wake.wake();
             }
             Err(err) => {
-                let _ = std::fs::remove_file(&temp_path);
                 report_replace_error(
                     generation,
                     doc_id,
@@ -453,17 +466,31 @@ fn execute_replace_all(
             }
         },
         Err(msg) => {
-            let _ = std::fs::remove_file(&temp_path);
+            drop(temp_guard);
             report_replace_error(generation, doc_id, msg, event_tx, wake);
         }
     }
 }
 
-fn create_replace_temp_path(generation: u64) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "koda_replace_{}_{}.tmp",
-        std::process::id(),
-        generation
+fn create_replace_temp_file(generation: u64) -> io::Result<(File, TempFileGuard)> {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..128 {
+        let seq = REPLACE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("koda_replace_{pid}_{generation}_{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, TempFileGuard::new(candidate))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "não foi possível criar arquivo temporário exclusivo para Replace All",
     ))
 }
 
@@ -535,7 +562,6 @@ mod tests {
             WorkerEvent::ReplaceAllStreamed {
                 generation,
                 buffer,
-                temp_path,
                 replacement_count,
                 ..
             } => {
@@ -543,7 +569,6 @@ mod tests {
                 assert_eq!(replacement_count, 8 * 1024);
                 assert!(buffer.to_string().starts_with("OMEGA-0123456789-beta"));
                 drop(buffer);
-                let _ = std::fs::remove_file(&temp_path);
             }
             other => panic!("esperado ReplaceAllStreamed, recebido {other:?}"),
         }

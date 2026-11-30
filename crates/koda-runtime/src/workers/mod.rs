@@ -44,7 +44,9 @@ use koda_plugin::{
     WorkspaceTrustStore,
 };
 use koda_syntax::{LanguageRegistration, ParsedTree};
-use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, PluginId, TextBuffer, TextEditEvent};
+use koda_text::{
+    BufferSnapshot, ChangeSet, MatchSpan, OpenConfig, PluginId, TextBuffer, TextEditEvent,
+};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::CoalescedWaker;
@@ -563,6 +565,9 @@ pub enum WorkerEvent {
         doc_id: DocumentId,
         /// Revisão persistida em disco.
         rev: u64,
+        /// Nova geração imutável (`G+1`) já 100% indexada em passagem única,
+        /// quando o documento usa armazenamento Tier 2 / excede o limiar.
+        rebound_buffer: Option<TextBuffer>,
     },
     /// Alteração externa confirmada após debounce no diretório pai.
     ExternalFileChanged {
@@ -603,7 +608,8 @@ pub enum WorkerEvent {
         /// Quantidade de ocorrências substituídas.
         replacement_count: usize,
     },
-    /// `Replace All` concluído em streaming para arquivo temporário reaberto em Tier 2.
+    /// `Replace All` concluído em streaming para arquivo temporário reaberto em Tier 2
+    /// com [`koda_text::TempFileGuard`] RAII embutida no `Arc<Tier2Storage>`.
     ReplaceAllStreamed {
         /// Geração da operação.
         generation: u64,
@@ -611,10 +617,8 @@ pub enum WorkerEvent {
         doc_id: DocumentId,
         /// Revisão esperada do documento.
         doc_rev: u64,
-        /// Novo `TextBuffer` Tier 2 apontando para `temp_path`.
+        /// Novo `TextBuffer` Tier 2 (dono automático da limpeza RAII ao descartar).
         buffer: TextBuffer,
-        /// Arquivo temporário de backing a ser limpo quando descartado ou ao encerrar.
-        temp_path: PathBuf,
         /// Quantidade de ocorrências substituídas.
         replacement_count: usize,
     },
@@ -2201,10 +2205,17 @@ fn run_io_worker(
                 rev,
             } => {
                 record_self_save(&self_saves, &path);
-                match snapshot.buffer().save_to_file(&path) {
-                    Ok(()) => {
+                match snapshot
+                    .buffer()
+                    .save_to_file_reindexed(&path, OpenConfig::default())
+                {
+                    Ok(rebound_buffer) => {
                         record_self_save(&self_saves, &path);
-                        let _ = event_tx.send(WorkerEvent::SaveCompleted { doc_id, rev });
+                        let _ = event_tx.send(WorkerEvent::SaveCompleted {
+                            doc_id,
+                            rev,
+                            rebound_buffer,
+                        });
                     }
                     Err(err) => {
                         let _ = event_tx.send(WorkerEvent::IoError {
@@ -2995,7 +3006,11 @@ mod tests {
             rev: 0,
         });
         let saved_rev = wait_for_event(&pool, Duration::from_secs(3), |ev| match ev {
-            WorkerEvent::SaveCompleted { doc_id: id, rev } if id == doc_id => Some(rev),
+            WorkerEvent::SaveCompleted {
+                doc_id: id,
+                rev,
+                ..
+            } if id == doc_id => Some(rev),
             _ => None,
         })
         .expect("SaveCompleted event");

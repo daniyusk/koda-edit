@@ -52,7 +52,7 @@ pub use search::{
 };
 pub use storage::{
     CacheStats, FileId, IndexingObserver, IndexingProgress, LruPageCache, MemoryReader, OpenConfig,
-    OsFileReader, PositionalReader, TextChunk, Tier2Storage,
+    OsFileReader, PositionalReader, TempFileGuard, TextChunk, Tier2Storage,
 };
 pub use tree::{
     ByteOffset, Chunks, FILE_PIECE_BYTES, FilePiece, PieceSummary, Point, PointUtf16,

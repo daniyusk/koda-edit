@@ -1102,9 +1102,13 @@ impl EditorCore {
             InputEvent::Paste(text) => {
                 self.handle_paste_text(&text, measurer, &mut effects);
             }
-            InputEvent::SaveCompleted { doc_id, rev } => {
+            InputEvent::SaveCompleted {
+                doc_id,
+                rev,
+                rebound_buffer,
+            } => {
                 if let Some(doc) = self.workspace.document_mut(doc_id) {
-                    doc.mark_saved(rev);
+                    doc.apply_save_completed(rev, rebound_buffer);
                 }
                 if self
                     .workspace
@@ -2087,11 +2091,19 @@ impl EditorCore {
                             self.config.max_format_bytes,
                             self.config.max_format_line_bytes,
                         );
-                        (path, exceeds, doc.snapshot(), doc.revision())
+                        let defer_to_format =
+                            path.is_some() && self.config.format_on_save && !exceeds;
+                        let (snapshot, rev) = if defer_to_format {
+                            (None, doc.revision())
+                        } else {
+                            let (snap, rev) = doc.begin_save();
+                            (Some(snap), rev)
+                        };
+                        (path, defer_to_format, snapshot, rev)
                     });
-                    if let Some((path_opt, exceeds, snapshot, rev)) = save_meta {
+                    if let Some((path_opt, defer_to_format, snapshot, rev)) = save_meta {
                         if let Some(path) = path_opt {
-                            if self.config.format_on_save && !exceeds {
+                            if defer_to_format {
                                 self.pending_save_after_format.insert(doc_id, path);
                                 self.trigger_format_buffer(
                                     doc_id,
@@ -2100,7 +2112,7 @@ impl EditorCore {
                                     false,
                                     effects,
                                 );
-                            } else {
+                            } else if let Some(snapshot) = snapshot {
                                 effects.push(CoreEffect::SaveSnapshot {
                                     doc_id,
                                     path,
@@ -6660,13 +6672,14 @@ impl EditorCore {
         // No modo `OnSave`, SEMPRE conclui o salvamento (mesmo em NoOp, erro ou timeout).
         if trigger == FormatTrigger::OnSave
             && let Some(path) = self.pending_save_after_format.remove(&doc_id)
-            && let Some(doc) = self.workspace.document(doc_id)
+            && let Some(doc) = self.workspace.document_mut(doc_id)
         {
+            let (snapshot, rev) = doc.begin_save();
             effects.push(CoreEffect::SaveSnapshot {
                 doc_id,
                 path,
-                snapshot: doc.snapshot(),
-                rev: doc.revision(),
+                snapshot,
+                rev,
             });
         }
     }

@@ -13,6 +13,7 @@ pub mod reader;
 use core::fmt;
 use core::ops::{Deref, Range};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::tree::node::FilePiece;
@@ -273,6 +274,42 @@ impl FileIndexState {
     }
 }
 
+/// Guarda RAII que remove um arquivo temporário ao sair de escopo, a menos que
+/// seja desarmada explicitamente via [`Self::defuse`].
+///
+/// Quando associada a [`Tier2Storage`], é declarada após a tabela de leitores
+/// para garantir no `Drop` que todos os descritores `File` sejam fechados
+/// antes de `std::fs::remove_file` (obrigatório no Windows).
+#[derive(Debug)]
+pub struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    /// Cria uma guarda RAII proprietária do arquivo temporário em `path`.
+    pub fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// Retorna o caminho gerenciado enquanto armado.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Desarma a guarda após persistência/renomeação concluída, retornando o caminho.
+    pub fn defuse(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RegisteredFile {
     reader: Arc<dyn PositionalReader>,
@@ -285,6 +322,9 @@ struct RegisteredFile {
 pub struct Tier2Storage {
     cache: LruPageCache,
     files: RwLock<Vec<RegisteredFile>>,
+    /// IMPORTANTE: deve ser o último campo para que `files` feche os handles `File`
+    /// antes da execução de [`TempFileGuard::drop`] (obrigatório no Windows).
+    temp_guard: OnceLock<TempFileGuard>,
 }
 
 impl Default for Tier2Storage {
@@ -299,7 +339,42 @@ impl Tier2Storage {
         Self {
             cache: LruPageCache::new(cache_budget_bytes),
             files: RwLock::new(Vec::new()),
+            temp_guard: OnceLock::new(),
         }
+    }
+
+    /// Anexa uma [`TempFileGuard`] RAII para remover automaticamente o arquivo
+    /// temporário quando a última referência `Arc<Tier2Storage>` for descartada.
+    pub(crate) fn attach_temp_guard(&self, guard: TempFileGuard) {
+        let _ = self.temp_guard.set(guard);
+    }
+
+    /// Retorna `true` se este armazenamento possui uma guarda de arquivo temporário anexada.
+    #[inline]
+    pub fn has_temp_guard(&self) -> bool {
+        self.temp_guard.get().is_some()
+    }
+
+    /// Libera temporariamente descritores abertos sobre `target_path` (fallback
+    /// Windows FAT32/exFAT/SMB para erros de compartilhamento em `fs::rename`).
+    pub(crate) fn release_readers_for_path(&self, target_path: &Path) -> usize {
+        let guard = self.files.read().unwrap_or_else(|e| e.into_inner());
+        let mut released = 0usize;
+        for entry in guard.iter() {
+            if entry.reader.release_handle_for_path(target_path) {
+                released += 1;
+            }
+        }
+        released
+    }
+
+    /// Reabre eventuais descritores fechados por [`Self::release_readers_for_path`].
+    pub(crate) fn reopen_released_readers(&self) -> io::Result<()> {
+        let guard = self.files.read().unwrap_or_else(|e| e.into_inner());
+        for entry in guard.iter() {
+            entry.reader.reopen_released_handle()?;
+        }
+        Ok(())
     }
 
     /// Registra um [`PositionalReader`] e retorna seu [`FileId`] estável.

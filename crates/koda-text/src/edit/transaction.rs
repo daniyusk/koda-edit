@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use compact_str::CompactString;
 
+use crate::marks::MarkTree;
 use crate::tree::{ByteOffset, TextBuffer};
 use crate::unicode::{try_next_grapheme_boundary, try_prev_grapheme_boundary};
 
@@ -233,7 +234,19 @@ impl Transaction {
         selection: &mut SelectionSet,
         history: Option<&mut History>,
     ) -> Result<TransactionResult, EditError> {
-        self.apply_at(buffer, selection, history, Instant::now())
+        self.apply_with_marks_at(buffer, selection, history, None, Instant::now())
+    }
+
+    /// Aplica a transação usando `Instant::now()` e atualizando `marks` na
+    /// mesma passagem sem clonar o [`ChangeSet`].
+    pub fn apply_with_marks(
+        self,
+        buffer: &mut TextBuffer,
+        selection: &mut SelectionSet,
+        history: Option<&mut History>,
+        marks: Option<&mut MarkTree>,
+    ) -> Result<TransactionResult, EditError> {
+        self.apply_with_marks_at(buffer, selection, history, marks, Instant::now())
     }
 
     /// Aplica a transação atomicamente sobre `buffer`, atualiza `selection`,
@@ -244,6 +257,19 @@ impl Transaction {
         buffer: &mut TextBuffer,
         selection: &mut SelectionSet,
         history: Option<&mut History>,
+        timestamp: Instant,
+    ) -> Result<TransactionResult, EditError> {
+        self.apply_with_marks_at(buffer, selection, history, None, timestamp)
+    }
+
+    /// Variante de [`Self::apply_at`] que atualiza [`MarkTree`] opcional antes
+    /// de mover o [`ChangeSet`] para o histórico (zero clones redundantes).
+    pub fn apply_with_marks_at(
+        self,
+        buffer: &mut TextBuffer,
+        selection: &mut SelectionSet,
+        history: Option<&mut History>,
+        marks: Option<&mut MarkTree>,
         timestamp: Instant,
     ) -> Result<TransactionResult, EditError> {
         if self.changes.len_before() != buffer.len() {
@@ -287,7 +313,12 @@ impl Transaction {
             return Err(err);
         }
 
+        if let Some(mark_tree) = marks {
+            mark_tree.apply_changeset(&self.changes);
+        }
+
         let revision = if let (Some(hist), Some(inv)) = (history, inverse) {
+            hist.update_doc_inline_bytes(buffer.summary().inline_bytes);
             Some(hist.commit_at(
                 self.changes,
                 inv,

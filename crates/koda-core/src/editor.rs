@@ -4324,7 +4324,7 @@ impl EditorCore {
         };
         let is_lsp_open = doc.lsp_status() == LspSyncStatus::Open;
         let before_buf = is_lsp_open.then(|| doc.buffer().clone());
-        let changes_for_sync = (shared_views || is_lsp_open).then(|| tx.changes().clone());
+        let changes_for_shared = shared_views.then(|| tx.changes().clone());
 
         let Ok(result) = doc.apply_transaction(tx, &mut view.selections) else {
             return;
@@ -4334,7 +4334,7 @@ impl EditorCore {
         self.workspace.sync_views_for_document(
             doc_id,
             Some(view_id),
-            shared_views.then_some(()).and(changes_for_sync.as_ref()),
+            changes_for_shared.as_ref(),
             &result.events,
         );
 
@@ -4347,8 +4347,14 @@ impl EditorCore {
             if let Some(doc) = self.workspace.document_mut(doc_id) {
                 doc.apply_git_hunks_optimistic(&result.events);
             }
-            if let (Some(before), Some(cs)) = (before_buf.as_ref(), changes_for_sync.as_ref()) {
-                self.on_document_edited_lsp(doc_id, before, cs, Some(&result.events), effects);
+            if let Some(before) = before_buf.as_ref() {
+                self.on_document_edited_lsp_from_ring(
+                    doc_id,
+                    before,
+                    changes_for_shared.as_ref(),
+                    Some(&result.events),
+                    effects,
+                );
             } else {
                 self.cancel_lsp_requests_for_doc(doc_id, effects);
             }
@@ -4374,28 +4380,12 @@ impl EditorCore {
             return;
         };
 
-        let shared_views = self.count_views_for_document(doc_id) > 1;
         let Some((doc, view)) = self.workspace.active_doc_and_view_mut() else {
             return;
         };
 
         let is_lsp_open = doc.lsp_status() == LspSyncStatus::Open;
         let before_buf = is_lsp_open.then(|| doc.buffer().clone());
-        let applied_changes = if shared_views || is_lsp_open {
-            if is_undo {
-                doc.history()
-                    .revision(doc.history().current_revision())
-                    .map(|r| r.inverse.clone())
-            } else {
-                doc.history()
-                    .revision(doc.history().current_revision())
-                    .and_then(|r| r.last_child)
-                    .and_then(|child| doc.history().revision(child))
-                    .map(|r| r.changes.clone())
-            }
-        } else {
-            None
-        };
 
         let outcome = if is_undo {
             doc.undo(&mut view.selections)
@@ -4409,10 +4399,11 @@ impl EditorCore {
 
         view.preferred_x = None;
         view.ime_preedit = None;
-        self.workspace.sync_views_for_document(
+        self.workspace.sync_views_for_history_nav(
             doc_id,
             Some(view_id),
-            shared_views.then_some(()).and(applied_changes.as_ref()),
+            is_undo,
+            out.revision,
             &out.events,
         );
 
@@ -4425,8 +4416,14 @@ impl EditorCore {
             if let Some(doc) = self.workspace.document_mut(doc_id) {
                 doc.apply_git_hunks_optimistic(&out.events);
             }
-            if let (Some(before), Some(cs)) = (before_buf.as_ref(), applied_changes.as_ref()) {
-                self.on_document_edited_lsp(doc_id, before, cs, Some(&out.events), effects);
+            if let Some(before) = before_buf.as_ref() {
+                self.on_document_edited_lsp_from_ring(
+                    doc_id,
+                    before,
+                    None,
+                    Some(&out.events),
+                    effects,
+                );
             } else {
                 self.cancel_lsp_requests_for_doc(doc_id, effects);
             }
@@ -6947,6 +6944,36 @@ impl EditorCore {
             lsp_version,
             snapshot,
         });
+    }
+
+    pub(crate) fn on_document_edited_lsp_from_ring(
+        &mut self,
+        doc_id: DocumentId,
+        before_buf: &TextBuffer,
+        fallback_changeset: Option<&ChangeSet>,
+        single_or_seq_events: Option<&[TextEditEvent]>,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let cs_owned = if matches!(single_or_seq_events, Some([_])) || fallback_changeset.is_some() {
+            None
+        } else {
+            self.workspace
+                .document(doc_id)
+                .and_then(|d| d.lsp_revisions().latest())
+                .map(|e| e.changeset.clone())
+        };
+        if let Some(cs) = fallback_changeset.or(cs_owned.as_ref()) {
+            self.on_document_edited_lsp(doc_id, before_buf, cs, single_or_seq_events, effects);
+        } else if let Some([single]) = single_or_seq_events {
+            let empty_cs = ChangeSet::identity(0);
+            self.on_document_edited_lsp(
+                doc_id,
+                before_buf,
+                &empty_cs,
+                Some(core::slice::from_ref(single)),
+                effects,
+            );
+        }
     }
 
     pub(crate) fn on_document_edited_lsp(

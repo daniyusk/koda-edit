@@ -556,6 +556,28 @@ impl TextBuffer {
         Ok(inverse)
     }
 
+    /// Calcula em $O(\log N)$ e com **zero I/O** os bytes efetivamente residentes
+    /// em folhas [`LeafNode::Inline`] (RAM) contidos no intervalo `range`.
+    ///
+    /// Fatias compostas exclusivamente por [`LeafNode::FilePieces`] (Tier 2)
+    /// retornam `0` em $O(1)$.
+    pub(crate) fn inline_bytes_in_range(&self, range: Range<usize>) -> usize {
+        let total = self.len();
+        let start = range.start.min(total);
+        let end = range.end.min(total);
+        if start >= end {
+            return 0;
+        }
+        let summary = self.root.summary();
+        if summary.inline_bytes == 0 {
+            return 0;
+        }
+        if start == 0 && end == total {
+            return summary.inline_bytes as usize;
+        }
+        root_inline_bytes_in_range(&self.root, 0, start, end)
+    }
+
     /// Verifica em $O(\log N)$ se `offset` é uma fronteira válida de caractere
     /// UTF-8 dentro de `0..=self.len()`, tratando erros de I/O no Tier 2 via [`io::Result`].
     pub fn try_is_char_boundary(&self, offset: ByteOffset) -> io::Result<bool> {
@@ -4987,6 +5009,7 @@ fn apply_bulk_single_pass(
     let mut inv_builder =
         build_inverse.then(|| ChangeSetBuilder::with_capacity(changeset.ops().len()));
     let mut inv_inline_bytes = 0usize;
+    let mut shared_inv_snapshot: Option<Arc<crate::layout::BufferSnapshot>> = None;
 
     let mut cursor = if src.is_empty() {
         None
@@ -5030,7 +5053,7 @@ fn apply_bulk_single_pass(
                     }
                 }
                 append_snapshot_slice_to_bulk(
-                    &slice.snapshot,
+                    slice.snapshot.buffer(),
                     slice.range.clone(),
                     storage,
                     &mut out_leaves,
@@ -5150,7 +5173,10 @@ fn apply_bulk_single_pass(
                         });
                     }
                     if let Some(ref mut inv) = inv_builder {
-                        inv.insert_slice(src.clone(), del_start..del_end);
+                        let snap = shared_inv_snapshot.get_or_insert_with(|| {
+                            Arc::new(crate::layout::BufferSnapshot::from_buffer(src, 0))
+                        });
+                        inv.insert_slice(Arc::clone(snap), del_start..del_end);
                     }
                     src_pos = del_end;
                     cursor = if src_pos < src.len() {
@@ -5228,6 +5254,68 @@ fn apply_bulk_single_pass(
     flush_bulk_inline(&mut out_leaves, &mut pending_inline, storage)?;
     let new_root = build_root_from_leaves(out_leaves);
     Ok((new_root, inv_builder.map(ChangeSetBuilder::finish)))
+}
+
+fn root_inline_bytes_in_range(root: &Root, node_start: usize, q_start: usize, q_end: usize) -> usize {
+    let summary = root.summary();
+    if summary.inline_bytes == 0 {
+        return 0;
+    }
+    let node_end = node_start + summary.bytes;
+    if node_end <= q_start || node_start >= q_end {
+        return 0;
+    }
+    if node_start >= q_start && node_end <= q_end {
+        return summary.inline_bytes as usize;
+    }
+    match root {
+        Root::Leaf(leaf) => match leaf.as_ref() {
+            LeafNode::Inline { .. } => {
+                let lo = node_start.max(q_start);
+                let hi = node_end.min(q_end);
+                hi.saturating_sub(lo)
+            }
+            LeafNode::FilePieces { .. } => 0,
+        },
+        Root::Internal(node) => internal_inline_bytes_in_range(node, node_start, q_start, q_end),
+    }
+}
+
+fn internal_inline_bytes_in_range(
+    node: &InternalNode,
+    node_start: usize,
+    q_start: usize,
+    q_end: usize,
+) -> usize {
+    let mut acc = 0usize;
+    let mut child_start = node_start;
+    for (idx, child_sum) in node.child_summaries.iter().enumerate() {
+        let child_end = child_start + child_sum.bytes;
+        if child_end > q_start && child_start < q_end && child_sum.inline_bytes > 0 {
+            if child_start >= q_start && child_end <= q_end {
+                acc = acc.saturating_add(child_sum.inline_bytes as usize);
+            } else {
+                acc = acc.saturating_add(match &node.children {
+                    ChildArray::Internal(nodes) => {
+                        internal_inline_bytes_in_range(&nodes[idx], child_start, q_start, q_end)
+                    }
+                    ChildArray::Leaf(leaves) => match leaves[idx].as_ref() {
+                        LeafNode::Inline { .. } => {
+                            let lo = child_start.max(q_start);
+                            let hi = child_end.min(q_end);
+                            hi.saturating_sub(lo)
+                        }
+                        LeafNode::FilePieces { .. } => 0,
+                    },
+                });
+            }
+        }
+        child_start = child_end;
+        if child_start >= q_end {
+            break;
+        }
+    }
+    acc
 }
 
 /// Anexa uma fatia CoW `range` de `snapshot` em `out_leaves` reaproveitando folhas

@@ -17,13 +17,13 @@ use std::io;
 use crate::tree::ByteOffset;
 
 pub use changeset::{
-    Assoc, BulkApplyResult, BulkEditSpan, ChangeSet, ChangeSetBuilder, DeletedSpan,
-    MAX_UNDO_INLINE_DELETE_BYTES, Operation, SnapshotSlice, TextEditEvent, apply_bulk_changeset,
-    apply_bulk_changeset_at,
+    Assoc, BulkApplyResult, BulkEditSpan, ChangeSet, ChangeSetBuilder, DeletedPayload,
+    DeletedSpan, MAX_UNDO_INLINE_DELETE_BYTES, Operation, SnapshotSlice, TextEditEvent,
+    apply_bulk_changeset, apply_bulk_changeset_at,
 };
 pub use history::{
-    DEFAULT_COALESCE_WINDOW, DEFAULT_HISTORY_BUDGET_BYTES, EditKind, History, Revision, RevisionId,
-    UndoRedoOutcome,
+    DEFAULT_COALESCE_WINDOW, DEFAULT_HISTORY_BUDGET_BYTES, DEFAULT_HISTORY_RAM_BUDGET, EditKind,
+    History, Revision, RevisionId, SpillState, UndoRedoOutcome,
 };
 pub use selection::{Direction, Range, SelectionSet};
 pub use transaction::{Transaction, TransactionResult};

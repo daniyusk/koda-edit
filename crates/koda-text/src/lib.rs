@@ -18,10 +18,11 @@ pub mod unicode;
 
 pub use edit::{
     Assoc, BulkApplyResult, BulkEditSpan, ChangeSet, ChangeSetBuilder, DEFAULT_COALESCE_WINDOW,
-    DEFAULT_HISTORY_BUDGET_BYTES, DeletedSpan, Direction, EditError, EditKind, History,
-    MAX_UNDO_INLINE_DELETE_BYTES, Operation, Range as SelectionRange, Revision, RevisionId,
-    SelectionSet, SnapshotSlice, TextEditEvent, Transaction, TransactionResult, UndoRedoOutcome,
-    apply_bulk_changeset, apply_bulk_changeset_at,
+    DEFAULT_HISTORY_BUDGET_BYTES, DEFAULT_HISTORY_RAM_BUDGET, DeletedPayload, DeletedSpan,
+    Direction, EditError, EditKind, History, MAX_UNDO_INLINE_DELETE_BYTES, Operation,
+    Range as SelectionRange, Revision, RevisionId, SelectionSet, SnapshotSlice, SpillState,
+    TextEditEvent, Transaction, TransactionResult, UndoRedoOutcome, apply_bulk_changeset,
+    apply_bulk_changeset_at,
 };
 pub use layout::{
     BufferSnapshot, COMPACT_LINE_THRESHOLD_BYTES, DEFAULT_FOLD_MAX_BYTES,

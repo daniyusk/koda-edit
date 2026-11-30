@@ -859,6 +859,49 @@ impl Workspace {
         }
     }
 
+    /// Variante zero-clone de [`Self::sync_views_for_document`] para navegação
+    /// Undo/Redo, emprestando o [`ChangeSet`] diretamente do [`History`] do documento.
+    pub fn sync_views_for_history_nav(
+        &mut self,
+        doc_id: DocumentId,
+        origin_view: Option<ViewId>,
+        is_undo: bool,
+        outcome_rev: koda_text::RevisionId,
+        events: &[TextEditEvent],
+    ) {
+        let Some(doc) = self.documents.get(doc_id) else {
+            return;
+        };
+        let buffer_clone = doc.buffer().clone();
+        let marks_clone = doc.marks().clone();
+        let fold_snap = doc.fold_snapshot();
+        let changes = if is_undo {
+            doc.history()
+                .revision(outcome_rev)
+                .and_then(|r| r.last_child)
+                .and_then(|child| doc.history().revision(child))
+                .map(|r| &r.inverse)
+        } else {
+            doc.history().revision(outcome_rev).map(|r| &r.changes)
+        };
+
+        for (view_id, view) in self.views.iter_mut() {
+            if view.doc_id() != doc_id {
+                continue;
+            }
+            if origin_view != Some(view_id) {
+                if let Some(cs) = changes {
+                    view.transform_selections_for_external_edit(cs, &buffer_clone);
+                } else {
+                    view.clamp_selections_to_buffer(&buffer_clone);
+                }
+            }
+            view.sync_snapshot(&buffer_clone, events);
+            view.sync_inlay_marks(marks_clone.clone());
+            view.sync_folds(fold_snap.clone());
+        }
+    }
+
     /// Atualiza somente o snapshot de indexação (`DisplayMap::sync_snapshot(..., &[])`)
     /// de todas as views de `doc_id` quando novas peças Tier 2 forem indexadas em
     /// background, preservando caches de wrap, syntax, seleções, inlays e dobras.

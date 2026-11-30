@@ -682,39 +682,38 @@ impl Document {
         selection: &mut SelectionSet,
     ) -> Result<TransactionResult, EditError> {
         let is_noop = tx.changes().is_identity();
-        let track_cs = (!is_noop).then(|| tx.changes().clone());
         let before_snapshot =
             (!is_noop && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
+        let lsp_cs = (!is_noop && before_snapshot.is_some()).then(|| tx.changes().clone());
 
         // Auto-abertura determinística de dobras envolventes ANTES do commit do ChangeSet.
-        if let Some(ref cs) = track_cs {
-            self.folds.auto_unfold_for_changeset(&mut self.marks, cs);
+        if !is_noop {
+            self.folds
+                .auto_unfold_for_changeset(&mut self.marks, tx.changes());
         }
 
-        let result = tx.apply(&mut self.buffer, selection, Some(&mut self.history))?;
+        let result = tx.apply_with_marks(
+            &mut self.buffer,
+            selection,
+            Some(&mut self.history),
+            Some(&mut self.marks),
+        )?;
         if !is_noop {
             self.inlays.invalidate_coverage();
-            if let Some(cs) = track_cs {
-                self.marks.apply_changeset(&cs);
-                let inlay_map = self.ephemeral_inlay_map();
-                let _ = self
-                    .folds
-                    .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
-                let prev_lsp_ver = self.lsp_version;
-                self.revision = self.revision.saturating_add(1);
-                self.lsp_version = self.lsp_version.saturating_add(1);
-                if let Some(before) = before_snapshot {
-                    self.lsp_revisions.push(LspRevisionEntry {
-                        from_version: prev_lsp_ver,
-                        to_version: self.lsp_version,
-                        before_snapshot: before,
-                        changeset: cs,
-                    });
-                }
-            } else {
-                self.folds.invalidate_indent_cache();
-                self.revision = self.revision.saturating_add(1);
-                self.lsp_version = self.lsp_version.saturating_add(1);
+            let inlay_map = self.ephemeral_inlay_map();
+            let _ = self
+                .folds
+                .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
+            let prev_lsp_ver = self.lsp_version;
+            self.revision = self.revision.saturating_add(1);
+            self.lsp_version = self.lsp_version.saturating_add(1);
+            if let (Some(before), Some(cs)) = (before_snapshot, lsp_cs) {
+                self.lsp_revisions.push(LspRevisionEntry {
+                    from_version: prev_lsp_ver,
+                    to_version: self.lsp_version,
+                    before_snapshot: before,
+                    changeset: cs,
+                });
             }
             self.refresh_modified_from_history();
         }
@@ -724,16 +723,19 @@ impl Document {
     /// Desfaz a última revisão no [`History`], atualizando `selection`, [`MarkTree`],
     /// `revision`, `lsp_version` e `modified`.
     pub fn undo(&mut self, selection: &mut SelectionSet) -> Result<Option<UndoRedoOutcome>, EditError> {
-        let inv_cs = self
+        let undone_rev_id = self.history.current_revision();
+        let can_undo = self
             .history
-            .revision(self.history.current_revision())
-            .filter(|r| r.parent.is_some())
-            .map(|r| r.inverse.clone());
+            .revision(undone_rev_id)
+            .is_some_and(|r| r.parent.is_some());
         let before_snapshot =
-            (inv_cs.is_some() && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
+            (can_undo && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
 
-        if let Some(ref cs) = inv_cs {
-            self.folds.auto_unfold_for_changeset(&mut self.marks, cs);
+        if can_undo
+            && let Some(rev) = self.history.revision(undone_rev_id)
+        {
+            self.folds
+                .auto_unfold_for_changeset(&mut self.marks, &rev.inverse);
         }
 
         let outcome = self.history.undo(&mut self.buffer)?;
@@ -743,8 +745,8 @@ impl Document {
             let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
             self.lsp_version = self.lsp_version.saturating_add(1);
-            if let Some(cs) = inv_cs {
-                self.marks.apply_changeset(&cs);
+            if let Some(rev) = self.history.revision(undone_rev_id) {
+                self.marks.apply_changeset(&rev.inverse);
                 let inlay_map = self.ephemeral_inlay_map();
                 let _ = self
                     .folds
@@ -754,7 +756,7 @@ impl Document {
                         from_version: prev_lsp_ver,
                         to_version: self.lsp_version,
                         before_snapshot: before,
-                        changeset: cs,
+                        changeset: rev.inverse.clone(),
                     });
                 }
             }
@@ -766,17 +768,17 @@ impl Document {
     /// Refaz a revisão mais recente no [`History`], atualizando `selection`, [`MarkTree`],
     /// `revision`, `lsp_version` e `modified`.
     pub fn redo(&mut self, selection: &mut SelectionSet) -> Result<Option<UndoRedoOutcome>, EditError> {
-        let fwd_cs = self
+        let target_rev_id = self
             .history
             .revision(self.history.current_revision())
-            .and_then(|r| r.last_child)
-            .and_then(|child| self.history.revision(child))
-            .map(|r| r.changes.clone());
+            .and_then(|r| r.last_child);
         let before_snapshot =
-            (fwd_cs.is_some() && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
+            (target_rev_id.is_some() && self.lsp_status == LspSyncStatus::Open)
+                .then(|| self.snapshot());
 
-        if let Some(ref cs) = fwd_cs {
-            self.folds.auto_unfold_for_changeset(&mut self.marks, cs);
+        if let Some(rev) = target_rev_id.and_then(|id| self.history.revision(id)) {
+            self.folds
+                .auto_unfold_for_changeset(&mut self.marks, &rev.changes);
         }
 
         let outcome = self.history.redo(&mut self.buffer)?;
@@ -786,8 +788,8 @@ impl Document {
             let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
             self.lsp_version = self.lsp_version.saturating_add(1);
-            if let Some(cs) = fwd_cs {
-                self.marks.apply_changeset(&cs);
+            if let Some(rev) = self.history.revision(out.revision) {
+                self.marks.apply_changeset(&rev.changes);
                 let inlay_map = self.ephemeral_inlay_map();
                 let _ = self
                     .folds
@@ -797,7 +799,7 @@ impl Document {
                         from_version: prev_lsp_ver,
                         to_version: self.lsp_version,
                         before_snapshot: before,
-                        changeset: cs,
+                        changeset: rev.changes.clone(),
                     });
                 }
             }

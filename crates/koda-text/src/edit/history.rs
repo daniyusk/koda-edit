@@ -1,13 +1,15 @@
-//! Árvore de revisões ([`History`]) para Undo/Redo sem perda de ramificações
-//! e com orçamento configurável de memória.
+//! Árvore de revisões ([`History`]) para Undo/Redo sem perda de ramificações,
+//! com orçamento dinâmico de memória e sinalização de transbordo (*spill*).
 //!
 //! Armazena [`ChangeSet`] invertíveis e [`SelectionSet`] em cada revisão — usando
-//! fatias CoW [`SnapshotSlice`](super::changeset::SnapshotSlice) apenas para
-//! deleções gigantes acima de [`MAX_UNDO_INLINE_DELETE_BYTES`] — e poda
-//! automaticamente ancestrais mais antigos quando `total_retained_bytes` excede
-//! `memory_budget_bytes` (padrão [`DEFAULT_HISTORY_BUDGET_BYTES`] = 32 MiB).
+//! fatias CoW [`SnapshotSlice`](super::changeset::SnapshotSlice) compartilhadas
+//! por revisão acima de [`MAX_UNDO_INLINE_DELETE_BYTES`] (`64 KiB`) — e jamais
+//! descarta silenciosamente `current.parent`: quando a RAM retida ultrapassa o
+//! orçamento dinâmico (`max(64 MiB, 1.5 * doc_inline_bytes)`), revisões frias
+//! são marcadas como elegíveis para transbordo assíncrono mantendo a cadeia de
+//! Undo integralmente intacta.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::tree::TextBuffer;
@@ -19,8 +21,23 @@ use super::selection::{Range as SelectionRange, SelectionSet};
 /// Janela temporal padrão para coalescência de rajadas contíguas de digitação (500 ms).
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
-/// Orçamento padrão de memória retida na árvore de histórico (32 MiB).
-pub const DEFAULT_HISTORY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+/// Orçamento padrão de memória retida em RAM na árvore de histórico (64 MiB).
+pub const DEFAULT_HISTORY_RAM_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Alias de compatibilidade para [`DEFAULT_HISTORY_RAM_BUDGET`].
+pub const DEFAULT_HISTORY_BUDGET_BYTES: usize = DEFAULT_HISTORY_RAM_BUDGET;
+
+/// Estado de residência de uma revisão em relação ao transbordo (*spill*) para disco.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpillState {
+    /// Payloads residentes em RAM.
+    #[default]
+    InRam,
+    /// Revisão fria elegível para transbordo assíncrono quando o orçamento foi excedido.
+    PendingSpill,
+    /// Payloads já transbordados para o `BackingStore` em disco (Marco 3).
+    Spilled,
+}
 
 /// Identificador estável de uma revisão dentro de [`History`].
 #[repr(transparent)]
@@ -71,6 +88,8 @@ pub struct Revision {
     pub kind: EditKind,
     /// Memória estimada (bytes) retida por esta revisão no orçamento de [`History`].
     retained_bytes: usize,
+    /// Estado de residência em RAM vs. elegibilidade para transbordo em disco.
+    spill_state: SpillState,
 }
 
 impl Revision {
@@ -78,6 +97,12 @@ impl Revision {
     #[inline]
     pub const fn retained_bytes(&self) -> usize {
         self.retained_bytes
+    }
+
+    /// Retorna o estado atual de residência/spill desta revisão.
+    #[inline]
+    pub const fn spill_state(&self) -> SpillState {
+        self.spill_state
     }
 }
 
@@ -96,8 +121,8 @@ pub struct UndoRedoOutcome {
 /// coalescência inteligente e teto configurável de memória retida.
 #[derive(Debug, Clone)]
 pub struct History {
-    /// Armazenamento indexado por `id.0 - base_id`, permitindo podar ancestrais
-    /// antigos e compactar a frente sem renumerar `RevisionId`s existentes.
+    /// Armazenamento indexado por `id.0 - base_id`, permitindo compactação sem
+    /// renumerar [`RevisionId`]s existentes.
     revisions: VecDeque<Option<Revision>>,
     base_id: usize,
     next_id: usize,
@@ -107,7 +132,10 @@ pub struct History {
     coalesce_window: Duration,
     coalesce_barrier: bool,
     memory_budget_bytes: usize,
+    doc_inline_bytes: u64,
+    dynamic_budget: bool,
     total_retained_bytes: usize,
+    pending_spill: Vec<RevisionId>,
     max_inline_delete_bytes: usize,
 }
 
@@ -119,12 +147,12 @@ impl Default for History {
 
 impl History {
     /// Cria um novo [`History`] enraizado em [`RevisionId::ROOT`] com a seleção inicial
-    /// e orçamento padrão ([`DEFAULT_HISTORY_BUDGET_BYTES`]).
+    /// e orçamento padrão ([`DEFAULT_HISTORY_RAM_BUDGET`]).
     pub fn new(initial_selection: SelectionSet) -> Self {
         Self::with_memory_budget(
             initial_selection,
             DEFAULT_COALESCE_WINDOW,
-            DEFAULT_HISTORY_BUDGET_BYTES,
+            DEFAULT_HISTORY_RAM_BUDGET,
         )
     }
 
@@ -136,7 +164,7 @@ impl History {
         Self::with_memory_budget(
             initial_selection,
             coalesce_window,
-            DEFAULT_HISTORY_BUDGET_BYTES,
+            DEFAULT_HISTORY_RAM_BUDGET,
         )
     }
 
@@ -159,6 +187,7 @@ impl History {
             selection_after: initial_selection,
             kind: EditKind::Other,
             retained_bytes: 0,
+            spill_state: SpillState::InRam,
         };
         let mut revisions = VecDeque::with_capacity(8);
         revisions.push_back(Some(root));
@@ -172,7 +201,10 @@ impl History {
             coalesce_window,
             coalesce_barrier: true,
             memory_budget_bytes,
+            doc_inline_bytes: 0,
+            dynamic_budget: memory_budget_bytes >= DEFAULT_HISTORY_RAM_BUDGET,
             total_retained_bytes: 0,
+            pending_spill: Vec::new(),
             max_inline_delete_bytes: MAX_UNDO_INLINE_DELETE_BYTES,
         }
     }
@@ -202,18 +234,46 @@ impl History {
         self.live_count == 0
     }
 
-    /// Retorna o orçamento máximo de memória retida configurado (em bytes).
+    /// Retorna o orçamento base de memória retida configurado (em bytes).
     #[inline]
     pub const fn memory_budget_bytes(&self) -> usize {
         self.memory_budget_bytes
     }
 
-    /// Ajusta o orçamento máximo de memória retida, podando imediatamente
-    /// revisões mais antigas caso o total atual exceda o novo limite.
+    /// Retorna o orçamento efetivo dinâmico (`max(base, 1.5 * doc_inline_bytes)`
+    /// quando usando o orçamento padrão `>= DEFAULT_HISTORY_RAM_BUDGET`).
+    #[inline]
+    pub fn effective_memory_budget_bytes(&self) -> usize {
+        if !self.dynamic_budget {
+            return self.memory_budget_bytes;
+        }
+        let doc_bytes = usize::try_from(self.doc_inline_bytes).unwrap_or(usize::MAX);
+        let scaled = doc_bytes.saturating_add(doc_bytes / 2);
+        self.memory_budget_bytes.max(scaled)
+    }
+
+    /// Atualiza os bytes inline ativos do documento para ajuste dinâmico do
+    /// orçamento de RAM e reavalia sinalização de revisões frias para spill.
+    #[inline]
+    pub fn update_doc_inline_bytes(&mut self, doc_inline_bytes: u64) {
+        self.doc_inline_bytes = doc_inline_bytes;
+        self.enforce_memory_budget();
+    }
+
+    /// Ajusta o orçamento máximo de memória retida, sinalizando imediatamente
+    /// revisões frias elegíveis para spill caso o total atual exceda o novo limite.
     #[inline]
     pub fn set_memory_budget_bytes(&mut self, budget_bytes: usize) {
         self.memory_budget_bytes = budget_bytes;
+        self.dynamic_budget = budget_bytes >= DEFAULT_HISTORY_RAM_BUDGET;
         self.enforce_memory_budget();
+    }
+
+    /// Retorna os identificadores das revisões marcadas como elegíveis para
+    /// transbordo assíncrono em disco ([`SpillState::PendingSpill`]).
+    #[inline]
+    pub fn pending_spill_revisions(&self) -> &[RevisionId] {
+        &self.pending_spill
     }
 
     /// Retorna o total estimado de bytes atualmente retidos pelas revisões vivas.
@@ -341,6 +401,7 @@ impl History {
                 cur.inverse = merged_inverse;
                 cur.selection_after = selection_after;
                 cur.timestamp = timestamp;
+                cur.spill_state = SpillState::InRam;
                 let new_b = compute_revision_retained_bytes(
                     &cur.changes,
                     &cur.inverse,
@@ -350,6 +411,7 @@ impl History {
                 cur.retained_bytes = new_b;
                 (old_b, new_b)
             };
+            self.pending_spill.retain(|&id| id != cur_id);
             self.total_retained_bytes = self
                 .total_retained_bytes
                 .saturating_sub(old_bytes)
@@ -380,6 +442,7 @@ impl History {
             selection_after,
             kind,
             retained_bytes,
+            spill_state: SpillState::InRam,
         }));
         self.live_count += 1;
         self.total_retained_bytes = self.total_retained_bytes.saturating_add(retained_bytes);
@@ -416,6 +479,7 @@ impl History {
         }
         self.current = parent_id;
         self.coalesce_barrier = true;
+        self.update_doc_inline_bytes(buffer.summary().inline_bytes);
 
         Ok(Some(UndoRedoOutcome {
             revision: parent_id,
@@ -438,6 +502,7 @@ impl History {
 
         self.current = child_id;
         self.coalesce_barrier = true;
+        self.update_doc_inline_bytes(buffer.summary().inline_bytes);
 
         Ok(Some(UndoRedoOutcome {
             revision: child_id,
@@ -523,6 +588,7 @@ impl History {
 
         self.current = target;
         self.coalesce_barrier = true;
+        self.update_doc_inline_bytes(buffer.summary().inline_bytes);
 
         Ok(UndoRedoOutcome {
             revision: target,
@@ -592,166 +658,74 @@ impl History {
         }
     }
 
-    /// Garante `self.total_retained_bytes <= self.memory_budget_bytes` podando
-    /// os ancestrais mais antigos (avançando `self.root` ao longo do caminho
-    /// `root -> current`) e, se ainda exceder quando `root == current`, podando
-    /// ramos de redo pendentes.
+    /// Avalia o orçamento dinâmico de RAM (`max(64 MiB, 1.5 * doc_inline_bytes)`)
+    /// sem **nunca** descartar silenciosamente `current.parent` nem avançar `root`.
+    ///
+    /// Quando os bytes residentes em RAM excedem o orçamento efetivo, marca as
+    /// revisões frias elegíveis (primeiro ramos redo inativos, depois ancestrais
+    /// mais antigos em `root -> current`) com [`SpillState::PendingSpill`] em
+    /// `self.pending_spill`, mantendo o encadeamento completo de Undo intacto.
     fn enforce_memory_budget(&mut self) {
-        if self.total_retained_bytes <= self.memory_budget_bytes {
+        let budget = self.effective_memory_budget_bytes();
+        let mut in_ram_bytes = 0usize;
+        for rev in self.revisions.iter().flatten() {
+            if rev.spill_state == SpillState::InRam {
+                in_ram_bytes = in_ram_bytes.saturating_add(rev.retained_bytes);
+            }
+        }
+
+        if in_ram_bytes <= budget {
             return;
         }
 
-        // 1. Avança a raiz passo a passo ao longo de `root -> current`.
-        //    Se a revisão atual sozinha exceder o orçamento, ela própria é promovida
-        //    a nova raiz (não-reversível, `retained_bytes = 0`), liberando o
-        //    `ChangeSet`/`SnapshotSlice` sem travar nem estourar a RAM.
-        while self.total_retained_bytes > self.memory_budget_bytes && self.root != self.current {
-            let path = self.path_from_root(self.current);
-            debug_assert!(path.len() >= 2 && path[0] == self.root);
-            let old_root = path[0];
-            let next_root = path[1];
-            self.advance_root(old_root, next_root);
+        let path = self.path_from_root(self.current);
+        let active_set: HashSet<RevisionId> = path.iter().copied().collect();
+
+        // 1. Marca primeiro ramos de redo inativos (fora do caminho `root -> current`).
+        let mut inactive_ids = Vec::new();
+        for rev in self.revisions.iter().flatten() {
+            if rev.id != self.root
+                && rev.id != self.current
+                && rev.spill_state == SpillState::InRam
+                && !active_set.contains(&rev.id)
+            {
+                inactive_ids.push(rev.id);
+            }
         }
-
-        // 2. Se ainda exceder (ex.: orçamento reduzido com ramos de redo em `current`),
-        //    descarta ramos secundários primeiro e depois poda a cauda do ramo ativo.
-        if self.total_retained_bytes > self.memory_budget_bytes {
-            self.prune_redo_descendants(self.current);
-        }
-
-        self.compact_front_tombstones();
-    }
-
-    fn advance_root(&mut self, old_root: RevisionId, next_root: RevisionId) {
-        let siblings_to_drop: Vec<RevisionId> = self
-            .revision(old_root)
-            .map(|r| {
-                r.children
-                    .iter()
-                    .copied()
-                    .filter(|&c| c != next_root)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for sib in siblings_to_drop {
-            self.remove_subtree(sib);
-        }
-
-        self.remove_single_node(old_root);
-
-        if let Some(nr) = self.revision_mut(next_root) {
-            let freed = nr.retained_bytes;
-            nr.parent = None;
-            nr.changes = ChangeSet::identity(0);
-            nr.inverse = ChangeSet::identity(0);
-            nr.selection_before = nr.selection_after.clone();
-            nr.retained_bytes = 0;
-            self.total_retained_bytes = self.total_retained_bytes.saturating_sub(freed);
-        }
-        self.root = next_root;
-        if self.root == self.current {
-            self.coalesce_barrier = true;
-        }
-    }
-
-    fn prune_redo_descendants(&mut self, anchor: RevisionId) {
-        // Primeiro remove filhos secundários (`!= last_child`) diretamente abaixo de `anchor`.
-        let secondary: Vec<RevisionId> = self
-            .revision(anchor)
-            .map(|r| {
-                r.children
-                    .iter()
-                    .copied()
-                    .filter(|&c| Some(c) != r.last_child)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for child in secondary {
-            if self.total_retained_bytes <= self.memory_budget_bytes {
+        for id in inactive_ids {
+            if in_ram_bytes <= budget {
                 return;
             }
-            if let Some(a) = self.revision_mut(anchor) {
-                a.children.retain(|&c| c != child);
-            }
-            self.remove_subtree(child);
+            self.mark_revision_pending_spill(id, &mut in_ram_bytes);
         }
 
-        // Em seguida, poda nós mais profundos da subárvore restante a partir das folhas.
-        while self.total_retained_bytes > self.memory_budget_bytes {
-            let Some(deepest_leaf) = self.find_deepest_descendant(anchor) else {
-                break;
-            };
-            if deepest_leaf == anchor {
-                break;
+        // 2. Marca ancestrais frios em `root -> current` (do mais antigo até `current.parent`).
+        for &id in path.iter().skip(1) {
+            if in_ram_bytes <= budget {
+                return;
             }
-            let parent_id = self.revision(deepest_leaf).and_then(|r| r.parent);
-            if let Some(pid) = parent_id
-                && let Some(parent) = self.revision_mut(pid)
-            {
-                parent.children.retain(|&c| c != deepest_leaf);
-                if parent.last_child == Some(deepest_leaf) {
-                    parent.last_child = parent.children.last().copied();
-                }
-            }
-            self.remove_single_node(deepest_leaf);
-        }
-    }
-
-    fn find_deepest_descendant(&self, start: RevisionId) -> Option<RevisionId> {
-        let mut stack = vec![(start, 0usize)];
-        let mut best: Option<(RevisionId, usize)> = None;
-        while let Some((id, depth)) = stack.pop() {
-            let Some(rev) = self.revision(id) else {
+            if id == self.current {
                 continue;
-            };
-            if rev.children.is_empty() {
-                if best.is_none_or(|(_, d)| depth > d) {
-                    best = Some((id, depth));
-                }
-            } else {
-                for &c in &rev.children {
-                    stack.push((c, depth + 1));
-                }
             }
+            self.mark_revision_pending_spill(id, &mut in_ram_bytes);
         }
-        best.map(|(id, _)| id)
-    }
 
-    fn remove_subtree(&mut self, root: RevisionId) {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if let Some(rev) = self.revision(id) {
-                for &child in &rev.children {
-                    stack.push(child);
-                }
-            }
-            self.remove_single_node(id);
+        // 3. Se `current` sozinha exceder o orçamento (ex.: deleção Tier 1 gigante sob teto estrito),
+        //    sinaliza `current` para spill mantendo `current.parent` e `can_undo()` intactos.
+        if in_ram_bytes > budget && self.current != self.root {
+            self.mark_revision_pending_spill(self.current, &mut in_ram_bytes);
         }
     }
 
-    fn remove_single_node(&mut self, id: RevisionId) {
-        let Some(idx) = id.0.checked_sub(self.base_id) else {
-            return;
-        };
-        if let Some(slot) = self.revisions.get_mut(idx)
-            && let Some(removed) = slot.take()
+    fn mark_revision_pending_spill(&mut self, id: RevisionId, in_ram_bytes: &mut usize) {
+        if let Some(rev) = self.revision_mut(id)
+            && rev.spill_state == SpillState::InRam
         {
-            self.live_count = self.live_count.saturating_sub(1);
-            self.total_retained_bytes = self
-                .total_retained_bytes
-                .saturating_sub(removed.retained_bytes);
-        }
-    }
-
-    fn compact_front_tombstones(&mut self) {
-        while matches!(self.revisions.front(), Some(None)) {
-            let _ = self.revisions.pop_front();
-            self.base_id += 1;
-        }
-        if self.revisions.capacity() > 64 && self.revisions.len() * 4 < self.revisions.capacity() {
-            self.revisions.shrink_to_fit();
+            rev.spill_state = SpillState::PendingSpill;
+            *in_ram_bytes = in_ram_bytes.saturating_sub(rev.retained_bytes);
+            if !self.pending_spill.contains(&id) {
+                self.pending_spill.push(id);
+            }
         }
     }
 }
@@ -870,62 +844,47 @@ mod tests {
     }
 
     #[test]
-    fn prunes_oldest_revisions_when_memory_budget_exceeded() {
+    fn marks_cold_revisions_for_spill_without_dropping_undo_chain() {
         let mut buf = TextBuffer::new();
         let mut sel = SelectionSet::point(ByteOffset::ZERO);
         let budget = 4 * 1024; // 4 KiB
         let mut history = History::with_memory_budget(sel.clone(), Duration::ZERO, budget);
         let mut now = Instant::now();
-        let mut snapshots: Vec<(RevisionId, String)> = Vec::new();
 
         for i in 0..40usize {
             now += Duration::from_secs(1);
             let payload = format!("rev_{i:02}_payload_text_block_0123456789\n");
             let tx = Transaction::replace_selection(&buf, &sel, &payload).expect("tx");
-            let res = tx
-                .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+            tx.apply_at(&mut buf, &mut sel, Some(&mut history), now)
                 .expect("apply");
-            let rev_id = res.revision.expect("rev");
-            snapshots.push((rev_id, buf.to_string()));
-            assert!(
-                history.total_retained_bytes() <= budget,
-                "orçamento excedido na iteração {i}: {} > {budget}",
-                history.total_retained_bytes()
-            );
         }
 
+        // Nunca descarta `current.parent` nem avança `root`: cadeia inteira preservada.
+        assert_eq!(history.root_revision(), RevisionId::ROOT);
+        assert!(history.can_undo());
         assert!(
-            history.root_revision() > RevisionId::ROOT,
-            "revisões antigas devem ter sido podadas"
+            !history.pending_spill_revisions().is_empty(),
+            "revisões frias devem ser sinalizadas para spill"
         );
-        assert!(history.revision(RevisionId::ROOT).is_none());
-        assert!(matches!(
-            history.checkout(RevisionId::ROOT, &mut buf),
-            Err(EditError::InvalidRevision {
-                id: RevisionId::ROOT
-            })
-        ));
+        let in_ram: usize = (0..history.len())
+            .filter_map(|id| history.revision(RevisionId(id)))
+            .filter(|r| r.spill_state() == SpillState::InRam)
+            .map(Revision::retained_bytes)
+            .sum();
+        assert!(in_ram <= budget, "RAM não-spilled ({in_ram}) excedeu {budget}");
 
         let tip_text = buf.to_string();
-        let root_id = history.root_revision();
-        let expected_root_text = snapshots
-            .iter()
-            .find(|(id, _)| *id == root_id)
-            .expect("texto da nova raiz")
-            .1
-            .clone();
-
         while history.undo(&mut buf).expect("undo").is_some() {}
-        assert_eq!(history.current_revision(), root_id);
+        assert_eq!(history.current_revision(), RevisionId::ROOT);
         assert!(!history.can_undo());
-        assert_eq!(buf.to_string(), expected_root_text);
+        assert_eq!(buf.to_string(), "");
 
         while history.redo(&mut buf).expect("redo").is_some() {}
         assert_eq!(buf.to_string(), tip_text);
     }
 
     #[test]
-    fn oversized_single_tier1_delete_becomes_non_reversible_within_budget() {
+    fn oversized_single_tier1_delete_preserves_parent_and_marks_for_spill() {
         let raw = "x".repeat(32 * 1024);
         let mut buf = TextBuffer::from_str(&raw);
         let mut sel = SelectionSet::single(crate::edit::Range::new(
@@ -943,24 +902,21 @@ mod tests {
         let rev_id = res.revision.expect("rev");
 
         assert_eq!(buf.to_string(), "y");
-        assert_eq!(history.root_revision(), rev_id);
+        assert_eq!(history.root_revision(), RevisionId::ROOT);
         assert_eq!(history.current_revision(), rev_id);
-        assert!(!history.can_undo());
-        assert_eq!(history.total_retained_bytes(), 0);
-
-        // Próxima edição pequena continua sendo normalmente reversível até `rev_id`.
-        let tx2 = Transaction::replace_selection(&buf, &sel, "!").expect("tx2");
-        tx2.apply(&mut buf, &mut sel, Some(&mut history))
-            .expect("apply2");
-        assert_eq!(buf.to_string(), "y!");
         assert!(history.can_undo());
+        let rev = history.revision(rev_id).expect("rev");
+        assert_eq!(rev.parent, Some(RevisionId::ROOT));
+        assert_eq!(rev.spill_state(), SpillState::PendingSpill);
+
+        // Undo restaura o conteúdo integral de 32 KiB.
         history.undo(&mut buf).expect("undo").expect("some");
-        assert_eq!(buf.to_string(), "y");
+        assert_eq!(buf.to_string(), raw);
         assert!(!history.can_undo());
     }
 
     #[test]
-    fn shrinking_budget_prunes_redo_branches() {
+    fn shrinking_budget_marks_cold_and_redo_branches_for_spill() {
         let mut buf = TextBuffer::from_str("base");
         let mut sel = SelectionSet::point(ByteOffset(4));
         let mut history = History::with_memory_budget(sel.clone(), Duration::ZERO, 64 * 1024);
@@ -991,15 +947,133 @@ mod tests {
         assert_eq!(history.current_revision(), RevisionId::ROOT);
         assert!(history.total_retained_bytes() > 8 * 1024);
 
-        // Reduz o orçamento para manter apenas `rev_b` (last_child) e descartar ramo secundário `rev_a`.
+        // Reduz o orçamento: marca ramo secundário `rev_a` primeiro sem destruí-lo.
         history.set_memory_budget_bytes(6 * 1024);
-        assert!(history.total_retained_bytes() <= 6 * 1024);
-        assert!(history.revision(rev_a).is_none());
-        assert!(history.revision(rev_b).is_some());
+        assert_eq!(
+            history.revision(rev_a).expect("rev_a").spill_state(),
+            SpillState::PendingSpill
+        );
+        assert_eq!(
+            history.revision(rev_b).expect("rev_b").spill_state(),
+            SpillState::InRam
+        );
+        assert!(history.can_redo());
 
-        // Reduz para 0: descarta também o ramo de redo restante.
+        // Reduz para 0: marca também `rev_b`, mantendo `can_redo()` intacto.
         history.set_memory_budget_bytes(0);
-        assert_eq!(history.total_retained_bytes(), 0);
-        assert!(!history.can_redo());
+        assert_eq!(
+            history.revision(rev_b).expect("rev_b").spill_state(),
+            SpillState::PendingSpill
+        );
+        assert!(history.can_redo());
+    }
+
+    #[test]
+    fn dynamic_budget_scales_with_doc_inline_bytes() {
+        let mut history = History::new(SelectionSet::default());
+        assert_eq!(
+            history.effective_memory_budget_bytes(),
+            DEFAULT_HISTORY_RAM_BUDGET
+        );
+        history.update_doc_inline_bytes(100 * 1024 * 1024);
+        assert_eq!(
+            history.effective_memory_budget_bytes(),
+            150 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn massive_45mib_tier1_and_16gib_tier2_deletes_remain_undoable() {
+        use std::sync::Arc;
+
+        use crate::storage::{OpenConfig, PositionalReader};
+
+        // 1. Deleção de 45 MiB em Tier 1 preserva `current.parent` e permite Undo completo.
+        let chunk_45m = "0123456789abcdef0123456789abcde\n".repeat((45 * 1024 * 1024) / 32);
+        let mut buf_45m = TextBuffer::from_str(&chunk_45m);
+        let len_45m = buf_45m.len();
+        let mut sel_45m = SelectionSet::single(crate::edit::Range::new(
+            ByteOffset::ZERO,
+            ByteOffset(len_45m),
+        ));
+        let mut history_45m = History::new(sel_45m.clone());
+        history_45m.update_doc_inline_bytes(buf_45m.summary().inline_bytes);
+
+        let tx_45m = Transaction::replace_selection(&buf_45m, &sel_45m, "x").expect("tx_45m");
+        tx_45m
+            .apply(&mut buf_45m, &mut sel_45m, Some(&mut history_45m))
+            .expect("apply_45m");
+        assert_eq!(buf_45m.len(), 1);
+        assert!(history_45m.can_undo());
+        assert!(
+            history_45m
+                .revision(history_45m.current_revision())
+                .and_then(|r| r.parent)
+                .is_some()
+        );
+        history_45m.undo(&mut buf_45m).expect("undo").expect("some");
+        assert_eq!(buf_45m.len(), len_45m);
+        drop(buf_45m);
+        drop(chunk_45m);
+
+        // 2. Deleção virtual > 16 GiB em Tier 2: `SnapshotSlice` retém 0 B de inline_bytes.
+        const TOTAL_16G_PLUS: u64 = 16 * 1024 * 1024 * 1024 + 64 * 1024 * 1024;
+
+        #[derive(Debug)]
+        struct Virtual16GiBReader;
+
+        impl PositionalReader for Virtual16GiBReader {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                if offset >= TOTAL_16G_PLUS || buf.is_empty() {
+                    return Ok(0);
+                }
+                let avail = (TOTAL_16G_PLUS - offset).min(buf.len() as u64) as usize;
+                let pat = b"virtual_16gib_tier2_undo_test__\n";
+                let mut cur = (offset as usize) % pat.len();
+                let mut written = 0usize;
+                while written < avail {
+                    let take = (pat.len() - cur).min(avail - written);
+                    buf[written..written + take].copy_from_slice(&pat[cur..cur + take]);
+                    written += take;
+                    cur = 0;
+                }
+                Ok(avail)
+            }
+
+            fn byte_len(&self) -> std::io::Result<u64> {
+                Ok(TOTAL_16G_PLUS)
+            }
+        }
+
+        let mut buf_16g = TextBuffer::open_reader(
+            Arc::new(Virtual16GiBReader),
+            OpenConfig::default().with_sync_prefix_bytes(64 * 1024),
+        )
+        .expect("open 16 GiB");
+        assert_eq!(buf_16g.len(), TOTAL_16G_PLUS as usize);
+
+        let mut sel_16g = SelectionSet::single(crate::edit::Range::new(
+            ByteOffset::ZERO,
+            ByteOffset(buf_16g.len()),
+        ));
+        let mut history_16g = History::new(sel_16g.clone());
+        let tx_16g = Transaction::replace_selection(&buf_16g, &sel_16g, "y").expect("tx_16g");
+        let res_16g = tx_16g
+            .apply(&mut buf_16g, &mut sel_16g, Some(&mut history_16g))
+            .expect("apply_16g");
+        let rev_16g = res_16g.revision.expect("rev_16g");
+        assert_eq!(buf_16g.to_string(), "y");
+        assert!(history_16g.can_undo());
+        assert_eq!(
+            history_16g.revision(rev_16g).and_then(|r| r.parent),
+            Some(RevisionId::ROOT)
+        );
+        assert!(
+            history_16g.total_retained_bytes() < 4096,
+            "Slice puro Tier 2 não deve inflar RAM: {} B",
+            history_16g.total_retained_bytes()
+        );
+        history_16g.undo(&mut buf_16g).expect("undo 16g").expect("some");
+        assert_eq!(buf_16g.len(), TOTAL_16G_PLUS as usize);
     }
 }

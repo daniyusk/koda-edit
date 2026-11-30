@@ -1084,6 +1084,12 @@ impl LspRevisionRing {
         self.entries.clear();
     }
 
+    /// Retorna a transição mais recente registrada no anel, se existir.
+    #[inline]
+    pub fn latest(&self) -> Option<&LspRevisionEntry> {
+        self.entries.back()
+    }
+
     /// Resolve `range` (publicado para `target_version`) em `Range<usize>` no buffer atual.
     ///
     /// - Se `target_version` é `None` ou igual a `current_version`, resolve diretamente

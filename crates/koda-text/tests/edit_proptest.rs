@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use koda_text::{
     ByteOffset, ChangeSet, History, MemoryReader, OpenConfig, Point, PointUtf16, RevisionId,
-    SelectionRange, SelectionSet, TextBuffer, TextEditEvent, Transaction,
+    SelectionRange, SelectionSet, SpillState, TextBuffer, TextEditEvent, Transaction,
 };
 use proptest::prelude::*;
 
@@ -446,16 +446,14 @@ fn multicursor_sequence_without_cursor_jumps_restores_exact_initial_and_tip_sele
 }
 
 /// Verifica invariantes estritos da árvore de revisões `History`:
-/// - `total_retained_bytes <= memory_budget_bytes`;
+/// - `root` nunca tem pai e retém `0` bytes;
+/// - nenhuma revisão não-raiz perde `parent` silenciosamente (`parent.is_some()`);
 /// - soma exata de `retained_bytes` sobre todos os nós alcançáveis da raiz == `total_retained_bytes`;
-/// - contagem exata de nós alcançáveis == `history.len()`.
+/// - contagem exata de nós alcançáveis == `history.len()`;
+/// - quando `total_retained_bytes > effective_memory_budget_bytes`, as revisões
+///   excedentes estão marcadas com `SpillState::PendingSpill` para manter a RAM
+///   residente sob o orçamento sem destruir a cadeia de Undo.
 fn assert_history_budget_invariants(history: &History) {
-    assert!(
-        history.total_retained_bytes() <= history.memory_budget_bytes(),
-        "total_retained_bytes ({}) excedeu memory_budget_bytes ({})",
-        history.total_retained_bytes(),
-        history.memory_budget_bytes()
-    );
     let root_id = history.root_revision();
     let root = history.revision(root_id).expect("raiz sempre presente");
     assert_eq!(root.parent, None, "raiz nunca deve ter pai");
@@ -464,10 +462,20 @@ fn assert_history_budget_invariants(history: &History) {
     let mut stack = vec![root_id];
     let mut visited = 0usize;
     let mut summed_bytes = 0usize;
+    let mut in_ram_bytes = 0usize;
     while let Some(id) = stack.pop() {
         let rev = history.revision(id).expect("nó filho deve existir");
+        if id != root_id {
+            assert!(
+                rev.parent.is_some(),
+                "revisão não-raiz {id:?} perdeu seu parent silenciosamente"
+            );
+        }
         visited += 1;
         summed_bytes = summed_bytes.saturating_add(rev.retained_bytes());
+        if rev.spill_state() == SpillState::InRam {
+            in_ram_bytes = in_ram_bytes.saturating_add(rev.retained_bytes());
+        }
         for &child in &rev.children {
             stack.push(child);
         }
@@ -478,6 +486,17 @@ fn assert_history_budget_invariants(history: &History) {
         history.total_retained_bytes(),
         "contabilidade de retained_bytes divergente"
     );
+    let budget = history.effective_memory_budget_bytes();
+    if history.total_retained_bytes() > budget {
+        assert!(
+            !history.pending_spill_revisions().is_empty(),
+            "orçamento excedido sem sinalizar revisões frias para spill"
+        );
+        assert!(
+            in_ram_bytes <= budget,
+            "in_ram_bytes ({in_ram_bytes}) excedeu effective_memory_budget_bytes ({budget})"
+        );
+    }
 }
 
 /// Ações para testar `SnapshotSlice` (Tier 1 multi-folha e Tier 2 multi-peça) e
@@ -927,6 +946,141 @@ proptest! {
         }
         prop_assert_eq!(history.current_revision(), tip_rev);
         prop_assert_eq!(buf.to_string(), tip_text);
+    }
+
+    /// Máquina de estados `History` multi-cursor (>16 cursores via `apply_bulk_single_pass`),
+    /// deleções acima do orçamento e mistura Tier 1 / Tier 2.
+    #[test]
+    fn history_multicursor_tier_mix_never_drops_undo_chain(
+        budget in 1024usize..=8192usize,
+        inline_limit in prop_oneof![Just(32usize), Just(256usize)],
+        use_tier2 in any::<bool>(),
+        actions in prop::collection::vec(large_edit_action_strategy(), 20..36),
+    ) {
+        let mut initial = String::with_capacity(96 * 1024);
+        for i in 0..3_000usize {
+            initial.push_str(&format!("m_{i:04}: cafe_🦀_tier_mix_row\r\n"));
+        }
+        let mut buf = if use_tier2 {
+            let reader = Arc::new(MemoryReader::new(initial.as_bytes().to_vec()));
+            let mut b = TextBuffer::open_reader(
+                reader,
+                OpenConfig::default().with_tier2_threshold(32 * 1024),
+            )
+            .expect("open tier2");
+            b.wait_for_indexing().expect("index");
+            b
+        } else {
+            TextBuffer::from_str(&initial)
+        };
+        let mut shadow = initial;
+        let mut sel = SelectionSet::point(ByteOffset::ZERO);
+        let mut history = History::with_memory_budget(sel.clone(), Duration::ZERO, budget);
+        history.set_max_inline_delete_bytes(inline_limit);
+
+        let mut rev_texts = std::collections::HashMap::new();
+        rev_texts.insert(history.current_revision(), shadow.clone());
+        let mut now = Instant::now();
+
+        // Ação inicial multi-cursor com >16 hunks para exercitar rota bulk no Undo/Redo.
+        if shadow.len() > 2048 {
+            let ranges: Vec<SelectionRange> = (0..20usize)
+                .map(|k| {
+                    let off = permille_char_boundary(&shadow, (k as u16) * 40 + 5);
+                    SelectionRange::point(ByteOffset(off))
+                })
+                .collect();
+            let mc_sel = SelectionSet::try_new(ranges, 0).expect("mc_sel");
+            let tx = Transaction::replace_selection(&buf, &mc_sel, "[MC]").expect("mc tx");
+            let changes = tx.changes().clone();
+            let res = tx
+                .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                .expect("mc apply");
+            shadow = apply_changeset_to_string(&shadow, &changes);
+            if let Some(rev) = res.revision {
+                rev_texts.insert(rev, shadow.clone());
+            }
+        }
+
+        for action in actions {
+            now += Duration::from_secs(1);
+            match action {
+                LargeEditAction::ReplaceRange {
+                    start_permille,
+                    end_permille,
+                    replacement,
+                } => {
+                    let a = permille_char_boundary(&shadow, start_permille);
+                    let b = permille_char_boundary(&shadow, end_permille);
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    sel = SelectionSet::single(SelectionRange::new(ByteOffset(lo), ByteOffset(hi)));
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow.replace_range(lo..hi, &replacement);
+                    if let Some(rev) = res.revision {
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::SelectAllReplace { replacement } => {
+                    sel = SelectionSet::single(SelectionRange::new(
+                        ByteOffset::ZERO,
+                        ByteOffset(buf.len()),
+                    ));
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow = replacement;
+                    if let Some(rev) = res.revision {
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::MultiCursorReplace { pairs, replacement } => {
+                    let ranges: Vec<SelectionRange> = pairs
+                        .iter()
+                        .map(|&(p1, p2)| {
+                            let a = permille_char_boundary(&shadow, p1);
+                            let b = permille_char_boundary(&shadow, p2);
+                            SelectionRange::new(ByteOffset(a), ByteOffset(b))
+                        })
+                        .collect();
+                    sel = SelectionSet::try_new(ranges, 0).expect("sel");
+                    let tx = Transaction::replace_selection(&buf, &sel, &replacement).expect("tx");
+                    let changes = tx.changes().clone();
+                    let res = tx
+                        .apply_at(&mut buf, &mut sel, Some(&mut history), now)
+                        .expect("apply");
+                    shadow = apply_changeset_to_string(&shadow, &changes);
+                    if let Some(rev) = res.revision {
+                        rev_texts.insert(rev, shadow.clone());
+                    }
+                }
+                LargeEditAction::Undo => {
+                    if let Some(out) = history.undo(&mut buf).expect("undo") {
+                        sel = out.selection;
+                        shadow = rev_texts.get(&out.revision).expect("rev text").clone();
+                    }
+                }
+                LargeEditAction::Redo => {
+                    if let Some(out) = history.redo(&mut buf).expect("redo") {
+                        sel = out.selection;
+                        shadow = rev_texts.get(&out.revision).expect("rev text").clone();
+                    }
+                }
+            }
+            assert_history_budget_invariants(&history);
+            assert_selection_invariants(&sel, &buf);
+            prop_assert_eq!(buf.to_string(), shadow.clone());
+        }
+
+        // Toda a cadeia até RevisionId::ROOT permanece 100% reversível.
+        while let Some(out) = history.undo(&mut buf).expect("undo") {
+            let expected = rev_texts.get(&out.revision).expect("rev text");
+            prop_assert_eq!(buf.to_string(), expected.clone());
+        }
+        prop_assert_eq!(history.current_revision(), koda_text::RevisionId::ROOT);
     }
 
     /// Propriedades algébricas de `compose` e `invert_with_inline_limit` quando há `SnapshotSlice`.

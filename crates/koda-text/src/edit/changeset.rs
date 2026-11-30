@@ -2,10 +2,12 @@
 //! única e emissão determinística de [`TextEditEvent`].
 
 use core::ops::Range as ByteRange;
+use std::sync::Arc;
 use std::time::Instant;
 
 use compact_str::CompactString;
 
+use crate::layout::BufferSnapshot;
 use crate::marks::MarkTree;
 use crate::tree::{ByteOffset, Point, PointUtf16, TextBuffer};
 
@@ -15,16 +17,20 @@ use super::selection::SelectionSet;
 
 /// Limiar padrão em bytes acima do qual uma deleção em [`ChangeSet::invert`]
 /// deixa de ser materializada em `CompactString` e passa a ser representada por
-/// uma fatia imutável CoW ([`SnapshotSlice`]) em $O(1)$ (8 MiB).
-pub const MAX_UNDO_INLINE_DELETE_BYTES: usize = 8 * 1024 * 1024;
+/// uma fatia imutável CoW ([`SnapshotSlice`]) em $O(1)$ (`64 KiB`).
+pub const MAX_UNDO_INLINE_DELETE_BYTES: usize = 64 * 1024;
+
+/// Limiar de hunks a partir do qual [`ChangeSet::apply`] delega automaticamente
+/// para `apply_bulk_single_pass` em passagem única linear (`H > 16`).
+const BULK_APPLY_HUNK_THRESHOLD: usize = 16;
 
 /// Fatia imutável *Copy-on-Write* referenciando um intervalo de bytes UTF-8
-/// válidos em um [`TextBuffer`] anterior sem materializar o texto em `String`
-/// contígua (custo $O(1)$ via `Arc`).
+/// válidos em um [`BufferSnapshot`] compartilhado por revisão (`Arc`), sem
+/// materializar o texto em `String` contígua.
 #[derive(Debug, Clone)]
 pub struct SnapshotSlice {
-    /// Snapshot CoW imutável do documento de origem.
-    pub snapshot: TextBuffer,
+    /// Snapshot CoW imutável compartilhado via `Arc<BufferSnapshot>` por toda a revisão.
+    pub snapshot: Arc<BufferSnapshot>,
     /// Intervalo de bytes UTF-8 válidos `[start, end)` dentro de `snapshot`.
     pub range: ByteRange<usize>,
 }
@@ -32,7 +38,7 @@ pub struct SnapshotSlice {
 impl SnapshotSlice {
     /// Cria uma nova fatia CoW imutável sobre `snapshot[range]`.
     #[inline]
-    pub fn new(snapshot: TextBuffer, range: ByteRange<usize>) -> Self {
+    pub fn new(snapshot: Arc<BufferSnapshot>, range: ByteRange<usize>) -> Self {
         Self { snapshot, range }
     }
 
@@ -51,28 +57,26 @@ impl SnapshotSlice {
     /// Retorna `true` se o snapshot referenciado é respaldado por armazenamento Tier 2.
     #[inline]
     pub fn is_tier2(&self) -> bool {
-        self.snapshot.is_tier2()
+        self.snapshot.buffer().is_tier2()
     }
 
-    /// Estima os bytes de memória RAM retidos por esta fatia no histórico:
-    ///
-    /// - Em **Tier 2**, o conteúdo permanece em disco; apenas os metadados da B+ Tree
-    ///   (`~1 KiB` por `1 MiB` de `FilePiece` + sobrecarga de caminho CoW) ocupam RAM.
-    /// - Em **Tier 1**, as folhas `LeafNode::Inline` do intervalo permanecem em RAM.
+    /// Calcula os bytes reais na heap retidos exclusivamente por esta fatia via
+    /// [`TextSummary::inline_bytes`](crate::tree::TextSummary::inline_bytes) em
+    /// $O(\log N)$ com zero I/O (`0 B` para fatias puras de `FilePiece`).
     #[inline]
     pub fn estimated_retained_bytes(&self) -> usize {
-        let base = core::mem::size_of::<Self>();
-        if self.snapshot.is_tier2() {
-            base.saturating_add((self.len() / 512).max(4096))
-        } else {
-            base.saturating_add(self.len())
-        }
+        self.snapshot
+            .buffer()
+            .inline_bytes_in_range(self.range.clone())
     }
 }
 
 impl PartialEq for SnapshotSlice {
     fn eq(&self, other: &Self) -> bool {
-        if self.range == other.range && self.snapshot.root_ptr_eq(&other.snapshot) {
+        if self.range == other.range
+            && (Arc::ptr_eq(&self.snapshot, &other.snapshot)
+                || self.snapshot.buffer().root_ptr_eq(other.snapshot.buffer()))
+        {
             return true;
         }
         if self.len() != other.len() {
@@ -83,12 +87,14 @@ impl PartialEq for SnapshotSlice {
         }
         let Ok(mut left) = self
             .snapshot
+            .buffer()
             .try_chunks_in_range(ByteOffset(self.range.start)..ByteOffset(self.range.end))
         else {
             return false;
         };
         let Ok(mut right) = other
             .snapshot
+            .buffer()
             .try_chunks_in_range(ByteOffset(other.range.start)..ByteOffset(other.range.end))
         else {
             return false;
@@ -139,19 +145,22 @@ impl Eq for SnapshotSlice {}
 
 /// Representação de um trecho deletado capturado durante [`ChangeSet::invert`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeletedSpan {
+pub enum DeletedPayload {
     /// Texto curto materializado inline (`<= MAX_UNDO_INLINE_DELETE_BYTES`).
     Inline(CompactString),
-    /// Fatia imutável CoW de um [`TextBuffer`] anterior sem cópia contígua.
+    /// Fatia imutável CoW de um [`BufferSnapshot`] compartilhado por revisão.
     SnapshotSlice {
-        /// Snapshot CoW imutável da árvore anterior.
-        snapshot: TextBuffer,
+        /// Snapshot CoW imutável compartilhado via `Arc<BufferSnapshot>`.
+        snapshot: Arc<BufferSnapshot>,
         /// Intervalo de bytes UTF-8 válidos `[start, end)` dentro de `snapshot`.
         range: ByteRange<usize>,
     },
 }
 
-impl DeletedSpan {
+/// Alias de compatibilidade para [`DeletedPayload`].
+pub type DeletedSpan = DeletedPayload;
+
+impl DeletedPayload {
     /// Comprimento em bytes UTF-8 do trecho deletado.
     #[inline]
     pub fn len(&self) -> usize {
@@ -357,14 +366,15 @@ impl ChangeSetBuilder {
     /// Insere uma fatia imutável CoW `snapshot[range]` sem materializar texto em
     /// `String`, fundindo fatias contíguas provenientes do mesmo snapshot.
     #[inline]
-    pub fn insert_slice(&mut self, snapshot: TextBuffer, range: ByteRange<usize>) -> &mut Self {
+    pub fn insert_slice(&mut self, snapshot: Arc<BufferSnapshot>, range: ByteRange<usize>) -> &mut Self {
         if range.start >= range.end {
             return self;
         }
         let slice_len = range.end - range.start;
         self.len_after += slice_len;
         if let Some(Operation::InsertSlice(prev)) = self.ops.last_mut()
-            && prev.snapshot.root_ptr_eq(&snapshot)
+            && (Arc::ptr_eq(&prev.snapshot, &snapshot)
+                || prev.snapshot.buffer().root_ptr_eq(snapshot.buffer()))
             && prev.range.end == range.start
         {
             prev.range.end = range.end;
@@ -377,12 +387,12 @@ impl ChangeSetBuilder {
         self
     }
 
-    /// Insere um [`DeletedSpan`] (inline ou [`SnapshotSlice`]).
+    /// Insere um [`DeletedPayload`] (inline ou [`SnapshotSlice`]).
     #[inline]
-    pub fn insert_deleted_span(&mut self, span: DeletedSpan) -> &mut Self {
+    pub fn insert_deleted_span(&mut self, span: DeletedPayload) -> &mut Self {
         match span {
-            DeletedSpan::Inline(text) => self.insert_compact(text),
-            DeletedSpan::SnapshotSlice { snapshot, range } => self.insert_slice(snapshot, range),
+            DeletedPayload::Inline(text) => self.insert_compact(text),
+            DeletedPayload::SnapshotSlice { snapshot, range } => self.insert_slice(snapshot, range),
         }
     }
 
@@ -540,6 +550,32 @@ impl ChangeSet {
             .any(|op| matches!(op, Operation::InsertSlice(_)))
     }
 
+    /// Conta a quantidade de hunks (edições contíguas) contidos neste [`ChangeSet`].
+    pub fn hunk_count(&self) -> usize {
+        let mut hunks = 0usize;
+        let mut idx = 0usize;
+        while idx < self.ops.len() {
+            match &self.ops[idx] {
+                Operation::Retain(_) => idx += 1,
+                Operation::Delete(_) => {
+                    hunks += 1;
+                    idx += 1;
+                    if matches!(
+                        self.ops.get(idx),
+                        Some(Operation::Insert(_) | Operation::InsertSlice(_))
+                    ) {
+                        idx += 1;
+                    }
+                }
+                Operation::Insert(_) | Operation::InsertSlice(_) => {
+                    hunks += 1;
+                    idx += 1;
+                }
+            }
+        }
+        hunks
+    }
+
     /// Estima os bytes de memória heap efetivamente retidos por este [`ChangeSet`].
     pub fn estimated_retained_bytes(&self) -> usize {
         let mut total = self.ops.capacity() * core::mem::size_of::<Operation>();
@@ -588,7 +624,7 @@ impl ChangeSet {
                     cur_b = iter_b.next().map(OpSlice::from_op);
                 }
                 (_, Some(OpSlice::InsertSlice(snap, start, end))) => {
-                    builder.insert_slice(snap.clone(), start..end);
+                    builder.insert_slice(Arc::clone(snap), start..end);
                     cur_b = iter_b.next().map(OpSlice::from_op);
                 }
                 (None, None) => break,
@@ -630,12 +666,14 @@ impl ChangeSet {
                     let rem_len = end - start;
                     let take = rem_len.min(nb);
                     let split_at = start + take;
-                    if take < rem_len && !snap.try_is_char_boundary(ByteOffset(split_at))? {
+                    if take < rem_len
+                        && !snap.buffer().try_is_char_boundary(ByteOffset(split_at))?
+                    {
                         return Err(EditError::InvalidUtf8Boundary {
                             offset: ByteOffset(split_at),
                         });
                     }
-                    builder.insert_slice(snap.clone(), start..split_at);
+                    builder.insert_slice(Arc::clone(snap), start..split_at);
                     cur_a = advance_insert_slice(snap, start, end, take, &mut iter_a);
                     cur_b = advance_retain(nb, take, &mut iter_b);
                 }
@@ -643,7 +681,9 @@ impl ChangeSet {
                     let rem_len = end - start;
                     let take = rem_len.min(nb);
                     let split_at = start + take;
-                    if take < rem_len && !snap.try_is_char_boundary(ByteOffset(split_at))? {
+                    if take < rem_len
+                        && !snap.buffer().try_is_char_boundary(ByteOffset(split_at))?
+                    {
                         return Err(EditError::InvalidUtf8Boundary {
                             offset: ByteOffset(split_at),
                         });
@@ -720,6 +760,7 @@ impl ChangeSet {
         let mut builder = ChangeSetBuilder::with_capacity(self.ops.len());
         let mut pos = 0usize;
         let mut total_inline_bytes = 0usize;
+        let mut shared_snapshot: Option<Arc<BufferSnapshot>> = None;
 
         for op in &self.ops {
             match op {
@@ -745,7 +786,9 @@ impl ChangeSet {
                                 offset: ByteOffset(del_end),
                             });
                         }
-                        builder.insert_slice(before.clone(), del_start..del_end);
+                        let snap = shared_snapshot
+                            .get_or_insert_with(|| Arc::new(BufferSnapshot::from_buffer(before, 0)));
+                        builder.insert_slice(Arc::clone(snap), del_start..del_end);
                     } else {
                         // Seek direto O(log N) exclusivamente no intervalo deletado.
                         let mut cursor = before.leaf_cursor_at(del_start);
@@ -847,6 +890,10 @@ impl ChangeSet {
     /// Aplica este [`ChangeSet`] sobre `buffer` em passagem única ordenada,
     /// retornando os [`TextEditEvent`] emitidos determinísticamente.
     ///
+    /// Quando o número de hunks `H > 16`, delega automaticamente para
+    /// `apply_bulk_single_pass` em passagem única linear, evitando $O(H \log N)$
+    /// splits/concats na B+ Tree.
+    ///
     /// Em caso de erro (fronteira UTF-8 inválida ou falha de I/O no Tier 2),
     /// restaura o estado anterior de `buffer` em $O(1)$ via snapshot CoW
     /// efêmero (garantia forte de atomicidade).
@@ -860,6 +907,19 @@ impl ChangeSet {
 
         if self.is_identity() {
             return Ok(Vec::new());
+        }
+
+        let hunk_count = self.hunk_count();
+        if hunk_count > BULK_APPLY_HUNK_THRESHOLD {
+            let rollback = buffer.clone();
+            buffer.try_apply_changeset_bulk(self, false, MAX_UNDO_INLINE_DELETE_BYTES)?;
+            return match build_bulk_apply_events(&rollback, buffer, self, hunk_count) {
+                Ok(events) => Ok(events),
+                Err(err) => {
+                    *buffer = rollback;
+                    Err(err)
+                }
+            };
         }
 
         // Valida todas as fronteiras UTF-8 antes de qualquer mutação.
@@ -1086,6 +1146,7 @@ pub fn apply_bulk_changeset_at(
 
     let revision = if let (Some(hist), Some(inv)) = (history, inverse) {
         hist.break_coalesce();
+        hist.update_doc_inline_bytes(buffer.summary().inline_bytes);
         let sel_before = selection_before.unwrap_or_default();
         let sel_after = next_selection.clone().unwrap_or_else(|| sel_before.clone());
         match hist.commit_at(
@@ -1268,7 +1329,11 @@ fn apply_hunk_slice(
         buffer.try_remove(start_byte..old_end_byte)?;
     }
     if !slice.is_empty() {
-        buffer.try_insert_snapshot_slice(start_byte, &slice.snapshot, slice.range.clone())?;
+        buffer.try_insert_snapshot_slice(
+            start_byte,
+            slice.snapshot.buffer(),
+            slice.range.clone(),
+        )?;
     }
 
     let new_end_point = if slice.is_empty() {
@@ -1290,12 +1355,174 @@ fn apply_hunk_slice(
     })
 }
 
+fn build_bulk_apply_events(
+    old_buf: &TextBuffer,
+    new_buf: &TextBuffer,
+    changeset: &ChangeSet,
+    hunk_count: usize,
+) -> Result<Vec<TextEditEvent>, EditError> {
+    let mut events = Vec::with_capacity(hunk_count);
+    let ops = changeset.ops();
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    let mut idx = 0usize;
+
+    while idx < ops.len() {
+        match &ops[idx] {
+            Operation::Retain(n) => {
+                old_pos += *n;
+                new_pos += *n;
+                idx += 1;
+            }
+            Operation::Delete(del_len) => {
+                let (ins_len, inserted_text) = match ops.get(idx + 1) {
+                    Some(Operation::Insert(text)) => {
+                        idx += 2;
+                        (text.len(), text.clone())
+                    }
+                    Some(Operation::InsertSlice(slice)) => {
+                        idx += 2;
+                        (slice.len(), CompactString::default())
+                    }
+                    _ => {
+                        idx += 1;
+                        (0, CompactString::default())
+                    }
+                };
+                events.push(make_bulk_hunk_event(
+                    old_buf,
+                    new_buf,
+                    old_pos,
+                    new_pos,
+                    *del_len,
+                    ins_len,
+                    inserted_text,
+                )?);
+                old_pos += *del_len;
+                new_pos += ins_len;
+            }
+            Operation::Insert(text) => {
+                let ins_len = text.len();
+                events.push(make_bulk_hunk_event(
+                    old_buf,
+                    new_buf,
+                    old_pos,
+                    new_pos,
+                    0,
+                    ins_len,
+                    text.clone(),
+                )?);
+                new_pos += ins_len;
+                idx += 1;
+            }
+            Operation::InsertSlice(slice) => {
+                let ins_len = slice.len();
+                events.push(make_bulk_hunk_event(
+                    old_buf,
+                    new_buf,
+                    old_pos,
+                    new_pos,
+                    0,
+                    ins_len,
+                    CompactString::default(),
+                )?);
+                new_pos += ins_len;
+                idx += 1;
+            }
+        }
+    }
+
+    Ok(events)
+}
+
+fn make_bulk_hunk_event(
+    old_buf: &TextBuffer,
+    new_buf: &TextBuffer,
+    old_pos: usize,
+    new_pos: usize,
+    del_len: usize,
+    ins_len: usize,
+    inserted_text: CompactString,
+) -> Result<TextEditEvent, EditError> {
+    let start_byte = ByteOffset(new_pos);
+    let old_end_byte = ByteOffset(new_pos + del_len);
+    let new_end_byte = ByteOffset(new_pos + ins_len);
+
+    let start_point = new_buf.try_byte_to_point(start_byte)?;
+    let start_utf16 = new_buf.try_byte_to_point_utf16(start_byte)?;
+
+    let (old_end_point, old_end_utf16) = if del_len == 0 {
+        (start_point, start_utf16)
+    } else if del_len <= 4096 {
+        let mut del_sum = crate::tree::TextSummary::ZERO;
+        for chunk in old_buf.try_chunks_in_range(ByteOffset(old_pos)..ByteOffset(old_pos + del_len))? {
+            let chunk = chunk?;
+            del_sum += crate::tree::TextSummary::from_str_slice(chunk.as_str());
+        }
+        let pt = if del_sum.lines == 0 {
+            Point::new(start_point.row, start_point.col_byte + del_sum.last_line_bytes)
+        } else {
+            Point::new(start_point.row + del_sum.lines, del_sum.last_line_bytes)
+        };
+        let u16 = if del_sum.lines == 0 {
+            PointUtf16::new(
+                start_utf16.row,
+                start_utf16.col_utf16 + del_sum.last_line_utf16,
+            )
+        } else {
+            PointUtf16::new(start_utf16.row + del_sum.lines, del_sum.last_line_utf16)
+        };
+        (pt, u16)
+    } else {
+        let old_s = old_buf.try_byte_to_point(ByteOffset(old_pos))?;
+        let old_e = old_buf.try_byte_to_point(ByteOffset(old_pos + del_len))?;
+        let old_s16 = old_buf.try_byte_to_point_utf16(ByteOffset(old_pos))?;
+        let old_e16 = old_buf.try_byte_to_point_utf16(ByteOffset(old_pos + del_len))?;
+        let d_lines = old_e.row.saturating_sub(old_s.row);
+        let pt = if d_lines == 0 {
+            Point::new(
+                start_point.row,
+                start_point.col_byte + old_e.col_byte.saturating_sub(old_s.col_byte),
+            )
+        } else {
+            Point::new(start_point.row + d_lines, old_e.col_byte)
+        };
+        let u16 = if d_lines == 0 {
+            PointUtf16::new(
+                start_utf16.row,
+                start_utf16.col_utf16 + old_e16.col_utf16.saturating_sub(old_s16.col_utf16),
+            )
+        } else {
+            PointUtf16::new(start_utf16.row + d_lines, old_e16.col_utf16)
+        };
+        (pt, u16)
+    };
+
+    let new_end_point = if ins_len == 0 {
+        start_point
+    } else {
+        new_buf.try_byte_to_point(new_end_byte)?
+    };
+
+    Ok(TextEditEvent {
+        start_byte,
+        old_end_byte,
+        new_end_byte,
+        start_point,
+        old_end_point,
+        new_end_point,
+        start_utf16,
+        old_end_utf16,
+        inserted_text,
+    })
+}
+
 #[derive(Clone, Copy)]
 enum OpSlice<'a> {
     Retain(usize),
     Delete(usize),
     Insert(&'a str),
-    InsertSlice(&'a TextBuffer, usize, usize),
+    InsertSlice(&'a Arc<BufferSnapshot>, usize, usize),
 }
 
 impl<'a> OpSlice<'a> {
@@ -1353,7 +1580,7 @@ fn advance_insert<'a>(
 
 #[inline]
 fn advance_insert_slice<'a>(
-    snap: &'a TextBuffer,
+    snap: &'a Arc<BufferSnapshot>,
     start: usize,
     end: usize,
     take: usize,
@@ -1587,5 +1814,101 @@ mod tests {
         composed.apply(&mut direct).expect("apply composed");
 
         assert_eq!(direct.to_string(), seq.to_string());
+    }
+
+    #[test]
+    fn invert_shares_single_arc_buffer_snapshot_across_hunks_and_counts_inline_bytes() {
+        use std::sync::Arc;
+
+        use crate::storage::{MemoryReader, OpenConfig};
+
+        // 1. Múltiplos hunks acima de MAX_UNDO_INLINE_DELETE_BYTES compartilham 1 Arc<BufferSnapshot>.
+        let part_a = "A".repeat(70 * 1024);
+        let part_b = "B".repeat(70 * 1024);
+        let raw = format!("{part_a}KEEP{part_b}");
+        let buf = TextBuffer::from_str(&raw);
+
+        let cs = ChangeSet::from_edits(
+            buf.len(),
+            [
+                (ByteOffset(0)..ByteOffset(part_a.len()), "X"),
+                (
+                    ByteOffset(part_a.len() + 4)..ByteOffset(raw.len()),
+                    "Y",
+                ),
+            ],
+        )
+        .expect("cs");
+        let inv = cs.invert(&buf).expect("invert");
+
+        let slices: Vec<&SnapshotSlice> = inv
+            .ops()
+            .iter()
+            .filter_map(|op| match op {
+                Operation::InsertSlice(s) => Some(s.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slices.len(), 2);
+        assert!(
+            Arc::ptr_eq(&slices[0].snapshot, &slices[1].snapshot),
+            "hunks da mesma revisão devem compartilhar um único Arc<BufferSnapshot>"
+        );
+        assert_eq!(slices[0].estimated_retained_bytes(), part_a.len());
+        assert_eq!(slices[1].estimated_retained_bytes(), part_b.len());
+
+        // 2. Fatias puras de FilePiece contabilizam exatamente 0 B de inline_bytes.
+        let tier2_raw = "row_tier2_payload_line_012345678\r\n".repeat(4_000);
+        let reader = Arc::new(MemoryReader::new(tier2_raw.as_bytes().to_vec()));
+        let mut tier2 = TextBuffer::open_reader(
+            reader,
+            OpenConfig::default().with_tier2_threshold(64 * 1024),
+        )
+        .expect("open tier2");
+        tier2.wait_for_indexing().expect("index");
+        let cs_all = ChangeSet::from_edits(
+            tier2.len(),
+            [(ByteOffset::ZERO..ByteOffset(tier2.len()), "z")],
+        )
+        .expect("cs_all");
+        let inv_t2 = cs_all.invert(&tier2).expect("inv_t2");
+        let t2_slice = inv_t2
+            .ops()
+            .iter()
+            .find_map(|op| match op {
+                Operation::InsertSlice(s) => Some(s.as_ref()),
+                _ => None,
+            })
+            .expect("InsertSlice Tier 2");
+        assert_eq!(t2_slice.estimated_retained_bytes(), 0);
+    }
+
+    #[test]
+    fn apply_routes_over_16_hunks_to_bulk_single_pass_matching_oracle() {
+        let mut raw = String::new();
+        for i in 0..1200usize {
+            raw.push_str(&format!("line_{i:04}: alpha\r\n"));
+        }
+        let cs = ChangeSet::from_edits(
+            raw.len(),
+            (0..1000usize).map(|i| {
+                let needle_off = i * "line_0000: alpha\r\n".len() + "line_0000: ".len();
+                (
+                    ByteOffset(needle_off)..ByteOffset(needle_off + "alpha".len()),
+                    "BETA_🦀",
+                )
+            }),
+        )
+        .expect("cs");
+        assert_eq!(cs.hunk_count(), 1000);
+
+        let mut bulk_buf = TextBuffer::from_str(&raw);
+        let bulk_events = cs.apply(&mut bulk_buf).expect("bulk apply");
+
+        let mut oracle_buf = TextBuffer::from_str(&raw);
+        let oracle_events = cs.apply_validated_inner(&mut oracle_buf).expect("oracle apply");
+
+        assert_eq!(bulk_buf, oracle_buf);
+        assert_eq!(bulk_events, oracle_events);
     }
 }

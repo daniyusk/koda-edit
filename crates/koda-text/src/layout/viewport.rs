@@ -39,7 +39,7 @@ pub const COMPACT_LINE_THRESHOLD_BYTES: usize = 2 * 1024;
 
 /// Snapshot imutável efêmero do [`TextBuffer`] clonado em $O(1)$ via CoW (`Arc`),
 /// acompanhado de um número de revisão monotônico para a entrada do [`DisplayMap`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferSnapshot {
     buffer: TextBuffer,
     version: u64,

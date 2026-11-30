@@ -143,6 +143,17 @@ pub struct ClipboardWriteOutcome {
     pub notice: Option<CompactString>,
 }
 
+impl ClipboardWriteOutcome {
+    /// Cria um resultado com token de sequência e aviso não bloqueante na barra de status.
+    #[must_use]
+    pub fn with_notice(seq_token: u64, notice: impl AsRef<str>) -> Self {
+        Self {
+            seq_token,
+            notice: Some(CompactString::new(notice.as_ref())),
+        }
+    }
+}
+
 /// Resultado assíncrono de colagem externa entregue pelo worker via [`ClipboardPasteSender`].
 #[derive(Debug)]
 pub enum ClipboardPasteResult {

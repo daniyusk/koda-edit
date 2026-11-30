@@ -177,6 +177,7 @@ mod tests {
             kitty_flags: 0,
             synchronized_output: false,
             grapheme_clustering: false,
+            osc5522_supported: false,
             undercurl: false,
             color_mode: crate::probe::ResolvedColorMode::Color256,
             osc52_tmux_dcs: false,

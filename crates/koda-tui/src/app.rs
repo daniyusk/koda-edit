@@ -198,7 +198,13 @@ impl TuiApp {
             base_config.tui.escape_timeout_ms,
             base_config.tui.mouse_hover,
         );
-        let clipboard = Osc52Clipboard::new(base_config.tui.osc52_max_bytes, caps.osc52_tmux_dcs);
+        let clipboard = Osc52Clipboard::new(
+            caps.osc5522_supported,
+            base_config.tui.osc5522_max_bytes,
+            base_config.tui.osc52_max_bytes,
+            caps.osc52_tmux_dcs,
+            caps.is_ssh,
+        );
 
         let mut front = CellGrid::new(size.cols, size.rows);
         front.invalidate_for_full_redraw();
@@ -342,8 +348,19 @@ impl TuiApp {
         if !self.clipboard.has_pending() {
             return Ok(WriteStatus::Ok);
         }
-        let bytes = self.clipboard.drain_pending(&mut self.clipboard_scratch);
-        backend.write_resilient(bytes)
+        let mut status = WriteStatus::Ok;
+        self.clipboard
+            .write_pending_with(&mut self.clipboard_scratch, |packet| {
+                if status == WriteStatus::Ok {
+                    status = backend.write_resilient(packet)?;
+                }
+                Ok::<(), io::Error>(())
+            })?;
+        if self.clipboard_scratch.capacity() > 64 * 1024 {
+            self.clipboard_scratch.clear();
+            self.clipboard_scratch.shrink_to(4096);
+        }
+        Ok(status)
     }
 
     fn render_now(&mut self, backend: &mut dyn TtyBackend) -> io::Result<WriteStatus> {
@@ -1114,8 +1131,11 @@ impl TuiApp {
         self.caps = self
             .caps
             .apply_tui_config(tui, &crate::probe::ProbeEnv::from_process());
-        self.clipboard
-            .reconfigure(tui.osc52_max_bytes, self.caps.osc52_tmux_dcs);
+        self.clipboard.reconfigure(
+            tui.osc5522_max_bytes,
+            tui.osc52_max_bytes,
+            self.caps.osc52_tmux_dcs,
+        );
 
         if dispatch_reload {
             self.dispatch_core_event(InputEvent::ConfigReloaded { config: cfg });
@@ -1689,6 +1709,7 @@ mod tests {
             kitty_flags: 5,
             synchronized_output: true,
             grapheme_clustering: true,
+            osc5522_supported: false,
             undercurl: true,
             color_mode: ResolvedColorMode::Truecolor,
             osc52_tmux_dcs: false,

@@ -28,6 +28,7 @@ mod tests {
             kitty_flags: 5,
             synchronized_output: true,
             grapheme_clustering: true,
+            osc5522_supported: false,
             undercurl,
             color_mode,
             osc52_tmux_dcs: false,

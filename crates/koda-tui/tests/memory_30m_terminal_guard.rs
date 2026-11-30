@@ -14,7 +14,9 @@ use koda_core::{
     TermViewportSnapshot, TerminalCursorShape, TerminalPromptMark, TerminalPromptMarkKind,
     TuiConfig,
 };
+use koda_runtime::ClipboardPort;
 use koda_text::{MonospaceMeasurer, OpenConfig, PositionalReader, TextBuffer};
+use koda_tui::clipboard::Osc52Clipboard;
 use koda_tui::probe::{ProbeEnv, ProbeScanner, ResolvedColorMode};
 use koda_tui::render::{CellDiffRenderer, CellGrid, FrameProjector};
 
@@ -203,6 +205,39 @@ fn peak_memory_30m_lines_plus_active_terminal_stays_within_16mib() {
         assert!(!diff_bytes.is_empty() || frame.bottom_dock.is_some());
         core::mem::swap(&mut front, &mut back);
     }
+
+    // Ctrl+A -> Ctrl+C sobre 915 MiB via Camada 1 zero-copy + Osc52Clipboard (0 retenção).
+    core.dispatch(InputEvent::Action(Action::SelectAll), &measurer);
+    let copy_effs = core.dispatch(InputEvent::Action(Action::Copy), &measurer);
+    let mut tui_cb = Osc52Clipboard::new(
+        true,
+        TuiConfig::default().osc5522_max_bytes,
+        TuiConfig::default().osc52_max_bytes,
+        false,
+        true,
+    );
+    let mut wire_scratch = Vec::with_capacity(8192);
+    for eff in copy_effs {
+        if let CoreEffect::SetClipboard(payload) = eff {
+            let outcome = tui_cb
+                .set_payload(&payload, core.config().clipboard_os_max_bytes)
+                .expect("set_payload");
+            core.set_internal_clipboard_seq_token(outcome.seq_token);
+            assert!(outcome.notice.is_some());
+            let mut packet_count = 0usize;
+            tui_cb
+                .write_pending_with(&mut wire_scratch, |pkt| {
+                    assert!(!pkt.is_empty());
+                    packet_count += 1;
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .expect("stream");
+            assert!(packet_count > 1);
+        }
+    }
+    assert!(core.has_unchanged_internal_clipboard(tui_cb.sequence_token()));
+    core.dispatch(InputEvent::Action(Action::DocStart { extend_selection: false }), &measurer);
+    core.dispatch(InputEvent::ClipboardPasteInternal, &measurer);
 
     if let Some(peak_bytes) = read_peak_working_set_bytes() {
         let peak_mib = peak_bytes as f64 / (1024.0 * 1024.0);

@@ -1,9 +1,9 @@
 //! Sondagem ativa isolada de capacidades do terminal no startup (`probe_capabilities`).
 //!
 //! Envia em uma única escrita:
-//! `CSI ? u` + `CSI ? 2026 $ p` + `CSI ? 2027 $ p` + `CSI > 0 q` + sentinela `CSI c` (DA1),
+//! `CSI ? u` + `CSI ? 2026 $ p` + `CSI ? 2027 $ p` + `CSI ? 5522 $ p` + `CSI > 0 q` + sentinela `CSI c` (DA1),
 //! drenando respostas em um [`termina::Parser`] local descartável até o estado `ground`
-//! sob deadline rígido (`150 ms` local; `400 ms` se `SSH_CONNECTION`/`SSH_TTY` presente),
+//! sob deadline rígido (`150 ms` local; `400 ms` se `SSH_CONNECTION`/`SSH_TTY`/`SSH_CLIENT` presente),
 //! e combina o resultado com `[tui]` de [`koda_core::EditorConfig`] e variáveis de ambiente.
 
 use std::io;
@@ -16,8 +16,9 @@ use termina::{Event, Parser};
 use crate::backend::{TtyBackend, WriteStatus};
 
 /// Sequência única de sondagem enviada no startup:
-/// Kitty flags (`CSI ? u`) + DECRQM 2026 + DECRQM 2027 + XTVERSION (`CSI > 0 q`) + sentinela DA1 (`CSI c`).
-pub const PROBE_QUERY_SEQ: &[u8] = b"\x1b[?u\x1b[?2026$p\x1b[?2027$p\x1b[>0q\x1b[c";
+/// Kitty flags (`CSI ? u`) + DECRQM 2026 + DECRQM 2027 + DECRQM 5522 + XTVERSION (`CSI > 0 q`) + sentinela DA1 (`CSI c`).
+pub const PROBE_QUERY_SEQ: &[u8] =
+    b"\x1b[?u\x1b[?2026$p\x1b[?2027$p\x1b[?5522$p\x1b[>0q\x1b[c";
 
 /// Deadline rígido de sondagem para terminais locais.
 pub const PROBE_LOCAL_DEADLINE: Duration = Duration::from_millis(150);
@@ -39,7 +40,7 @@ pub enum ResolvedColorMode {
 /// Variáveis de ambiente relevantes para heurísticas conservadoras de terminal.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProbeEnv {
-    /// `true` quando `SSH_CONNECTION` ou `SSH_TTY` está presente e não vazio.
+    /// `true` quando `SSH_CONNECTION`, `SSH_TTY` ou `SSH_CLIENT` está presente e não vazio.
     pub is_ssh: bool,
     /// Valor de `COLORTERM`.
     pub colorterm: Option<String>,
@@ -53,6 +54,8 @@ pub struct ProbeEnv {
     pub vte_version: Option<u32>,
     /// `true` quando `TMUX` está presente e não vazio.
     pub in_tmux: bool,
+    /// `true` quando `tmux` está com `set-clipboard on` ativo (permite OSC 52 puro).
+    pub tmux_set_clipboard_on: bool,
 }
 
 impl ProbeEnv {
@@ -60,8 +63,22 @@ impl ProbeEnv {
     #[must_use]
     pub fn from_process() -> Self {
         let non_empty = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let is_ssh = non_empty("SSH_CONNECTION").is_some() || non_empty("SSH_TTY").is_some();
+        let is_ssh = non_empty("SSH_CONNECTION").is_some()
+            || non_empty("SSH_TTY").is_some()
+            || non_empty("SSH_CLIENT").is_some();
         let vte_version = non_empty("VTE_VERSION").and_then(|v| v.parse::<u32>().ok());
+        let in_tmux = non_empty("TMUX").is_some();
+        let tmux_set_clipboard_on = if in_tmux {
+            std::process::Command::new("tmux")
+                .args(["show-options", "-gv", "set-clipboard"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .is_some_and(|s| s.trim() == "on")
+        } else {
+            false
+        };
         Self {
             is_ssh,
             colorterm: non_empty("COLORTERM"),
@@ -69,7 +86,8 @@ impl ProbeEnv {
             term_program: non_empty("TERM_PROGRAM"),
             wt_session: non_empty("WT_SESSION"),
             vte_version,
-            in_tmux: non_empty("TMUX").is_some(),
+            in_tmux,
+            tmux_set_clipboard_on,
         }
     }
 
@@ -94,6 +112,8 @@ pub struct TerminalCapabilities {
     pub synchronized_output: bool,
     /// Suporte a *Grapheme Clustering* (`DECRQM 2027`).
     pub grapheme_clustering: bool,
+    /// Suporte ao protocolo estendido de clipboard (`DECRQM 5522` / OSC 5522).
+    pub osc5522_supported: bool,
     /// Suporte efetivo a sublinhado ondulado colorido (`CSI 4:3 m` + `CSI 58:2::R:G:B m`).
     pub undercurl: bool,
     /// Profundidade de cor resolvida combinando `[tui].color_mode` e ambiente.
@@ -130,7 +150,7 @@ impl TerminalCapabilities {
         next.color_mode = resolve_color_mode(tui.color_mode, env, self.xtversion.as_deref());
         next.undercurl = resolve_undercurl(tui.undercurl, env, self.xtversion.as_deref());
         next.osc52_tmux_dcs = match tui.osc52_tmux_passthrough {
-            Osc52TmuxPassthrough::Auto => env.in_tmux,
+            Osc52TmuxPassthrough::Auto => env.in_tmux && !env.tmux_set_clipboard_on,
             Osc52TmuxPassthrough::Raw => false,
             Osc52TmuxPassthrough::Dcs => true,
         };
@@ -158,6 +178,7 @@ pub struct ProbeScanner {
     kitty_flags: Option<u8>,
     synchronized_output: bool,
     grapheme_clustering: bool,
+    osc5522_supported: bool,
     xtversion: Option<String>,
     da1_received: bool,
 }
@@ -179,6 +200,7 @@ impl ProbeScanner {
             kitty_flags: None,
             synchronized_output: false,
             grapheme_clustering: false,
+            osc5522_supported: false,
             xtversion: None,
             da1_received: false,
         }
@@ -230,6 +252,9 @@ impl ProbeScanner {
                         }
                         DecPrivateMode::Code(DecPrivateModeCode::GraphemeClustering) => {
                             self.grapheme_clustering = supported || recognized_unset;
+                        }
+                        DecPrivateMode::Unspecified(5522) => {
+                            self.osc5522_supported = supported || recognized_unset;
                         }
                         _ => {}
                     }
@@ -319,14 +344,21 @@ impl ProbeScanner {
 
     fn inspect_completed_csi(&mut self) {
         // Parseia `CSI ? <digits> u` com precisão integral para flags multi-dígito (ex.: `15`, `31`).
-        if let Some(rest) = self.seq_buf.strip_prefix(b"?")
-            && let Some(digits) = rest.strip_suffix(b"u")
-            && !digits.is_empty()
-            && digits.iter().all(u8::is_ascii_digit)
-            && let Ok(s) = core::str::from_utf8(digits)
-            && let Ok(val) = s.parse::<u8>()
-        {
-            self.kitty_flags = Some(val);
+        if let Some(rest) = self.seq_buf.strip_prefix(b"?") {
+            if let Some(digits) = rest.strip_suffix(b"u")
+                && !digits.is_empty()
+                && digits.iter().all(u8::is_ascii_digit)
+                && let Ok(s) = core::str::from_utf8(digits)
+                && let Ok(val) = s.parse::<u8>()
+            {
+                self.kitty_flags = Some(val);
+            } else if let Some(setting_bytes) =
+                rest.strip_prefix(b"5522;").and_then(|s| s.strip_suffix(b"$y"))
+                && let Ok(setting_str) = core::str::from_utf8(setting_bytes)
+                && let Ok(ps) = setting_str.parse::<u16>()
+            {
+                self.osc5522_supported = matches!(ps, 1..=3);
+            }
         }
     }
 
@@ -348,7 +380,7 @@ impl ProbeScanner {
         let color_mode = resolve_color_mode(tui.color_mode, env, self.xtversion.as_deref());
         let undercurl = resolve_undercurl(tui.undercurl, env, self.xtversion.as_deref());
         let osc52_tmux_dcs = match tui.osc52_tmux_passthrough {
-            Osc52TmuxPassthrough::Auto => env.in_tmux,
+            Osc52TmuxPassthrough::Auto => env.in_tmux && !env.tmux_set_clipboard_on,
             Osc52TmuxPassthrough::Raw => false,
             Osc52TmuxPassthrough::Dcs => true,
         };
@@ -357,6 +389,7 @@ impl ProbeScanner {
             kitty_flags: self.kitty_flags.unwrap_or(0),
             synchronized_output: self.synchronized_output,
             grapheme_clustering: self.grapheme_clustering,
+            osc5522_supported: self.osc5522_supported,
             undercurl,
             color_mode,
             osc52_tmux_dcs,
@@ -514,7 +547,7 @@ mod tests {
         let chunks: &[&[u8]] = &[
             b"\x1b[?5",
             b"u\x1b[?2026;2$y\x1b[?2027;",
-            b"1$y\x1bP>|WezTerm 2024",
+            b"1$y\x1b[?5522;2$y\x1bP>|WezTerm 2024",
             b"0203\x1b\\\x1b[?65;1;",
             b"9c",
         ];
@@ -524,6 +557,7 @@ mod tests {
         assert!(caps.kitty_alternate_keys());
         assert!(caps.synchronized_output);
         assert!(caps.grapheme_clustering);
+        assert!(caps.osc5522_supported);
         assert_eq!(caps.xtversion.as_deref(), Some("WezTerm 20240203"));
         assert!(caps.da1_received);
         assert!(caps.undercurl);
@@ -539,19 +573,32 @@ mod tests {
             wt_session: Some("1".to_owned()),
             vte_version: Some(7600),
             in_tmux: true,
+            tmux_set_clipboard_on: false,
             ..Default::default()
         };
         assert_eq!(env.probe_deadline(), PROBE_SSH_DEADLINE);
 
-        // Terminal legado sem Kitty nem DECRQM 2026/2027, respondendo apenas DA1.
+        // Terminal legado sem Kitty nem DECRQM 2026/2027/5522, respondendo apenas DA1.
         let caps = probe_from_byte_chunks(&[b"\x1b[?1;2c"], &env, TuiConfig::default());
         assert_eq!(caps.kitty_flags, 0);
         assert!(!caps.synchronized_output);
         assert!(!caps.grapheme_clustering);
+        assert!(!caps.osc5522_supported);
         assert!(caps.da1_received);
         assert!(caps.undercurl);
+        // tmux sem `set-clipboard on` usa fallback DCS sob `Auto`.
         assert!(caps.osc52_tmux_dcs);
         assert_eq!(caps.color_mode, ResolvedColorMode::Truecolor);
+
+        // tmux com `set-clipboard on` ativo emite OSC 52 puro sob `Auto`.
+        let env_tmux_on = ProbeEnv {
+            tmux_set_clipboard_on: true,
+            ..env.clone()
+        };
+        let caps_tmux_on =
+            probe_from_byte_chunks(&[b"\x1b[?5522;0$y\x1b[?1;2c"], &env_tmux_on, TuiConfig::default());
+        assert!(!caps_tmux_on.osc5522_supported);
+        assert!(!caps_tmux_on.osc52_tmux_dcs);
 
         // Overrides explícitos em `[tui]` prevalecem sobre detecção automática.
         let forced = TuiConfig {

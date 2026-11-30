@@ -1,0 +1,7 @@
+extensions = ["py", "pyi", "pyw"]
+filenames = ["SConstruct", "SConscript"]
+first_line_pattern = "^#!.*\\bpython[23]?\\b"
+comment_token = "#"
+brackets = [["{", "}"], ["[", "]"], ["(", ")"]]
+off_side = true
+tab_size = 4

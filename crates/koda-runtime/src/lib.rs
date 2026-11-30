@@ -7,13 +7,23 @@
 //!
 //! Consulte `AGENTS.md` e `docs/architecture/ADR-008-tui-and-shared-runtime.md`.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+#[allow(unsafe_code)]
+pub mod crash;
+pub mod cli_tools;
 pub mod term_hub;
 pub mod ui_bridge;
 pub mod workers;
 
-pub use koda_plugin::{FormatterRegistry, WorkspaceTrustState};
+pub use cli_tools::{
+    run_grammar_import, run_grammar_verify, shell_integration_script, try_run_shared_cli,
+};
+pub use crash::{
+    CrashReporterConfig, acquire_session_lock, install_crash_reporter, release_session_lock,
+    session_lock_path_from, take_unseen_crash_notice,
+};
+pub use koda_plugin::{FormatterRegistry, WorkspaceTrustState, default_koda_data_dir};
 pub use term_hub::TermHub;
 pub use ui_bridge::{SyntaxUiCache, apply_trust_and_catalog, open_external_url, resolve_config_path};
 pub use workers::{RegisteredPlugin, WorkerEvent, WorkerHub, WorkerJob};

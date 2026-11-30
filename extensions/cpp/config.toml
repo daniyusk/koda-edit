@@ -1,0 +1,7 @@
+extensions = ["c", "h", "cc", "cpp", "cxx", "hpp", "hxx", "hh"]
+filenames = ["CMakeLists.txt", "compile_commands.json"]
+comment_token = "//"
+block_comment = ["/*", "*/"]
+brackets = [["{", "}"], ["[", "]"], ["(", ")"], ["<", ">"]]
+off_side = false
+tab_size = 4

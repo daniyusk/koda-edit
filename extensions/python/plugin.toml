@@ -1,0 +1,28 @@
+[plugin]
+id = "koda.python"
+name = "Python Language Pack"
+version = "0.1.0"
+license = "Apache-2.0"
+runtime = "none"
+
+[grammar.sha256]
+
+[[languages]]
+id = "python"
+config = "config.toml"
+grammar_native = "grammars/tree_sitter_python"
+queries_dir = "queries"
+highlights_only = false
+
+[lsp.basedpyright]
+language_ids = ["python"]
+command = "basedpyright-langserver"
+args = ["--stdio"]
+root_markers = ["pyproject.toml", "setup.py", "pyrightconfig.json", ".git"]
+
+[formatters.ruff]
+language_ids = ["python"]
+command = "ruff"
+args = ["format", "--stdin-filename", "$FILENAME", "-"]
+stdin = true
+timeout_ms = 5000

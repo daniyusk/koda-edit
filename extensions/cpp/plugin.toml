@@ -1,0 +1,28 @@
+[plugin]
+id = "koda.cpp"
+name = "C / C++ Language Pack"
+version = "0.1.0"
+license = "Apache-2.0"
+runtime = "none"
+
+[grammar.sha256]
+
+[[languages]]
+id = "cpp"
+config = "config.toml"
+grammar_native = "grammars/tree_sitter_cpp"
+queries_dir = "queries"
+highlights_only = false
+
+[lsp.clangd]
+language_ids = ["c", "cpp"]
+command = "clangd"
+args = ["--background-index"]
+root_markers = ["compile_commands.json", ".clangd", "CMakeLists.txt", ".git"]
+
+[formatters.clang-format]
+language_ids = ["c", "cpp"]
+command = "clang-format"
+args = ["--assume-filename=$FILENAME"]
+stdin = true
+timeout_ms = 5000

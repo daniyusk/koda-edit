@@ -1,0 +1,7 @@
+extensions = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
+filenames = ["tsconfig.json", "package.json"]
+comment_token = "//"
+block_comment = ["/*", "*/"]
+brackets = [["{", "}"], ["[", "]"], ["(", ")"], ["<", ">"]]
+off_side = false
+tab_size = 2

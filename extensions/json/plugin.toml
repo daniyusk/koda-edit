@@ -1,0 +1,27 @@
+[plugin]
+id = "koda.json"
+name = "JSON Language Pack"
+version = "0.1.0"
+license = "Apache-2.0"
+runtime = "none"
+
+[grammar.sha256]
+
+[[languages]]
+id = "json"
+config = "config.toml"
+queries_dir = "queries"
+highlights_only = false
+
+[lsp.vscode-json-language-server]
+language_ids = ["json", "jsonc"]
+command = "vscode-json-language-server"
+args = ["--stdio"]
+root_markers = ["package.json", "tsconfig.json", ".git"]
+
+[formatters.biome]
+language_ids = ["json", "jsonc"]
+command = "biome"
+args = ["format", "--stdin-file-path", "$FILENAME"]
+stdin = true
+timeout_ms = 5000

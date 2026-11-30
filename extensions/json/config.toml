@@ -1,0 +1,7 @@
+extensions = ["json", "jsonc"]
+filenames = ["package.json", "tsconfig.json"]
+comment_token = "//"
+block_comment = ["/*", "*/"]
+brackets = [["{", "}"], ["[", "]"]]
+off_side = false
+tab_size = 2

@@ -41,7 +41,7 @@ use koda_core::{
 use koda_git::GitTrust;
 use koda_plugin::{
     DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState,
-    WorkspaceTrustStore, default_extensions_dir,
+    WorkspaceTrustStore,
 };
 use koda_syntax::{LanguageRegistration, ParsedTree};
 use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, PluginId, TextBuffer, TextEditEvent};
@@ -2280,8 +2280,7 @@ fn evaluate_trust_and_emit(
 ) {
     let store = WorkspaceTrustStore::new();
     let eval = store.evaluate(workspace_root);
-    let catalog = DeclarativeCatalog::load(
-        &default_extensions_dir(),
+    let catalog = DeclarativeCatalog::load_layered(
         Some(&eval.canonical_root),
         eval.state,
     );

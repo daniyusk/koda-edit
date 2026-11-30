@@ -248,12 +248,29 @@ impl TermSessionEntry {
     }
 }
 
+static NEXT_HUB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ACTIVE_HUBS: std::sync::Mutex<Vec<(u64, Sender<TermJob>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Sinaliza em emergência o encerramento imediato de todos os grupos/Job Objects de PTYs ativos
+/// antes de um `abort()` por pânico ou falha fatal.
+pub(crate) fn emergency_kill_active_ptys() {
+    if let Ok(mut guard) = ACTIVE_HUBS.try_lock() {
+        for (_, tx) in guard.drain(..) {
+            let _ = tx.send(TermJob::Shutdown);
+        }
+    }
+}
+
 pub(crate) fn run_term_coordinator(
     rx: Receiver<TermJob>,
     self_tx: Sender<TermJob>,
     event_tx: Sender<WorkerEvent>,
     wake: CoalescedWaker,
 ) {
+    let hub_id = NEXT_HUB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut guard) = ACTIVE_HUBS.lock() {
+        guard.push((hub_id, self_tx.clone()));
+    }
     let mut sessions: HashMap<TermId, TermSessionEntry> = HashMap::new();
     let mut dirty_terms: HashSet<TermId> = HashSet::new();
     let mut burst_started: Option<Instant> = None;
@@ -431,6 +448,9 @@ pub(crate) fn run_term_coordinator(
 
     for (_, mut entry) in sessions {
         entry.teardown();
+    }
+    if let Ok(mut guard) = ACTIVE_HUBS.lock() {
+        guard.retain(|(id, _)| *id != hub_id);
     }
 }
 

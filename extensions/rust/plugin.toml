@@ -1,0 +1,27 @@
+[plugin]
+id = "koda.rust"
+name = "Rust Language Pack"
+version = "0.1.0"
+license = "Apache-2.0"
+runtime = "none"
+
+[grammar.sha256]
+
+[[languages]]
+id = "rust"
+config = "config.toml"
+queries_dir = "queries"
+highlights_only = false
+
+[lsp.rust-analyzer]
+language_ids = ["rust"]
+command = "rust-analyzer"
+args = []
+root_markers = ["Cargo.toml", "rust-project.json", ".git"]
+
+[formatters.rustfmt]
+language_ids = ["rust"]
+command = "rustfmt"
+args = ["--emit", "stdout", "--edition", "2024"]
+stdin = true
+timeout_ms = 5000

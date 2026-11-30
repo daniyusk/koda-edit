@@ -1,0 +1,6 @@
+extensions = ["toml"]
+filenames = ["Cargo.toml", "Cargo.lock", "pyproject.toml"]
+comment_token = "#"
+brackets = [["[", "]"], ["{", "}"]]
+off_side = true
+tab_size = 2

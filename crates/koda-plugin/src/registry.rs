@@ -9,7 +9,7 @@
 //! - Modo `highlights_only = true`: atualiza exclusivamente queries `.scm` / destaque sintático
 //!   sem sobrescrever servidores LSP ou formatters já registrados para a linguagem.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -68,10 +68,22 @@ pub struct ResolvedLanguagePack {
     pub first_line_pattern: Option<String>,
     /// Caminho absoluto resolvido para a gramática nativa `.dll`/`.so`/`.dylib`, se existir.
     pub grammar_native: Option<PathBuf>,
+    /// Digest SHA-256 esperado para o target atual em `[grammar.sha256]`.
+    pub grammar_sha256: Option<CompactString>,
+    /// Tabela completa `[grammar.sha256]` (`target_triple -> sha256_hex`) declarada no manifesto.
+    pub grammar_sha256_by_target: BTreeMap<CompactString, CompactString>,
     /// Caminho absoluto resolvido para o diretório de queries `.scm`, se existir.
     pub queries_dir: Option<PathBuf>,
     /// Quando `true`, atualiza apenas queries `.scm` sem sobrescrever LSP ou formatters.
     pub highlights_only: bool,
+    /// Token de comentário de linha (de `config.toml`), quando declarado.
+    pub comment_token: Option<CompactString>,
+    /// Delimitadores de comentário em bloco (de `config.toml`), quando declarados.
+    pub block_comment: Option<(CompactString, CompactString)>,
+    /// Pares de delimitadores/colchetes (de `config.toml`).
+    pub brackets: Vec<(CompactString, CompactString)>,
+    /// Indica linguagem dependente de indentação para dobramento *off-side*.
+    pub off_side: bool,
     /// Origem da extensão.
     pub origin: ExtensionOrigin,
 }
@@ -456,6 +468,37 @@ impl DeclarativeCatalog {
         catalog
     }
 
+    /// Carrega extensões globais em todas as camadas padrão (`$EXE_DIR/extensions/`,
+    /// `Contents/Resources/extensions/`, `/usr/share/koda/extensions/` e
+    /// `$DATA_DIR/koda/extensions/`) deduplicadas por caminho canônico, e inclui
+    /// `<workspace>/.koda/extensions` quando confiável.
+    #[must_use]
+    pub fn load_layered(
+        workspace_root: Option<&Path>,
+        trust_state: WorkspaceTrustState,
+    ) -> Self {
+        let mut catalog = Self::default();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for dir in crate::layered_extension_dirs() {
+            let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if seen.insert(key) {
+                catalog.load_dir(&dir, ExtensionOrigin::UserGlobal);
+            }
+        }
+
+        if trust_state.allows_workspace_local_execution()
+            && let Some(ws) = workspace_root
+        {
+            let local_ext_dir = ws.join(".koda").join("extensions");
+            let key = fs::canonicalize(&local_ext_dir).unwrap_or_else(|_| local_ext_dir.clone());
+            if seen.insert(key) {
+                catalog.load_dir(&local_ext_dir, ExtensionOrigin::WorkspaceLocal);
+            }
+        }
+
+        catalog
+    }
+
     /// Carrega extensões de um diretório `extensions_dir` onde cada subdiretório contém `plugin.toml`.
     pub fn load_dir(&mut self, extensions_dir: &Path, origin: ExtensionOrigin) {
         let Ok(read_dir) = fs::read_dir(extensions_dir) else {
@@ -539,6 +582,10 @@ impl DeclarativeCatalog {
             let mut extensions = lang.extensions.clone();
             let mut filenames = lang.filenames.clone();
             let mut first_line_pattern = lang.first_line_pattern.clone();
+            let mut comment_token = None;
+            let mut block_comment = None;
+            let mut brackets = Vec::new();
+            let mut off_side = false;
 
             if let Some(ref cfg_rel) = lang.config {
                 let cfg_path = ext_dir.join(cfg_rel);
@@ -565,6 +612,10 @@ impl DeclarativeCatalog {
                         if first_line_pattern.is_none() {
                             first_line_pattern = cfg.first_line_pattern;
                         }
+                        comment_token = cfg.comment_token;
+                        block_comment = cfg.block_comment;
+                        brackets = cfg.brackets;
+                        off_side = cfg.off_side;
                     }
                 }
             }
@@ -573,6 +624,8 @@ impl DeclarativeCatalog {
                 .grammar_native
                 .as_ref()
                 .map(|rel| resolve_grammar_native_path(ext_dir, rel));
+            let target = crate::current_target_triple();
+            let grammar_sha256 = manifest.grammar.sha256.get(target).cloned();
             let queries_dir = lang.queries_dir.as_ref().map(|rel| ext_dir.join(rel));
 
             self.languages.push(ResolvedLanguagePack {
@@ -582,8 +635,14 @@ impl DeclarativeCatalog {
                 filenames,
                 first_line_pattern,
                 grammar_native,
+                grammar_sha256,
+                grammar_sha256_by_target: manifest.grammar.sha256.clone(),
                 queries_dir,
                 highlights_only: lang.highlights_only,
+                comment_token,
+                block_comment,
+                brackets,
+                off_side,
                 origin,
             });
         }

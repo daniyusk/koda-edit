@@ -76,8 +76,8 @@ pub use format::{
 
 pub use manifest::{
     CommandContribution, DEFAULT_PLUGIN_MAX_FUEL, DEFAULT_TIMEOUT_MS, ExecCommandPolicy,
-    FormatterContribution, KeymapContribution, LanguageConfigFile, LanguageConfigOutcome,
-    LanguageContribution, LspContribution, MAX_READ_BYTES_PER_CALL,
+    FormatterContribution, GrammarManifestSection, KeymapContribution, LanguageConfigFile,
+    LanguageConfigOutcome, LanguageContribution, LspContribution, MAX_READ_BYTES_PER_CALL,
     MAX_READ_BYTES_PER_INVOCATION, MAX_TIMEOUT_MS, MAX_WASM_MEMORY_BYTES, ManifestDiagnostic,
     ManifestDiagnosticLevel, ManifestParseOutcome, PluginCapabilities, PluginLimits,
     PluginManifest, PluginMeta, PluginRuntime, SnippetContribution, ThemeContribution,
@@ -150,6 +150,82 @@ pub fn default_koda_data_dir() -> PathBuf {
 #[must_use]
 pub fn default_extensions_dir() -> PathBuf {
     default_koda_data_dir().join("extensions")
+}
+
+/// Identificador canônico do target triple compilado para resolução em `[grammar.sha256]`.
+#[must_use]
+pub const fn current_target_triple() -> &'static str {
+    #[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))]
+    {
+        "x86_64-pc-windows-msvc"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "gnu"))]
+    {
+        "x86_64-pc-windows-gnu"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+    {
+        "aarch64-pc-windows-msvc"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    {
+        "x86_64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))]
+    {
+        "aarch64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        "x86_64-apple-darwin"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        "aarch64-apple-darwin"
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"),
+        all(target_arch = "x86_64", target_os = "windows", target_env = "gnu"),
+        all(target_arch = "aarch64", target_os = "windows"),
+        all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"),
+        all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"),
+        all(target_arch = "x86_64", target_os = "macos"),
+        all(target_arch = "aarch64", target_os = "macos"),
+    )))]
+    {
+        std::env::consts::ARCH
+    }
+}
+
+/// Diretórios de busca de extensões em camadas:
+/// 1. `$EXE_DIR/extensions` (portátil / adjacente ao binário)
+/// 2. `$EXE_DIR/../Resources/extensions` (macOS `.app` bundle)
+/// 3. `/usr/share/koda/extensions` (Linux sistema)
+/// 4. `$DATA_DIR/koda/extensions` (usuário / importadas offline)
+#[must_use]
+pub fn layered_extension_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let adjacent = exe_dir.join("extensions");
+        if adjacent.is_dir() {
+            dirs.push(adjacent);
+        }
+        let mac_res = exe_dir.join("..").join("Resources").join("extensions");
+        if mac_res.is_dir() {
+            dirs.push(mac_res);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sys = PathBuf::from("/usr/share/koda/extensions");
+        if sys.is_dir() {
+            dirs.push(sys);
+        }
+    }
+    dirs.push(default_extensions_dir());
+    dirs
 }
 
 /// Diretório padrão de pinagem SHA-256 de *Workspace Trust* (`$DATA_DIR/koda/workspace_trust`).

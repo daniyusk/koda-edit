@@ -378,6 +378,10 @@ impl KodaApp {
             }
         }
 
+        if let Some(notice) = koda_runtime::take_unseen_crash_notice(&koda_runtime::default_koda_data_dir()) {
+            editor.set_status_notice(notice);
+        }
+
         let metrics = StartupMetrics::new(&opts, expects_initial_file);
         let now = Instant::now();
 
@@ -1594,6 +1598,7 @@ impl KodaApp {
                 first_line_pattern: lang.first_line_pattern.clone(),
                 grammar_path: lang.grammar_native.clone(),
                 queries_dir: lang.queries_dir.clone(),
+                expected_sha256: lang.grammar_sha256.clone(),
                 highlights_only: lang.highlights_only,
             });
         }

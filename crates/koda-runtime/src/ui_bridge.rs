@@ -194,6 +194,7 @@ pub fn apply_trust_and_catalog(
             first_line_pattern: lang.first_line_pattern.clone(),
             grammar_path: lang.grammar_native.clone(),
             queries_dir: lang.queries_dir.clone(),
+            expected_sha256: lang.grammar_sha256.clone(),
             highlights_only: lang.highlights_only,
         });
     }

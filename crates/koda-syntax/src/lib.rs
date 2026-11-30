@@ -27,8 +27,9 @@ use compact_str::CompactString;
 
 pub use provider::{
     GrammarProvider, HybridGrammarProvider, LanguageRegistration, MAX_FIRST_LINE_MATCH_BYTES,
-    default_data_dir, extract_bounded_first_line, native_library_extension,
-    resolve_query_with_inherits, validate_language_abi,
+    compute_file_sha256_hex, current_target_triple, default_data_dir, extract_bounded_first_line,
+    layered_extension_dirs_for, native_library_extension, resolve_query_with_inherits,
+    validate_language_abi, verify_grammar_file_sha256,
 };
 pub use roles::{HighlightSpan, SyntaxRole};
 pub use session::{
@@ -107,6 +108,26 @@ pub enum SyntaxError {
         /// Mensagem do `LanguageError`.
         message: String,
     },
+    /// Biblioteca nativa encontrada sem digest SHA-256 no manifesto `[grammar.sha256]` (fail-closed).
+    MissingManifestSha256 {
+        /// Nome canônico da linguagem.
+        language: CompactString,
+        /// Target triple exigido no manifesto.
+        target: &'static str,
+        /// Caminho da biblioteca bloqueada antes do `libloading`.
+        path: PathBuf,
+    },
+    /// Digest SHA-256 da biblioteca compartilhada diverge do esperado no manifesto `[grammar.sha256]`.
+    Sha256Mismatch {
+        /// Nome canônico da linguagem.
+        language: CompactString,
+        /// Caminho da biblioteca adulterada ou divergente.
+        path: PathBuf,
+        /// Hash hexadecimal SHA-256 esperado pelo manifesto.
+        expected: String,
+        /// Hash hexadecimal SHA-256 efetivamente calculado do arquivo.
+        actual: String,
+    },
     /// Expressão regular inválida em `first_line_pattern` ao registrar linguagem.
     InvalidFirstLinePattern {
         /// Nome canônico da linguagem.
@@ -174,6 +195,25 @@ impl fmt::Display for SyntaxError {
             Self::ParserLanguage { language, message } => {
                 write!(f, "parser rejected language '{language}': {message}")
             }
+            Self::MissingManifestSha256 {
+                language,
+                target,
+                path,
+            } => write!(
+                f,
+                "blocked native grammar '{}' for '{language}': missing SHA-256 entry for target '{target}' in [grammar.sha256]",
+                path.display()
+            ),
+            Self::Sha256Mismatch {
+                language,
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "blocked native grammar '{}' for '{language}': SHA-256 mismatch (expected {expected}, got {actual})",
+                path.display()
+            ),
             Self::InvalidFirstLinePattern {
                 language,
                 pattern,
@@ -190,10 +230,14 @@ impl std::error::Error for SyntaxError {}
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "lang-rust")]
     use std::path::{Path, PathBuf};
+    #[cfg(feature = "lang-rust")]
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use koda_text::{BufferSnapshot, ByteOffset, History, SelectionSet, TextBuffer, TextSummary, Transaction};
+    use koda_text::TextSummary;
+    #[cfg(feature = "lang-rust")]
+    use koda_text::{BufferSnapshot, ByteOffset, History, SelectionSet, TextBuffer, Transaction};
 
     use super::*;
 

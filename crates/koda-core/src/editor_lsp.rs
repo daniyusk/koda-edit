@@ -106,6 +106,12 @@ impl EditorCore {
         self.status_notice.as_deref()
     }
 
+    /// Define um aviso transitório na barra de status (ex.: aviso de relatório de crash anterior).
+    #[inline]
+    pub fn set_status_notice(&mut self, msg: impl Into<CompactString>) {
+        self.status_notice = Some(msg.into());
+    }
+
     /// Solicita `textDocument/inlayHint` para a faixa visível (+ overscan) da view ativa
     /// caso o servidor anuncie suporte, o documento esteja elegível (abaixo dos limiares
     /// Tier 2 / linha gigante) e o cache ainda não cubra a faixa na `lsp_version` atual.

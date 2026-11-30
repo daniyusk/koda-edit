@@ -12,12 +12,14 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use compact_str::CompactString;
 use koda_text::{BufferSnapshot, ByteOffset};
 use regex_automata::meta::{Builder as RegexBuilder, Config as RegexConfig, Regex};
+use sha2::{Digest, Sha256};
 use tree_sitter::{LANGUAGE_VERSION, Language, MIN_COMPATIBLE_LANGUAGE_VERSION};
 
 use crate::SyntaxError;
@@ -44,6 +46,8 @@ pub struct LanguageRegistration {
     pub grammar_path: Option<PathBuf>,
     /// Diretório contendo arquivos `.scm` (`highlights.scm`, `injections.scm`, `locals.scm`, `indents.scm`).
     pub queries_dir: Option<PathBuf>,
+    /// Digest SHA-256 hexadecimal (64 chars) esperado em `[grammar.sha256.<target>]` antes de `libloading`.
+    pub expected_sha256: Option<CompactString>,
     /// Quando `true`, atualiza exclusivamente queries `.scm` sem sobrescrever a gramática
     /// existente nem sinalizar substituição de LSP/formatters da linguagem.
     pub highlights_only: bool,
@@ -170,17 +174,24 @@ pub trait GrammarProvider: Send + Sync {
     }
 }
 
+/// Teto máximo da ABI Tree-sitter aceito pelo runtime compilado (Etapa 6C.3: `MIN..=15`).
+const MAX_SUPPORTED_ABI_VERSION: usize = if LANGUAGE_VERSION < 15 {
+    LANGUAGE_VERSION
+} else {
+    15
+};
+
 /// Valida que `language` possui `abi_version()` compatível com o runtime
-/// `tree-sitter` compilado (`[MIN_COMPATIBLE_LANGUAGE_VERSION..=LANGUAGE_VERSION]`)
+/// `tree-sitter` compilado (`MIN_COMPATIBLE_LANGUAGE_VERSION..=15`)
 /// e é analisável pelo [`tree_sitter::Parser`].
 pub fn validate_language_abi(lang: &str, language: &Language) -> Result<(), SyntaxError> {
     let version = language.abi_version();
-    if !(MIN_COMPATIBLE_LANGUAGE_VERSION..=LANGUAGE_VERSION).contains(&version) {
+    if !(MIN_COMPATIBLE_LANGUAGE_VERSION..=MAX_SUPPORTED_ABI_VERSION).contains(&version) {
         return Err(SyntaxError::IncompatibleAbi {
             language: CompactString::new(lang),
             found: version,
             min_supported: MIN_COMPATIBLE_LANGUAGE_VERSION,
-            max_supported: LANGUAGE_VERSION,
+            max_supported: MAX_SUPPORTED_ABI_VERSION,
         });
     }
     if !language.is_parseable() {
@@ -189,6 +200,122 @@ pub fn validate_language_abi(lang: &str, language: &Language) -> Result<(), Synt
         });
     }
     Ok(())
+}
+
+/// Identificador canônico do target triple compilado para resolução em `[grammar.sha256]`.
+#[must_use]
+pub const fn current_target_triple() -> &'static str {
+    #[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))]
+    {
+        "x86_64-pc-windows-msvc"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "gnu"))]
+    {
+        "x86_64-pc-windows-gnu"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+    {
+        "aarch64-pc-windows-msvc"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    {
+        "x86_64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))]
+    {
+        "aarch64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        "x86_64-apple-darwin"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        "aarch64-apple-darwin"
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"),
+        all(target_arch = "x86_64", target_os = "windows", target_env = "gnu"),
+        all(target_arch = "aarch64", target_os = "windows"),
+        all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"),
+        all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"),
+        all(target_arch = "x86_64", target_os = "macos"),
+        all(target_arch = "aarch64", target_os = "macos"),
+    )))]
+    {
+        std::env::consts::ARCH
+    }
+}
+
+/// Calcula o hash hexadecimal SHA-256 (minúsculo, 64 chars) de `path` em streaming (`64 KiB`).
+pub fn compute_file_sha256_hex(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    Ok(out)
+}
+
+/// Valida o SHA-256 de `lib_path` contra `expected_hex` **antes** de invocar `libloading::Library::new()`.
+pub fn verify_grammar_file_sha256(
+    lang: &str,
+    lib_path: &Path,
+    expected_hex: Option<&str>,
+) -> Result<(), SyntaxError> {
+    let expected = expected_hex
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| SyntaxError::MissingManifestSha256 {
+            language: CompactString::new(lang),
+            target: current_target_triple(),
+            path: lib_path.to_path_buf(),
+        })?;
+    let actual = compute_file_sha256_hex(lib_path).map_err(|err| SyntaxError::DynamicLoad {
+        path: lib_path.to_path_buf(),
+        message: err.to_string(),
+    })?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(SyntaxError::Sha256Mismatch {
+            language: CompactString::new(lang),
+            path: lib_path.to_path_buf(),
+            expected: expected.to_ascii_lowercase(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Retorna a lista ordenada de diretórios de extensões em camadas:
+/// `$EXE_DIR/extensions/` → `Contents/Resources/extensions/` → `/usr/share/koda/extensions/`
+/// → `$DATA_DIR/koda/extensions/` (`user_extensions_dir`).
+#[must_use]
+pub fn layered_extension_dirs_for(user_extensions_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(4);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        dirs.push(exe_dir.join("extensions"));
+        if let Some(contents_dir) = exe_dir.parent() {
+            dirs.push(contents_dir.join("Resources").join("extensions"));
+        }
+    }
+    #[cfg(unix)]
+    dirs.push(PathBuf::from("/usr/share/koda/extensions"));
+    dirs.push(user_extensions_dir.to_path_buf());
+    dirs
 }
 
 /// Extensão padrão de bibliotecas compartilhadas nativas da plataforma alvo.
@@ -263,6 +390,7 @@ pub fn default_data_dir() -> PathBuf {
 struct DynamicLanguageEntry {
     grammar_path: Option<PathBuf>,
     queries_dir: Option<PathBuf>,
+    expected_sha256: Option<CompactString>,
     highlights_only: bool,
 }
 
@@ -388,8 +516,15 @@ impl HybridGrammarProvider {
         }
     }
 
+    /// Diretórios de extensões declarativas em ordem de precedência
+    /// (`$EXE_DIR/extensions`, `Contents/Resources/extensions`, `/usr/share/koda/extensions`,
+    /// e `$DATA_DIR/koda/extensions`).
+    pub fn extensions_dirs_layered(&self) -> Vec<PathBuf> {
+        layered_extension_dirs_for(&self.extensions_dir)
+    }
+
     /// Resolve o primeiro caminho existente em registros dinâmicos, `$DATA_DIR/grammars/`
-    /// ou `$DATA_DIR/koda/extensions/*/grammars/` para `lang`.
+    /// ou nas camadas de extensões (`*/grammars/`) para `lang`.
     #[cfg(feature = "dynamic")]
     fn find_dynamic_library_path(&self, lang: &str) -> Option<PathBuf> {
         if let Ok(guard) = self.dynamic_registry.read()
@@ -405,17 +540,19 @@ impl HybridGrammarProvider {
             return Some(found);
         }
 
-        if let Ok(entries) = std::fs::read_dir(&self.extensions_dir) {
-            let mut dirs: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs.sort();
-            for ext_dir in dirs {
-                let gdir = ext_dir.join("grammars");
-                if let Some(found) = find_grammar_in_dir(&gdir, lang) {
-                    return Some(found);
+        for ext_root in self.extensions_dirs_layered() {
+            if let Ok(entries) = std::fs::read_dir(&ext_root) {
+                let mut dirs: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                for ext_dir in dirs {
+                    let gdir = ext_dir.join("grammars");
+                    if let Some(found) = find_grammar_in_dir(&gdir, lang) {
+                        return Some(found);
+                    }
                 }
             }
         }
@@ -423,11 +560,26 @@ impl HybridGrammarProvider {
     }
 
     fn dynamic_query_file_for(&self, lang: &str, query_name: &str) -> Option<PathBuf> {
-        let guard = self.dynamic_registry.read().ok()?;
-        let entry = guard.languages.get(lang)?;
-        let qdir = entry.queries_dir.as_ref()?;
-        let path = qdir.join(format!("{query_name}.scm"));
-        path.is_file().then_some(path)
+        if let Ok(guard) = self.dynamic_registry.read()
+            && let Some(entry) = guard.languages.get(lang)
+            && let Some(qdir) = entry.queries_dir.as_ref()
+        {
+            let path = qdir.join(format!("{query_name}.scm"));
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+
+        for ext_root in self.extensions_dirs_layered() {
+            let candidate = ext_root
+                .join(lang)
+                .join("queries")
+                .join(format!("{query_name}.scm"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
     }
 }
 
@@ -532,6 +684,18 @@ impl GrammarProvider for HybridGrammarProvider {
         // Se uma extensão registrou uma gramática nativa explícita (não `highlights_only`),
         // ela tem precedência; caso contrário tenta embutida -> diretórios dinâmicos.
         #[cfg(feature = "dynamic")]
+        let expected_sha256: Option<CompactString> = self
+            .dynamic_registry
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .languages
+                    .get(lang)
+                    .and_then(|e| e.expected_sha256.clone())
+            });
+
+        #[cfg(feature = "dynamic")]
         {
             let explicit_path = self.dynamic_registry.read().ok().and_then(|guard| {
                 guard
@@ -542,7 +706,11 @@ impl GrammarProvider for HybridGrammarProvider {
                     .filter(|p| p.is_file())
             });
             if let Some(lib_path) = explicit_path {
-                return dynamic_arena::load_language_from_shared_lib(lang, &lib_path);
+                return dynamic_arena::load_language_from_shared_lib(
+                    lang,
+                    &lib_path,
+                    expected_sha256.as_deref(),
+                );
             }
         }
 
@@ -558,7 +726,11 @@ impl GrammarProvider for HybridGrammarProvider {
                     language: CompactString::new(lang),
                 });
             };
-            dynamic_arena::load_language_from_shared_lib(lang, &lib_path)
+            dynamic_arena::load_language_from_shared_lib(
+                lang,
+                &lib_path,
+                expected_sha256.as_deref(),
+            )
         }
 
         #[cfg(not(feature = "dynamic"))]
@@ -699,6 +871,9 @@ impl GrammarProvider for HybridGrammarProvider {
             if entry.grammar_path.is_none() {
                 entry.grammar_path = reg.grammar_path;
             }
+            if reg.expected_sha256.is_some() {
+                entry.expected_sha256 = reg.expected_sha256;
+            }
             entry.highlights_only = true;
         } else {
             if reg.grammar_path.is_some() {
@@ -706,6 +881,9 @@ impl GrammarProvider for HybridGrammarProvider {
             }
             if reg.queries_dir.is_some() {
                 entry.queries_dir = reg.queries_dir;
+            }
+            if reg.expected_sha256.is_some() {
+                entry.expected_sha256 = reg.expected_sha256;
             }
             entry.highlights_only = false;
         }
@@ -830,7 +1008,7 @@ mod dynamic_arena {
     use tree_sitter::Language;
     use tree_sitter_language::LanguageFn;
 
-    use super::validate_language_abi;
+    use super::{validate_language_abi, verify_grammar_file_sha256};
     use crate::SyntaxError;
 
     /// Assinatura C padrão de qualquer ponto de entrada Tree-sitter:
@@ -878,7 +1056,10 @@ mod dynamic_arena {
     pub(crate) fn load_language_from_shared_lib(
         lang: &str,
         lib_path: &Path,
+        expected_sha256: Option<&str>,
     ) -> Result<Language, SyntaxError> {
+        // Verificação criptográfica obrigatória ANTES de invocar `libloading::Library::new()`.
+        verify_grammar_file_sha256(lang, lib_path, expected_sha256)?;
         let lib = get_or_load_library(lib_path)?;
         let symbol_name = format!("tree_sitter_{}\0", lang.replace('-', "_"));
 
@@ -1255,6 +1436,7 @@ mod tests {
                 first_line_pattern: Some(String::from(r"^#!.*\bpython[23]?\b")),
                 grammar_path: None,
                 queries_dir: None,
+                expected_sha256: None,
                 highlights_only: false,
             })
             .expect("register python");
@@ -1294,6 +1476,7 @@ mod tests {
                 first_line_pattern: None,
                 grammar_path: None,
                 queries_dir: Some(qdir.clone()),
+                expected_sha256: None,
                 highlights_only: true,
             })
             .expect("register rust highlights_only");
@@ -1393,6 +1576,72 @@ mod tests {
             let cancelled = AtomicBool::new(true);
             assert!(session.extract_fold_ranges(&snap, &cancelled).is_empty());
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "dynamic")]
+    #[test]
+    fn dynamic_grammar_rejects_missing_or_mismatched_sha256_before_libloading() {
+        let tmp = std::env::temp_dir().join(format!(
+            "koda_syntax_sha256_guard_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let fake_lib = tmp.join(format!("tree_sitter_fake.{}", native_library_extension()));
+        std::fs::write(&fake_lib, b"not a real shared library - tampered payload")
+            .expect("write tampered dll/so");
+
+        let before = dynamic_arena::loaded_library_count();
+        let provider = HybridGrammarProvider::with_data_dir(tmp.clone());
+
+        // 1. Sem SHA-256 no manifesto -> bloqueado antes de `Library::new`.
+        provider
+            .register_language(LanguageRegistration {
+                language_id: CompactString::const_new("fakelang"),
+                extensions: vec![CompactString::const_new("fake")],
+                filenames: Vec::new(),
+                first_line_pattern: None,
+                grammar_path: Some(fake_lib.clone()),
+                queries_dir: None,
+                expected_sha256: None,
+                highlights_only: false,
+            })
+            .expect("register fakelang");
+
+        let err_missing = provider
+            .load_grammar("fakelang")
+            .expect_err("must reject missing SHA-256");
+        assert!(
+            matches!(err_missing, SyntaxError::MissingManifestSha256 { .. }),
+            "unexpected error: {err_missing:?}"
+        );
+        assert_eq!(dynamic_arena::loaded_library_count(), before);
+
+        // 2. Com SHA-256 divergente -> bloqueado com Sha256Mismatch antes de `Library::new`.
+        let wrong_hash = "0".repeat(64);
+        provider
+            .register_language(LanguageRegistration {
+                language_id: CompactString::const_new("fakelang"),
+                extensions: Vec::new(),
+                filenames: Vec::new(),
+                first_line_pattern: None,
+                grammar_path: Some(fake_lib),
+                queries_dir: None,
+                expected_sha256: Some(CompactString::new(wrong_hash)),
+                highlights_only: false,
+            })
+            .expect("update expected sha256");
+
+        let err_mismatch = provider
+            .load_grammar("fakelang")
+            .expect_err("must reject tampered SHA-256");
+        assert!(
+            matches!(err_mismatch, SyntaxError::Sha256Mismatch { .. }),
+            "unexpected error: {err_mismatch:?}"
+        );
+        assert_eq!(dynamic_arena::loaded_library_count(), before);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

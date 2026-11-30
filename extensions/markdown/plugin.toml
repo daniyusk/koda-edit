@@ -1,0 +1,21 @@
+[plugin]
+id = "koda.markdown"
+name = "Markdown Language Pack"
+version = "0.1.0"
+license = "Apache-2.0"
+runtime = "none"
+
+[grammar.sha256]
+
+[[languages]]
+id = "markdown"
+config = "config.toml"
+grammar_native = "grammars/tree_sitter_markdown"
+queries_dir = "queries"
+highlights_only = false
+
+[lsp.marksman]
+language_ids = ["markdown"]
+command = "marksman"
+args = ["server"]
+root_markers = [".marksman.toml", ".git"]

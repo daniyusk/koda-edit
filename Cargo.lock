@@ -1306,9 +1306,11 @@ dependencies = [
  "koda-syntax",
  "koda-term",
  "koda-text",
+ "libc",
  "notify",
  "serde_json",
  "trash",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1319,6 +1321,7 @@ dependencies = [
  "koda-text",
  "libloading",
  "regex-automata",
+ "sha2",
  "tree-sitter",
  "tree-sitter-json",
  "tree-sitter-language",

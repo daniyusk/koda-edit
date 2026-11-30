@@ -6,6 +6,7 @@
 //! demais extensões instaladas no diretório de extensões.
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use compact_str::CompactString;
@@ -319,6 +320,14 @@ pub struct SnippetContribution {
     pub description: Option<CompactString>,
 }
 
+/// Tabela opcional `[grammar]` / `[grammar.sha256]` de `plugin.toml` mapeando
+/// `target_triple -> hex_sha256` (64 dígitos hexadecimais) validada antes do `libloading`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GrammarManifestSection {
+    /// Mapeamento canônico `target_triple -> sha256_hex` (minúsculo).
+    pub sha256: BTreeMap<CompactString, CompactString>,
+}
+
 /// Manifesto `plugin.toml` completo, validado e imutável.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginManifest {
@@ -326,6 +335,8 @@ pub struct PluginManifest {
     pub plugin: PluginMeta,
     /// Capacidades `[capabilities]` (*deny-by-default*).
     pub capabilities: PluginCapabilities,
+    /// Tabela opcional `[grammar]` (ex.: `[grammar.sha256]`).
+    pub grammar: GrammarManifestSection,
     /// Pacotes de linguagem `[[languages]]`.
     pub languages: Vec<LanguageContribution>,
     /// Definições declarativas de servidores LSP `[lsp.<id>]`.
@@ -373,6 +384,12 @@ pub struct LanguageConfigFile {
     pub first_line_pattern: Option<String>,
     /// Token de comentário de linha (ex.: `"#"`, `"//"`).
     pub comment_token: Option<CompactString>,
+    /// Delimitadores de comentário em bloco `(abre, fecha)` (ex.: `("/*", "*/")`).
+    pub block_comment: Option<(CompactString, CompactString)>,
+    /// Pares de delimitadores/colchetes `(abre, fecha)` para auto-fechamento e matching.
+    pub brackets: Vec<(CompactString, CompactString)>,
+    /// Indica linguagem dependente de indentação (ex.: Python, Markdown, TOML) para o `FoldMap`.
+    pub off_side: bool,
     /// Preferência opcional de largura de tabulação (`1..=16`).
     pub tab_size: Option<u8>,
 }
@@ -429,6 +446,7 @@ pub fn parse_plugin_manifest(source: &str) -> ManifestParseOutcome {
     let root = doc.table();
     let mut plugin_meta: Option<PluginMeta> = None;
     let mut capabilities = PluginCapabilities::default();
+    let mut grammar = GrammarManifestSection::default();
     let mut languages = Vec::new();
     let mut lsp = Vec::new();
     let mut formatters = Vec::new();
@@ -458,6 +476,17 @@ pub fn parse_plugin_manifest(source: &str) -> ManifestParseOutcome {
                     source,
                     item.span(),
                     "expected table for [capabilities]",
+                    &mut diagnostics,
+                ),
+            },
+            "grammar" => match item.as_table() {
+                Some(table) => {
+                    parse_grammar_section(source, table, &mut grammar, &mut diagnostics);
+                }
+                None => push_err(
+                    source,
+                    item.span(),
+                    "expected table for [grammar]",
                     &mut diagnostics,
                 ),
             },
@@ -674,6 +703,7 @@ pub fn parse_plugin_manifest(source: &str) -> ManifestParseOutcome {
         plugin_meta.map(|plugin| PluginManifest {
             plugin,
             capabilities,
+            grammar,
             languages,
             lsp,
             formatters,
@@ -748,6 +778,29 @@ pub fn parse_language_config_toml(source: &str) -> LanguageConfigOutcome {
                     &mut diagnostics,
                 ),
             },
+            "block_comment" => {
+                cfg.block_comment = parse_string_pair(
+                    source,
+                    item,
+                    "block_comment",
+                    &mut diagnostics,
+                );
+            }
+            "brackets" => {
+                cfg.brackets = parse_string_pair_array(
+                    source,
+                    item,
+                    "brackets",
+                    &mut diagnostics,
+                );
+            }
+            "off_side" => parse_bool_field(
+                source,
+                item,
+                "off_side",
+                &mut cfg.off_side,
+                &mut diagnostics,
+            ),
             "tab_size" => match item.as_i64() {
                 Some(v) if (1..=16).contains(&v) => cfg.tab_size = Some(v as u8),
                 Some(_) => push_err(
@@ -2155,6 +2208,138 @@ fn parse_bool_field(
             diagnostics,
         ),
     }
+}
+
+fn parse_grammar_section(
+    source: &str,
+    table: &Table<'_>,
+    out: &mut GrammarManifestSection,
+    diagnostics: &mut Vec<ManifestDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "sha256" => match item.as_table() {
+                Some(sha_table) => {
+                    for (target_key, digest_item) in sha_table {
+                        let target = target_key.name.trim();
+                        if target.is_empty() {
+                            push_err(
+                                source,
+                                target_key.span,
+                                "grammar.sha256 target key must not be empty",
+                                diagnostics,
+                            );
+                            continue;
+                        }
+                        match digest_item.as_str() {
+                            Some(hex) if is_valid_sha256_hex(hex.trim()) => {
+                                out.sha256.insert(
+                                    CompactString::new(target),
+                                    CompactString::new(hex.trim().to_ascii_lowercase()),
+                                );
+                            }
+                            Some(bad) => push_err(
+                                source,
+                                digest_item.span(),
+                                &format!(
+                                    "grammar.sha256.{target} must be a 64-character hex SHA-256 digest (got '{}')",
+                                    bad
+                                ),
+                                diagnostics,
+                            ),
+                            None => push_err(
+                                source,
+                                digest_item.span(),
+                                &format!("grammar.sha256.{target} must be a hex string"),
+                                diagnostics,
+                            ),
+                        }
+                    }
+                }
+                None => push_err(
+                    source,
+                    item.span(),
+                    "expected table for [grammar.sha256]",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                ManifestDiagnosticLevel::Warning,
+                &format!("unknown key 'grammar.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
+fn parse_string_pair(
+    source: &str,
+    item: &Item<'_>,
+    field_name: &str,
+    diagnostics: &mut Vec<ManifestDiagnostic>,
+) -> Option<(CompactString, CompactString)> {
+    let Some(arr) = item.as_array() else {
+        push_err(
+            source,
+            item.span(),
+            &format!("{field_name} must be a 2-element array of strings"),
+            diagnostics,
+        );
+        return None;
+    };
+    let mut vals = Vec::with_capacity(2);
+    for elem in arr {
+        match elem.as_str() {
+            Some(s) if !s.is_empty() => vals.push(CompactString::new(s)),
+            _ => {
+                push_err(
+                    source,
+                    elem.span(),
+                    &format!("{field_name} elements must be non-empty strings"),
+                    diagnostics,
+                );
+                return None;
+            }
+        }
+    }
+    if vals.len() != 2 {
+        push_err(
+            source,
+            item.span(),
+            &format!("{field_name} must contain exactly 2 strings"),
+            diagnostics,
+        );
+        return None;
+    }
+    let second = vals.pop()?;
+    let first = vals.pop()?;
+    Some((first, second))
+}
+
+fn parse_string_pair_array(
+    source: &str,
+    item: &Item<'_>,
+    field_name: &str,
+    diagnostics: &mut Vec<ManifestDiagnostic>,
+) -> Vec<(CompactString, CompactString)> {
+    let Some(arr) = item.as_array() else {
+        push_err(
+            source,
+            item.span(),
+            &format!("{field_name} must be an array of 2-element string arrays"),
+            diagnostics,
+        );
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for elem in arr {
+        if let Some(pair) = parse_string_pair(source, elem, field_name, diagnostics) {
+            out.push(pair);
+        }
+    }
+    out
 }
 
 fn parse_string_array(

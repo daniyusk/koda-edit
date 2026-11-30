@@ -1,0 +1,28 @@
+[plugin]
+id = "koda.typescript"
+name = "TypeScript & JavaScript Language Pack"
+version = "0.1.0"
+license = "Apache-2.0"
+runtime = "none"
+
+[grammar.sha256]
+
+[[languages]]
+id = "typescript"
+config = "config.toml"
+grammar_native = "grammars/tree_sitter_typescript"
+queries_dir = "queries"
+highlights_only = false
+
+[lsp.typescript-language-server]
+language_ids = ["typescript", "tsx", "javascript", "jsx"]
+command = "typescript-language-server"
+args = ["--stdio"]
+root_markers = ["tsconfig.json", "jsconfig.json", "package.json", ".git"]
+
+[formatters.biome]
+language_ids = ["typescript", "tsx", "javascript", "jsx"]
+command = "biome"
+args = ["format", "--stdin-file-path", "$FILENAME"]
+stdin = true
+timeout_ms = 5000

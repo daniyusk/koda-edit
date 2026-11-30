@@ -1,0 +1,27 @@
+[plugin]
+id = "koda.toml"
+name = "TOML Language Pack"
+version = "0.1.0"
+license = "Apache-2.0"
+runtime = "none"
+
+[grammar.sha256]
+
+[[languages]]
+id = "toml"
+config = "config.toml"
+queries_dir = "queries"
+highlights_only = false
+
+[lsp.taplo]
+language_ids = ["toml"]
+command = "taplo"
+args = ["lsp", "stdio"]
+root_markers = ["Cargo.toml", "pyproject.toml", ".taplo.toml", ".git"]
+
+[formatters.taplo]
+language_ids = ["toml"]
+command = "taplo"
+args = ["fmt", "-"]
+stdin = true
+timeout_ms = 5000

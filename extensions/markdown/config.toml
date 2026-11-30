@@ -1,0 +1,6 @@
+extensions = ["md", "markdown", "mdx"]
+filenames = ["README.md", "CHANGELOG.md"]
+block_comment = ["<!--", "-->"]
+brackets = [["[", "]"], ["(", ")"]]
+off_side = true
+tab_size = 2

@@ -248,6 +248,9 @@ impl TuiApp {
 
         app.send_terminal_setup(backend)?;
         app.execute_effects(resize_effs);
+        if let Some(notice) = koda_runtime::take_unseen_crash_notice(&koda_runtime::default_koda_data_dir()) {
+            app.editor.set_status_notice(notice);
+        }
         Ok(app)
     }
 

@@ -689,3 +689,103 @@ fn virtualized_sidebar_and_file_op_prompt_render_clipped_in_exact_two_draw_calls
         .expect("render with FileOpPrompt overlay");
     assert_eq!(backend.frame_count, 2);
 }
+
+#[test]
+fn terminal_160x50_rle_coalesces_quads_in_two_draw_calls_without_hot_reallocs() {
+    use koda_core::{
+        Action, CoreEffect, PackedColor, RenderFrame, ScreenCell, TermViewportSnapshot,
+        TerminalCursorShape,
+    };
+
+    let config = FontConfig::default();
+    let measurer = FontTextMeasurer::new(config.clone());
+    let mut text_system = TextSystem::new(config);
+    let mut core = koda_core::EditorCore::new();
+    core.config_mut().line_height_px = measurer.metrics().line_height;
+
+    let effs = core.dispatch(InputEvent::Action(Action::ToggleTerminal), &measurer);
+    let term_id = effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::TermSpawn { term_id, .. } => Some(*term_id),
+            _ => None,
+        })
+        .expect("term_id");
+
+    // Cria grade 160x50 com faixas contíguas de fundo (1 faixa colorida de 80 cols por linha).
+    let cols = 160u16;
+    let rows = 50u16;
+    let mut cells = vec![ScreenCell::default(); usize::from(cols) * usize::from(rows)];
+    for r in 0..usize::from(rows) {
+        for c in 0..usize::from(cols) {
+            let mut cell = ScreenCell::default();
+            if c < 80 {
+                cell.bg = PackedColor::rgb(40, 50, 70);
+            }
+            cell.inline_utf8[0] = b'x';
+            cell.inline_len = 1;
+            cell.display_width = 1;
+            cells[r * usize::from(cols) + c] = cell;
+        }
+    }
+    core.dispatch(
+        InputEvent::TermSnapshotUpdated {
+            snapshot: TermViewportSnapshot {
+                term_id,
+                cols,
+                rows,
+                scrollback_len: 0,
+                scrollback_offset: 0,
+                top_abs_line: 0,
+                cells,
+                overflow_arena: Vec::new(),
+                cursor_col: 2,
+                cursor_row: 1,
+                cursor_visible: true,
+                cursor_shape: TerminalCursorShape::Block,
+                alt_screen: false,
+                mouse_mode: koda_core::TerminalMouseMode::None,
+                mouse_sgr: false,
+                bracketed_paste: false,
+                application_cursor: false,
+                kitty_flags: 0,
+                cwd: None,
+                title: "bash".to_owned(),
+                prompt_marks: Vec::new(),
+                visible_links: Vec::new(),
+                exited: None,
+            },
+        },
+        &measurer,
+    );
+
+    let mut frame = RenderFrame::default();
+    let mut scene = SceneBuilder::new();
+    let mut backend = NullBackend::new(1600, 1100, 1.0);
+
+    core.build_render_frame_into((1600.0, 1100.0), &measurer, &mut frame);
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend)
+        .expect("warm frame 1");
+
+    // RLE coalesceu 80*50=4000 células de fundo em ~50 quads (longe de 4000!).
+    assert!(
+        backend.last_quads.len() < 300,
+        "coalescência RLE deve manter contagem de quads enxuta (<300 vs 4000), obteve {}",
+        backend.last_quads.len()
+    );
+    assert!(!backend.last_glyphs.is_empty());
+
+    let caps_after_warm = scene.buffer_capacities();
+    for _ in 0..10 {
+        core.build_render_frame_into((1600.0, 1100.0), &measurer, &mut frame);
+        scene
+            .render_to_backend(&frame, &mut text_system, &mut backend)
+            .expect("steady frame");
+    }
+    assert_eq!(
+        scene.buffer_capacities(),
+        caps_after_warm,
+        "SceneBuilder deve estabilizar capacidades sem realocar com terminal 160x50"
+    );
+}

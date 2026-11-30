@@ -21,7 +21,7 @@ use koda_text::{
 };
 
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
-use crate::arena::{DocumentId, PaneId, ViewId};
+use crate::arena::{Arena, DocumentId, PaneId, TermId, ViewId};
 use crate::completion::CompletionSession;
 use crate::config::{ConfigDiagnostic, EditorConfig, ThemePreset};
 use crate::editor_lsp::PendingWorkspaceEditTx;
@@ -37,7 +37,7 @@ use crate::keymap::{
     ContextFlags, ContextMatcher, EditorMode, FocusTarget, KeyContext, KeyResolution, KeyResolver,
     parse_context_matcher, parse_key_sequence,
 };
-use crate::layout::{LayoutRoot, SidebarDock, resolve_sidebar_split};
+use crate::layout::{BottomDock, LayoutRoot, SidebarDock, resolve_layout_parts_into};
 use crate::lsp::{
     DiagnosticCounts, DiagnosticSeverity, LSP_FLUSH_DEBOUNCE_MS, LspCodeActionItem, LspLocation,
     LspPosition, LspPositionEncoding, LspRequestKind, LspServerCapabilitiesSummary, LspSyncStatus,
@@ -49,19 +49,21 @@ use crate::overlay::{
     PickerItem, PickerKind, PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
 };
 use crate::render_frame::{
-    CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame, GitGutterMarkerKind,
-    GitGutterMarkerVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual,
-    OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect,
-    RenderFrame, RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect,
-    StatusBarFrame, TabBarFrame, TabItemVisual,
+    CursorVisual, DiagnosticUndercurlRect, FindReplaceOverlayFrame,
+    GitGutterMarkerKind, GitGutterMarkerVisual, ImePreeditVisual, InlineBlameVisual,
+    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
+    PickerOverlayFrame, Rect, RenderFrame, RenderRow, RenderSpan, ScrollbarVisual,
+    SearchHighlightRect, SelectionRect, StatusBarFrame, TabBarFrame, TabItemVisual,
+    TermPaneRenderFrame,
 };
 use crate::snippet::{DeclarativeSnippet, SnippetCatalog, SnippetSession};
 use crate::syntax::{HighlightSpan, SyntaxHighlighter, SyntaxMode};
+use crate::terminal::{TerminalHoverLink, TerminalSessionState};
 use crate::theme::{Rgba8, Style, Theme, ThemeRole};
 use crate::trust::{
     CommandBlockReason, CommandOrigin, TrustState, authorize_command, is_privileged_command_id,
 };
-use crate::workspace::{DividerLayout, PaneLayout, SplitAxis, Workspace};
+use crate::workspace::{DividerLayout, PaneItem, PaneLayout, SplitAxis, Workspace};
 
 /// Limite máximo de bytes copiados por operação de clipboard para evitar OOM
 /// acidental em seleções gigantescas sobre arquivos Tier 2.
@@ -122,7 +124,7 @@ pub struct AcceptedLspResponse {
 /// [`EditorCore::build_render_frame_with_syntax_into`] para atingir ~0 alocações
 /// na heap em regime estacionário.
 #[derive(Debug, Default)]
-struct FrameScratch {
+pub(crate) struct FrameScratch {
     pane_layouts: Vec<PaneLayout>,
     divider_layouts: Vec<DividerLayout>,
     ranges_snapshot: Vec<SelectionRange>,
@@ -131,10 +133,11 @@ struct FrameScratch {
     visible_diag_spans: Vec<ResolvedSpan>,
     row_fold_indices: Vec<(u32, u32)>,
     pane_pool: Vec<PaneRenderFrame>,
+    term_pane_pool: Vec<TermPaneRenderFrame>,
     row_pool: Vec<RenderRow>,
     span_pool: Vec<RenderSpan>,
     tab_bar_pool: Vec<TabBarFrame>,
-    tab_item_pool: Vec<TabItemVisual>,
+    pub(crate) tab_item_pool: Vec<TabItemVisual>,
 }
 
 impl FrameScratch {
@@ -143,6 +146,24 @@ impl FrameScratch {
         frame.dividers.clear();
         frame.overlays.clear();
         frame.sidebar = None;
+        if let Some(mut dock) = frame.bottom_dock.take() {
+            while let Some(item) = dock.tab_bar.tabs.pop() {
+                self.tab_item_pool.push(item);
+            }
+            self.tab_bar_pool.push(dock.tab_bar);
+            dock.terminal.cells.clear();
+            dock.terminal.overflow_arena.clear();
+            dock.terminal.selection_ranges.clear();
+            dock.terminal.search_match_ranges.clear();
+            self.term_pane_pool.push(dock.terminal);
+        }
+        while let Some(mut term) = frame.terminal_panes.pop() {
+            term.cells.clear();
+            term.overflow_arena.clear();
+            term.selection_ranges.clear();
+            term.search_match_ranges.clear();
+            self.term_pane_pool.push(term);
+        }
         while let Some(mut tb) = frame.tab_bars.pop() {
             while let Some(item) = tb.tabs.pop() {
                 self.tab_item_pool.push(item);
@@ -169,7 +190,7 @@ impl FrameScratch {
     }
 
     #[inline]
-    fn take_tab_bar(&mut self, pane_id: PaneId) -> TabBarFrame {
+    pub(crate) fn take_tab_bar(&mut self, pane_id: PaneId) -> TabBarFrame {
         if let Some(mut tb) = self.tab_bar_pool.pop() {
             tb.pane_id = pane_id;
             tb.tabs.clear();
@@ -183,6 +204,51 @@ impl FrameScratch {
                 border_color: Rgba8::TRANSPARENT,
                 accent_color: Rgba8::TRANSPARENT,
                 tabs: Vec::new(),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_term_pane_frame(
+        &mut self,
+        term_id: TermId,
+        pane_id: Option<PaneId>,
+    ) -> TermPaneRenderFrame {
+        if let Some(mut tf) = self.term_pane_pool.pop() {
+            tf.term_id = term_id;
+            tf.pane_id = pane_id;
+            tf.cells.clear();
+            tf.overflow_arena.clear();
+            tf.selection_ranges.clear();
+            tf.search_match_ranges.clear();
+            tf.hovered_link_span = None;
+            tf.cursor = None;
+            tf
+        } else {
+            TermPaneRenderFrame {
+                term_id,
+                pane_id,
+                is_focused: false,
+                is_copy_mode: false,
+                bounds: Rect::ZERO,
+                content_rect: Rect::ZERO,
+                background: Rgba8::TRANSPARENT,
+                default_fg: Rgba8::TRANSPARENT,
+                selection_bg: Rgba8::TRANSPARENT,
+                search_match_bg: Rgba8::TRANSPARENT,
+                search_current_bg: Rgba8::TRANSPARENT,
+                cursor_color: Rgba8::TRANSPARENT,
+                link_color: Rgba8::TRANSPARENT,
+                cols: 0,
+                rows: 0,
+                cell_width_px: 8.0,
+                cell_height_px: 18.0,
+                cells: Vec::new(),
+                overflow_arena: Vec::new(),
+                cursor: None,
+                selection_ranges: Vec::new(),
+                search_match_ranges: Vec::new(),
+                hovered_link_span: None,
             }
         }
     }
@@ -254,16 +320,16 @@ impl FrameScratch {
 #[derive(Debug)]
 pub struct EditorCore {
     pub(crate) workspace: Workspace,
-    key_resolver: KeyResolver,
+    pub(crate) key_resolver: KeyResolver,
     pub(crate) theme: Theme,
     pub(crate) config: Arc<EditorConfig>,
     pub(crate) mode: EditorMode,
     pub(crate) focus: FocusTarget,
-    viewport_px: (f32, f32),
+    pub(crate) viewport_px: (f32, f32),
     last_dynamic_action: Option<CompactString>,
 
     pub(crate) hit_layout: HitLayout,
-    click_tracker: ClickTracker,
+    pub(crate) click_tracker: ClickTracker,
     pub(crate) drag_state: Option<DragState>,
 
     find_state: FindReplaceState,
@@ -327,6 +393,18 @@ pub struct EditorCore {
     last_blame_cursor: Option<(DocumentId, u64, u32)>,
     /// Estado ortogonal da barra lateral esquerda ([`SidebarDock`]).
     pub(crate) sidebar_dock: SidebarDock,
+    /// Estado ortogonal do painel inferior de terminais integrados ([`BottomDock`]).
+    pub(crate) bottom_dock: BottomDock,
+    /// Sessões de terminal integrado ativas (`TermId -> TerminalSessionState`).
+    pub(crate) terminals: Arena<TermId, TerminalSessionState>,
+    /// Modificadores atualmente pressionados para detecção de `Ctrl+Hover` em links de terminal.
+    pub(crate) active_mods: Modifiers,
+    /// Link atualmente destacado sob `Ctrl+Hover` no terminal integrado, se houver.
+    pub(crate) hovered_term_link: Option<TerminalHoverLink>,
+    /// Redimensionamentos pendentes `(term_id, cols, rows)` coletados durante projeção do frame.
+    pub(crate) pending_term_resizes: Vec<(TermId, u16, u16)>,
+    /// Navegação pendente `(path, line_1based, col_1based)` disparada por `Ctrl+Click` em `arquivo:linha`.
+    pub(crate) pending_open_at: Option<(PathBuf, u32, Option<u32>)>,
     /// Arena preguiçosa e estado virtualizado do Explorador de Arquivos ([`FileTreeState`]).
     pub(crate) file_tree: FileTreeState,
     /// Prompt modal de operações de arquivo (`Create` / `Rename` / `Trash` / `Permanent Delete`).
@@ -336,7 +414,7 @@ pub struct EditorCore {
     /// Deslocamento `(dx, dy)` efetivamente aplicado pelo último evento/ação de scroll.
     last_scroll_applied: (f32, f64),
     /// Buffers scratch e pools de reciclagem para `build_render_frame_*_into`.
-    frame_scratch: FrameScratch,
+    pub(crate) frame_scratch: FrameScratch,
 }
 
 impl Default for EditorCore {
@@ -417,6 +495,12 @@ impl EditorCore {
             git_diff_debounce_scheduled: false,
             last_blame_cursor: None,
             sidebar_dock: SidebarDock::new(false),
+            bottom_dock: BottomDock::new(false),
+            terminals: Arena::new(),
+            active_mods: Modifiers::empty(),
+            hovered_term_link: None,
+            pending_term_resizes: Vec::new(),
+            pending_open_at: None,
             file_tree: FileTreeState::new(),
             file_op_prompt: None,
             last_pointer_px: (-1.0, -1.0),
@@ -545,10 +629,32 @@ impl EditorCore {
         &mut self.file_tree
     }
 
-    /// Constrói o [`LayoutRoot`] ortogonal atual combinando `sidebar_dock` e a raiz BSP.
+    /// Constrói o [`LayoutRoot`] ortogonal atual combinando `sidebar_dock`, `bottom_dock` e a raiz BSP.
     #[inline]
     pub fn layout_root(&self) -> Option<LayoutRoot> {
-        LayoutRoot::from_workspace(Some(self.sidebar_dock), &self.workspace)
+        LayoutRoot::with_docks(
+            Some(self.sidebar_dock),
+            Some(self.bottom_dock.clone()),
+            self.workspace.root_node().and_then(|id| self.workspace.bsp_node(id).copied())?,
+        )
+        .into()
+    }
+
+    /// Referência somente-leitura ao [`BottomDock`] de terminais integrados.
+    #[inline]
+    pub const fn bottom_dock(&self) -> &BottomDock {
+        &self.bottom_dock
+    }
+
+    /// Referência somente-leitura à arena de sessões de terminal ativo.
+    #[inline]
+    pub const fn terminals(&self) -> &Arena<TermId, TerminalSessionState> {
+        &self.terminals
+    }
+
+    /// Agenda o posicionamento em `(line_1based, col_1based)` assim que `path` for carregado/aberto.
+    pub fn set_pending_open_at(&mut self, path: PathBuf, line: u32, col: Option<u32>) {
+        self.pending_open_at = Some((path, line, col));
     }
 
     /// Estado atual do `HEAD` Git lido passivamente (`Branch` ou `Detached`).
@@ -883,6 +989,22 @@ impl EditorCore {
                     self.handle_overlay_key(stroke, text.as_deref(), measurer, &mut effects);
                 } else if self.focus == FocusTarget::Sidebar && self.file_tree.is_filter_active() {
                     self.handle_sidebar_filter_key(stroke, text.as_deref(), &mut effects);
+                } else if let FocusTarget::Terminal(term_id) = self.focus {
+                    self.handle_key_in_terminal(
+                        term_id,
+                        stroke,
+                        text.as_deref(),
+                        measurer,
+                        &mut effects,
+                    );
+                } else if let FocusTarget::TerminalCopyMode(term_id) = self.focus {
+                    self.handle_key_in_copy_mode(
+                        term_id,
+                        stroke,
+                        text.as_deref(),
+                        measurer,
+                        &mut effects,
+                    );
                 } else {
                     let ctx = self.key_context();
                     if let KeyResolution::Action(action) =
@@ -910,6 +1032,13 @@ impl EditorCore {
                     .hit_layout
                     .sidebar_bounds()
                     .is_some_and(|r| r.contains(self.last_pointer_px.0, self.last_pointer_px.1));
+                let pointer_in_terminal = match self
+                    .hit_layout
+                    .hit_test(self.last_pointer_px.0, self.last_pointer_px.1)
+                {
+                    Some(HitTarget::TerminalArea { term_id, .. }) => Some(term_id),
+                    _ => None,
+                };
                 if self.active_overlay == Some(ActiveOverlay::Picker)
                     && let Some(ref mut picker) = self.picker_state
                 {
@@ -925,6 +1054,12 @@ impl EditorCore {
                     let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
                     let applied_dy = self.file_tree.scroll_by_px(dy_px, rh);
                     self.last_scroll_applied = (0.0, applied_dy);
+                } else if let Some(tid) = pointer_in_terminal.or(match self.focus {
+                    FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t) => Some(t),
+                    _ => None,
+                }) {
+                    self.handle_terminal_scroll(tid, dy, in_pixels, &mut effects);
+                    self.last_scroll_applied = (0.0, dy);
                 } else {
                     let action = if in_pixels {
                         Action::ScrollPixels { dx, dy }
@@ -941,6 +1076,7 @@ impl EditorCore {
                 timestamp_ms,
             } => {
                 self.last_pointer_px = (x, y);
+                self.active_mods = mods;
                 self.handle_pointer_down(x, y, mods, timestamp_ms, measurer, &mut effects);
             }
             InputEvent::PointerDrag { x, y } => {
@@ -955,6 +1091,7 @@ impl EditorCore {
             }
             InputEvent::PointerMove { x, y } => {
                 self.handle_pointer_move(x, y);
+                self.handle_terminal_hover_at(x, y);
             }
             InputEvent::AutoScrollTick { dt_ms } => {
                 self.handle_auto_scroll_tick(dt_ms, measurer, &mut effects);
@@ -1007,6 +1144,33 @@ impl EditorCore {
                 self.emit_git_refresh_document(doc_id, true, &mut effects);
                 self.maybe_open_document_lsp(doc_id, &mut effects);
                 self.apply_pending_navigation_if_matches(doc_id, &path, measurer);
+                if let Some((target_path, line, col)) = self.pending_open_at.take() {
+                    if target_path == path {
+                        let row = line.saturating_sub(1);
+                        let lh = self.config.line_height_px;
+                        let offset = self.workspace.document(doc_id).map_or(ByteOffset::ZERO, |doc| {
+                            let max_row = doc.buffer().line_count().saturating_sub(1);
+                            let clamped_row = row.min(max_row);
+                            let line_start = doc
+                                .buffer()
+                                .try_line_byte_range(clamped_row)
+                                .map_or(ByteOffset::ZERO, |r| r.start);
+                            let col_offset = col.unwrap_or(1).saturating_sub(1) as usize;
+                            let candidate = ByteOffset(line_start.0.saturating_add(col_offset));
+                            doc.buffer()
+                                .try_floor_char_boundary(candidate.min(ByteOffset(doc.buffer().len())))
+                                .unwrap_or(line_start)
+                        });
+                        self.reveal_offset_in_document(doc_id, offset);
+                        if let Some(view) = self.workspace.view_mut(view_id) {
+                            view.selections = SelectionSet::point(offset);
+                            view.preferred_x = None;
+                            view.ensure_primary_cursor_visible(lh, measurer);
+                        }
+                    } else {
+                        self.pending_open_at = Some((target_path, line, col));
+                    }
+                }
                 self.request_visible_inlay_hints(&mut effects);
                 if self.find_state.open {
                     self.trigger_find_search(&mut effects);
@@ -1534,6 +1698,18 @@ impl EditorCore {
                     &mut effects,
                 );
             }
+            InputEvent::ModifiersChanged(mods) => {
+                self.active_mods = mods;
+                self.handle_terminal_hover_at(self.last_pointer_px.0, self.last_pointer_px.1);
+            }
+            InputEvent::TermSnapshotUpdated { snapshot } => {
+                self.apply_term_snapshot_updated(snapshot, &mut effects);
+            }
+            InputEvent::TermExited { term_id, exit_code } => {
+                if let Some(sess) = self.terminals.get_mut(term_id) {
+                    sess.snapshot.exited = exit_code;
+                }
+            }
             InputEvent::Resize { width, height } => {
                 self.viewport_px = (width.max(0.0), height.max(0.0));
                 if self.config.word_wrap {
@@ -1546,6 +1722,7 @@ impl EditorCore {
         if self.inline_blame_enabled {
             self.maybe_request_inline_blame(&mut effects);
         }
+        self.drain_pending_terminal_resizes(&mut effects);
 
         effects
     }
@@ -1629,27 +1806,27 @@ impl EditorCore {
         self.frame_scratch.recycle_render_frame(out);
 
         let (workspace_rect, status_rect) = self.split_workspace_and_status_rects(width, height);
-        let (sidebar_rect, sidebar_divider_rect, bsp_rect) =
-            if let Some(layout_root) =
-                LayoutRoot::from_workspace(Some(self.sidebar_dock), &self.workspace)
-            {
-                layout_root.resolve_into(
-                    workspace_rect,
-                    &self.workspace,
-                    self.config.pane_divider_px,
-                    self.config.ui_scale_factor,
-                    &mut self.frame_scratch.pane_layouts,
-                    &mut self.frame_scratch.divider_layouts,
-                )
-            } else {
-                self.frame_scratch.pane_layouts.clear();
-                self.frame_scratch.divider_layouts.clear();
-                resolve_sidebar_split(
-                    Some(&self.sidebar_dock),
-                    workspace_rect,
-                    self.config.ui_scale_factor,
-                )
-            };
+        let bsp_root = self
+            .workspace
+            .root_node()
+            .and_then(|id| self.workspace.bsp_node(id).copied());
+        let (
+            sidebar_rect,
+            sidebar_divider_rect,
+            bottom_dock_rect,
+            bottom_dock_divider_rect,
+            bsp_rect,
+        ) = resolve_layout_parts_into(
+            Some(&self.sidebar_dock),
+            Some(&self.bottom_dock),
+            bsp_root,
+            workspace_rect,
+            &self.workspace,
+            self.config.pane_divider_px,
+            self.config.ui_scale_factor,
+            &mut self.frame_scratch.pane_layouts,
+            &mut self.frame_scratch.divider_layouts,
+        );
 
         out.sidebar = if let (Some(sb_rect), Some(div_rect)) = (sidebar_rect, sidebar_divider_rect)
         {
@@ -1673,7 +1850,8 @@ impl EditorCore {
 
         for idx in 0..pane_count {
             let layout = self.frame_scratch.pane_layouts[idx];
-            let is_focused = active_pane == Some(layout.pane_id) && self.focus != FocusTarget::Sidebar;
+            let is_focused = active_pane == Some(layout.pane_id)
+                && !matches!(self.focus, FocusTarget::Sidebar | FocusTarget::Overlay);
             let (tab_bar_opt, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
             if let Some(tb_rect) = tab_bar_opt
                 && let Some(tab_bar) =
@@ -1682,19 +1860,52 @@ impl EditorCore {
                 out.tab_bars.push(tab_bar);
             }
 
-            if let Some((pane_frame, primary_pt)) = self.build_pane_frame(
-                layout,
-                content_rect,
-                is_focused,
-                measurer,
-                syntax.as_deref_mut(),
-            ) {
-                if active_view_id == Some(layout.view_id) {
-                    active_cursor_point = Some(primary_pt);
+            match layout.item {
+                PaneItem::Editor(view_id) => {
+                    if let Some((pane_frame, primary_pt)) = self.build_pane_frame(
+                        layout,
+                        content_rect,
+                        is_focused,
+                        measurer,
+                        syntax.as_deref_mut(),
+                    ) {
+                        if active_view_id == Some(view_id) {
+                            active_cursor_point = Some(primary_pt);
+                        }
+                        out.panes.push(pane_frame);
+                    }
                 }
-                out.panes.push(pane_frame);
+                PaneItem::Terminal(term_id) => {
+                    let term_focus = matches!(
+                        self.focus,
+                        FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t) if t == term_id
+                    );
+                    out.terminal_panes.push(self.build_term_pane_frame(
+                        term_id,
+                        Some(layout.pane_id),
+                        content_rect,
+                        term_focus,
+                        measurer,
+                    ));
+                }
             }
         }
+
+        out.bottom_dock = if let (Some(bd_rect), Some(bd_div_rect)) =
+            (bottom_dock_rect, bottom_dock_divider_rect)
+        {
+            let right_x = sidebar_divider_rect
+                .map_or(workspace_rect.x, |r| r.right());
+            let area_bounds = Rect::new(
+                right_x,
+                workspace_rect.y,
+                (workspace_rect.right() - right_x).max(0.0),
+                workspace_rect.height,
+            );
+            self.build_bottom_dock_frame(bd_rect, bd_div_rect, area_bounds, measurer)
+        } else {
+            None
+        };
 
         out.status_bar =
             status_rect.map(|rect| self.build_status_bar(rect, active_cursor_point, recycled_status));
@@ -1709,7 +1920,7 @@ impl EditorCore {
     // Execução de Actions
     // ========================================================================
 
-    fn execute_action(
+    pub(crate) fn execute_action(
         &mut self,
         action: Action,
         measurer: &dyn TextMeasurer,
@@ -1913,8 +2124,14 @@ impl EditorCore {
             Action::CloseView => {
                 if let Some(pane_id) = self.workspace.active_pane() {
                     let candidates = self.pane_document_close_meta(pane_id);
-                    let _ = self.workspace.close_pane(pane_id);
+                    let removed = self.workspace.close_pane_items(pane_id);
                     self.emit_closed_docs_cleanup(&candidates, effects);
+                    for item in removed {
+                        if let PaneItem::Terminal(tid) = item {
+                            self.close_terminal(tid, effects);
+                        }
+                    }
+                    self.sync_focus_to_active_pane_item();
                 }
             }
             Action::NewTab => {
@@ -1922,15 +2139,37 @@ impl EditorCore {
                 if let Some(v) = self.workspace.view_mut(view_id) {
                     v.set_tab_size(self.config.tab_size);
                 }
+                self.focus = FocusTarget::Editor;
             }
             Action::CloseTab => {
-                let candidate = self
-                    .workspace
-                    .active_document_id()
-                    .map(|id| self.doc_close_meta(id));
-                let _ = self.workspace.close_active_tab();
-                if let Some(meta) = candidate {
-                    self.emit_closed_docs_cleanup(&[meta], effects);
+                let active_term = match self.focus {
+                    FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t)
+                        if self.bottom_dock.visible && self.bottom_dock.tabs.contains(&t) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                };
+                if let Some(tid) = active_term {
+                    self.close_terminal(tid, effects);
+                } else {
+                    let candidate = self
+                        .workspace
+                        .active_document_id()
+                        .map(|id| self.doc_close_meta(id));
+                    if let Some(removed) = self.workspace.close_active_tab_item() {
+                        match removed {
+                            PaneItem::Editor(_) => {
+                                if let Some(meta) = candidate {
+                                    self.emit_closed_docs_cleanup(&[meta], effects);
+                                }
+                            }
+                            PaneItem::Terminal(tid) => {
+                                self.close_terminal(tid, effects);
+                            }
+                        }
+                    }
+                    self.sync_focus_to_active_pane_item();
                 }
                 if self.find_state.open {
                     self.trigger_find_search(effects);
@@ -1938,14 +2177,16 @@ impl EditorCore {
             }
             Action::NextTab => {
                 self.cancel_active_doc_lsp_requests(effects);
-                let _ = self.workspace.next_tab();
+                let _ = self.workspace.next_tab_item();
+                self.sync_focus_to_active_pane_item();
                 if self.find_state.open {
                     self.trigger_find_search(effects);
                 }
             }
             Action::PrevTab => {
                 self.cancel_active_doc_lsp_requests(effects);
-                let _ = self.workspace.prev_tab();
+                let _ = self.workspace.prev_tab_item();
+                self.sync_focus_to_active_pane_item();
                 if self.find_state.open {
                     self.trigger_find_search(effects);
                 }
@@ -1969,12 +2210,20 @@ impl EditorCore {
             }
             Action::FocusNextPane => {
                 let _ = self.workspace.focus_next_pane();
+                self.sync_focus_to_active_pane_item();
             }
             Action::FocusPrevPane => {
                 let _ = self.workspace.focus_prev_pane();
+                self.sync_focus_to_active_pane_item();
             }
             Action::Copy => {
-                if let Some(copied) = self.extract_active_selection_text() {
+                let term_copied = match self.focus {
+                    FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t) => {
+                        self.extract_terminal_selection_text(t)
+                    }
+                    _ => None,
+                };
+                if let Some(copied) = term_copied.or_else(|| self.extract_active_selection_text()) {
                     effects.push(CoreEffect::SetClipboard(copied));
                 }
             }
@@ -2193,6 +2442,26 @@ impl EditorCore {
             Action::SidebarToggleAutoFoldDirs => {
                 let next = !self.file_tree.auto_fold_dirs();
                 self.file_tree.set_auto_fold_dirs(next);
+            }
+            Action::ToggleTerminal => {
+                self.toggle_terminal(measurer, effects);
+            }
+            Action::TerminalInSplit => {
+                self.open_terminal_in_split(measurer, effects);
+            }
+            Action::TerminalCopyMode => {
+                if let Some(tid) = self.active_focused_term_id() {
+                    self.enter_terminal_copy_mode(tid);
+                }
+            }
+            Action::PrevPrompt => {
+                self.jump_prompt_mark(true, effects);
+            }
+            Action::NextPrompt => {
+                self.jump_prompt_mark(false, effects);
+            }
+            Action::CopyLastCommandOutput => {
+                self.copy_last_command_output(effects);
             }
             Action::Dynamic(name) => {
                 let reg_cmd = self
@@ -3189,18 +3458,80 @@ impl EditorCore {
                 self.mode = EditorMode::Normal;
                 self.focus = FocusTarget::Sidebar;
             }
+            HitTarget::BottomDockDivider { area_bounds } => {
+                self.click_tracker.reset();
+                self.drag_state = Some(DragState::BottomDockDivider { area_bounds });
+            }
+            HitTarget::BottomDockTabClose { tab_index } => {
+                self.click_tracker.reset();
+                if let Some(tid) = self.bottom_dock.tabs.get(tab_index).copied() {
+                    self.close_terminal(tid, effects);
+                }
+            }
+            HitTarget::BottomDockTabItem { tab_index, .. } => {
+                self.click_tracker.reset();
+                if tab_index < self.bottom_dock.tabs.len() {
+                    self.bottom_dock.active_tab = tab_index;
+                    let tid = self.bottom_dock.tabs[tab_index];
+                    self.focus = if self
+                        .terminals
+                        .get(tid)
+                        .is_some_and(|s| s.copy_mode.is_some())
+                    {
+                        FocusTarget::TerminalCopyMode(tid)
+                    } else {
+                        FocusTarget::Terminal(tid)
+                    };
+                }
+            }
+            HitTarget::BottomDockTabBar => {
+                self.click_tracker.reset();
+                if let Some(tid) = self.bottom_dock.active_term_id() {
+                    self.focus = FocusTarget::Terminal(tid);
+                }
+            }
+            HitTarget::TerminalArea {
+                term_id,
+                pane_id,
+                content_rect,
+                cell_w,
+                cell_h,
+            } => {
+                self.handle_terminal_pointer_down(
+                    term_id,
+                    pane_id,
+                    content_rect,
+                    cell_w,
+                    cell_h,
+                    x,
+                    y,
+                    mods,
+                    effects,
+                );
+            }
             HitTarget::TabClose { pane_id, tab_index } => {
                 self.click_tracker.reset();
-                let candidate = self
+                let item = self
                     .workspace
                     .pane(pane_id)
-                    .and_then(|p| p.tabs.get(tab_index).copied())
+                    .and_then(|p| p.tabs.get(tab_index).copied());
+                let candidate = item
+                    .and_then(PaneItem::view_id)
                     .and_then(|vid| self.workspace.view(vid).map(crate::View::doc_id))
                     .map(|id| self.doc_close_meta(id));
-                let _ = self.workspace.close_tab(pane_id, tab_index);
-                if let Some(meta) = candidate {
-                    self.emit_closed_docs_cleanup(&[meta], effects);
+                let removed = self.workspace.close_tab_item(pane_id, tab_index);
+                match removed {
+                    Some(PaneItem::Editor(_)) => {
+                        if let Some(meta) = candidate {
+                            self.emit_closed_docs_cleanup(&[meta], effects);
+                        }
+                    }
+                    Some(PaneItem::Terminal(tid)) => {
+                        self.close_terminal(tid, effects);
+                    }
+                    None => {}
                 }
+                self.sync_focus_to_active_pane_item();
                 if self.find_state.open {
                     self.trigger_find_search(effects);
                 }
@@ -3210,7 +3541,7 @@ impl EditorCore {
             } => {
                 self.click_tracker.reset();
                 self.workspace.select_tab(pane_id, tab_index);
-                self.focus = FocusTarget::Editor;
+                self.sync_focus_to_active_pane_item();
                 if self.active_overlay == Some(ActiveOverlay::Picker) {
                     self.picker_state = None;
                     self.mode = EditorMode::Normal;
@@ -3489,6 +3820,23 @@ impl EditorCore {
                     }
                 };
                 self.workspace.set_split_ratio(node_id, ratio);
+            }
+            DragState::BottomDockDivider { area_bounds } => {
+                let scale = if self.is_cell_mode() {
+                    1.0
+                } else {
+                    self.config.ui_scale_factor
+                };
+                self.bottom_dock
+                    .resize_from_pointer_y(y, area_bounds.bottom(), scale);
+            }
+            DragState::TerminalSelection {
+                term_id,
+                content_rect,
+                cell_w,
+                cell_h,
+            } => {
+                self.handle_terminal_pointer_drag(term_id, content_rect, cell_w, cell_h, x, y);
             }
             DragState::ScrollbarThumb {
                 view_id,
@@ -3924,6 +4272,8 @@ impl EditorCore {
             if self.file_tree.filter_input_mut().insert_str(text) {
                 self.file_tree.rebuild_filtered_rows();
             }
+        } else if let FocusTarget::Terminal(term_id) = self.focus {
+            self.handle_paste_in_terminal(term_id, text, effects);
         } else {
             self.apply_edit_tx(
                 |buf, sel| {
@@ -4394,13 +4744,14 @@ impl EditorCore {
             .workspace
             .layout_panes(workspace_rect, self.config.pane_divider_px);
         let layout = layouts.into_iter().find(|l| l.pane_id == active_pane)?;
+        let view_id = layout.view_id()?;
         let (_, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
-        let doc_id = self.workspace.view(layout.view_id)?.doc_id();
+        let doc_id = self.workspace.view(view_id)?.doc_id();
         let total_lines = self.workspace.document(doc_id)?.buffer().line_count();
         let (_, text_rect, _) = self.pane_sub_rects(content_rect, total_lines, measurer);
 
         let lh = self.config.line_height_px.max(1.0);
-        let view = self.workspace.view_mut(layout.view_id)?;
+        let view = self.workspace.view_mut(view_id)?;
         let head = view.selections.primary().head;
         let dp = view.buffer_to_display_nonblocking(head, measurer).ok()?;
         let x = text_rect.x + (dp.x - view.scroll_x).max(0.0);
@@ -4469,15 +4820,30 @@ impl EditorCore {
 
         let mut x = rect.x - tab_scroll_x;
 
-        for (index, &view_id) in pane.tabs.iter().enumerate() {
-            let doc_opt = workspace
-                .view(view_id)
-                .and_then(|v| workspace.document(v.doc_id()));
-            let is_modified = doc_opt.is_some_and(crate::Document::is_modified);
-            let title_cow = doc_opt.map_or(
-                std::borrow::Cow::Borrowed("[untitled]"),
-                crate::Document::display_name_cow,
-            );
+        for (index, &pane_item) in pane.tabs.iter().enumerate() {
+            let (is_modified, title_cow): (bool, std::borrow::Cow<'_, str>) = match pane_item {
+                PaneItem::Editor(view_id) => {
+                    let doc_opt = workspace
+                        .view(view_id)
+                        .and_then(|v| workspace.document(v.doc_id()));
+                    (
+                        doc_opt.is_some_and(crate::Document::is_modified),
+                        doc_opt.map_or(
+                            std::borrow::Cow::Borrowed("[untitled]"),
+                            crate::Document::display_name_cow,
+                        ),
+                    )
+                }
+                PaneItem::Terminal(term_id) => {
+                    let title = self
+                        .terminals
+                        .get(term_id)
+                        .map(|s| s.snapshot.title.as_str())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or("terminal");
+                    (false, std::borrow::Cow::Borrowed(title))
+                }
+            };
 
             let label_chars = title_cow.chars().count() + usize::from(is_modified) * 2;
             let tab_w = ((label_chars as f32) * cell_w + pad_x * 2.0 + close_w)
@@ -4520,7 +4886,7 @@ impl EditorCore {
             } else {
                 TabItemVisual {
                     index,
-                    view_id,
+                    item: pane_item,
                     rect: tab_rect,
                     close_rect,
                     title: CompactString::new(&title_cow),
@@ -4531,7 +4897,7 @@ impl EditorCore {
                 }
             };
             item.index = index;
-            item.view_id = view_id;
+            item.item = pane_item;
             item.rect = tab_rect;
             item.close_rect = close_rect;
             item.is_modified = is_modified;
@@ -4553,7 +4919,8 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         syntax: Option<&mut (dyn SyntaxHighlighter + 's)>,
     ) -> Option<(PaneRenderFrame, Point)> {
-        let doc_id = self.workspace.view(layout.view_id)?.doc_id();
+        let view_id = layout.view_id()?;
+        let doc_id = self.workspace.view(view_id)?.doc_id();
         let (doc_rev, total_logical_lines) = {
             let doc = self.workspace.document_mut(doc_id)?;
             doc.ensure_fold_candidates();
@@ -4585,7 +4952,7 @@ impl EditorCore {
             vp_byte_range,
             subpixel_y,
         ) = {
-            let view = self.workspace.view_mut(layout.view_id)?;
+            let view = self.workspace.view_mut(view_id)?;
             let primary_head = view.selections.primary().head;
             let primary_idx = view.selections.primary_idx();
             let primary_point = view
@@ -4693,7 +5060,7 @@ impl EditorCore {
         let git_deleted_color = self.theme.style(ThemeRole::GitGutterDeleted).fg;
         let git_blame_style = self.theme.style(ThemeRole::GitInlineBlameFg);
 
-        let view = self.workspace.view(layout.view_id)?;
+        let view = self.workspace.view(view_id)?;
         let viewport = view.viewport();
         let total_display_lines = view.display_line_count();
         let scroll = view.scroll;
@@ -4708,10 +5075,10 @@ impl EditorCore {
 
         let mut pane_frame = self
             .frame_scratch
-            .take_pane_frame(layout.pane_id, layout.view_id, doc_id);
+            .take_pane_frame(layout.pane_id, view_id, doc_id);
         let mut hit_pane = self.hit_layout.take_recycled_pane_rows(
             layout.pane_id,
-            layout.view_id,
+            view_id,
             gutter_rect,
             text_rect,
             scroll_x,
@@ -5019,7 +5386,7 @@ impl EditorCore {
             );
 
             self.hit_layout
-                .push_scrollbar(layout.pane_id, layout.view_id, track, thumb_rect);
+                .push_scrollbar(layout.pane_id, view_id, track, thumb_rect);
 
             ScrollbarVisual {
                 track_rect: track,
@@ -5531,6 +5898,11 @@ impl EditorCore {
 
         let active_lsp_progress = self.lsp_progress.values().next().cloned();
         let git_branch = self.git_head.as_ref().map(GitHeadInfo::status_label);
+        let link_preview = match &self.hovered_term_link {
+            Some(TerminalHoverLink::Osc8 { uri, .. }) => Some(CompactString::new(uri)),
+            Some(TerminalHoverLink::FileLine { target, .. }) => Some(target.display.clone()),
+            None => None,
+        };
 
         let mut doc_name_buf = recycled.map_or_else(CompactString::default, |s| s.document_name);
         doc_name_buf.clear();
@@ -5572,6 +5944,7 @@ impl EditorCore {
                 diagnostic_counts: doc.diagnostics().counts(),
                 lsp_status,
                 git_branch,
+                link_preview,
             };
         }
 
@@ -5595,6 +5968,7 @@ impl EditorCore {
             diagnostic_counts: DiagnosticCounts::default(),
             lsp_status: active_lsp_progress,
             git_branch,
+            link_preview,
         }
     }
 
@@ -5744,13 +6118,36 @@ impl EditorCore {
         }
     }
 
+    fn sync_focus_to_active_pane_item(&mut self) {
+        if matches!(self.focus, FocusTarget::Sidebar | FocusTarget::Overlay) {
+            return;
+        }
+        match self.workspace.active_pane_item() {
+            Some(PaneItem::Terminal(tid)) => {
+                let in_copy = self
+                    .terminals
+                    .get(tid)
+                    .is_some_and(|s| s.copy_mode.is_some());
+                self.focus = if in_copy {
+                    FocusTarget::TerminalCopyMode(tid)
+                } else {
+                    FocusTarget::Terminal(tid)
+                };
+            }
+            _ => {
+                self.focus = FocusTarget::Editor;
+            }
+        }
+    }
+
     fn pane_document_close_meta(&self, pane_id: PaneId) -> Vec<(DocumentId, Option<PathBuf>, bool)> {
         let Some(pane) = self.workspace.pane(pane_id) else {
             return Vec::new();
         };
         pane.tabs
             .iter()
-            .filter_map(|&vid| self.workspace.view(vid).map(crate::View::doc_id))
+            .filter_map(|item| item.view_id())
+            .filter_map(|vid| self.workspace.view(vid).map(crate::View::doc_id))
             .map(|id| self.doc_close_meta(id))
             .collect()
     }
@@ -7257,6 +7654,12 @@ fn command_id_to_action(id: &str) -> Option<Action> {
         "explorer.delete_trash" => Action::SidebarPromptDeleteTrash,
         "explorer.delete_permanent" => Action::SidebarPromptDeletePermanent,
         "explorer.toggle_auto_fold_dirs" => Action::SidebarToggleAutoFoldDirs,
+        "terminal.toggle" => Action::ToggleTerminal,
+        "terminal.in_split" => Action::TerminalInSplit,
+        "terminal.copy_mode" => Action::TerminalCopyMode,
+        "terminal.prev_prompt" => Action::PrevPrompt,
+        "terminal.next_prompt" => Action::NextPrompt,
+        "terminal.copy_last_command_output" => Action::CopyLastCommandOutput,
         other => {
             if let Some(theme_id) = other.strip_prefix("theme.")
                 && !theme_id.is_empty()

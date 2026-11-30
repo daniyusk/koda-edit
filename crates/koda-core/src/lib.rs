@@ -23,6 +23,7 @@ pub mod document;
 pub mod editor;
 mod editor_lsp;
 mod editor_sidebar;
+mod editor_terminal;
 pub mod effect;
 pub mod file_tree;
 pub mod folding;
@@ -36,13 +37,14 @@ pub mod overlay;
 pub mod render_frame;
 pub mod snippet;
 pub mod syntax;
+pub mod terminal;
 pub mod theme;
 pub mod trust;
 pub mod view;
 pub mod workspace;
 
 pub use action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey, PhysicalCode};
-pub use arena::{Arena, ArenaKey, BspNodeId, DocumentId, PaneId, ViewId};
+pub use arena::{Arena, ArenaKey, BspNodeId, DocumentId, PaneId, TermId, ViewId};
 pub use cell::{
     CellFlags, CellStyle, OVERFLOW_LEN_SENTINEL, PackedColor, ScreenCell, blend_over,
 };
@@ -52,9 +54,9 @@ pub use completion::{
     extract_completion_prefix,
 };
 pub use config::{
-    ConfigDiagnostic, ConfigParseOutcome, EditorConfig, Osc52TmuxPassthrough, ThemePreset,
-    TuiColorMode, TuiConfig, TuiUndercurlMode, default_config_toml_template,
-    parse_editor_config_toml, span_to_line_col,
+    ConfigDiagnostic, ConfigParseOutcome, DEFAULT_TERMINAL_INTERCEPT_KEYS, EditorConfig,
+    Osc52TmuxPassthrough, TerminalConfig, ThemePreset, TuiColorMode, TuiConfig, TuiUndercurlMode,
+    default_config_toml_template, parse_editor_config_toml, span_to_line_col,
 };
 pub use document::{Document, LineEnding, Tier2IndexingState};
 pub use editor::{AcceptedLspResponse, EditorCore, MAX_REGEX_REPLACE_SELECTION_BYTES};
@@ -85,8 +87,10 @@ pub use keymap::{
     KeyResolution, KeyResolver, KeyTrie, KeyTrieEntry, parse_context_matcher, parse_key_sequence,
 };
 pub use layout::{
-    LayoutRoot, ResolvedLayout, SIDEBAR_DEFAULT_WIDTH_PX, SIDEBAR_DIVIDER_PX,
-    SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX, SidebarDock, resolve_sidebar_split,
+    BOTTOM_DOCK_DEFAULT_HEIGHT_PX, BOTTOM_DOCK_DIVIDER_PX, BOTTOM_DOCK_MAX_HEIGHT_PX,
+    BOTTOM_DOCK_MIN_HEIGHT_PX, BottomDock, LayoutRoot, ResolvedLayout, SIDEBAR_DEFAULT_WIDTH_PX,
+    SIDEBAR_DIVIDER_PX, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX, SidebarDock,
+    resolve_layout_parts_into, resolve_sidebar_split,
 };
 pub use lsp::{
     DiagnosticCode, DiagnosticCounts, DiagnosticPayload, DiagnosticRelatedInfo, DiagnosticSeverity,
@@ -109,13 +113,13 @@ pub use overlay::{
     filter_picker_items_local,
 };
 pub use render_frame::{
-    CompletionItemVisual, CompletionOverlayFrame, CursorVisual, DiagnosticUndercurlRect,
-    FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind, GitGutterMarkerVisual,
-    HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual,
-    OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect,
-    RenderFrame, RenderRow, RenderSpan, RenameOverlayFrame, ScrollbarVisual, SearchHighlightRect,
-    SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame,
-    TabBarFrame, TabItemVisual,
+    BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, CursorVisual,
+    DiagnosticUndercurlRect, FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind,
+    GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual,
+    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
+    PickerOverlayFrame, Rect, RenderFrame, RenderRow, RenderSpan, RenameOverlayFrame,
+    ScrollbarVisual, SearchHighlightRect, SelectionRect, SidebarFrame, SidebarRowVisual,
+    SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TabItemVisual, TermPaneRenderFrame,
 };
 pub use snippet::{
     DeclarativeSnippet, ParsedSnippet, ParsedTabStopGroup, SnippetCatalog, SnippetSession,
@@ -124,10 +128,18 @@ pub use snippet::{
 pub use syntax::{
     HighlightSpan, SyntaxHighlighter, SyntaxMode, ViewportHighlightCache, shift_highlight_spans,
 };
+pub use terminal::{
+    TermViewportSnapshot, TerminalCopyState, TerminalCursorShape, TerminalFileLinkTarget,
+    TerminalHoverLink, TerminalMouseMode, TerminalPromptMark, TerminalPromptMarkKind,
+    TerminalSelection, TerminalSessionState, TerminalVisibleLink, detect_file_line_at_col,
+    encode_terminal_input_bytes,
+};
 pub use theme::{Rgba8, Style, StyleAttrs, Theme, ThemeRole, syntax_role};
 pub use trust::{
     CommandBlockReason, CommandOrigin, TrustState, authorize_command, is_privileged_action,
     is_privileged_command_id,
 };
 pub use view::{ImePreedit, VerticalScroll, View};
-pub use workspace::{DividerLayout, Pane, PaneLayout, PaneNode, SplitAxis, Workspace};
+pub use workspace::{
+    DividerLayout, Pane, PaneItem, PaneLayout, PaneNode, SplitAxis, Workspace,
+};

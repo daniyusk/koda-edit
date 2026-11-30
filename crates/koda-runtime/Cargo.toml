@@ -33,6 +33,7 @@ koda-git = { path = "../koda-git" }
 koda-lsp = { path = "../koda-lsp" }
 koda-plugin = { path = "../koda-plugin", default-features = false }
 koda-syntax = { path = "../koda-syntax" }
+koda-term = { path = "../koda-term" }
 koda-text = { path = "../koda-text" }
 notify = { workspace = true }
 serde_json = { version = "1", features = ["raw_value"] }

@@ -36,7 +36,7 @@ use koda_core::{
     GitHeadInfo, GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding,
     LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
     LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch,
-    SyntaxMode, TrustState, parse_editor_config_toml,
+    SyntaxMode, TermId, TermViewportSnapshot, TrustState, parse_editor_config_toml,
 };
 use koda_git::GitTrust;
 use koda_plugin::{
@@ -48,6 +48,7 @@ use koda_text::{BufferSnapshot, ChangeSet, MatchSpan, PluginId, TextBuffer, Text
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::CoalescedWaker;
+use crate::term_hub::{TermJob, run_term_coordinator};
 use file_tree_worker::{FileTreeJob, run_file_tree_worker};
 use format_worker::{FormatJob, FormatRunTask, run_format_worker};
 use git_worker::{GitJob, run_git_worker};
@@ -492,6 +493,49 @@ pub enum WorkerJob {
         /// `false` = Lixeira do SO (`trash 5.2`); `true` = exclusão permanente.
         permanent: bool,
     },
+    /// Inicia uma nova sessão PTY gerenciada pelo `TermHub`.
+    TermSpawn {
+        /// Identificador da sessão.
+        term_id: TermId,
+        /// Colunas iniciais.
+        cols: u16,
+        /// Linhas iniciais.
+        rows: u16,
+        /// Diretório inicial opcional.
+        cwd: Option<PathBuf>,
+        /// Shell opcional configurado.
+        shell: Option<CompactString>,
+        /// Teto rígido de scrollback em bytes (`8 MiB` padrão).
+        max_scrollback_bytes: usize,
+    },
+    /// Encaminha bytes de entrada ao PTY de `term_id`.
+    TermInput {
+        /// Sessão alvo.
+        term_id: TermId,
+        /// Bytes crus.
+        bytes: Vec<u8>,
+    },
+    /// Redimensiona PTY e emulador de `term_id`.
+    TermResize {
+        /// Sessão alvo.
+        term_id: TermId,
+        /// Colunas.
+        cols: u16,
+        /// Linhas.
+        rows: u16,
+    },
+    /// Atualiza o deslocamento de scrollback do snapshot de `term_id`.
+    TermScroll {
+        /// Sessão alvo.
+        term_id: TermId,
+        /// Deslocamento em linhas acima do fundo.
+        scrollback_offset: usize,
+    },
+    /// Encerra a sessão PTY associada a `term_id`.
+    TermClose {
+        /// Sessão encerrada.
+        term_id: TermId,
+    },
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -824,6 +868,18 @@ pub enum WorkerEvent {
         /// Erro reportado, se houver.
         error: Option<CompactString>,
     },
+    /// Novo snapshot coalescido da janela visível do terminal `term_id`.
+    TermSnapshotUpdated {
+        /// Snapshot pronto para renderização zero-alloc.
+        snapshot: TermViewportSnapshot,
+    },
+    /// Notificação de que o processo filho do terminal `term_id` encerrou.
+    TermExited {
+        /// Terminal encerrado.
+        term_id: TermId,
+        /// Código de saída retornado pelo processo filho.
+        exit_code: Option<i32>,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -965,6 +1021,7 @@ pub struct WorkerHub {
     plugin_slot: Mutex<PluginLazyState>,
     git_slot: Mutex<GitLazyState>,
     file_tree_slot: Mutex<LazyWorkerSlot<FileTreeJob>>,
+    term_slot: Mutex<LazyWorkerSlot<TermJob>>,
     watch_ft_tx: SharedLazyTx<FileTreeJob>,
     watch_git_tx: SharedLazyTx<GitJob>,
     active_search_gen: Arc<AtomicU64>,
@@ -1041,6 +1098,7 @@ impl WorkerHub {
             plugin_slot: Mutex::new(PluginLazyState::default()),
             git_slot: Mutex::new(GitLazyState::default()),
             file_tree_slot: Mutex::new(LazyWorkerSlot::default()),
+            term_slot: Mutex::new(LazyWorkerSlot::default()),
             watch_ft_tx,
             watch_git_tx,
             active_search_gen,
@@ -1086,7 +1144,38 @@ impl WorkerHub {
         if self.file_tree_slot.lock().is_ok_and(|g| g.is_spawned()) {
             count += 1;
         }
+        if self.term_slot.lock().is_ok_and(|g| g.is_spawned()) {
+            count += 1;
+        }
         count
+    }
+
+    fn send_term(&self, job: TermJob, spawn_if_needed: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut slot) = self.term_slot.lock() else {
+            return;
+        };
+        if !spawn_if_needed {
+            if let Some(ref tx) = slot.tx {
+                let _ = tx.send(job);
+            }
+            return;
+        }
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        if let Some(tx) = slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<TermJob>();
+            let self_tx = tx.clone();
+            let handle = thread::Builder::new()
+                .name("koda-term-hub".to_owned())
+                .spawn(move || run_term_coordinator(rx, self_tx, event_tx, wake))
+                .ok();
+            (tx, handle)
+        }) {
+            let _ = tx.send(job);
+        }
     }
 
     fn send_search(&self, job: SearchJob) {
@@ -1903,6 +1992,58 @@ impl WorkerHub {
             WorkerJob::FileTreeDelete { path, permanent } => {
                 self.send_file_tree(FileTreeJob::Delete { path, permanent });
             }
+            WorkerJob::TermSpawn {
+                term_id,
+                cols,
+                rows,
+                cwd,
+                shell,
+                max_scrollback_bytes,
+            } => {
+                self.send_term(
+                    TermJob::Spawn {
+                        term_id,
+                        cols,
+                        rows,
+                        cwd,
+                        shell,
+                        max_scrollback_bytes,
+                    },
+                    true,
+                );
+            }
+            WorkerJob::TermInput { term_id, bytes } => {
+                self.send_term(TermJob::Input { term_id, bytes }, false);
+            }
+            WorkerJob::TermResize {
+                term_id,
+                cols,
+                rows,
+            } => {
+                self.send_term(
+                    TermJob::Resize {
+                        term_id,
+                        cols,
+                        rows,
+                    },
+                    false,
+                );
+            }
+            WorkerJob::TermScroll {
+                term_id,
+                scrollback_offset,
+            } => {
+                self.send_term(
+                    TermJob::Scroll {
+                        term_id,
+                        scrollback_offset,
+                    },
+                    false,
+                );
+            }
+            WorkerJob::TermClose { term_id } => {
+                self.send_term(TermJob::Close { term_id }, false);
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -1997,6 +2138,12 @@ impl WorkerHub {
             }
             s.handle.take()
         });
+        let term_handle = self.term_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.tx.take() {
+                let _ = tx.send(TermJob::Shutdown);
+            }
+            s.handle.take()
+        });
 
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
@@ -2014,6 +2161,7 @@ impl WorkerHub {
             plugin_handle,
             git_handle,
             file_tree_handle,
+            term_handle,
         ]
         .into_iter()
         .flatten()

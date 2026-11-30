@@ -675,6 +675,51 @@ impl TermGrid {
         self.hyperlinks.get(id)
     }
 
+    /// Linha absoluta da linha `0` do viewport para `scrollback_offset`.
+    #[inline]
+    #[must_use]
+    pub fn top_abs_line(&self, scrollback_offset: usize) -> u64 {
+        if self.modes.alt_screen {
+            return self.evicted_lines + self.scrollback.len() as u64;
+        }
+        let eff = scrollback_offset.min(self.scrollback.len());
+        let sb_start = self.scrollback.len() - eff;
+        self.evicted_lines + sb_start as u64
+    }
+
+    /// Coleta todos os links `OSC 8` visíveis para `scrollback_offset` como faixas
+    /// horizontais coalescidas `(row, start_col, end_col_excl, uri)`.
+    pub fn collect_visible_links_into(
+        &self,
+        scrollback_offset: usize,
+        out: &mut Vec<(u16, u16, u16, String)>,
+    ) {
+        out.clear();
+        if self.modes.alt_screen || self.cell_links.is_empty() || self.rows == 0 {
+            return;
+        }
+        let top_abs = self.top_abs_line(scrollback_offset);
+        let end_abs = top_abs + u64::from(self.rows);
+        for (&(abs, col), &id) in self.cell_links.range((top_abs, 0)..(end_abs, 0)) {
+            if col >= self.cols {
+                continue;
+            }
+            let row = (abs - top_abs) as u16;
+            let Some(entry) = self.hyperlinks.get(id) else {
+                continue;
+            };
+            if let Some((last_r, _, last_end, last_uri)) = out.last_mut()
+                && *last_r == row
+                && *last_end == col
+                && *last_uri == entry.uri
+            {
+                *last_end = col + 1;
+            } else {
+                out.push((row, col, col + 1, entry.uri.clone()));
+            }
+        }
+    }
+
     /// Referência somente-leitura à linha visível `row` (0-based na tela ativa).
     #[must_use]
     pub fn active_row(&self, row: u16) -> Option<&TermRow> {

@@ -13,7 +13,13 @@ use bitflags::bitflags;
 use compact_str::CompactString;
 
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
+use crate::arena::TermId;
 use crate::workspace::SplitAxis;
+
+#[inline]
+const fn dummy_term_id() -> TermId {
+    TermId::sentinel()
+}
 
 bitflags! {
     /// Flags de contexto avaliadas durante a resolução de atalhos.
@@ -60,6 +66,48 @@ pub enum FocusTarget {
     StatusBar,
     /// Sobreposição / diálogo / paleta.
     Overlay,
+    /// Sessão de terminal integrado ativa (encaminha teclas ao PTY, exceto `terminal.intercept_keys`).
+    Terminal(TermId),
+    /// Modo congelado de navegação, seleção e busca em um terminal integrado.
+    TerminalCopyMode(TermId),
+}
+
+impl FocusTarget {
+    /// Retorna `true` se o foco está em qualquer instância de terminal interativo.
+    #[inline]
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Terminal(_))
+    }
+
+    /// Retorna `true` se o foco está em `TerminalCopyMode`.
+    #[inline]
+    #[must_use]
+    pub const fn is_terminal_copy_mode(self) -> bool {
+        matches!(self, Self::TerminalCopyMode(_))
+    }
+
+    /// Retorna o [`TermId`] associado caso o foco esteja em `Terminal` ou `TerminalCopyMode`.
+    #[inline]
+    #[must_use]
+    pub const fn term_id(self) -> Option<TermId> {
+        match self {
+            Self::Terminal(id) | Self::TerminalCopyMode(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    const fn discriminant_tag(self) -> u8 {
+        match self {
+            Self::Editor => 0,
+            Self::Sidebar => 1,
+            Self::StatusBar => 2,
+            Self::Overlay => 3,
+            Self::Terminal(_) => 4,
+            Self::TerminalCopyMode(_) => 5,
+        }
+    }
 }
 
 /// Instantâneo de contexto avaliado pelo [`KeyResolver`] a cada evento de teclado.
@@ -141,7 +189,7 @@ impl ContextMatcher {
             return false;
         }
         if let Some(focus) = self.focus
-            && (focus as u8) != (ctx.focus as u8)
+            && focus.discriminant_tag() != ctx.focus.discriminant_tag()
         {
             return false;
         }
@@ -521,6 +569,7 @@ impl KeyResolver {
         r.bind(KeyStroke::char('p', ctrl_shift), Action::OpenCommandPalette);
         r.bind(KeyStroke::named(NamedKey::F(1), none), Action::OpenCommandPalette);
         r.bind(KeyStroke::char('z', Modifiers::ALT), Action::ToggleWordWrap);
+        r.bind(KeyStroke::char('`', ctrl), Action::ToggleTerminal);
         r.bind_with_context(
             KeyStroke::named(NamedKey::Escape, none),
             ContextMatcher::always().in_focus(FocusTarget::Overlay),
@@ -984,7 +1033,9 @@ pub fn parse_key_sequence(raw: &str) -> Option<Vec<KeyStroke>> {
     }
 }
 
-fn parse_single_key_stroke(raw: &str) -> Option<KeyStroke> {
+/// Analisa um único acorde textual (ex.: `"Ctrl+Shift+Space"` ou `"Ctrl+\`"`) em [`KeyStroke`].
+#[must_use]
+pub fn parse_single_key_stroke(raw: &str) -> Option<KeyStroke> {
     let mut mods = Modifiers::empty();
     let mut key_token: Option<&str> = None;
 
@@ -1069,6 +1120,12 @@ pub fn parse_context_matcher(raw: &str) -> Option<ContextMatcher> {
             "sidebar" if !negated => matcher = matcher.in_focus(FocusTarget::Sidebar),
             "overlay" if !negated => matcher = matcher.in_focus(FocusTarget::Overlay),
             "status_bar" if !negated => matcher = matcher.in_focus(FocusTarget::StatusBar),
+            "terminal" if !negated => {
+                matcher = matcher.in_focus(FocusTarget::Terminal(dummy_term_id()))
+            }
+            "terminal_copy_mode" if !negated => {
+                matcher = matcher.in_focus(FocusTarget::TerminalCopyMode(dummy_term_id()))
+            }
             "normal" if !negated => matcher = matcher.in_mode(EditorMode::Normal),
             "command_palette" if !negated => matcher = matcher.in_mode(EditorMode::CommandPalette),
             "has_selection" => {

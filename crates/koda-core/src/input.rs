@@ -13,7 +13,7 @@ use compact_str::CompactString;
 use koda_text::{ChangeSet, FoldCandidate, MatchSpan, PluginId, TextBuffer};
 
 use crate::action::{Action, KeyStroke, Modifiers};
-use crate::arena::DocumentId;
+use crate::arena::{DocumentId, TermId};
 use crate::config::{ConfigDiagnostic, EditorConfig};
 use crate::effect::{FormatTrigger, PluginMarkBatch};
 use crate::file_tree::DirEntryData;
@@ -24,6 +24,7 @@ use crate::lsp::{
 };
 use crate::overlay::{PickerItem, PickerKind};
 use crate::syntax::SyntaxMode;
+use crate::terminal::TermViewportSnapshot;
 use crate::trust::{CommandOrigin, TrustState};
 
 /// Eventos do ciclo de composição IME do sistema operacional.
@@ -431,6 +432,20 @@ pub enum InputEvent {
         created_or_renamed_path: Option<PathBuf>,
         /// Erro reportado pelo worker ou guarda de segurança, se houver.
         error: Option<CompactString>,
+    },
+    /// Atualização do estado de modificadores do teclado (`Ctrl`/`Shift`/`Alt`) para `Ctrl+Hover`.
+    ModifiersChanged(Modifiers),
+    /// Atualização coalescida de viewport vinda do [`koda_runtime::TermHub`].
+    TermSnapshotUpdated {
+        /// Novo snapshot da janela visível do terminal.
+        snapshot: TermViewportSnapshot,
+    },
+    /// Notificação de que o processo filho de `term_id` encerrou.
+    TermExited {
+        /// Identificador da sessão encerrada.
+        term_id: TermId,
+        /// Código de saída retornado pelo processo filho.
+        exit_code: Option<i32>,
     },
     /// Redimensionamento do viewport da janela em pixels.
     Resize {

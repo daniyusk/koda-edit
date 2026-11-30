@@ -11,7 +11,7 @@ use std::sync::Arc;
 use compact_str::CompactString;
 use koda_text::{BufferSnapshot, PluginId, PluginMarkSpec, TextEditEvent};
 
-use crate::arena::DocumentId;
+use crate::arena::{DocumentId, TermId};
 use crate::config::EditorConfig;
 use crate::lsp::{
     LspContentChange, LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp,
@@ -424,5 +424,69 @@ pub enum CoreEffect {
         path: PathBuf,
         /// `false` = Lixeira do SO (`trash 5.2`); `true` = exclusão permanente.
         permanent: bool,
+    },
+    /// Solicita ao `TermHub` iniciar uma nova sessão de terminal integrado com PTY nativo.
+    TermSpawn {
+        /// Identificador da sessão no `EditorCore`.
+        term_id: TermId,
+        /// Colunas iniciais.
+        cols: u16,
+        /// Linhas iniciais.
+        rows: u16,
+        /// Diretório inicial opcional.
+        cwd: Option<PathBuf>,
+        /// Shell opcional configurado em `[terminal].shell`.
+        shell: Option<CompactString>,
+        /// Teto rígido de scrollback em bytes (`8 MiB` padrão).
+        max_scrollback_bytes: usize,
+    },
+    /// Encaminha bytes crus (teclas, paste, respostas mouse SGR) ao PTY de `term_id`.
+    TermInput {
+        /// Terminal alvo.
+        term_id: TermId,
+        /// Bytes UTF-8/VT para escrita no PTY.
+        bytes: Vec<u8>,
+    },
+    /// Atualiza as dimensões do PTY e do emulador para `(cols, rows)`.
+    TermResize {
+        /// Terminal alvo.
+        term_id: TermId,
+        /// Nova largura em colunas.
+        cols: u16,
+        /// Nova altura em linhas.
+        rows: u16,
+    },
+    /// Atualiza o deslocamento de scrollback do snapshot gerado pelo `TermHub`.
+    TermScroll {
+        /// Terminal alvo.
+        term_id: TermId,
+        /// Deslocamento em linhas acima do fundo (`0` = ao vivo).
+        scrollback_offset: usize,
+    },
+    /// Encerra a sessão PTY associada a `term_id` (limpando threads e processos filhos).
+    TermClose {
+        /// Terminal encerrado.
+        term_id: TermId,
+    },
+    /// Abre um link externo validado na allowlist (`http`, `https`, `mailto`).
+    OpenExternalUrl {
+        /// URI validada.
+        url: String,
+    },
+    /// Abre um arquivo do disco e posiciona o cursor em `(line_1based, col_1based)`.
+    OpenFileAt {
+        /// Caminho do arquivo.
+        path: PathBuf,
+        /// Linha 1-based.
+        line: u32,
+        /// Coluna 1-based opcional.
+        col: Option<u32>,
+    },
+    /// Sincroniza a raiz do `SidebarDock` com o CWD atualizado via `OSC 7` / `OSC 9;9`.
+    SyncExplorerCwd {
+        /// Novo diretório de trabalho validado.
+        path: PathBuf,
+        /// Indica se o `SidebarDock` deve permanecer/ficar visível.
+        open_sidebar: bool,
     },
 }

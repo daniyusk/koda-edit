@@ -249,6 +249,91 @@ impl CellGrid {
         }
     }
 
+    /// Copia diretamente uma [`ScreenCell`] vinda de um [`koda_core::TermPaneRenderFrame`]
+    /// para `(dst_col, dst_row)` respeitando `clip_right`, saneamento de wide chars cortados nas
+    /// bordas e cópia de grafemas complexos da `src_overflow` para `self.overflow_arena` sem
+    /// alocações em regime estacionário.
+    #[expect(clippy::too_many_arguments)]
+    pub fn blit_term_cell(
+        &mut self,
+        dst_col: u16,
+        dst_row: u16,
+        clip_right: u16,
+        is_left_edge: bool,
+        src: &ScreenCell,
+        src_overflow: &[u8],
+        default_fg: PackedColor,
+        default_bg: PackedColor,
+    ) {
+        let limit = clip_right.min(self.cols);
+        if dst_col >= limit || dst_row >= self.rows {
+            return;
+        }
+        let fg = if src.fg.is_default() { default_fg } else { src.fg };
+        let bg = if src.bg.is_default() { default_bg } else { src.bg };
+        let (eff_fg, eff_bg) = if src.flags.contains(CellFlags::REVERSE) {
+            (bg, fg)
+        } else {
+            (fg, bg)
+        };
+
+        // Continuação partida na borda esquerda ou antes de base: limpa para espaço.
+        if src.flags.contains(CellFlags::CONTINUATION) {
+            if is_left_edge {
+                self.set_space(dst_col, dst_row, eff_fg, eff_bg);
+            }
+            return;
+        }
+
+        // Wide char cortado na borda direita: substitui por espaço limpo.
+        if src.flags.contains(CellFlags::WIDE) && dst_col + 1 >= limit {
+            self.set_space(dst_col, dst_row, eff_fg, eff_bg);
+            return;
+        }
+
+        self.clear_orphan_at(dst_col, dst_row);
+        if src.flags.contains(CellFlags::WIDE) {
+            self.clear_orphan_at(dst_col + 1, dst_row);
+        }
+
+        let (inline_utf8, inline_len) = if src.is_overflow() {
+            let (off, len) = src.overflow_range();
+            let slice = src_overflow.get(off..off + len).unwrap_or(b" ");
+            self.store_grapheme_bytes(slice)
+        } else {
+            (src.inline_utf8, src.inline_len)
+        };
+
+        let mut flags = src.flags;
+        flags.remove(CellFlags::REVERSE);
+
+        if let Some(dst) = self.cell_mut(dst_col, dst_row) {
+            *dst = ScreenCell {
+                fg: eff_fg,
+                bg: eff_bg,
+                ul: src.ul,
+                inline_utf8,
+                flags,
+                inline_len,
+                display_width: src.display_width,
+            };
+        }
+
+        if src.flags.contains(CellFlags::WIDE)
+            && let Some(cont) = self.cell_mut(dst_col + 1, dst_row)
+        {
+            *cont = ScreenCell {
+                fg: eff_fg,
+                bg: eff_bg,
+                ul: src.ul,
+                inline_utf8: [0; 8],
+                flags: CellFlags::CONTINUATION,
+                inline_len: 0,
+                display_width: 0,
+            };
+        }
+    }
+
     /// Escreve um grafema UAX #29 em `(col, row)` respeitando `clip_right`,
     /// teto de 2 células e limpeza de células `CONTINUATION` órfãs.
     ///

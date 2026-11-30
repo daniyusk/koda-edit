@@ -1304,6 +1304,7 @@ dependencies = [
  "koda-lsp",
  "koda-plugin",
  "koda-syntax",
+ "koda-term",
  "koda-text",
  "notify",
  "serde_json",

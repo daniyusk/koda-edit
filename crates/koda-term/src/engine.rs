@@ -108,6 +108,29 @@ impl VteGridEngine {
         self.grid.modes()
     }
 
+    /// Flags ativas no topo da pilha do protocolo Kitty Keyboard.
+    #[inline]
+    #[must_use]
+    pub fn kitty_flags(&self) -> u8 {
+        self.grid.kitty_flags()
+    }
+
+    /// Linha absoluta do topo do viewport para `scrollback_offset`.
+    #[inline]
+    #[must_use]
+    pub fn top_abs_line(&self, scrollback_offset: usize) -> u64 {
+        self.grid.top_abs_line(scrollback_offset)
+    }
+
+    /// Coleta todos os links `OSC 8` visíveis no viewport atual como faixas `(row, start_col, end_col_excl, uri)`.
+    pub fn collect_visible_links_into(
+        &self,
+        scrollback_offset: usize,
+        out: &mut Vec<(u16, u16, u16, String)>,
+    ) {
+        self.grid.collect_visible_links_into(scrollback_offset, out);
+    }
+
     /// Hyperlink associado à célula `(col, row)`, se houver.
     #[must_use]
     pub fn hyperlink_at(&self, scrollback_offset: usize, col: u16, row: u16) -> Option<&HyperlinkEntry> {

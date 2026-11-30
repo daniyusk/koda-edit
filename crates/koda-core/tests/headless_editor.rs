@@ -2702,3 +2702,306 @@ fn etapa4_syntax_gate_blocks_update_syntax_in_core_and_regex_replace_caps_select
         "esperado aviso de limite de 1 MiB na barra de status, obtido: {notice:?}"
     );
 }
+
+#[test]
+fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
+    use koda_core::{
+        FocusTarget, PaneItem, PackedColor, ScreenCell, TermViewportSnapshot,
+        TerminalMouseMode, TerminalPromptMark, TerminalPromptMarkKind, TerminalVisibleLink,
+    };
+
+    let measurer = MonospaceMeasurer::new(8.0, 4);
+    let mut core = EditorCore::new();
+    core.config_mut().line_height_px = 18.0;
+
+    // 1. ToggleTerminal abre o BottomDock, foca FocusTarget::Terminal e emite TermSpawn.
+    let spawn_effs = core.dispatch(InputEvent::Action(Action::ToggleTerminal), &measurer);
+    let term_id = spawn_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::TermSpawn { term_id, .. } => Some(*term_id),
+            _ => None,
+        })
+        .expect("ToggleTerminal deve emitir CoreEffect::TermSpawn");
+    assert_eq!(core.focus(), FocusTarget::Terminal(term_id));
+    assert!(core.bottom_dock().visible);
+
+    // 2. Enquanto não há PromptMarks, Ctrl+Shift+Up NÃO é interceptado e vai para o PTY.
+    let no_mark_up = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::ArrowUp, Modifiers::CTRL | Modifiers::SHIFT),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(
+        no_mark_up
+            .iter()
+            .any(|e| matches!(e, CoreEffect::TermInput { term_id: id, .. } if *id == term_id)),
+        "Ctrl+Shift+Up sem PromptMark deve ser encaminhado ao PTY"
+    );
+
+    // 3. Ctrl+C, Esc, Ctrl+D e Tab são SEMPRE encaminhados ao PTY em FocusTarget::Terminal.
+    for (stroke, expected) in [
+        (KeyStroke::char('c', Modifiers::CTRL), b"\x03".as_slice()),
+        (KeyStroke::named(NamedKey::Escape, Modifiers::empty()), b"\x1b".as_slice()),
+        (KeyStroke::char('d', Modifiers::CTRL), b"\x04".as_slice()),
+        (KeyStroke::named(NamedKey::Tab, Modifiers::empty()), b"\t".as_slice()),
+    ] {
+        let effs = core.dispatch(InputEvent::Key { stroke, text: None }, &measurer);
+        assert!(
+            effs.iter().any(
+                |e| matches!(e, CoreEffect::TermInput { term_id: id, bytes } if *id == term_id && bytes == expected)
+            ),
+            "tecla {stroke:?} deve chegar ao PTY como {expected:?}, recebido: {effs:?}"
+        );
+    }
+
+    // 4. Entrega snapshot com OSC 7 cwd, OSC 8 link, padrão `src/lib.rs:42:7` e OSC 133 PromptMarks.
+    let mut cells = vec![ScreenCell::default(); 80 * 10];
+    let write_text = |cells: &mut [ScreenCell], row: usize, col0: usize, s: &str| {
+        for (i, ch) in s.chars().enumerate() {
+            let mut buf = [0u8; 8];
+            let enc = ch.encode_utf8(&mut buf);
+            let len = enc.len() as u8;
+            cells[row * 80 + col0 + i] = ScreenCell {
+                inline_utf8: buf,
+                inline_len: len,
+                display_width: 1,
+                ..Default::default()
+            };
+        }
+    };
+    write_text(&mut cells, 0, 0, "$ echo hi");
+    write_text(&mut cells, 1, 0, "hello link");
+    write_text(&mut cells, 2, 0, "error at src/lib.rs:42:7");
+    let snap = TermViewportSnapshot {
+        term_id,
+        cols: 80,
+        rows: 10,
+        scrollback_len: 5,
+        scrollback_offset: 0,
+        top_abs_line: 5,
+        cells,
+        overflow_arena: Vec::new(),
+        cursor_col: 0,
+        cursor_row: 3,
+        cursor_visible: true,
+        cursor_shape: koda_core::TerminalCursorShape::Block,
+        alt_screen: false,
+        mouse_mode: TerminalMouseMode::Normal,
+        mouse_sgr: true,
+        bracketed_paste: true,
+        application_cursor: false,
+        kitty_flags: 0,
+        cwd: Some("/workspace/repo".to_owned()),
+        title: "zsh".to_owned(),
+        prompt_marks: vec![
+            TerminalPromptMark {
+                abs_line: 5,
+                col: 0,
+                kind: TerminalPromptMarkKind::PromptStart,
+                is_secondary: false,
+            },
+            TerminalPromptMark {
+                abs_line: 5,
+                col: 9,
+                kind: TerminalPromptMarkKind::ExecutionStart,
+                is_secondary: false,
+            },
+            TerminalPromptMark {
+                abs_line: 7,
+                col: 0,
+                kind: TerminalPromptMarkKind::CommandFinished { exit_code: Some(0) },
+                is_secondary: false,
+            },
+        ],
+        visible_links: vec![TerminalVisibleLink {
+            row: 1,
+            start_col: 6,
+            end_col_excl: 10,
+            uri: "https://example.com".to_owned(),
+        }],
+        exited: None,
+    };
+    let snap_effs = core.dispatch(InputEvent::TermSnapshotUpdated { snapshot: snap }, &measurer);
+    assert!(
+        snap_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::SyncExplorerCwd { path, .. } if path == std::path::Path::new("/workspace/repo"))),
+        "OSC 7 deve sincronizar CWD com SidebarDock quando sync_explorer_cwd = true"
+    );
+
+    // Projeta frame para popular HitLayout com TerminalArea.
+    let frame = core.build_render_frame((1000.0, 600.0), &measurer);
+    let dock = frame.bottom_dock.as_ref().expect("bottom dock frame");
+    let term_rect = dock.terminal.content_rect;
+
+    // 5. Agora com PromptMarks, Ctrl+Shift+Up dispara PrevPrompt -> TermScroll.
+    let prompt_effs = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::named(NamedKey::ArrowUp, Modifiers::CTRL | Modifiers::SHIFT),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(
+        prompt_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::TermScroll { term_id: id, .. } if *id == term_id)),
+        "Ctrl+Shift+Up com PromptMark deve pular para o prompt anterior via TermScroll"
+    );
+
+    // 6. CopyLastCommandOutput copia a linha entre ExecutionStart (5+1=6) e CommandFinished (7).
+    let cmd_out_effs = core.dispatch(
+        InputEvent::Action(Action::CopyLastCommandOutput),
+        &measurer,
+    );
+    assert!(
+        cmd_out_effs.iter().any(
+            |e| matches!(e, CoreEffect::SetClipboard(s) if s == "hello link")
+        ),
+        "CopyLastCommandOutput deve copiar a saída do último comando: {cmd_out_effs:?}"
+    );
+
+    // 7. Ctrl+Hover sobre OSC 8 e `src/lib.rs:42:7` popula link_preview na status bar, e Ctrl+Click abre alvo.
+    core.dispatch(InputEvent::ModifiersChanged(Modifiers::CTRL), &measurer);
+    let osc8_x = term_rect.x + 7.0 * 8.0 + 2.0;
+    let osc8_y = term_rect.y + 1.0 * 18.0 + 4.0;
+    core.dispatch(InputEvent::PointerMove { x: osc8_x, y: osc8_y }, &measurer);
+    let hover_frame = core.build_render_frame((1000.0, 600.0), &measurer);
+    assert_eq!(
+        hover_frame.status_bar.as_ref().and_then(|s| s.link_preview.as_deref()),
+        Some("https://example.com")
+    );
+    let click_osc8 = core.dispatch(
+        InputEvent::PointerDown {
+            x: osc8_x,
+            y: osc8_y,
+            mods: Modifiers::CTRL,
+            timestamp_ms: 100,
+        },
+        &measurer,
+    );
+    assert!(
+        click_osc8.iter().any(
+            |e| matches!(e, CoreEffect::OpenExternalUrl { url } if url == "https://example.com")
+        )
+    );
+
+    let file_x = term_rect.x + 11.0 * 8.0 + 2.0;
+    let file_y = term_rect.y + 2.0 * 18.0 + 4.0;
+    let click_file = core.dispatch(
+        InputEvent::PointerDown {
+            x: file_x,
+            y: file_y,
+            mods: Modifiers::CTRL,
+            timestamp_ms: 200,
+        },
+        &measurer,
+    );
+    assert!(click_file.iter().any(|e| matches!(
+        e,
+        CoreEffect::OpenFileAt { path, line: 42, col: Some(7) }
+        if *path == PathBuf::from("/workspace/repo").join("src/lib.rs")
+    )));
+
+    // 8. Shift+Drag sobrepõe mouse_mode e seleciona texto para Ctrl+Shift+C.
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: term_rect.x + 1.0,
+            y: term_rect.y + 18.0 + 2.0,
+            mods: Modifiers::SHIFT,
+            timestamp_ms: 300,
+        },
+        &measurer,
+    );
+    core.dispatch(
+        InputEvent::PointerDrag {
+            x: term_rect.x + 4.0 * 8.0 + 2.0,
+            y: term_rect.y + 18.0 + 2.0,
+        },
+        &measurer,
+    );
+    core.dispatch(InputEvent::PointerUp { x: 0.0, y: 0.0 }, &measurer);
+    let copy_effs = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('c', Modifiers::CTRL | Modifiers::SHIFT),
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(
+        copy_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::SetClipboard(s) if s == "hello")),
+        "Shift+Drag + Ctrl+Shift+C deve copiar seleção mesmo com mouse reporting ativo: {copy_effs:?}"
+    );
+
+    // 9. TerminalCopyMode: navegação, seleção 'v', yank 'y' e retorno ao shell.
+    core.dispatch(InputEvent::Action(Action::TerminalCopyMode), &measurer);
+    assert_eq!(core.focus(), FocusTarget::TerminalCopyMode(term_id));
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('g', Modifiers::empty()),
+            text: Some(CompactString::const_new("g")),
+        },
+        &measurer,
+    );
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('v', Modifiers::empty()),
+            text: Some(CompactString::const_new("v")),
+        },
+        &measurer,
+    );
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('l', Modifiers::empty()),
+            text: Some(CompactString::const_new("l")),
+        },
+        &measurer,
+    );
+    core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('l', Modifiers::empty()),
+            text: Some(CompactString::const_new("l")),
+        },
+        &measurer,
+    );
+    let yank_effs = core.dispatch(
+        InputEvent::Key {
+            stroke: KeyStroke::char('y', Modifiers::empty()),
+            text: Some(CompactString::const_new("y")),
+        },
+        &measurer,
+    );
+    assert!(
+        yank_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::SetClipboard(s) if s == "$ e")),
+        "Copy Mode yank deve copiar faixa selecionada e sair para Terminal: {yank_effs:?}"
+    );
+    assert_eq!(core.focus(), FocusTarget::Terminal(term_id));
+
+    // 10. TerminalInSplit cria aba PaneItem::Terminal na árvore BSP.
+    let split_effs = core.dispatch(InputEvent::Action(Action::TerminalInSplit), &measurer);
+    let split_tid = split_effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::TermSpawn { term_id: id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("TerminalInSplit deve spawnar segundo terminal");
+    assert_eq!(core.focus(), FocusTarget::Terminal(split_tid));
+    let split_frame = core.build_render_frame((1000.0, 600.0), &measurer);
+    assert_eq!(split_frame.terminal_panes.len(), 1);
+    assert!(
+        split_frame
+            .tab_bars
+            .iter()
+            .flat_map(|b| &b.tabs)
+            .any(|t| t.item == PaneItem::Terminal(split_tid))
+    );
+    let _ = PackedColor::DEFAULT;
+}

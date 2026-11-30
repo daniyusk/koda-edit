@@ -30,10 +30,10 @@ const GUTTER_RIGHT_PADDING_PX: f32 = 8.0;
 const STATUS_BAR_PADDING_X_PX: f32 = 10.0;
 
 /// Raio sutil dos retângulos de seleção e busca (pixels).
-const SELECTION_CORNER_RADIUS_PX: f32 = 2.0;
+pub(crate) const SELECTION_CORNER_RADIUS_PX: f32 = 2.0;
 
 /// Raio sutil dos cursores (pixels).
-const CURSOR_CORNER_RADIUS_PX: f32 = 0.5;
+pub(crate) const CURSOR_CORNER_RADIUS_PX: f32 = 0.5;
 
 /// Raio dos painéis de overlay (pixels).
 const OVERLAY_CORNER_RADIUS_PX: f32 = 6.0;
@@ -42,25 +42,25 @@ const OVERLAY_CORNER_RADIUS_PX: f32 = 6.0;
 const CONTROL_CORNER_RADIUS_PX: f32 = 4.0;
 
 /// Comprimento de onda lógico base do *undercurl* SDF (em 1x = `8.0 px`, em 2x = `16.0 px`).
-const BASE_UNDERCURL_WAVELENGTH_PX: f32 = 8.0;
+pub(crate) const BASE_UNDERCURL_WAVELENGTH_PX: f32 = 8.0;
 
 /// Altura lógica base da faixa de *undercurl* SDF (escalada por DPI).
-const BASE_UNDERCURL_HEIGHT_PX: f32 = 4.5;
+pub(crate) const BASE_UNDERCURL_HEIGHT_PX: f32 = 4.5;
 
 /// Espessura lógica base do traço do *undercurl* SDF (escalada por DPI).
-const BASE_UNDERCURL_STROKE_PX: f32 = 1.25;
+pub(crate) const BASE_UNDERCURL_STROKE_PX: f32 = 1.25;
 
 /// Construtor de instâncias GPU reutilizável entre frames.
 #[derive(Debug)]
 pub struct SceneBuilder {
-    quads: Vec<QuadInstance>,
+    pub(crate) quads: Vec<QuadInstance>,
     glyphs: Vec<GlyphInstance>,
     overlay_occluders: Vec<Rect>,
     scratch_left: String,
     scratch_right: String,
-    shaped_scratch: Vec<ShapedGlyph>,
-    cursor_visible: bool,
-    scale_factor: f32,
+    pub(crate) shaped_scratch: Vec<ShapedGlyph>,
+    pub(crate) cursor_visible: bool,
+    pub(crate) scale_factor: f32,
 }
 
 impl Default for SceneBuilder {
@@ -150,10 +150,18 @@ impl SceneBuilder {
         for pane in &frame.panes {
             self.emit_pane(pane, frame.divider_color, text, subpixel_lcd);
         }
+        for term in &frame.terminal_panes {
+            self.emit_term_pane(term, text, subpixel_lcd);
+        }
 
         // 2. Barras de abas por folha BSP.
         for tab_bar in &frame.tab_bars {
             self.emit_tab_bar(tab_bar, text, subpixel_lcd);
+        }
+
+        // 2b. Painel inferior ortogonal de terminais integrados (`BottomDock`).
+        if let Some(ref dock) = frame.bottom_dock {
+            self.emit_bottom_dock(dock, frame.divider_color, text, subpixel_lcd);
         }
 
         // 3. Divisores da árvore BSP entre painéis.
@@ -218,7 +226,7 @@ impl SceneBuilder {
         backend.render_frame(frame.clear_color, quads, glyphs)
     }
 
-    fn emit_tab_bar(
+    pub(crate) fn emit_tab_bar(
         &mut self,
         bar: &TabBarFrame,
         text: &mut TextSystem,
@@ -1861,6 +1869,11 @@ impl SceneBuilder {
         {
             let _ = write!(self.scratch_left, "  [{lsp}]");
         }
+        if let Some(ref link) = status.link_preview
+            && !link.is_empty()
+        {
+            let _ = write!(self.scratch_left, "  -> {link}");
+        }
 
         // Segmento direito: posição do cursor + multi-cursor + fim de linha.
         self.scratch_right.clear();
@@ -1960,7 +1973,7 @@ impl SceneBuilder {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn emit_shaped_glyphs(
+    pub(crate) fn emit_shaped_glyphs(
         &mut self,
         origin_x: f32,
         baseline_y: f32,
@@ -2035,7 +2048,7 @@ fn rect_intersects_any(r: Rect, occluders: &[Rect]) -> bool {
 }
 
 #[inline]
-fn compute_baseline_y(row_y: f32, row_height: f32, ascent: f32, descent: f32) -> f32 {
+pub(crate) fn compute_baseline_y(row_y: f32, row_height: f32, ascent: f32, descent: f32) -> f32 {
     let text_h = ascent + descent;
     let vertical_pad = ((row_height - text_h) * 0.5).max(0.0);
     row_y + vertical_pad + ascent
@@ -2051,7 +2064,7 @@ fn apply_dim(color: Rgba8, attrs: StyleAttrs) -> Rgba8 {
 }
 
 #[inline]
-fn clip_rect(rect: Rect, clip: Rect) -> Option<Rect> {
+pub(crate) fn clip_rect(rect: Rect, clip: Rect) -> Option<Rect> {
     let x0 = rect.x.max(clip.x);
     let y0 = rect.y.max(clip.y);
     let x1 = rect.right().min(clip.right());

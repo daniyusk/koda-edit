@@ -511,6 +511,20 @@ pub enum Action {
     /// Alterna a compactação automática de cadeias de diretório único (`auto_fold_dirs`).
     SidebarToggleAutoFoldDirs,
 
+    // --- Terminal Integrado e Copy Mode (Etapa 6C.2) ---
+    /// Abre, fecha ou foca o painel inferior do terminal integrado (`Ctrl+\``).
+    ToggleTerminal,
+    /// Abre uma nova sessão de terminal integrado dentro de um split BSP.
+    TerminalInSplit,
+    /// Entra no modo congelado de leitura/seleção/busca sobre o terminal (`Ctrl+Shift+Space`).
+    TerminalCopyMode,
+    /// Salta para o prompt anterior (`OSC 133;A`) no terminal focado (`Ctrl+Shift+Up`).
+    PrevPrompt,
+    /// Salta para o próximo prompt (`OSC 133;A`) no terminal focado (`Ctrl+Shift+Down`).
+    NextPrompt,
+    /// Copia a saída do último comando delimitado por `OSC 133` (`C..D`) para a área de transferência.
+    CopyLastCommandOutput,
+
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).
     Dynamic(CompactString),

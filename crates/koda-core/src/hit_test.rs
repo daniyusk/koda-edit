@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use koda_text::{ByteOffset, TextMeasurer, VisualSpanKind};
 
-use crate::arena::{BspNodeId, PaneId, ViewId};
+use crate::arena::{BspNodeId, PaneId, TermId, ViewId};
 use crate::overlay::FindField;
 use crate::render_frame::Rect;
 use crate::workspace::SplitAxis;
@@ -116,6 +116,38 @@ pub enum HitTarget {
     },
     /// Área livre da barra lateral (foca a sidebar sem ativar linha).
     SidebarArea,
+    /// Divisor horizontal acima do painel inferior de terminal (`BottomDock`).
+    BottomDockDivider {
+        /// Retângulo direito do workspace (`sidebar_right..viewport_right`).
+        area_bounds: Rect,
+    },
+    /// Botão `×` de fechamento em uma aba do `BottomDock`.
+    BottomDockTabClose {
+        /// Índice da aba no dock inferior.
+        tab_index: usize,
+    },
+    /// Corpo de uma aba de terminal no `BottomDock`.
+    BottomDockTabItem {
+        /// Índice da aba no dock inferior.
+        tab_index: usize,
+        /// Retângulo da aba na barra.
+        rect: Rect,
+    },
+    /// Área livre da barra de abas do `BottomDock`.
+    BottomDockTabBar,
+    /// Área de células de um terminal integrado (em `BottomDock` ou painel BSP).
+    TerminalArea {
+        /// Identificador da sessão de terminal.
+        term_id: TermId,
+        /// Painel BSP dono, ou `None` quando no `BottomDock`.
+        pane_id: Option<PaneId>,
+        /// Retângulo útil das células do terminal.
+        content_rect: Rect,
+        /// Largura nominal de uma célula em pixels.
+        cell_w: f32,
+        /// Altura nominal de uma linha em pixels.
+        cell_h: f32,
+    },
     /// Botão `×` de fechamento em uma aba de um painel BSP.
     TabClose {
         /// Painel folha dono da aba.
@@ -383,6 +415,7 @@ pub struct HitLayout {
     divider_regions: Vec<HitRegion>,
     scrollbar_regions: Vec<HitRegion>,
     sidebar_regions: Vec<HitRegion>,
+    terminal_regions: Vec<HitRegion>,
     sidebar_bounds: Option<Rect>,
     pane_rows: Vec<HitPaneRows>,
     pane_rows_pool: Vec<HitPaneRows>,
@@ -398,6 +431,7 @@ impl HitLayout {
         self.divider_regions.clear();
         self.scrollbar_regions.clear();
         self.sidebar_regions.clear();
+        self.terminal_regions.clear();
         self.sidebar_bounds = None;
         while let Some(mut pane) = self.pane_rows.pop() {
             pane.text_buf.clear();
@@ -519,6 +553,45 @@ impl HitLayout {
     pub fn push_overlay(&mut self, rect: Rect, target: HitTarget) {
         if !rect.is_empty() {
             self.overlay_regions.push(HitRegion { rect, target });
+        }
+    }
+
+    /// Registra uma região de área de terminal (abaixo de overlays/abas/divisores).
+    pub fn push_terminal_area(
+        &mut self,
+        term_id: TermId,
+        pane_id: Option<PaneId>,
+        content_rect: Rect,
+        cell_w: f32,
+        cell_h: f32,
+    ) {
+        if !content_rect.is_empty() {
+            self.terminal_regions.push(HitRegion {
+                rect: content_rect,
+                target: HitTarget::TerminalArea {
+                    term_id,
+                    pane_id,
+                    content_rect,
+                    cell_w,
+                    cell_h,
+                },
+            });
+        }
+    }
+
+    /// Registra o divisor horizontal do `BottomDock` com margem de hit [`DIVIDER_HIT_SLOP_PX`].
+    pub fn push_bottom_dock_divider(&mut self, visual_rect: Rect, area_bounds: Rect) {
+        let hit_rect = Rect::new(
+            visual_rect.x,
+            visual_rect.y - DIVIDER_HIT_SLOP_PX,
+            visual_rect.width,
+            visual_rect.height + DIVIDER_HIT_SLOP_PX * 2.0,
+        );
+        if !hit_rect.is_empty() {
+            self.divider_regions.push(HitRegion {
+                rect: hit_rect,
+                target: HitTarget::BottomDockDivider { area_bounds },
+            });
         }
     }
 
@@ -656,6 +729,14 @@ impl HitLayout {
         }
         if let Some(region) = self
             .sidebar_regions
+            .iter()
+            .rev()
+            .find(|r| r.rect.contains(x, y))
+        {
+            return Some(region.target);
+        }
+        if let Some(region) = self
+            .terminal_regions
             .iter()
             .rev()
             .find(|r| r.rect.contains(x, y))
@@ -802,6 +883,22 @@ pub enum DragState {
         axis: SplitAxis,
         /// Retângulo total do nó `Split`.
         split_bounds: Rect,
+    },
+    /// Arraste do divisor horizontal do painel inferior de terminal (`BottomDock`).
+    BottomDockDivider {
+        /// Retângulo total da região onde o dock reside.
+        area_bounds: Rect,
+    },
+    /// Seleção linear por mouse sobre células de um terminal integrado.
+    TerminalSelection {
+        /// Sessão de terminal onde a seleção iniciou.
+        term_id: TermId,
+        /// Retângulo útil das células do terminal.
+        content_rect: Rect,
+        /// Largura nominal de célula.
+        cell_w: f32,
+        /// Altura nominal de linha.
+        cell_h: f32,
     },
     /// Reordenação horizontal de uma aba dentro do seu painel folha.
     TabReorder {

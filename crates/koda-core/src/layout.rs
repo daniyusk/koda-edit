@@ -5,9 +5,24 @@
 //!   jamais altera o campo `ratio` de nenhum nó [`PaneNode::Split`] nem reordena abas de painéis folha.
 //! - Dividir ou fechar painéis BSP jamais redimensiona ou fecha a barra lateral.
 
-use crate::arena::{Arena, BspNodeId};
+use crate::arena::{Arena, BspNodeId, TermId};
 use crate::render_frame::Rect;
 use crate::workspace::{DividerLayout, PaneLayout, PaneNode, Workspace};
+
+/// Altura mínima padrão do painel inferior (`BottomDock`) em pixels lógicos.
+pub const BOTTOM_DOCK_MIN_HEIGHT_PX: f32 = 100.0;
+
+/// Altura máxima padrão do painel inferior (`BottomDock`) em pixels lógicos.
+pub const BOTTOM_DOCK_MAX_HEIGHT_PX: f32 = 600.0;
+
+/// Altura inicial padrão do painel inferior (`BottomDock`) em pixels lógicos.
+pub const BOTTOM_DOCK_DEFAULT_HEIGHT_PX: f32 = 240.0;
+
+/// Espessura visual do divisor horizontal do `BottomDock` em pixels lógicos.
+pub const BOTTOM_DOCK_DIVIDER_PX: f32 = 2.0;
+
+/// Altura mínima preservada para a área BSP acima do `BottomDock` (pixels lógicos).
+const MIN_BSP_HEIGHT_LOGICAL_PX: f32 = 80.0;
 
 /// Largura mínima da barra lateral em pixels lógicos.
 pub const SIDEBAR_MIN_WIDTH_PX: f32 = 160.0;
@@ -140,6 +155,130 @@ impl SidebarDock {
     }
 }
 
+/// Estado geométrico ortogonal do painel inferior de terminais (`BottomDock`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BottomDock {
+    /// Indica se o painel inferior está visível na tela.
+    pub visible: bool,
+    /// Altura atual em pixels lógicos (ou linhas em modo célula TUI).
+    pub height_logical_px: f32,
+    /// Altura mínima permitida.
+    pub min_height_px: f32,
+    /// Altura máxima permitida.
+    pub max_height_px: f32,
+    /// Sessões de terminal abertas como abas no dock inferior.
+    pub tabs: Vec<TermId>,
+    /// Índice da aba atualmente ativa dentro de `tabs`.
+    pub active_tab: usize,
+    /// Deslocamento horizontal de rolagem da barra de abas em pixels.
+    pub tab_scroll_x: f32,
+}
+
+impl Default for BottomDock {
+    #[inline]
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl BottomDock {
+    /// Cria um [`BottomDock`] com limites canônicos e altura padrão `240.0 px` lógicos.
+    #[must_use]
+    pub const fn new(visible: bool) -> Self {
+        Self {
+            visible,
+            height_logical_px: BOTTOM_DOCK_DEFAULT_HEIGHT_PX,
+            min_height_px: BOTTOM_DOCK_MIN_HEIGHT_PX,
+            max_height_px: BOTTOM_DOCK_MAX_HEIGHT_PX,
+            tabs: Vec::new(),
+            active_tab: 0,
+            tab_scroll_x: 0.0,
+        }
+    }
+
+    /// Configura limites em unidades de célula de terminal (`4..=40` linhas) para o frontend TUI.
+    #[inline]
+    pub fn set_cell_unit_bounds(&mut self, height_cells: f32) {
+        self.min_height_px = 4.0;
+        self.max_height_px = 40.0;
+        self.height_logical_px = if height_cells.is_finite() {
+            height_cells.clamp(4.0, 40.0)
+        } else {
+            10.0
+        };
+    }
+
+    /// Retorna o [`TermId`] da aba ativa do dock, se houver.
+    #[inline]
+    #[must_use]
+    pub fn active_term_id(&self) -> Option<TermId> {
+        self.tabs.get(self.active_tab).copied()
+    }
+
+    /// Alterna a visibilidade do dock retornando o novo estado.
+    #[inline]
+    pub fn toggle(&mut self) -> bool {
+        self.visible = !self.visible;
+        self.visible
+    }
+
+    /// Atualiza a altura lógica respeitando `[min_height_px, max_height_px]`.
+    #[inline]
+    pub fn set_height_logical(&mut self, height_logical_px: f32) -> f32 {
+        if height_logical_px.is_finite() {
+            self.height_logical_px = height_logical_px.clamp(self.min_height_px, self.max_height_px);
+        }
+        self.height_logical_px
+    }
+
+    /// Calcula a altura física em pixels do viewport para `scale_factor`.
+    #[inline]
+    #[must_use]
+    pub fn height_physical_px(&self, scale_factor: f32) -> f32 {
+        let sf = sanitize_scale(scale_factor);
+        (self.height_logical_px.clamp(self.min_height_px, self.max_height_px) * sf).round()
+    }
+
+    /// Divide `bounds` em `(bottom_dock_rect, divider_rect, top_bsp_rect)` preservando ortogonalidade.
+    #[must_use]
+    pub fn split_rect(&self, bounds: Rect, scale_factor: f32) -> (Option<Rect>, Option<Rect>, Rect) {
+        if !self.visible || self.tabs.is_empty() || bounds.is_empty() {
+            return (None, None, bounds);
+        }
+        let sf = sanitize_scale(scale_factor);
+        let is_cell = self.min_height_px < 20.0;
+        let divider_h = if is_cell {
+            1.0
+        } else {
+            (BOTTOM_DOCK_DIVIDER_PX * sf).round().max(1.0)
+        };
+        let min_top_h = if is_cell {
+            4.0
+        } else {
+            (MIN_BSP_HEIGHT_LOGICAL_PX * sf).round()
+        };
+        let max_allowed = (bounds.height - divider_h - min_top_h).max(0.0);
+        if max_allowed < if is_cell { 3.0 } else { 40.0 } {
+            return (None, None, bounds);
+        }
+
+        let dock_h = self.height_physical_px(sf).min(max_allowed);
+        let top_h = (bounds.height - divider_h - dock_h).max(0.0);
+        let top_rect = Rect::new(bounds.x, bounds.y, bounds.width, top_h);
+        let divider_rect = Rect::new(bounds.x, top_rect.bottom(), bounds.width, divider_h);
+        let dock_rect = Rect::new(bounds.x, divider_rect.bottom(), bounds.width, dock_h);
+        (Some(dock_rect), Some(divider_rect), top_rect)
+    }
+
+    /// Converte a coordenada vertical física `pointer_y` durante arraste do divisor em nova altura lógica.
+    #[inline]
+    pub fn resize_from_pointer_y(&mut self, pointer_y: f32, bounds_bottom: f32, scale_factor: f32) -> f32 {
+        let sf = sanitize_scale(scale_factor);
+        let logical = (bounds_bottom - pointer_y) / sf;
+        self.set_height_logical(logical)
+    }
+}
+
 /// Geometria completa resolvida por [`LayoutRoot::resolve`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedLayout {
@@ -147,6 +286,10 @@ pub struct ResolvedLayout {
     pub sidebar_rect: Option<Rect>,
     /// Retângulo visual do divisor vertical de `1 px` entre a sidebar e a área BSP.
     pub sidebar_divider_rect: Option<Rect>,
+    /// Retângulo do painel inferior `BottomDock`, quando visível.
+    pub bottom_dock_rect: Option<Rect>,
+    /// Retângulo do divisor horizontal acima do `BottomDock`, quando visível.
+    pub bottom_dock_divider_rect: Option<Rect>,
     /// Retângulo total entregue à árvore espacial BSP.
     pub bsp_rect: Rect,
     /// Retângulos resolvidos de todos os painéis folha BSP.
@@ -155,25 +298,45 @@ pub struct ResolvedLayout {
     pub dividers: Vec<DividerLayout>,
 }
 
-/// Raiz ortogonal do layout do editor envolvendo [`SidebarDock`] e a raiz [`PaneNode`] da BSP.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Raiz ortogonal do layout do editor envolvendo [`SidebarDock`], [`BottomDock`] e a raiz [`PaneNode`] da BSP.
+#[derive(Debug, Clone, PartialEq)]
 pub struct LayoutRoot {
     /// Barra lateral esquerda ortogonal à árvore BSP (`None` quando ausente/desacoplada).
     pub left_sidebar: Option<SidebarDock>,
+    /// Painel inferior ortogonal de terminais (`None` quando ausente/desacoplado).
+    pub bottom_dock: Option<BottomDock>,
     /// Nó raiz da árvore espacial BSP de documentos/abas.
     pub bsp: PaneNode,
 }
 
 impl LayoutRoot {
-    /// Constrói um [`LayoutRoot`] a partir de um [`SidebarDock`] opcional e do nó raiz [`PaneNode`] da BSP.
+    /// Constrói um [`LayoutRoot`] a partir de [`SidebarDock`] opcional e do nó raiz [`PaneNode`] da BSP.
     #[inline]
     #[must_use]
     pub const fn new(left_sidebar: Option<SidebarDock>, bsp: PaneNode) -> Self {
-        Self { left_sidebar, bsp }
+        Self {
+            left_sidebar,
+            bottom_dock: None,
+            bsp,
+        }
     }
 
-    /// Constrói um [`LayoutRoot`] instantâneo a partir de `sidebar` e do [`Workspace`] atual,
-    /// retornando `None` apenas quando o workspace ainda não possui nenhum painel BSP aberto.
+    /// Constrói um [`LayoutRoot`] com `left_sidebar` e `bottom_dock` ortogonais.
+    #[inline]
+    #[must_use]
+    pub const fn with_docks(
+        left_sidebar: Option<SidebarDock>,
+        bottom_dock: Option<BottomDock>,
+        bsp: PaneNode,
+    ) -> Self {
+        Self {
+            left_sidebar,
+            bottom_dock,
+            bsp,
+        }
+    }
+
+    /// Constrói um [`LayoutRoot`] instantâneo a partir de `sidebar` e do [`Workspace`] atual.
     #[inline]
     #[must_use]
     pub fn from_workspace(sidebar: Option<SidebarDock>, workspace: &Workspace) -> Option<Self> {
@@ -181,11 +344,12 @@ impl LayoutRoot {
         let bsp = *workspace.bsp_node(root_id)?;
         Some(Self {
             left_sidebar: sidebar,
+            bottom_dock: None,
             bsp,
         })
     }
 
-    /// Resolve a geometria da barra lateral, do seu divisor de `1 px` e de toda a sub-árvore BSP
+    /// Resolve a geometria da barra lateral, do `BottomDock` e de toda a sub-árvore BSP
     /// sem alterar nenhuma proporção interna dos nós [`PaneNode::Split`].
     #[must_use]
     pub fn resolve(
@@ -197,18 +361,24 @@ impl LayoutRoot {
     ) -> ResolvedLayout {
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
-        let (sidebar_rect, sidebar_divider_rect, bsp_rect) = self.resolve_into(
-            bounds,
-            workspace,
-            bsp_divider_px,
-            scale_factor,
-            &mut panes,
-            &mut dividers,
-        );
+        let (sidebar_rect, sidebar_divider_rect, bottom_dock_rect, bottom_dock_divider_rect, bsp_rect) =
+            resolve_layout_parts_into(
+                self.left_sidebar.as_ref(),
+                self.bottom_dock.as_ref(),
+                Some(self.bsp),
+                bounds,
+                workspace,
+                bsp_divider_px,
+                scale_factor,
+                &mut panes,
+                &mut dividers,
+            );
 
         ResolvedLayout {
             sidebar_rect,
             sidebar_divider_rect,
+            bottom_dock_rect,
+            bottom_dock_divider_rect,
             bsp_rect,
             panes,
             dividers,
@@ -225,13 +395,46 @@ impl LayoutRoot {
         panes: &mut Vec<PaneLayout>,
         dividers: &mut Vec<DividerLayout>,
     ) -> (Option<Rect>, Option<Rect>, Rect) {
-        let (sidebar_rect, sidebar_divider_rect, bsp_rect) =
-            resolve_sidebar_split(self.left_sidebar.as_ref(), bounds, scale_factor);
+        let (sb, sb_div, _, _, bsp_rect) = resolve_layout_parts_into(
+            self.left_sidebar.as_ref(),
+            self.bottom_dock.as_ref(),
+            Some(self.bsp),
+            bounds,
+            workspace,
+            bsp_divider_px,
+            scale_factor,
+            panes,
+            dividers,
+        );
+        (sb, sb_div, bsp_rect)
+    }
+}
 
-        panes.clear();
-        dividers.clear();
+/// Resolve por referência (`0` alocações) a sidebar, o `BottomDock` e a árvore BSP.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_layout_parts_into(
+    left_sidebar: Option<&SidebarDock>,
+    bottom_dock: Option<&BottomDock>,
+    bsp_root: Option<PaneNode>,
+    bounds: Rect,
+    workspace: &Workspace,
+    bsp_divider_px: f32,
+    scale_factor: f32,
+    panes: &mut Vec<PaneLayout>,
+    dividers: &mut Vec<DividerLayout>,
+) -> (Option<Rect>, Option<Rect>, Option<Rect>, Option<Rect>, Rect) {
+    let (sidebar_rect, sidebar_divider_rect, right_rect) =
+        resolve_sidebar_split(left_sidebar, bounds, scale_factor);
+    let (bottom_dock_rect, bottom_dock_divider_rect, bsp_rect) = match bottom_dock {
+        Some(dock) => dock.split_rect(right_rect, scale_factor),
+        None => (None, None, right_rect),
+    };
+
+    panes.clear();
+    dividers.clear();
+    if let Some(bsp) = bsp_root {
         layout_pane_node(
-            self.bsp,
+            bsp,
             workspace,
             workspace.bsp_nodes(),
             bsp_rect,
@@ -239,9 +442,15 @@ impl LayoutRoot {
             panes,
             dividers,
         );
-
-        (sidebar_rect, sidebar_divider_rect, bsp_rect)
     }
+
+    (
+        sidebar_rect,
+        sidebar_divider_rect,
+        bottom_dock_rect,
+        bottom_dock_divider_rect,
+        bsp_rect,
+    )
 }
 
 /// Resolve a divisão superior entre `sidebar` e a área BSP mesmo quando o workspace está vazio.
@@ -269,10 +478,10 @@ fn layout_pane_node(
 ) {
     match node {
         PaneNode::Leaf(pane_id) => {
-            if let Some(view_id) = workspace.pane(pane_id).and_then(|p| p.active_view_id()) {
+            if let Some(item) = workspace.pane(pane_id).and_then(|p| p.active_item()) {
                 leaves.push(PaneLayout {
                     pane_id,
-                    view_id,
+                    item,
                     rect: bounds,
                 });
             }

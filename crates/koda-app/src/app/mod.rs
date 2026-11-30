@@ -898,6 +898,71 @@ impl KodaApp {
                     self.workers
                         .submit(WorkerJob::FileTreeDelete { path, permanent });
                 }
+                CoreEffect::TermSpawn {
+                    term_id,
+                    cols,
+                    rows,
+                    cwd,
+                    shell,
+                    max_scrollback_bytes,
+                } => {
+                    self.workers.submit(WorkerJob::TermSpawn {
+                        term_id,
+                        cols,
+                        rows,
+                        cwd,
+                        shell,
+                        max_scrollback_bytes,
+                    });
+                }
+                CoreEffect::TermInput { term_id, bytes } => {
+                    self.workers.submit(WorkerJob::TermInput { term_id, bytes });
+                }
+                CoreEffect::TermResize {
+                    term_id,
+                    cols,
+                    rows,
+                } => {
+                    self.workers.submit(WorkerJob::TermResize {
+                        term_id,
+                        cols,
+                        rows,
+                    });
+                }
+                CoreEffect::TermScroll {
+                    term_id,
+                    scrollback_offset,
+                } => {
+                    self.workers.submit(WorkerJob::TermScroll {
+                        term_id,
+                        scrollback_offset,
+                    });
+                }
+                CoreEffect::TermClose { term_id } => {
+                    self.workers.submit(WorkerJob::TermClose { term_id });
+                }
+                CoreEffect::OpenExternalUrl { url } => {
+                    koda_runtime::open_external_url(&url);
+                }
+                CoreEffect::OpenFileAt { path, line, col } => {
+                    if !self
+                        .editor
+                        .prepare_or_jump_open_file_at(&path, line, col, &self.measurer)
+                        && path.is_file()
+                    {
+                        self.workers.submit(WorkerJob::OpenFile { path });
+                    }
+                }
+                CoreEffect::SyncExplorerCwd { path, open_sidebar } => {
+                    self.workspace_root = path.clone();
+                    self.workers.submit(WorkerJob::SetWorkspaceRoot {
+                        root: path.clone(),
+                    });
+                    self.workers.submit(WorkerJob::FileTreeSetRoot {
+                        root: path,
+                        open_sidebar,
+                    });
+                }
             }
         }
     }
@@ -1448,6 +1513,18 @@ impl KodaApp {
                         DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
                     );
                 }
+                WorkerEvent::TermSnapshotUpdated { snapshot } => {
+                    self.dispatch_core_event(
+                        InputEvent::TermSnapshotUpdated { snapshot },
+                        DirtyFlags::CONTENT | DirtyFlags::CURSOR,
+                    );
+                }
+                WorkerEvent::TermExited { term_id, exit_code } => {
+                    self.dispatch_core_event(
+                        InputEvent::TermExited { term_id, exit_code },
+                        DirtyFlags::CONTENT | DirtyFlags::CURSOR,
+                    );
+                }
                 WorkerEvent::IoError {
                     operation,
                     path,
@@ -1673,12 +1750,13 @@ impl KodaApp {
     fn render_now(&mut self) {
         self.redraw_in_flight = false;
 
-        if self.occluded || self.viewport_px.0 == 0 || self.viewport_px.1 == 0 {
+        if self.occluded
+            || self.viewport_px.0 == 0
+            || self.viewport_px.1 == 0
+            || self.backend.is_none()
+        {
             return;
         }
-        let Some(ref mut backend) = self.backend else {
-            return;
-        };
 
         self.dirty = DirtyFlags::empty();
 
@@ -1688,8 +1766,18 @@ impl KodaApp {
             Some(&mut self.syntax_ui),
             &mut self.render_frame,
         );
+        let mut pending_resizes = Vec::new();
+        self.editor
+            .drain_pending_terminal_resizes(&mut pending_resizes);
+        if !pending_resizes.is_empty() {
+            self.execute_effects(pending_resizes);
+        }
         let cursor_vis = !self.base_config.cursor_blink || self.blink.is_visible();
         self.scene.set_cursor_visible(cursor_vis);
+
+        let Some(ref mut backend) = self.backend else {
+            return;
+        };
 
         match self
             .scene
@@ -1858,7 +1946,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 }
             }
             WindowEvent::ModifiersChanged(new_mods) => {
+                let prev_ctrl = self.modifiers.contains(Modifiers::CTRL);
                 self.modifiers = translate_modifiers(new_mods.state());
+                let next_ctrl = self.modifiers.contains(Modifiers::CTRL);
+                let _ = self
+                    .editor
+                    .dispatch(InputEvent::ModifiersChanged(self.modifiers), &self.measurer);
+                if prev_ctrl != next_ctrl {
+                    self.dirty |= DirtyFlags::CONTENT;
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let Some(input_event) = translate_keyboard_event(&event, self.modifiers) {
@@ -1914,12 +2010,16 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             Some(HitTarget::PaneDivider {
                                 axis: SplitAxis::Vertical,
                                 ..
-                            }) => CursorIcon::NsResize,
+                            })
+                            | Some(HitTarget::BottomDockDivider { .. }) => CursorIcon::NsResize,
                             Some(HitTarget::SidebarRow { .. })
                             | Some(HitTarget::OverlayButton(_))
                             | Some(HitTarget::TabItem { .. })
-                            | Some(HitTarget::TabClose { .. }) => CursorIcon::Pointer,
+                            | Some(HitTarget::TabClose { .. })
+                            | Some(HitTarget::BottomDockTabItem { .. })
+                            | Some(HitTarget::BottomDockTabClose { .. }) => CursorIcon::Pointer,
                             Some(HitTarget::TextArea { .. })
+                            | Some(HitTarget::TerminalArea { .. })
                             | Some(HitTarget::FindInput { .. })
                             | Some(HitTarget::PickerInput { .. })
                             | Some(HitTarget::RenameInput { .. })
@@ -1936,7 +2036,8 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         .hit_layout()
                         .sidebar_bounds()
                         .is_some_and(|r| r.contains(self.cursor_pos_px.0, self.cursor_pos_px.1));
-                    if in_sidebar || prev_hover.is_some() {
+                    let in_terminal = matches!(hit, Some(HitTarget::TerminalArea { .. }));
+                    if in_sidebar || prev_hover.is_some() || (in_terminal && self.modifiers.contains(Modifiers::CTRL)) {
                         let _ = self.editor.dispatch(
                             InputEvent::PointerMove {
                                 x: self.cursor_pos_px.0,

@@ -359,6 +359,12 @@ impl TuiApp {
             Some(&mut self.syntax_ui),
             &mut self.render_frame,
         );
+        let mut pending_resizes = Vec::new();
+        self.editor
+            .drain_pending_terminal_resizes(&mut pending_resizes);
+        if !pending_resizes.is_empty() {
+            self.execute_effects(pending_resizes);
+        }
         let tab_size = self.editor.config().tab_size;
         let out = self.projector.project(&self.render_frame, &mut self.back, tab_size);
         let cursor_vis = !self.base_config.cursor_blink || self.cursor_blink_on;
@@ -985,6 +991,71 @@ impl TuiApp {
                     self.workers
                         .submit(WorkerJob::FileTreeDelete { path, permanent });
                 }
+                CoreEffect::TermSpawn {
+                    term_id,
+                    cols,
+                    rows,
+                    cwd,
+                    shell,
+                    max_scrollback_bytes,
+                } => {
+                    self.workers.submit(WorkerJob::TermSpawn {
+                        term_id,
+                        cols,
+                        rows,
+                        cwd,
+                        shell,
+                        max_scrollback_bytes,
+                    });
+                }
+                CoreEffect::TermInput { term_id, bytes } => {
+                    self.workers.submit(WorkerJob::TermInput { term_id, bytes });
+                }
+                CoreEffect::TermResize {
+                    term_id,
+                    cols,
+                    rows,
+                } => {
+                    self.workers.submit(WorkerJob::TermResize {
+                        term_id,
+                        cols,
+                        rows,
+                    });
+                }
+                CoreEffect::TermScroll {
+                    term_id,
+                    scrollback_offset,
+                } => {
+                    self.workers.submit(WorkerJob::TermScroll {
+                        term_id,
+                        scrollback_offset,
+                    });
+                }
+                CoreEffect::TermClose { term_id } => {
+                    self.workers.submit(WorkerJob::TermClose { term_id });
+                }
+                CoreEffect::OpenExternalUrl { url } => {
+                    koda_runtime::open_external_url(&url);
+                }
+                CoreEffect::OpenFileAt { path, line, col } => {
+                    if !self
+                        .editor
+                        .prepare_or_jump_open_file_at(&path, line, col, &self.measurer)
+                        && path.is_file()
+                    {
+                        self.workers.submit(WorkerJob::OpenFile { path });
+                    }
+                }
+                CoreEffect::SyncExplorerCwd { path, open_sidebar } => {
+                    self.workspace_root = path.clone();
+                    self.workers.submit(WorkerJob::SetWorkspaceRoot {
+                        root: path.clone(),
+                    });
+                    self.workers.submit(WorkerJob::FileTreeSetRoot {
+                        root: path,
+                        open_sidebar,
+                    });
+                }
             }
         }
     }
@@ -1450,6 +1521,12 @@ impl TuiApp {
                         created_or_renamed_path,
                         error,
                     });
+                }
+                WorkerEvent::TermSnapshotUpdated { snapshot } => {
+                    self.dispatch_core_event(InputEvent::TermSnapshotUpdated { snapshot });
+                }
+                WorkerEvent::TermExited { term_id, exit_code } => {
+                    self.dispatch_core_event(InputEvent::TermExited { term_id, exit_code });
                 }
                 WorkerEvent::IoError {
                     operation,

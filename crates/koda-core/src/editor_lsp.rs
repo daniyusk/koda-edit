@@ -1240,7 +1240,8 @@ impl EditorCore {
             pane.tabs
                 .iter()
                 .enumerate()
-                .find_map(|(tab_idx, &vid)| {
+                .find_map(|(tab_idx, &item)| {
+                    let vid = item.view_id()?;
                     self.workspace
                         .view(vid)
                         .is_some_and(|v| v.doc_id() == doc_id)
@@ -1255,7 +1256,7 @@ impl EditorCore {
             if let Some(active_pane) = self.workspace.active_pane()
                 && let Some(pane) = self.workspace.pane_mut(active_pane)
             {
-                pane.tabs.push(vid);
+                pane.tabs.push(crate::workspace::PaneItem::Editor(vid));
                 pane.active_tab = pane.tabs.len() - 1;
             }
             vid
@@ -1886,7 +1887,9 @@ impl EditorCore {
         let (layouts, _) = self
             .workspace
             .layout_panes(workspace_rect, self.config.pane_divider_px);
-        let layout = layouts.into_iter().find(|l| l.view_id == view_id)?;
+        let layout = layouts
+            .into_iter()
+            .find(|l| l.view_id() == Some(view_id))?;
         let (_, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
         let doc_id = self.workspace.view(view_id)?.doc_id();
         let total_lines = self.workspace.document(doc_id)?.buffer().line_count();

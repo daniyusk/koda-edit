@@ -10,14 +10,17 @@ use core::ops::Range;
 use compact_str::CompactString;
 use koda_text::{ByteOffset, VisualSpanKind};
 
-use crate::arena::{DocumentId, PaneId, ViewId};
+use crate::arena::{DocumentId, PaneId, TermId, ViewId};
+use crate::cell::ScreenCell;
 use crate::document::{LineEnding, Tier2IndexingState};
 use crate::folding::FoldIndicator;
 use crate::hit_test::OverlayButtonId;
 use crate::lsp::{DiagnosticCounts, DiagnosticSeverity};
 use crate::overlay::PickerKind;
+use crate::terminal::TerminalCursorShape;
 use crate::theme::{Rgba8, Style};
 use crate::trust::TrustState;
+use crate::workspace::PaneItem;
 
 /// Retângulo bidimensional em coordenadas de pixels do viewport.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -231,8 +234,8 @@ pub struct ScrollbarVisual {
 pub struct TabItemVisual {
     /// Índice da aba dentro do painel folha.
     pub index: usize,
-    /// Identificador da view associada.
-    pub view_id: ViewId,
+    /// Item associado (`Editor(ViewId)` ou `Terminal(TermId)`).
+    pub item: PaneItem,
     /// Retângulo completo da aba na barra.
     pub rect: Rect,
     /// Retângulo do botão de fechamento (`×`).
@@ -738,6 +741,72 @@ pub struct StatusBarFrame {
     pub lsp_status: Option<CompactString>,
     /// Branch ou SHA curto do `HEAD` Git lido passivamente (ex.: `"git:main"`), inclusive em `Restricted`.
     pub git_branch: Option<CompactString>,
+    /// Mensagem de preview opcional na barra de status (ex.: URI `OSC 8` ou `arquivo:linha` sob `Ctrl+Hover`).
+    pub link_preview: Option<CompactString>,
+}
+
+/// Quadro visual de um painel de terminal integrado (em `BottomDock` ou split BSP).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TermPaneRenderFrame {
+    /// Identificador da sessão de terminal.
+    pub term_id: TermId,
+    /// Painel BSP dono (`None` quando exibido no `BottomDock`).
+    pub pane_id: Option<PaneId>,
+    /// Indica se este terminal detém o foco de teclado (`Terminal` ou `TerminalCopyMode`).
+    pub is_focused: bool,
+    /// Indica se o terminal está em `TerminalCopyMode`.
+    pub is_copy_mode: bool,
+    /// Retângulo externo do painel de terminal.
+    pub bounds: Rect,
+    /// Retângulo útil da grade de células (clipping estrito).
+    pub content_rect: Rect,
+    /// Cor de fundo padrão do terminal.
+    pub background: Rgba8,
+    /// Cor padrão do texto.
+    pub default_fg: Rgba8,
+    /// Cor de fundo de seleções.
+    pub selection_bg: Rgba8,
+    /// Cor de destaque das ocorrências da busca em Copy Mode.
+    pub search_match_bg: Rgba8,
+    /// Cor da ocorrência atual da busca em Copy Mode.
+    pub search_current_bg: Rgba8,
+    /// Cor do cursor do terminal.
+    pub cursor_color: Rgba8,
+    /// Cor de sublinhado/link sob `Ctrl+Hover`.
+    pub link_color: Rgba8,
+    /// Largura da grade em colunas.
+    pub cols: u16,
+    /// Altura da grade em linhas.
+    pub rows: u16,
+    /// Largura nominal de uma célula em pixels.
+    pub cell_width_px: f32,
+    /// Altura nominal de uma linha em pixels.
+    pub cell_height_px: f32,
+    /// Células `(cols × rows)` de 24 B `Copy` recicladas por frame.
+    pub cells: Vec<ScreenCell>,
+    /// Arena UTF-8 de grafemas com > 8 bytes reciclada por frame.
+    pub overflow_arena: Vec<u8>,
+    /// Cursor visível `(col, row, shape)` do terminal ou do Copy Mode.
+    pub cursor: Option<(u16, u16, TerminalCursorShape)>,
+    /// Faixas horizontais selecionadas `(row, start_col, end_col_excl)`.
+    pub selection_ranges: Vec<(u16, u16, u16)>,
+    /// Ocorrências visíveis da busca em Copy Mode `(row, start_col, end_col_excl, is_current)`.
+    pub search_match_ranges: Vec<(u16, u16, u16, bool)>,
+    /// Faixa de link sublinhado sob `Ctrl+Hover` `(row, start_col, end_col_excl)`.
+    pub hovered_link_span: Option<(u16, u16, u16)>,
+}
+
+/// Quadro visual completo do painel inferior ortogonal (`BottomDock`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BottomDockFrame {
+    /// Retângulo total ocupado pelo dock.
+    pub bounds: Rect,
+    /// Retângulo do divisor horizontal acima do dock.
+    pub divider_rect: Rect,
+    /// Barra de abas dos terminais do dock.
+    pub tab_bar: TabBarFrame,
+    /// Conteúdo do terminal ativo no dock.
+    pub terminal: TermPaneRenderFrame,
 }
 
 /// Quadro completo e independente de GPU produzido por [`crate::EditorCore::build_render_frame`].
@@ -751,12 +820,16 @@ pub struct RenderFrame {
     pub divider_color: Rgba8,
     /// Painel lateral ortogonal do Explorador de Arquivos Virtualizado (`SidebarDock`), quando visível.
     pub sidebar: Option<SidebarFrame>,
+    /// Painel inferior ortogonal de terminais (`BottomDock`), quando visível.
+    pub bottom_dock: Option<BottomDockFrame>,
     /// Retângulos dos divisores BSP entre painéis divididos.
     pub dividers: Vec<Rect>,
     /// Barras de abas por painel BSP folha.
     pub tab_bars: Vec<TabBarFrame>,
-    /// Painéis folha visíveis com suas linhas, destaques de busca, seleções, cursores e scrollbar.
+    /// Painéis folha de edição visíveis com suas linhas, destaques de busca, seleções, cursores e scrollbar.
     pub panes: Vec<PaneRenderFrame>,
+    /// Painéis BSP folha cuja aba ativa é um terminal integrado.
+    pub terminal_panes: Vec<TermPaneRenderFrame>,
     /// Barra de status inferior (omitida apenas se a altura do viewport for insuficiente).
     pub status_bar: Option<StatusBarFrame>,
     /// Overlays flutuantes em ordem de Z-order (`Find/Replace`, `Command Palette`, `Quick Open`).

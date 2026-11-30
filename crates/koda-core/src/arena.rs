@@ -43,6 +43,16 @@ macro_rules! define_arena_id {
             pub const fn generation(self) -> u32 {
                 self.generation.get()
             }
+
+            /// Constrói uma sentinela estática em contextos `const`.
+            #[allow(dead_code)]
+            #[inline]
+            pub(crate) const fn sentinel() -> Self {
+                Self {
+                    index: 0,
+                    generation: NonZeroU32::MIN,
+                }
+            }
         }
 
         impl ArenaKey for $name {
@@ -90,6 +100,11 @@ define_arena_id!(
     BspNodeId
 );
 
+define_arena_id!(
+    /// Identificador geracional estável de uma sessão de terminal integrado no [`crate::EditorCore`].
+    TermId
+);
+
 // Contratos de layout em memória: 8 bytes com niche optimization para `Option<Id>`.
 const _: () = assert!(core::mem::size_of::<DocumentId>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<DocumentId>>() == 8);
@@ -99,6 +114,8 @@ const _: () = assert!(core::mem::size_of::<PaneId>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<PaneId>>() == 8);
 const _: () = assert!(core::mem::size_of::<BspNodeId>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<BspNodeId>>() == 8);
+const _: () = assert!(core::mem::size_of::<TermId>() == 8);
+const _: () = assert!(core::mem::size_of::<Option<TermId>>() == 8);
 
 #[derive(Debug, Clone)]
 enum Slot<T> {

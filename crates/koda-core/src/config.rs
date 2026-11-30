@@ -13,6 +13,9 @@ use std::sync::Arc;
 use compact_str::CompactString;
 use toml_spanner::{Arena, Item, Span, Table, Value};
 
+use crate::action::KeyStroke;
+use crate::keymap::parse_single_key_stroke;
+
 /// Predefinição de tema visual do editor.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThemePreset {
@@ -99,6 +102,56 @@ impl Default for TuiConfig {
             mouse_hover: false,
             osc52_max_bytes: 74_984,
             osc52_tmux_passthrough: Osc52TmuxPassthrough::Auto,
+        }
+    }
+}
+
+/// Lista padrão de atalhos interceptados enquanto o foco está em `FocusTarget::Terminal`.
+pub const DEFAULT_TERMINAL_INTERCEPT_KEYS: &[&str] = &[
+    "Ctrl+`",
+    "Ctrl+Shift+C",
+    "Ctrl+Shift+V",
+    "Ctrl+Shift+Up",
+    "Ctrl+Shift+Down",
+    "Ctrl+Shift+Space",
+    "Ctrl+PageUp",
+    "Ctrl+PageDown",
+];
+
+/// Configurações do terminal integrado nativo (`[terminal]` em `config.toml`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalConfig {
+    /// Caminho ou nome do shell preferencial (`None` = shell padrão do sistema).
+    pub shell: Option<CompactString>,
+    /// Teto rígido em bytes do histórico de scrollback aparado (padrão `8 MiB`).
+    pub scrollback_bytes: usize,
+    /// Sincroniza a raiz do `SidebarDock` ao receber `OSC 7`/`OSC 9;9` (padrão `true`).
+    pub sync_explorer_cwd: bool,
+    /// Altura padrão em pixels lógicos do painel inferior `BottomDock` (padrão `240.0`).
+    pub default_height_px: f32,
+    /// Atalhos textuais interceptados pelo editor mesmo com o terminal focado.
+    pub intercept_keys: Vec<CompactString>,
+    /// Versão pré-analisada de `intercept_keys` para avaliação `O(K)` sem alocação.
+    pub intercept_strokes: Vec<KeyStroke>,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        let intercept_keys: Vec<CompactString> = DEFAULT_TERMINAL_INTERCEPT_KEYS
+            .iter()
+            .map(|&s| CompactString::new(s))
+            .collect();
+        let intercept_strokes = intercept_keys
+            .iter()
+            .filter_map(|s| parse_single_key_stroke(s.as_str()))
+            .collect();
+        Self {
+            shell: None,
+            scrollback_bytes: 8 * 1024 * 1024,
+            sync_explorer_cwd: true,
+            default_height_px: 240.0,
+            intercept_keys,
+            intercept_strokes,
         }
     }
 }
@@ -214,6 +267,10 @@ pub struct EditorConfig {
     // --- Frontend Terminal Nativo da Fase 6B (ADR-008) ---
     /// Configurações do frontend TUI (`[tui]`).
     pub tui: TuiConfig,
+
+    // --- Terminal Integrado da Fase 6C (ADR-009) ---
+    /// Configurações do terminal integrado (`[terminal]`).
+    pub terminal: TerminalConfig,
 }
 
 impl Default for EditorConfig {
@@ -253,6 +310,7 @@ impl Default for EditorConfig {
             auto_fold_dirs: true,
             ui_scale_factor: 1.0,
             tui: TuiConfig::default(),
+            terminal: TerminalConfig::default(),
         }
     }
 }
@@ -299,7 +357,13 @@ pub const fn default_config_toml_template() -> &'static str {
         "escape_timeout_ms = 35        # 5..=5000\n",
         "mouse_hover = false\n",
         "osc52_max_bytes = 74984       # 0..=1048576\n",
-        "osc52_tmux_passthrough = \"auto\" # \"auto\" | \"raw\" | \"dcs\"\n",
+        "osc52_tmux_passthrough = \"auto\" # \"auto\" | \"raw\" | \"dcs\"\n\n",
+        "[terminal]\n",
+        "shell = \"\"                    # empty uses system default shell\n",
+        "scrollback_bytes = 8388608    # 8 MiB hard cap\n",
+        "sync_explorer_cwd = true\n",
+        "default_height_px = 240.0\n",
+        "intercept_keys = [\"Ctrl+`\", \"Ctrl+Shift+C\", \"Ctrl+Shift+V\", \"Ctrl+Shift+Up\", \"Ctrl+Shift+Down\", \"Ctrl+Shift+Space\", \"Ctrl+PageUp\", \"Ctrl+PageDown\"]\n",
     )
 }
 
@@ -405,6 +469,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [tui]",
+                    &mut diagnostics,
+                ),
+            },
+            "terminal" => match item.as_table() {
+                Some(table) => parse_terminal_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [terminal]",
                     &mut diagnostics,
                 ),
             },
@@ -1032,6 +1105,117 @@ fn parse_tui_section(
                 source,
                 key.span,
                 &format!("unknown key 'tui.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
+fn parse_terminal_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "shell" => match item.as_str() {
+                Some(s) => {
+                    let trimmed = s.trim();
+                    cfg.terminal.shell = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(CompactString::new(trimmed))
+                    };
+                }
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "terminal.shell must be a string",
+                    diagnostics,
+                ),
+            },
+            "scrollback_bytes" => match item.as_i64() {
+                Some(v) if (4_096..=64 * 1024 * 1024).contains(&v) => {
+                    cfg.terminal.scrollback_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "terminal.scrollback_bytes must be between 4096 and 67108864",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "terminal.scrollback_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            "sync_explorer_cwd" => match item.as_bool() {
+                Some(b) => cfg.terminal.sync_explorer_cwd = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "terminal.sync_explorer_cwd must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "default_height_px" => match item_as_f32(item) {
+                Some(v) if (80.0..=1200.0).contains(&v) => cfg.terminal.default_height_px = v,
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "terminal.default_height_px must be between 80.0 and 1200.0",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "terminal.default_height_px must be a number",
+                    diagnostics,
+                ),
+            },
+            "intercept_keys" => match item.as_array() {
+                Some(arr) => {
+                    let mut keys = Vec::new();
+                    let mut strokes = Vec::new();
+                    for elem in arr {
+                        match elem.as_str() {
+                            Some(raw) => match parse_single_key_stroke(raw) {
+                                Some(stroke) => {
+                                    keys.push(CompactString::new(raw));
+                                    strokes.push(stroke);
+                                }
+                                None => push_diag(
+                                    source,
+                                    elem.span(),
+                                    &format!("invalid key stroke '{raw}' in terminal.intercept_keys"),
+                                    diagnostics,
+                                ),
+                            },
+                            None => push_diag(
+                                source,
+                                elem.span(),
+                                "terminal.intercept_keys elements must be strings",
+                                diagnostics,
+                            ),
+                        }
+                    }
+                    cfg.terminal.intercept_keys = keys;
+                    cfg.terminal.intercept_strokes = strokes;
+                }
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "terminal.intercept_keys must be an array of strings",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                &format!("unknown key 'terminal.{other}'"),
                 diagnostics,
             ),
         }

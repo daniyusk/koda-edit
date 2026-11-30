@@ -9,11 +9,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod term_hub;
 pub mod ui_bridge;
 pub mod workers;
 
 pub use koda_plugin::{FormatterRegistry, WorkspaceTrustState};
-pub use ui_bridge::{SyntaxUiCache, apply_trust_and_catalog, resolve_config_path};
+pub use term_hub::TermHub;
+pub use ui_bridge::{SyntaxUiCache, apply_trust_and_catalog, open_external_url, resolve_config_path};
 pub use workers::{RegisteredPlugin, WorkerEvent, WorkerHub, WorkerJob};
 
 use core::fmt;

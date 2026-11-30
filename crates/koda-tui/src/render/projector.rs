@@ -6,10 +6,11 @@
 //! unitárias de terminal sem alocações na heap em *steady state*.
 
 use koda_core::{
-    CompletionOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame, FoldIndicator,
-    GitGutterMarkerKind, HoverCardFrame, MiniInputVisual, OverlayButtonVisual, OverlayFrame,
-    PaneRenderFrame, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, SidebarFrame,
-    SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TrustState,
+    BottomDockFrame, CompletionOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame,
+    FoldIndicator, GitGutterMarkerKind, HoverCardFrame, MiniInputVisual, OverlayButtonVisual,
+    OverlayFrame, PaneRenderFrame, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame,
+    SidebarFrame, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TermPaneRenderFrame,
+    TrustState,
 };
 use koda_text::VisualSpanKind;
 
@@ -72,6 +73,14 @@ impl FrameProjector {
             self.project_pane(pane, tab_size, grid, &mut out);
         }
 
+        for term in &frame.terminal_panes {
+            self.project_term_pane(term, grid, &mut out);
+        }
+
+        if let Some(dock) = &frame.bottom_dock {
+            self.project_bottom_dock(dock, frame.clear_color, grid, &mut out);
+        }
+
         if let Some(status_bar) = &frame.status_bar {
             self.project_status_bar(status_bar, frame.clear_color, grid);
         }
@@ -92,6 +101,9 @@ impl FrameProjector {
         }
         for div in &frame.dividers {
             self.box_grid.add_divider_rect(*div);
+        }
+        if let Some(dock) = &frame.bottom_dock {
+            self.box_grid.add_divider_rect(dock.divider_rect);
         }
         self.box_grid.fuse_adjacent_junctions();
 
@@ -892,6 +904,27 @@ impl FrameProjector {
                 PackedColor::DEFAULT,
                 CellFlags::empty(),
             );
+        } else if let Some(link) = &sb.link_preview {
+            cur_x = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                "  -> ",
+                fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+            let _ = grid.write_text_clipped(
+                cur_x,
+                ry0,
+                left_limit,
+                link,
+                warn_fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::UNDERLINE,
+            );
         } else if let Some(lsp) = &sb.lsp_status {
             cur_x = grid.write_text_clipped(
                 cur_x,
@@ -913,6 +946,118 @@ impl FrameProjector {
                 PackedColor::DEFAULT,
                 CellFlags::DIM,
             );
+        }
+    }
+
+    fn project_bottom_dock(
+        &self,
+        dock: &BottomDockFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        if !dock.tab_bar.rect.is_empty() {
+            self.project_tab_bar(&dock.tab_bar, clear_bg, grid);
+        }
+        self.project_term_pane(&dock.terminal, grid, out);
+    }
+
+    fn project_term_pane(
+        &self,
+        term: &TermPaneRenderFrame,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        let gcols = grid.cols();
+        let grows = grid.rows();
+        let (tx0, ty0, tx1, ty1) = rect_bounds(term.content_rect, gcols, grows);
+        if tx0 >= tx1 || ty0 >= ty1 {
+            return;
+        }
+        let default_fg = PackedColor::rgb(term.default_fg.r, term.default_fg.g, term.default_fg.b);
+        let default_bg = PackedColor::rgb(term.background.r, term.background.g, term.background.b);
+        grid.fill_rect(tx0, ty0, tx1, ty1, default_fg, default_bg);
+
+        let clip_cols = tx1 - tx0;
+        let clip_rows = ty1 - ty0;
+        let copy_cols = term.cols.min(clip_cols);
+        let copy_rows = term.rows.min(clip_rows);
+
+        for r in 0..copy_rows {
+            let dst_row = ty0 + r;
+            let row_start = usize::from(r) * usize::from(term.cols);
+            for c in 0..copy_cols {
+                let Some(src) = term.cells.get(row_start + usize::from(c)) else {
+                    break;
+                };
+                grid.blit_term_cell(
+                    tx0 + c,
+                    dst_row,
+                    tx1,
+                    c == 0,
+                    src,
+                    &term.overflow_arena,
+                    default_fg,
+                    default_bg,
+                );
+            }
+        }
+
+        // Ocorrências da busca em Copy Mode (`/`).
+        for &(row, c0, c1, is_current) in &term.search_match_ranges {
+            if row >= copy_rows {
+                continue;
+            }
+            let bg = if is_current {
+                term.search_current_bg
+            } else {
+                term.search_match_bg
+            };
+            let rx0 = (tx0 + c0).min(tx1);
+            let rx1 = (tx0 + c1).min(tx1);
+            if rx0 < rx1 {
+                grid.tint_bg_rect(rx0, ty0 + row, rx1, ty0 + row + 1, bg, term.background);
+            }
+        }
+
+        // Seleções por mouse ou Copy Mode.
+        for &(row, c0, c1) in &term.selection_ranges {
+            if row >= copy_rows {
+                continue;
+            }
+            let rx0 = (tx0 + c0).min(tx1);
+            let rx1 = (tx0 + c1).min(tx1);
+            if rx0 < rx1 {
+                grid.tint_bg_rect(
+                    rx0,
+                    ty0 + row,
+                    rx1,
+                    ty0 + row + 1,
+                    term.selection_bg,
+                    term.background,
+                );
+            }
+        }
+
+        // Sublinhado de link sob `Ctrl+Hover`.
+        if let Some((row, c0, c1)) = term.hovered_link_span
+            && row < copy_rows
+        {
+            let rx0 = (tx0 + c0).min(tx1);
+            let rx1 = (tx0 + c1).min(tx1);
+            if rx0 < rx1 {
+                let link_fg = PackedColor::rgb(term.link_color.r, term.link_color.g, term.link_color.b);
+                grid.apply_underline_span(rx0, rx1, ty0 + row, link_fg, CellFlags::UNDERLINE);
+            }
+        }
+
+        // Cursor visível quando focado.
+        if (term.is_focused || term.is_copy_mode)
+            && let Some((cur_col, cur_row, _)) = term.cursor
+            && cur_col < copy_cols
+            && cur_row < copy_rows
+        {
+            out.primary_cursor = Some((tx0 + cur_col, ty0 + cur_row));
         }
     }
 
@@ -1635,4 +1780,86 @@ fn str_display_width(s: &str) -> u16 {
         w = w.saturating_add(u16::from(koda_text::terminal_grapheme_width(g)));
     }
     w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use koda_core::{ArenaKey, Rgba8, ScreenCell, TermId, TerminalCursorShape};
+
+    #[test]
+    fn tui_projector_blits_terminal_wide_chars_clipped_and_overflow_entries() {
+        let mut projector = FrameProjector::new();
+        let mut grid = CellGrid::new(20, 6);
+
+        let mut cells = vec![ScreenCell::default(); 6 * 2];
+        // Col 0: continuation órfã -> deve ser limpa para espaço.
+        cells[0].flags |= CellFlags::CONTINUATION;
+        // Col 1..=2: caractere wide + continuation.
+        let ch_bytes = "界".as_bytes();
+        cells[1].inline_utf8[..ch_bytes.len()].copy_from_slice(ch_bytes);
+        cells[1].inline_len = ch_bytes.len() as u8;
+        cells[1].display_width = 2;
+        cells[1].flags |= CellFlags::WIDE;
+        cells[2].flags |= CellFlags::CONTINUATION;
+        // Col 3: grafema complexo na overflow_arena (>8 B).
+        let emoji = "👨\u{200d}👩\u{200d}👧";
+        let overflow = emoji.as_bytes().to_vec();
+        let o = 0u32.to_ne_bytes();
+        let l = (overflow.len() as u32).to_ne_bytes();
+        cells[3] = ScreenCell {
+            inline_utf8: [o[0], o[1], o[2], o[3], l[0], l[1], l[2], l[3]],
+            inline_len: koda_core::OVERFLOW_LEN_SENTINEL,
+            display_width: 2,
+            flags: CellFlags::WIDE | CellFlags::COMPLEX_GRAPHEME,
+            ..Default::default()
+        };
+        cells[4].flags |= CellFlags::CONTINUATION;
+        // Col 5: wide char exatamente na borda direita (`clip_right = tx1 = 6`) -> virará espaço.
+        cells[5].inline_utf8[..ch_bytes.len()].copy_from_slice(ch_bytes);
+        cells[5].inline_len = ch_bytes.len() as u8;
+        cells[5].display_width = 2;
+        cells[5].flags |= CellFlags::WIDE;
+
+        let term = TermPaneRenderFrame {
+            term_id: TermId::from_parts(1, core::num::NonZeroU32::MIN),
+            pane_id: None,
+            is_focused: true,
+            is_copy_mode: false,
+            bounds: Rect::new(2.0, 1.0, 6.0, 2.0),
+            content_rect: Rect::new(2.0, 1.0, 6.0, 2.0),
+            background: Rgba8::rgb(16, 18, 24),
+            default_fg: Rgba8::rgb(220, 224, 232),
+            selection_bg: Rgba8::rgb(60, 80, 120),
+            search_match_bg: Rgba8::rgb(90, 90, 40),
+            search_current_bg: Rgba8::rgb(140, 110, 40),
+            cursor_color: Rgba8::rgb(255, 255, 255),
+            link_color: Rgba8::rgb(100, 180, 255),
+            cols: 6,
+            rows: 2,
+            cell_width_px: 1.0,
+            cell_height_px: 1.0,
+            cells,
+            overflow_arena: overflow,
+            cursor: Some((1, 0, TerminalCursorShape::Block)),
+            selection_ranges: Vec::new(),
+            search_match_ranges: Vec::new(),
+            hovered_link_span: None,
+        };
+
+        let mut frame = RenderFrame {
+            clear_color: Rgba8::rgb(16, 18, 24),
+            viewport_px: (20.0, 6.0),
+            ..Default::default()
+        };
+        frame.terminal_panes.push(term);
+
+        let out = projector.project(&frame, &mut grid, 4);
+        assert_eq!(out.primary_cursor, Some((3, 1)));
+        assert_eq!(grid.cell_str(grid.cell(2, 1).unwrap()), " ");
+        assert_eq!(grid.cell_str(grid.cell(3, 1).unwrap()), "界");
+        assert!(grid.cell(4, 1).unwrap().flags.contains(CellFlags::CONTINUATION));
+        assert_eq!(grid.cell_str(grid.cell(5, 1).unwrap()), emoji);
+        assert_eq!(grid.cell_str(grid.cell(7, 1).unwrap()), " ");
+    }
 }

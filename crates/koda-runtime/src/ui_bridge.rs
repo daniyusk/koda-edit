@@ -297,3 +297,46 @@ pub fn apply_trust_and_catalog(
 
     (next_trust, effects)
 }
+
+/// Abre uma URL externa validando estritamente a allowlist (`http://`, `https://`, `mailto:`)
+/// e disparando o abridor nativo do SO **sem** shell intermediário (`sh -c`/`cmd /C`).
+pub fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let allowed =
+        lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:");
+    if !allowed {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg(trimmed)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}

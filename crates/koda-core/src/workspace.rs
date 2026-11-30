@@ -12,10 +12,41 @@ use std::path::{Path, PathBuf};
 
 use koda_text::{ChangeSet, TextBuffer, TextEditEvent};
 
-use crate::arena::{Arena, BspNodeId, DocumentId, PaneId, ViewId};
+use crate::arena::{Arena, BspNodeId, DocumentId, PaneId, TermId, ViewId};
 use crate::document::Document;
 use crate::render_frame::Rect;
 use crate::view::View;
+
+/// Conteúdo exibido em uma aba de um painel folha BSP ([`Pane`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneItem {
+    /// Aba de edição de texto referenciando uma [`View`].
+    Editor(ViewId),
+    /// Aba de terminal integrado referenciando uma sessão [`TermId`].
+    Terminal(TermId),
+}
+
+impl PaneItem {
+    /// Retorna o [`ViewId`] caso seja uma aba de editor.
+    #[inline]
+    #[must_use]
+    pub const fn view_id(self) -> Option<ViewId> {
+        match self {
+            Self::Editor(v) => Some(v),
+            Self::Terminal(_) => None,
+        }
+    }
+
+    /// Retorna o [`TermId`] caso seja uma aba de terminal.
+    #[inline]
+    #[must_use]
+    pub const fn term_id(self) -> Option<TermId> {
+        match self {
+            Self::Terminal(t) => Some(t),
+            Self::Editor(_) => None,
+        }
+    }
+}
 
 /// Eixo de divisão espacial de um nó [`PaneNode::Split`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,13 +57,13 @@ pub enum SplitAxis {
     Vertical,
 }
 
-/// Painel folha da árvore BSP contendo uma pilha de abas ([`ViewId`]).
+/// Painel folha da árvore BSP contendo uma pilha de abas ([`PaneItem`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pane {
     /// Identificador geracional deste painel folha.
     pub id: PaneId,
-    /// Lista ordenada de views abertas como abas neste painel.
-    pub tabs: Vec<ViewId>,
+    /// Lista ordenada de itens (views ou terminais) abertos como abas neste painel.
+    pub tabs: Vec<PaneItem>,
     /// Índice da aba atualmente ativa dentro de `tabs`.
     pub active_tab: usize,
     /// Deslocamento horizontal de rolagem da barra de abas em pixels.
@@ -40,21 +71,39 @@ pub struct Pane {
 }
 
 impl Pane {
-    /// Cria um [`Pane`] com uma única aba inicial.
+    /// Cria um [`Pane`] com uma única aba inicial de editor.
     #[inline]
     pub fn new(id: PaneId, initial_view: ViewId) -> Self {
+        Self::with_item(id, PaneItem::Editor(initial_view))
+    }
+
+    /// Cria um [`Pane`] com um [`PaneItem`] inicial (editor ou terminal).
+    #[inline]
+    pub fn with_item(id: PaneId, initial_item: PaneItem) -> Self {
         Self {
             id,
-            tabs: vec![initial_view],
+            tabs: vec![initial_item],
             active_tab: 0,
             tab_scroll_x: 0.0,
         }
     }
 
-    /// Retorna o [`ViewId`] da aba atualmente ativa neste painel.
+    /// Retorna o [`PaneItem`] da aba atualmente ativa neste painel.
+    #[inline]
+    pub fn active_item(&self) -> Option<PaneItem> {
+        self.tabs.get(self.active_tab).copied()
+    }
+
+    /// Retorna o [`ViewId`] da aba atualmente ativa neste painel (se for editor).
     #[inline]
     pub fn active_view_id(&self) -> Option<ViewId> {
-        self.tabs.get(self.active_tab).copied()
+        self.active_item()?.view_id()
+    }
+
+    /// Retorna o [`TermId`] da aba atualmente ativa neste painel (se for terminal).
+    #[inline]
+    pub fn active_term_id(&self) -> Option<TermId> {
+        self.active_item()?.term_id()
     }
 }
 
@@ -81,10 +130,26 @@ pub enum PaneNode {
 pub struct PaneLayout {
     /// Identificador do [`Pane`] folha na arena `panes`.
     pub pane_id: PaneId,
-    /// Identificador da [`View`] da aba ativa contida neste painel.
-    pub view_id: ViewId,
+    /// Item ativo (`Editor(ViewId)` ou `Terminal(TermId)`) exibido neste painel.
+    pub item: PaneItem,
     /// Retângulo atribuído ao painel dentro do viewport.
     pub rect: Rect,
+}
+
+impl PaneLayout {
+    /// Retorna o [`ViewId`] ativo quando este painel exibe um editor.
+    #[inline]
+    #[must_use]
+    pub const fn view_id(self) -> Option<ViewId> {
+        self.item.view_id()
+    }
+
+    /// Retorna o [`TermId`] ativo quando este painel exibe um terminal.
+    #[inline]
+    #[must_use]
+    pub const fn term_id(self) -> Option<TermId> {
+        self.item.term_id()
+    }
 }
 
 /// Geometria resolvida de um divisor BSP entre duas sub-árvores.
@@ -184,6 +249,19 @@ impl Workspace {
     #[inline]
     pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
         self.panes.get_mut(id)
+    }
+
+    /// Retorna o [`PaneItem`] da aba ativa no painel folha atualmente focado.
+    #[inline]
+    pub fn active_pane_item(&self) -> Option<PaneItem> {
+        let pane_id = self.active_pane?;
+        self.panes.get(pane_id)?.active_item()
+    }
+
+    /// Retorna o [`TermId`] da aba ativa se for um terminal integrado.
+    #[inline]
+    pub fn active_terminal_id(&self) -> Option<TermId> {
+        self.active_pane_item()?.term_id()
     }
 
     /// Retorna o [`ViewId`] da aba ativa no painel folha atualmente focado.
@@ -286,8 +364,9 @@ impl Workspace {
             && let Some(active_pane_id) = self.active_pane
             && let Some(pane) = self.panes.get(active_pane_id)
         {
-            for (idx, &vid) in pane.tabs.iter().enumerate() {
-                if let Some(v) = self.views.get(vid)
+            for (idx, &item) in pane.tabs.iter().enumerate() {
+                if let PaneItem::Editor(vid) = item
+                    && let Some(v) = self.views.get(vid)
                     && let Some(doc) = self.documents.get(v.doc_id())
                     && doc.path().is_some_and(|p| paths_match(p, target_path))
                 {
@@ -311,7 +390,7 @@ impl Workspace {
         {
             let old_doc_id = self.views.get(old_view_id).map(View::doc_id);
             if let Some(pane) = self.panes.get_mut(active_pane_id) {
-                pane.tabs[0] = view_id;
+                pane.tabs[0] = PaneItem::Editor(view_id);
                 pane.active_tab = 0;
                 pane.tab_scroll_x = 0.0;
             }
@@ -337,26 +416,36 @@ impl Workspace {
         true
     }
 
-    /// Avança para a próxima aba no painel ativo (`Ctrl+Tab`).
-    pub fn next_tab(&mut self) -> Option<ViewId> {
+    /// Avança para a próxima aba no painel ativo (`Ctrl+Tab`), retornando o item ativado.
+    pub fn next_tab_item(&mut self) -> Option<PaneItem> {
         let pane_id = self.active_pane?;
         let pane = self.panes.get_mut(pane_id)?;
         if pane.tabs.is_empty() {
             return None;
         }
         pane.active_tab = (pane.active_tab + 1) % pane.tabs.len();
-        pane.active_view_id()
+        pane.active_item()
     }
 
-    /// Retorna para a aba anterior no painel ativo (`Ctrl+Shift+Tab`).
-    pub fn prev_tab(&mut self) -> Option<ViewId> {
+    /// Retorna para a aba anterior no painel ativo (`Ctrl+Shift+Tab`), retornando o item ativado.
+    pub fn prev_tab_item(&mut self) -> Option<PaneItem> {
         let pane_id = self.active_pane?;
         let pane = self.panes.get_mut(pane_id)?;
         if pane.tabs.is_empty() {
             return None;
         }
         pane.active_tab = (pane.active_tab + pane.tabs.len() - 1) % pane.tabs.len();
-        pane.active_view_id()
+        pane.active_item()
+    }
+
+    /// Avança para a próxima aba no painel ativo (`Ctrl+Tab`).
+    pub fn next_tab(&mut self) -> Option<ViewId> {
+        self.next_tab_item()?.view_id()
+    }
+
+    /// Retorna para a aba anterior no painel ativo (`Ctrl+Shift+Tab`).
+    pub fn prev_tab(&mut self) -> Option<ViewId> {
+        self.prev_tab_item()?.view_id()
     }
 
     /// Reordena a aba na posição `from_idx` para `to_idx` dentro de `pane_id`,
@@ -368,11 +457,11 @@ impl Workspace {
         if from_idx >= pane.tabs.len() || to_idx >= pane.tabs.len() || from_idx == to_idx {
             return false;
         }
-        let active_view = pane.active_view_id();
+        let active_item = pane.active_item();
         let moved = pane.tabs.remove(from_idx);
         pane.tabs.insert(to_idx, moved);
-        if let Some(av) = active_view
-            && let Some(pos) = pane.tabs.iter().position(|&v| v == av)
+        if let Some(ai) = active_item
+            && let Some(pos) = pane.tabs.iter().position(|&item| item == ai)
         {
             pane.active_tab = pos;
         }
@@ -388,12 +477,12 @@ impl Workspace {
         }
     }
 
-    /// Fecha a aba `tab_index` dentro de `pane_id`.
+    /// Fecha a aba `tab_index` dentro de `pane_id`, retornando o [`PaneItem`] removido.
     ///
     /// Se era a última aba de um painel dividido, colapsa o nó BSP pai promovendo
     /// o irmão sobrevivente. Se era a última aba do único painel do workspace,
-    /// substitui por um documento vazio (ou remove se o documento já era vazio/sem caminho).
-    pub fn close_tab(&mut self, pane_id: PaneId, tab_index: usize) -> Option<ViewId> {
+    /// substitui por um documento vazio.
+    pub fn close_tab_item(&mut self, pane_id: PaneId, tab_index: usize) -> Option<PaneItem> {
         let tabs_len = self.panes.get(pane_id)?.tabs.len();
         if tab_index >= tabs_len {
             return None;
@@ -401,58 +490,74 @@ impl Workspace {
         if tabs_len == 1 {
             // Se existe outro painel BSP, colapsa este painel folha.
             if self.panes.len() > 1 {
-                let removed = self.close_pane(pane_id);
+                let removed = self.close_pane_items(pane_id);
                 return removed.into_iter().next();
             }
-            // Última aba do único painel: fecha o documento atual e abre um untitled limpo.
-            let old_view_id = self.panes.get(pane_id)?.tabs[0];
-            let old_doc_id = self.views.get(old_view_id).map(View::doc_id);
+            // Última aba do único painel: fecha o item atual e abre um untitled limpo.
+            let old_item = self.panes.get(pane_id)?.tabs[0];
             let fresh_doc = self.create_empty_document();
             let fresh_view = self
                 .create_view(fresh_doc)
                 .expect("documento recém-inserido existe");
             if let Some(pane) = self.panes.get_mut(pane_id) {
-                pane.tabs[0] = fresh_view;
+                pane.tabs[0] = PaneItem::Editor(fresh_view);
                 pane.active_tab = 0;
                 pane.tab_scroll_x = 0.0;
             }
-            self.views.remove(old_view_id);
-            self.gc_unreferenced_unmodified_doc(old_doc_id);
-            return Some(old_view_id);
+            if let PaneItem::Editor(old_view_id) = old_item {
+                let old_doc_id = self.views.get(old_view_id).map(View::doc_id);
+                self.views.remove(old_view_id);
+                self.gc_unreferenced_unmodified_doc(old_doc_id);
+            }
+            return Some(old_item);
         }
 
-        let removed_view = self.panes.get_mut(pane_id)?.tabs.remove(tab_index);
+        let removed_item = self.panes.get_mut(pane_id)?.tabs.remove(tab_index);
         if let Some(pane) = self.panes.get_mut(pane_id)
             && pane.active_tab >= pane.tabs.len()
         {
             pane.active_tab = pane.tabs.len() - 1;
         }
-        let doc_id = self.views.get(removed_view).map(View::doc_id);
-        self.views.remove(removed_view);
-        self.gc_unreferenced_unmodified_doc(doc_id);
-        Some(removed_view)
+        if let PaneItem::Editor(removed_view) = removed_item {
+            let doc_id = self.views.get(removed_view).map(View::doc_id);
+            self.views.remove(removed_view);
+            self.gc_unreferenced_unmodified_doc(doc_id);
+        }
+        Some(removed_item)
+    }
+
+    /// Fecha a aba `tab_index` dentro de `pane_id` (retornando [`ViewId`] se era editor).
+    pub fn close_tab(&mut self, pane_id: PaneId, tab_index: usize) -> Option<ViewId> {
+        self.close_tab_item(pane_id, tab_index)?.view_id()
+    }
+
+    /// Fecha a aba ativa do painel atualmente focado (`Ctrl+W`), retornando o [`PaneItem`] removido.
+    pub fn close_active_tab_item(&mut self) -> Option<PaneItem> {
+        let pane_id = self.active_pane?;
+        let idx = self.panes.get(pane_id)?.active_tab;
+        self.close_tab_item(pane_id, idx)
     }
 
     /// Fecha a aba ativa do painel atualmente focado (`Ctrl+W`).
     pub fn close_active_tab(&mut self) -> Option<ViewId> {
-        let pane_id = self.active_pane?;
-        let idx = self.panes.get(pane_id)?.active_tab;
-        self.close_tab(pane_id, idx)
+        self.close_active_tab_item()?.view_id()
     }
 
     /// Divide `target_pane` no eixo `axis` com fração `ratio`, criando um novo
-    /// painel folha contendo `new_view`.
-    ///
-    /// O `target_pane` preserva seu [`PaneId`] original como filho `first`;
-    /// retorna o [`PaneId`] do novo painel folha (`second`).
-    pub fn split_pane(
+    /// painel folha contendo `item`.
+    pub fn split_pane_with_item(
         &mut self,
         target_pane: PaneId,
         axis: SplitAxis,
         ratio: f32,
-        new_view: ViewId,
+        item: PaneItem,
     ) -> Option<PaneId> {
-        if !self.panes.contains(target_pane) || !self.views.contains(new_view) {
+        if !self.panes.contains(target_pane) {
+            return None;
+        }
+        if let PaneItem::Editor(view_id) = item
+            && !self.views.contains(view_id)
+        {
             return None;
         }
         let target_bsp_id = self.find_bsp_node_for_pane(target_pane)?;
@@ -463,7 +568,7 @@ impl Workspace {
             0.5
         };
 
-        let new_pane_id = self.panes.insert_with(|id| Pane::new(id, new_view));
+        let new_pane_id = self.panes.insert_with(|id| Pane::with_item(id, item));
         let new_leaf_bsp = self.bsp_nodes.insert(PaneNode::Leaf(new_pane_id));
         let split_bsp = self.bsp_nodes.insert(PaneNode::Split {
             axis,
@@ -479,6 +584,34 @@ impl Workspace {
         }
 
         Some(new_pane_id)
+    }
+
+    /// Divide `target_pane` no eixo `axis` com fração `ratio`, criando um novo
+    /// painel folha contendo `new_view`.
+    ///
+    /// O `target_pane` preserva seu [`PaneId`] original como filho `first`;
+    /// retorna o [`PaneId`] do novo painel folha (`second`).
+    pub fn split_pane(
+        &mut self,
+        target_pane: PaneId,
+        axis: SplitAxis,
+        ratio: f32,
+        new_view: ViewId,
+    ) -> Option<PaneId> {
+        self.split_pane_with_item(target_pane, axis, ratio, PaneItem::Editor(new_view))
+    }
+
+    /// Divide o painel ativo criando um novo painel BSP exibindo o terminal `term_id`.
+    pub fn split_active_pane_with_terminal(
+        &mut self,
+        axis: SplitAxis,
+        ratio: f32,
+        term_id: TermId,
+    ) -> Option<PaneId> {
+        let active_pane = self.active_pane?;
+        let new_pane = self.split_pane_with_item(active_pane, axis, ratio, PaneItem::Terminal(term_id))?;
+        self.active_pane = Some(new_pane);
+        Some(new_pane)
     }
 
     /// Divide o painel ativo criando uma nova [`View`] sobre o mesmo documento,
@@ -506,8 +639,8 @@ impl Workspace {
     }
 
     /// Fecha completamente o painel folha `pane_id`, remove todas as suas abas,
-    /// colapsa o nó [`PaneNode::Split`] pai promovendo o irmão sobrevivente e atualiza o foco.
-    pub fn close_pane(&mut self, pane_id: PaneId) -> Vec<ViewId> {
+    /// colapsa o nó [`PaneNode::Split`] pai promovendo o irmão sobrevivente e retorna os itens removidos.
+    pub fn close_pane_items(&mut self, pane_id: PaneId) -> Vec<PaneItem> {
         let Some(target_bsp) = self.find_bsp_node_for_pane(pane_id) else {
             return Vec::new();
         };
@@ -515,10 +648,11 @@ impl Workspace {
             return Vec::new();
         };
 
-        let removed_views = pane.tabs;
-        let doc_ids: Vec<Option<DocumentId>> = removed_views
+        let removed_items = pane.tabs;
+        let doc_ids: Vec<Option<DocumentId>> = removed_items
             .iter()
-            .map(|&v| self.views.get(v).map(View::doc_id))
+            .filter_map(|item| item.view_id())
+            .map(|v| self.views.get(v).map(View::doc_id))
             .collect();
 
         if self.root_node == Some(target_bsp) {
@@ -541,14 +675,24 @@ impl Workspace {
             }
         }
 
-        for &v in &removed_views {
-            self.views.remove(v);
+        for item in &removed_items {
+            if let PaneItem::Editor(v) = *item {
+                self.views.remove(v);
+            }
         }
         for doc_id in doc_ids {
             self.gc_unreferenced_unmodified_doc(doc_id);
         }
 
-        removed_views
+        removed_items
+    }
+
+    /// Fecha completamente o painel folha `pane_id`, retornando as [`ViewId`] removidas.
+    pub fn close_pane(&mut self, pane_id: PaneId) -> Vec<ViewId> {
+        self.close_pane_items(pane_id)
+            .into_iter()
+            .filter_map(PaneItem::view_id)
+            .collect()
     }
 
     /// Fecha a aba correspondente a `view_id`, retornando `true` se encontrada.
@@ -556,16 +700,34 @@ impl Workspace {
         let found = self.panes.iter().find_map(|(pane_id, pane)| {
             pane.tabs
                 .iter()
-                .position(|&v| v == view_id)
+                .position(|&item| item == PaneItem::Editor(view_id))
                 .map(|idx| (pane_id, idx))
         });
         let Some((pane_id, idx)) = found else {
             return false;
         };
         if self.panes.get(pane_id).is_some_and(|p| p.tabs.len() == 1) && self.panes.len() > 1 {
-            !self.close_pane(pane_id).is_empty()
+            !self.close_pane_items(pane_id).is_empty()
         } else {
-            self.close_tab(pane_id, idx).is_some()
+            self.close_tab_item(pane_id, idx).is_some()
+        }
+    }
+
+    /// Fecha a aba correspondente ao terminal `term_id` dentro da árvore BSP, retornando `true` se encontrado.
+    pub fn close_terminal_tab(&mut self, term_id: TermId) -> bool {
+        let found = self.panes.iter().find_map(|(pane_id, pane)| {
+            pane.tabs
+                .iter()
+                .position(|&item| item == PaneItem::Terminal(term_id))
+                .map(|idx| (pane_id, idx))
+        });
+        let Some((pane_id, idx)) = found else {
+            return false;
+        };
+        if self.panes.get(pane_id).is_some_and(|p| p.tabs.len() == 1) && self.panes.len() > 1 {
+            !self.close_pane_items(pane_id).is_empty()
+        } else {
+            self.close_tab_item(pane_id, idx).is_some()
         }
     }
 
@@ -809,7 +971,7 @@ impl Workspace {
         if pane.tabs.len() != 1 {
             return None;
         }
-        let view_id = pane.tabs[0];
+        let view_id = pane.tabs[0].view_id()?;
         let view = self.views.get(view_id)?;
         let doc = self.documents.get(view.doc_id())?;
         if doc.path().is_none() && !doc.is_modified() && doc.buffer().is_empty() {
@@ -823,7 +985,7 @@ impl Workspace {
         if let Some(active_pane_id) = self.active_pane
             && let Some(pane) = self.panes.get_mut(active_pane_id)
         {
-            pane.tabs.push(view_id);
+            pane.tabs.push(PaneItem::Editor(view_id));
             pane.active_tab = pane.tabs.len() - 1;
             return active_pane_id;
         }
@@ -936,10 +1098,10 @@ impl Workspace {
         };
         match node {
             PaneNode::Leaf(pane_id) => {
-                if let Some(view_id) = self.panes.get(pane_id).and_then(Pane::active_view_id) {
+                if let Some(item) = self.panes.get(pane_id).and_then(Pane::active_item) {
                     leaves.push(PaneLayout {
                         pane_id,
-                        view_id,
+                        item,
                         rect: bounds,
                     });
                 }
@@ -1053,12 +1215,18 @@ mod tests {
 
         // 1º arquivo substitui placeholder untitled.
         let (_, v1, _) = ws.open_buffer(TextBuffer::from_str("one"), Some(PathBuf::from("a.rs")));
-        assert_eq!(ws.pane(pane_id).expect("pane").tabs, vec![v1]);
+        assert_eq!(
+            ws.pane(pane_id).expect("pane").tabs,
+            vec![PaneItem::Editor(v1)]
+        );
 
         // 2º e 3º arquivos anexam novas abas.
         let (_, v2, _) = ws.open_buffer(TextBuffer::from_str("two"), Some(PathBuf::from("b.rs")));
         let (_, v3, _) = ws.open_buffer(TextBuffer::from_str("three"), Some(PathBuf::from("c.rs")));
-        assert_eq!(ws.pane(pane_id).expect("pane").tabs, vec![v1, v2, v3]);
+        assert_eq!(
+            ws.pane(pane_id).expect("pane").tabs,
+            vec![PaneItem::Editor(v1), PaneItem::Editor(v2), PaneItem::Editor(v3)]
+        );
         assert_eq!(ws.active_view_id(), Some(v3));
 
         // Ctrl+Tab / Ctrl+Shift+Tab
@@ -1067,12 +1235,18 @@ mod tests {
 
         // Reordena v3 (índice 2) para índice 0 mantendo foco em v3.
         assert!(ws.reorder_tab(pane_id, 2, 0));
-        assert_eq!(ws.pane(pane_id).expect("pane").tabs, vec![v3, v1, v2]);
+        assert_eq!(
+            ws.pane(pane_id).expect("pane").tabs,
+            vec![PaneItem::Editor(v3), PaneItem::Editor(v1), PaneItem::Editor(v2)]
+        );
         assert_eq!(ws.active_view_id(), Some(v3));
 
         // Fecha aba ativa (v3) -> foca v1.
         assert_eq!(ws.close_active_tab(), Some(v3));
-        assert_eq!(ws.pane(pane_id).expect("pane").tabs, vec![v1, v2]);
+        assert_eq!(
+            ws.pane(pane_id).expect("pane").tabs,
+            vec![PaneItem::Editor(v1), PaneItem::Editor(v2)]
+        );
         assert_eq!(ws.active_view_id(), Some(v1));
     }
 }

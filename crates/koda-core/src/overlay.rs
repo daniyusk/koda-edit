@@ -547,6 +547,12 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "explorer.delete_trash", label: "Explorer: Move to Trash", shortcut: "Del (Sidebar)" },
     CommandSpec { id: "explorer.delete_permanent", label: "Explorer: Delete Permanently", shortcut: "Shift+Del (Sidebar)" },
     CommandSpec { id: "explorer.toggle_auto_fold_dirs", label: "Explorer: Toggle Compact Folders", shortcut: "" },
+    CommandSpec { id: "terminal.toggle", label: "Terminal: Toggle Integrated Terminal", shortcut: "Ctrl+`" },
+    CommandSpec { id: "terminal.in_split", label: "Terminal: Open Terminal in Split", shortcut: "" },
+    CommandSpec { id: "terminal.copy_mode", label: "Terminal: Enter Copy Mode", shortcut: "Ctrl+Shift+Space" },
+    CommandSpec { id: "terminal.prev_prompt", label: "Terminal: Previous Prompt", shortcut: "Ctrl+Shift+Up" },
+    CommandSpec { id: "terminal.next_prompt", label: "Terminal: Next Prompt", shortcut: "Ctrl+Shift+Down" },
+    CommandSpec { id: "terminal.copy_last_command_output", label: "Terminal: Copy Last Command Output", shortcut: "" },
 ];
 
 /// Especificação dinâmica de um comando registrado declarativamente por uma extensão.

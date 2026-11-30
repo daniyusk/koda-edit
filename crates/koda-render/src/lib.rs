@@ -15,6 +15,7 @@
 pub mod backend;
 pub mod primitives;
 pub mod scene;
+pub mod term_scene;
 pub mod text;
 
 pub use backend::{

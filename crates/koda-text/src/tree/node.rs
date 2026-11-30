@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use arrayvec::ArrayVec;
 
-use super::summary::TextSummary;
+use super::summary::{PieceSummary, TextSummary};
 
 /// Fator máximo de ramificação de cada nó interno da B+ Tree.
 pub const MAX_CHILDREN: usize = 16;
@@ -60,7 +60,7 @@ pub struct FilePiece {
     /// Deslocamento em bytes no arquivo de suporte (suporta arquivos > 4 GiB).
     pub file_offset: u64,
     /// Sumário monoidal pré-computado (ou provisório com `bytes == byte_len` antes da indexação).
-    pub summary: TextSummary,
+    pub summary: PieceSummary,
     /// Identificador do arquivo de suporte em `Tier2Storage`.
     pub file_id: u32,
     /// Comprimento em bytes UTF-8 desta fatia.
@@ -68,9 +68,9 @@ pub struct FilePiece {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<FilePiece>() == 56);
+const _: () = assert!(core::mem::size_of::<FilePiece>() == 56);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::align_of::<FilePiece>() == 8);
+const _: () = assert!(core::mem::align_of::<FilePiece>() == 8);
 
 impl FilePiece {
     /// Cria um descritor [`FilePiece`] ainda não indexado, com `summary.bytes == byte_len`.
@@ -78,19 +78,19 @@ impl FilePiece {
     pub const fn unindexed(file_id: u32, file_offset: u64, byte_len: u32) -> Self {
         Self {
             file_offset,
-            summary: TextSummary::unindexed_bytes(byte_len as usize),
+            summary: PieceSummary::unindexed_bytes(byte_len as usize),
             file_id,
             byte_len,
         }
     }
 
-    /// Cria um descritor [`FilePiece`] já indexado com [`TextSummary`] exato.
+    /// Cria um descritor [`FilePiece`] já indexado com [`PieceSummary`] exato.
     #[inline]
     pub const fn indexed(
         file_id: u32,
         file_offset: u64,
         byte_len: u32,
-        summary: TextSummary,
+        summary: PieceSummary,
     ) -> Self {
         debug_assert!(summary.bytes == byte_len as usize);
         Self {
@@ -99,6 +99,12 @@ impl FilePiece {
             file_id,
             byte_len,
         }
+    }
+
+    /// Projeta o sumário desta peça para [`TextSummary`] (`inline_bytes == 0`).
+    #[inline]
+    pub const fn text_summary(&self) -> TextSummary {
+        self.summary.to_text_summary()
     }
 
     /// Retorna o comprimento desta peça em bytes UTF-8.
@@ -360,7 +366,7 @@ impl LeafNode {
         let mut data = [0u8; MAX_INLINE_BYTES];
         data[..text.len()].copy_from_slice(text.as_bytes());
         Self::Inline {
-            summary: TextSummary::from_str_slice(text),
+            summary: TextSummary::from_inline_str(text),
             len: text.len() as u16,
             data,
         }
@@ -374,7 +380,7 @@ impl LeafNode {
     ) -> Self {
         debug_assert!(!pieces.is_empty());
         let clean_mask = indexed_mask & full_mask(pieces.len());
-        let summary: TextSummary = pieces.iter().map(|p| p.summary).sum();
+        let summary: TextSummary = pieces.iter().map(FilePiece::text_summary).sum();
         Self::FilePieces {
             summary,
             indexed_mask: clean_mask,
@@ -476,7 +482,7 @@ impl LeafNode {
                 // SAFETY: `offset` era fronteira UTF-8 válida em `data[..cur_len]`
                 // e `text` é UTF-8 válido; logo `data[..new_len]` é UTF-8 válido.
                 let updated = unsafe { core::str::from_utf8_unchecked(&data[..new_len]) };
-                *summary = TextSummary::from_str_slice(updated);
+                *summary = TextSummary::from_inline_str(updated);
             }
             Self::FilePieces { .. } => {
                 unreachable!("insert_str_in_place requer LeafNode::Inline")
@@ -503,7 +509,7 @@ impl LeafNode {
                 // SAFETY: `start` e `end` são fronteiras UTF-8 válidas em `data[..cur_len]`,
                 // preservando UTF-8 válido após remover o intervalo intermediário.
                 let updated = unsafe { core::str::from_utf8_unchecked(&data[..new_len]) };
-                *summary = TextSummary::from_str_slice(updated);
+                *summary = TextSummary::from_inline_str(updated);
             }
             Self::FilePieces { .. } => {
                 unreachable!("remove_range_in_place requer LeafNode::Inline")
@@ -659,6 +665,16 @@ mod tests {
 
     #[test]
     fn node_and_file_piece_sizes_stay_within_cache_budget() {
+        eprintln!(
+            "sizes: PieceSummary={}, TextSummary={}, FilePiece={}, InternalNode={}, LeafNode={}",
+            std::mem::size_of::<PieceSummary>(),
+            std::mem::size_of::<TextSummary>(),
+            std::mem::size_of::<FilePiece>(),
+            core::mem::size_of::<InternalNode>(),
+            core::mem::size_of::<LeafNode>(),
+        );
+        assert_eq!(std::mem::size_of::<PieceSummary>(), 40);
+        assert_eq!(std::mem::size_of::<TextSummary>(), 48);
         assert_eq!(std::mem::size_of::<FilePiece>(), 56);
         assert_eq!(std::mem::align_of::<FilePiece>(), 8);
         assert!(core::mem::size_of::<InternalNode>() <= 1024);
@@ -668,7 +684,7 @@ mod tests {
     #[test]
     fn file_pieces_leaf_tracks_summary_and_indexed_mask() {
         let mut pieces = ArrayVec::new();
-        let s0 = TextSummary::from_str_slice("olá\n");
+        let s0 = PieceSummary::from_str_slice("olá\n");
         pieces.push(FilePiece::indexed(1, 0, s0.bytes as u32, s0));
         pieces.push(FilePiece::unindexed(1, s0.bytes as u64, 1024));
 
@@ -677,6 +693,7 @@ mod tests {
         assert!(!leaf.is_fully_indexed());
         assert_eq!(leaf.len(), s0.bytes + 1024);
         assert_eq!(leaf.summary().lines, 1);
+        assert_eq!(leaf.summary().inline_bytes, 0);
 
         let all_indexed = LeafNode::from_file_pieces(
             {

@@ -115,6 +115,7 @@ impl SyntheticPatternReader {
         TextSummary {
             bytes: self.total_len as usize,
             utf16_units: (total_lines * line_u16) as usize,
+            inline_bytes: 0,
             lines: total_lines as u32,
             first_line_bytes: content_bytes,
             last_line_bytes: 0,
@@ -332,8 +333,11 @@ fn edits_at_start_middle_and_end_preserve_tier2_and_save_atomically() {
         "maior parte do arquivo deve permanecer em FilePieces: antes={pieces_initial}, depois={pieces_after}"
     );
 
-    // Verifica sumário exato após todas as edições.
-    assert_eq!(buf.summary(), TextSummary::from_str_slice(&oracle));
+    // Verifica sumário exato após todas as edições (ignorando `inline_bytes` em buffer misto).
+    assert!(
+        buf.summary()
+            .same_text_metrics(&TextSummary::from_str_slice(&oracle))
+    );
 
     // Verifica gravação atômica em streaming (`save_to_file`) e leitura integral idêntica.
     buf.save_to_file(&dst_path).unwrap();

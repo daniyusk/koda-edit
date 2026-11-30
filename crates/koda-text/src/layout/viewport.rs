@@ -15,6 +15,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::edit::TextEditEvent;
 use crate::marks::{Bias, MarkId};
 use crate::tree::{ByteOffset, Point, TextBuffer, TextSummary};
+pub use crate::unicode::word::{
+    MAX_LOCAL_QUERY_BYTES, try_next_word_boundary, try_prev_word_boundary, try_word_range_at,
+};
 
 use super::fold_map::{FoldMap, HitTarget};
 use super::inlay_map::{InlayMap, InlayPoint};
@@ -33,11 +36,6 @@ use super::wrap_map::{
 /// Linhas acima deste limiar disparam o salto horizontal direto em $O(\log N)$
 /// na B+ Tree a partir de `scroll_x`, extraindo apenas `viewport_width + overscan`.
 pub const COMPACT_LINE_THRESHOLD_BYTES: usize = 2 * 1024;
-
-/// Teto rígido em bytes para qualquer consulta local auxiliar (ex.: limites de
-/// palavra ao redor do cursor), garantindo que nunca ocorra varredura ilimitada
-/// até `\n` em arquivos minificados.
-pub const MAX_LOCAL_QUERY_BYTES: usize = 512;
 
 /// Snapshot imutável efêmero do [`TextBuffer`] clonado em $O(1)$ via CoW (`Arc`),
 /// acompanhado de um número de revisão monotônico para a entrada do [`DisplayMap`].
@@ -2258,173 +2256,6 @@ fn project_giant_nowrap_row_into<M: TextMeasurer>(
     Ok(())
 }
 
-// ============================================================================
-// Consultas locais auxiliares com teto rígido de 512 B (nunca varrem até `\n`)
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CharClass {
-    Word,
-    Whitespace,
-    Punctuation,
-}
-
-#[inline]
-fn classify_char(ch: char) -> CharClass {
-    if ch == '_' || ch.is_alphanumeric() {
-        CharClass::Word
-    } else if ch.is_whitespace() {
-        CharClass::Whitespace
-    } else {
-        CharClass::Punctuation
-    }
-}
-
-/// Retorna o intervalo da palavra (ou sequência homogênea de classe) ao redor de
-/// `offset` impondo um teto rígido de [`MAX_LOCAL_QUERY_BYTES`] (512 B) na
-/// janela lida — jamais varrendo uma linha gigante até `\n`.
-pub fn try_word_range_at(
-    buffer: &TextBuffer,
-    offset: ByteOffset,
-) -> io::Result<Range<ByteOffset>> {
-    let total = buffer.len();
-    if total == 0 {
-        return Ok(ByteOffset::ZERO..ByteOffset::ZERO);
-    }
-
-    let center = buffer.try_floor_char_boundary(ByteOffset(offset.0.min(total)))?;
-    let half = MAX_LOCAL_QUERY_BYTES / 2;
-    let win_start = buffer.try_ceil_char_boundary(ByteOffset(center.0.saturating_sub(half)))?;
-    let win_end =
-        buffer.try_floor_char_boundary(ByteOffset(center.0.saturating_add(half).min(total)))?;
-
-    if win_start >= win_end {
-        return Ok(center..center);
-    }
-
-    let mut window = String::new();
-    buffer.try_extract_bounded_str(win_start..win_end, &mut window)?;
-    let local = center.0.saturating_sub(win_start.0).min(window.len());
-
-    // Determina a classe do caractere sob o cursor (ou imediatamente anterior se no fim).
-    let target_class = if let Some(ch) = window[local..].chars().next() {
-        if ch == '\n' || ch == '\r' {
-            return Ok(center..center);
-        }
-        classify_char(ch)
-    } else if let Some(ch) = window[..local].chars().next_back() {
-        if ch == '\n' || ch == '\r' {
-            return Ok(center..center);
-        }
-        classify_char(ch)
-    } else {
-        return Ok(center..center);
-    };
-
-    let mut start_local = local;
-    for (idx, ch) in window[..local].char_indices().rev() {
-        if ch == '\n' || ch == '\r' || classify_char(ch) != target_class {
-            break;
-        }
-        start_local = idx;
-    }
-
-    let mut end_local = local;
-    for (idx, ch) in window[local..].char_indices() {
-        if ch == '\n' || ch == '\r' || classify_char(ch) != target_class {
-            break;
-        }
-        end_local = local + idx + ch.len_utf8();
-    }
-
-    Ok(ByteOffset(win_start.0 + start_local)..ByteOffset(win_start.0 + end_local))
-}
-
-/// Retorna o limite de palavra imediatamente anterior a `offset`, lendo no máximo
-/// [`MAX_LOCAL_QUERY_BYTES`] (512 B) para trás.
-pub fn try_prev_word_boundary(buffer: &TextBuffer, offset: ByteOffset) -> io::Result<ByteOffset> {
-    let total = buffer.len();
-    let cur = buffer.try_floor_char_boundary(ByteOffset(offset.0.min(total)))?;
-    if cur.0 == 0 {
-        return Ok(ByteOffset::ZERO);
-    }
-
-    let win_start =
-        buffer.try_ceil_char_boundary(ByteOffset(cur.0.saturating_sub(MAX_LOCAL_QUERY_BYTES)))?;
-    if win_start >= cur {
-        return Ok(cur);
-    }
-
-    let mut window = String::new();
-    buffer.try_extract_bounded_str(win_start..cur, &mut window)?;
-
-    let mut iter = window.char_indices().rev().peekable();
-    // Pula espaços em branco horizontais imediatos (parando em quebra de linha).
-    while let Some(&(_, ch)) = iter.peek() {
-        if ch == '\n' || ch == '\r' || classify_char(ch) != CharClass::Whitespace {
-            break;
-        }
-        iter.next();
-    }
-
-    let Some((idx, first_ch)) = iter.next() else {
-        return Ok(win_start);
-    };
-    if first_ch == '\n' || first_ch == '\r' {
-        return Ok(ByteOffset(win_start.0 + idx));
-    }
-
-    let class = classify_char(first_ch);
-    let mut boundary = idx;
-    for (i, ch) in iter {
-        if ch == '\n' || ch == '\r' || classify_char(ch) != class {
-            break;
-        }
-        boundary = i;
-    }
-
-    Ok(ByteOffset(win_start.0 + boundary))
-}
-
-/// Retorna o limite de palavra imediatamente posterior a `offset`, lendo no máximo
-/// [`MAX_LOCAL_QUERY_BYTES`] (512 B) para frente.
-pub fn try_next_word_boundary(buffer: &TextBuffer, offset: ByteOffset) -> io::Result<ByteOffset> {
-    let total = buffer.len();
-    let cur = buffer.try_floor_char_boundary(ByteOffset(offset.0.min(total)))?;
-    if cur.0 >= total {
-        return Ok(ByteOffset(total));
-    }
-
-    let win_end = buffer
-        .try_floor_char_boundary(ByteOffset(cur.0.saturating_add(MAX_LOCAL_QUERY_BYTES).min(total)))?;
-    if win_end <= cur {
-        return Ok(cur);
-    }
-
-    let mut window = String::new();
-    buffer.try_extract_bounded_str(cur..win_end, &mut window)?;
-
-    let mut iter = window.char_indices().peekable();
-    let Some(&(_, first_ch)) = iter.peek() else {
-        return Ok(cur);
-    };
-
-    if first_ch == '\n' || first_ch == '\r' {
-        return Ok(ByteOffset(cur.0 + first_ch.len_utf8()));
-    }
-
-    let class = classify_char(first_ch);
-    let mut boundary = 0usize;
-    for (i, ch) in iter {
-        if ch == '\n' || ch == '\r' || classify_char(ch) != class {
-            break;
-        }
-        boundary = i + ch.len_utf8();
-    }
-
-    Ok(ByteOffset(cur.0 + boundary))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2458,14 +2289,5 @@ mod tests {
         assert!((vp.rows[0].spans[1].x_end - 4.0).abs() < 1e-4);
         assert_eq!(vp.rows[0].spans[2].text, "cd");
         assert_eq!(vp.rows[1].spans[0].text, "12345");
-    }
-
-    #[test]
-    fn word_range_enforces_hard_512b_cap() {
-        let giant_word = "a".repeat(8192);
-        let buf = TextBuffer::from_str(&giant_word);
-        let range = try_word_range_at(&buf, ByteOffset(4096)).expect("word range");
-        assert!(range.end.0 - range.start.0 <= MAX_LOCAL_QUERY_BYTES);
-        assert!(range.start.0 <= 4096 && range.end.0 >= 4096);
     }
 }

@@ -35,7 +35,7 @@ use super::node::{
     MAX_INLINE_BYTES, MAX_TREE_DEPTH, MAX_TWO_LEAF_SPLIT_BYTES, MIN_CHILDREN, MIN_INLINE_BYTES,
     balanced_valid_split, ceil_valid_boundary, floor_char_boundary, floor_valid_boundary,
 };
-use super::summary::{ByteOffset, Point, PointUtf16, TextSummary};
+use super::summary::{ByteOffset, PieceSummary, Point, PointUtf16, TextSummary};
 
 /// Contador monotônico para nomes únicos de arquivos temporários em `save_to_file`.
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -159,7 +159,7 @@ impl PartialEq for TextBuffer {
         }
         if self.is_fully_indexed()
             && other.is_fully_indexed()
-            && self.summary() != other.summary()
+            && !self.summary().same_text_metrics(&other.summary())
         {
             return false;
         }
@@ -803,6 +803,7 @@ impl TextBuffer {
         // Caminho geral Dual-Tier O(log N + M): split com materialização localizada + concat.
         let storage = self.storage.clone();
         let indexer = self.indexer.clone();
+        let backup = self.root.clone();
         let old_root = core::mem::replace(&mut self.root, Root::Leaf(Arc::clone(empty_leaf())));
         let (left, right) = match try_split_root_for_edit(old_root, offset.0, storage.as_deref()) {
             Ok(pair) => pair,
@@ -812,8 +813,20 @@ impl TextBuffer {
             }
         };
         let middle = build_root_from_str(text);
-        let left_mid = concat_roots(left, middle, storage.as_deref())?;
-        self.root = concat_roots(left_mid, right, storage.as_deref())?;
+        let left_mid = match concat_roots(left, middle, storage.as_deref()) {
+            Ok(r) => r,
+            Err(err) => {
+                self.root = backup;
+                return Err(err);
+            }
+        };
+        self.root = match concat_roots(left_mid, right, storage.as_deref()) {
+            Ok(r) => r,
+            Err(err) => {
+                self.root = backup;
+                return Err(err);
+            }
+        };
         self.storage = storage;
         self.indexer = indexer;
         Ok(())
@@ -1044,6 +1057,7 @@ impl TextBuffer {
         // Caminho geral Dual-Tier O(log N): split nas extremidades + concat (cura CRLF).
         let storage = self.storage.clone();
         let indexer = self.indexer.clone();
+        let backup = self.root.clone();
         let old_root = core::mem::replace(&mut self.root, Root::Leaf(Arc::clone(empty_leaf())));
         let (left, rest) =
             match try_split_root_for_edit(old_root, range.start.0, storage.as_deref()) {
@@ -1056,9 +1070,18 @@ impl TextBuffer {
         let remove_len = range.end.0 - range.start.0;
         let (_, right) = match try_split_root_for_edit(rest, remove_len, storage.as_deref()) {
             Ok(pair) => pair,
-            Err((_, err)) => return Err(err),
+            Err((_, err)) => {
+                self.root = backup;
+                return Err(err);
+            }
         };
-        self.root = concat_roots(left, right, storage.as_deref())?;
+        self.root = match concat_roots(left, right, storage.as_deref()) {
+            Ok(r) => r,
+            Err(err) => {
+                self.root = backup;
+                return Err(err);
+            }
+        };
         self.storage = storage;
         self.indexer = indexer;
         Ok(())
@@ -1157,9 +1180,9 @@ impl TextBuffer {
                     }
                     remaining -= piece.len();
                     let exact = if (indexed_mask & (1u16 << i)) != 0 {
-                        piece.summary
+                        piece.text_summary()
                     } else {
-                        storage.resolve_piece_summary(piece)?
+                        storage.resolve_piece_summary(piece)?.to_text_summary()
                     };
                     advance_point_by_summary(&mut row, &mut col_byte, exact);
                 }
@@ -1255,9 +1278,9 @@ impl TextBuffer {
                     }
                     remaining -= piece.len();
                     let exact = if (indexed_mask & (1u16 << i)) != 0 {
-                        piece.summary
+                        piece.text_summary()
                     } else if let Some(cached) = storage.lookup_cached_piece_summary(piece) {
-                        cached
+                        cached.to_text_summary()
                     } else {
                         return Ok(None);
                     };
@@ -1483,9 +1506,9 @@ impl TextBuffer {
                     }
                     remaining -= piece.len();
                     let exact = if (indexed_mask & (1u16 << i)) != 0 {
-                        piece.summary
+                        piece.text_summary()
                     } else {
-                        storage.resolve_piece_summary(piece)?
+                        storage.resolve_piece_summary(piece)?.to_text_summary()
                     };
                     advance_utf16_by_summary(&mut row, &mut col_utf16, exact);
                 }
@@ -2695,7 +2718,7 @@ fn apply_cached_summaries_to_leaf(leaf_arc: &mut Arc<LeafNode>, storage: &Tier2S
         }
     }
     if updated_pieces > 0 {
-        *summary = pieces.iter().map(|p| p.summary).sum();
+        *summary = pieces.iter().map(FilePiece::text_summary).sum();
     }
     updated_pieces
 }
@@ -2796,7 +2819,7 @@ fn resolve_all_unindexed_in_leaf(
                 *indexed_mask |= 1u16 << i;
             }
         }
-        *summary = pieces.iter().map(|p| p.summary).sum();
+        *summary = pieces.iter().map(FilePiece::text_summary).sum();
     }
     Ok(())
 }
@@ -2850,9 +2873,9 @@ fn resolve_leaf_summary(leaf: &LeafNode, storage: &Tier2Storage) -> io::Result<T
     let mut acc = TextSummary::ZERO;
     for (i, piece) in pieces.iter().enumerate() {
         let s = if (*indexed_mask & (1u16 << i)) != 0 {
-            piece.summary
+            piece.text_summary()
         } else {
-            storage.resolve_piece_summary(piece)?
+            storage.resolve_piece_summary(piece)?.to_text_summary()
         };
         acc += s;
     }
@@ -3162,9 +3185,9 @@ fn find_point_in_leaf(
                 .ok_or_else(|| io::Error::other("Tier2Storage ausente em find_point_in_leaf"))?;
             for (i, piece) in pieces.iter().enumerate() {
                 let s = if (*indexed_mask & (1u16 << i)) != 0 {
-                    piece.summary
+                    piece.text_summary()
                 } else {
-                    storage.resolve_piece_summary(piece)?
+                    storage.resolve_piece_summary(piece)?.to_text_summary()
                 };
                 match test_point_against_summary(point, s, cur_bytes, cur_row, cur_col) {
                     Some(Some(exact)) => return Ok(Some(exact)),
@@ -3302,9 +3325,9 @@ fn find_point_utf16_in_leaf(
             })?;
             for (i, piece) in pieces.iter().enumerate() {
                 let s = if (*indexed_mask & (1u16 << i)) != 0 {
-                    piece.summary
+                    piece.text_summary()
                 } else {
-                    storage.resolve_piece_summary(piece)?
+                    storage.resolve_piece_summary(piece)?.to_text_summary()
                 };
                 match test_point_utf16_against_summary(point, s, cur_bytes, cur_row, cur_col_utf16)
                 {
@@ -3628,9 +3651,9 @@ fn split_file_pieces_leaf_for_edit(
         ceil_valid_boundary(text, raw_win_end)
     };
 
-    // Prefixo imutável Tier 2 (já com TextSummary exato!).
+    // Prefixo imutável Tier 2 (já com PieceSummary exato!).
     if win_start > 0 {
-        let prefix_summary = TextSummary::from_str_slice(&text[..win_start]);
+        let prefix_summary = PieceSummary::from_str_slice(&text[..win_start]);
         let l_idx = left_pieces.len();
         left_pieces.push(FilePiece::indexed(
             target.file_id,
@@ -3641,12 +3664,12 @@ fn split_file_pieces_leaf_for_edit(
         left_mask |= 1u16 << l_idx;
     }
 
-    // Sufixo imutável Tier 2 (já com TextSummary exato!).
+    // Sufixo imutável Tier 2 (já com PieceSummary exato!).
     let mut final_right_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
     let mut final_right_mask = 0u16;
     if win_end < piece_len {
         let suffix_len = (piece_len - win_end) as u32;
-        let suffix_summary = TextSummary::from_str_slice(&text[win_end..]);
+        let suffix_summary = PieceSummary::from_str_slice(&text[win_end..]);
         final_right_pieces.push(FilePiece::indexed(
             target.file_id,
             target.file_offset + win_end as u64,
@@ -3940,7 +3963,7 @@ fn pop_last_cr_from_file_pieces(
             last.file_id,
             last.file_offset,
             trimmed.len() as u32,
-            TextSummary::from_str_slice(trimmed),
+            PieceSummary::from_str_slice(trimmed),
         );
         new_mask |= 1u16 << last_idx;
     }
@@ -3992,7 +4015,7 @@ fn merge_inline_with_right_file_pieces(
         buf.push_str(&text[..cut]);
         let rest_str = &text[cut..];
         if !rest_str.is_empty() {
-            let summary = TextSummary::from_str_slice(rest_str);
+            let summary = PieceSummary::from_str_slice(rest_str);
             rem_pieces.push(FilePiece::indexed(
                 piece.file_id,
                 piece.file_offset + cut as u64,
@@ -4029,7 +4052,7 @@ fn merge_inline_with_right_file_pieces(
                     piece.file_id,
                     piece.file_offset + cut as u64,
                     rest_str.len() as u32,
-                    TextSummary::from_str_slice(rest_str),
+                    PieceSummary::from_str_slice(rest_str),
                 ));
                 rem_mask |= 1u16;
             }
@@ -4099,7 +4122,7 @@ fn merge_left_file_pieces_with_inline(
                 piece.file_id,
                 piece.file_offset,
                 prefix.len() as u32,
-                TextSummary::from_str_slice(prefix),
+                PieceSummary::from_str_slice(prefix),
             ));
         }
         break;
@@ -4134,7 +4157,7 @@ fn merge_left_file_pieces_with_inline(
                     piece.file_id,
                     piece.file_offset,
                     prefix.len() as u32,
-                    TextSummary::from_str_slice(prefix),
+                    PieceSummary::from_str_slice(prefix),
                 ));
             }
         }
@@ -5484,7 +5507,7 @@ fn assert_leaf_invariants(leaf: &LeafNode, is_root: bool, storage: Option<&Tier2
             let text = core::str::from_utf8(bytes).expect("folha Inline contém UTF-8 inválido");
             assert_eq!(
                 leaf.summary(),
-                TextSummary::from_str_slice(text),
+                TextSummary::from_inline_str(text),
                 "TextSummary inconsistente na folha Inline"
             );
             assert_eq!(leaf.summary().bytes, leaf.len());
@@ -5504,7 +5527,7 @@ fn assert_leaf_invariants(leaf: &LeafNode, is_root: bool, storage: Option<&Tier2
                 0,
                 "bits fora de alcance em indexed_mask"
             );
-            let expected_sum: TextSummary = pieces.iter().map(|p| p.summary).sum();
+            let expected_sum: TextSummary = pieces.iter().map(FilePiece::text_summary).sum();
             assert_eq!(*summary, expected_sum);
 
             let storage = storage.expect("Tier2Storage deve existir para LeafNode::FilePieces");
@@ -5522,7 +5545,7 @@ fn assert_leaf_invariants(leaf: &LeafNode, is_root: bool, storage: Option<&Tier2
                 if (*indexed_mask & (1u16 << i)) != 0 {
                     assert_eq!(
                         piece.summary,
-                        TextSummary::from_str_slice(chunk.as_str()),
+                        PieceSummary::from_str_slice(chunk.as_str()),
                         "sumário da peça indexada {i} diverge do conteúdo real"
                     );
                 }
@@ -5777,7 +5800,7 @@ mod tests {
         let mut buf = TextBuffer::from_str(&big);
         buf.assert_invariants();
         assert_eq!(collect_text(&buf), big);
-        assert_eq!(buf.summary(), TextSummary::from_str_slice(&big));
+        assert_eq!(buf.summary(), TextSummary::from_inline_str(&big));
 
         let keep_end = floor_char_boundary(&big, 32);
         buf.remove(ByteOffset(keep_end)..ByteOffset(big.len()));
@@ -5797,7 +5820,7 @@ mod tests {
 
         let expected = format!("{}\r\n{}", "a".repeat(1020), "b".repeat(1020));
         assert_eq!(collect_text(&buf), expected);
-        assert_eq!(buf.summary(), TextSummary::from_str_slice(&expected));
+        assert_eq!(buf.summary(), TextSummary::from_inline_str(&expected));
 
         let lf_pos = expected.find('\n').unwrap();
         buf.remove(ByteOffset(lf_pos - 1)..ByteOffset(lf_pos));
@@ -5914,12 +5937,130 @@ mod tests {
         oracle.push_str("\nfim");
         buf.assert_invariants();
 
-        assert_eq!(buf.summary(), TextSummary::from_str_slice(&oracle));
+        assert!(buf.summary().same_text_metrics(&TextSummary::from_str_slice(&oracle)));
         let mut streamed = String::with_capacity(buf.len());
         for chunk in buf.try_chunks() {
             streamed.push_str(chunk.unwrap().as_str());
         }
         assert_eq!(streamed, oracle);
+    }
+
+    #[test]
+    fn try_remove_and_try_insert_rollback_preserve_root_on_io_error() {
+        use crate::storage::reader::PositionalReader;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct TruncatingReader {
+            data: Vec<u8>,
+            fail_from_offset: u64,
+            armed: AtomicBool,
+        }
+
+        impl PositionalReader for TruncatingReader {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                if self.armed.load(Ordering::Acquire) && offset >= self.fail_from_offset {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "erro simulado de truncamento Tier 2",
+                    ));
+                }
+                if offset >= self.data.len() as u64 {
+                    return Ok(0);
+                }
+                let start = offset as usize;
+                let n = (self.data.len() - start).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[start..start + n]);
+                Ok(n)
+            }
+
+            fn byte_len(&self) -> io::Result<u64> {
+                Ok(self.data.len() as u64)
+            }
+        }
+
+        // Constrói arquivo ~200 KiB onde `piece 0` termina em `\rXYZ` (em ~65_532)
+        // e `piece 1` inicia em `\n...` cruzando a fronteira de página de 64 KiB (65_536).
+        let mut full = "a".repeat(65_528);
+        full.push_str("\rXYZ\n");
+        let piece1_start = full.find('\n').unwrap();
+        full.push_str(&"b".repeat(140_000));
+
+        let reader = Arc::new(TruncatingReader {
+            data: full.as_bytes().to_vec(),
+            fail_from_offset: 65_536,
+            armed: AtomicBool::new(false),
+        });
+        let config = OpenConfig::default()
+            .with_tier2_threshold(64 * 1024)
+            .with_sync_prefix_bytes(64 * 1024);
+
+        let mut buf = TextBuffer::open_reader(Arc::clone(&reader) as _, config).unwrap();
+        buf.wait_for_indexing().unwrap();
+        let expected_summary = buf.summary();
+        let expected_len = buf.len();
+        let snapshot_before = buf.clone();
+
+        // Arma falha para qualquer leitura da página >= 65_536.
+        reader.armed.store(true, Ordering::Release);
+
+        // 1. `try_insert` falhando em `concat_roots` (costura `\r | \n` com `piece 1`).
+        let err = buf
+            .try_insert(ByteOffset(piece1_start), "insercao\r")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(buf.root_ptr_eq(&snapshot_before));
+        assert_eq!(buf.len(), expected_len);
+        assert_eq!(buf.summary(), expected_summary);
+
+        // 2. `try_remove` falhando em `concat_roots` (remove "XYZ" expondo `\r | \n` com `piece 1`).
+        let xyz_start = piece1_start - 3;
+        let err = buf
+            .try_remove(ByteOffset(xyz_start)..ByteOffset(piece1_start))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(buf.root_ptr_eq(&snapshot_before));
+        assert_eq!(buf.len(), expected_len);
+        assert_eq!(buf.summary(), expected_summary);
+
+        // 3. `try_remove` falhando no 2º split (`range.start` em `piece 1` pos 0, `range.end` em `piece 2`).
+        let err = buf
+            .try_remove(ByteOffset(piece1_start)..ByteOffset(131_080))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(buf.root_ptr_eq(&snapshot_before));
+        assert_eq!(buf.len(), expected_len);
+        assert_eq!(buf.summary(), expected_summary);
+
+        // Desarma leitor e confirma preservação bit-a-bit da árvore inteira.
+        reader.armed.store(false, Ordering::Release);
+        buf.assert_invariants();
+        assert_eq!(buf, snapshot_before);
+        let mut streamed = String::with_capacity(buf.len());
+        for chunk in buf.try_chunks() {
+            streamed.push_str(chunk.unwrap().as_str());
+        }
+        assert_eq!(streamed, full);
+    }
+
+    #[test]
+    fn tier1_and_tier2_identical_buffers_compare_equal_despite_inline_bytes() {
+        use crate::storage::reader::MemoryReader;
+
+        let text = "linha 🦀 café\r\n".repeat(12_000); // ~180 KiB
+        let tier1 = TextBuffer::from_str(&text);
+        let reader = Arc::new(MemoryReader::from_str(&text));
+        let config = OpenConfig::default()
+            .with_tier2_threshold(64 * 1024)
+            .with_sync_prefix_bytes(64 * 1024);
+        let mut tier2 = TextBuffer::open_reader(reader, config).unwrap();
+        tier2.wait_for_indexing().unwrap();
+
+        assert_eq!(tier1.summary().inline_bytes, text.len() as u64);
+        assert_eq!(tier2.summary().inline_bytes, 0);
+        assert!(tier1.summary().same_text_metrics(&tier2.summary()));
+        assert_eq!(tier1, tier2);
+        assert_eq!(tier2, tier1);
     }
 
     proptest! {
@@ -5933,7 +6074,7 @@ mod tests {
             buf.assert_invariants();
             prop_assert_eq!(buf.len(), s.len());
             prop_assert_eq!(collect_text(&buf), s.as_str());
-            prop_assert_eq!(buf.summary(), TextSummary::from_str_slice(&s));
+            prop_assert_eq!(buf.summary(), TextSummary::from_inline_str(&s));
         }
 
         #[test]
@@ -5995,7 +6136,7 @@ mod tests {
                 buf.assert_invariants();
                 prop_assert_eq!(buf.len(), oracle.len());
                 prop_assert_eq!(collect_text(&buf), oracle.as_str());
-                prop_assert_eq!(buf.summary(), TextSummary::from_str_slice(&oracle));
+                prop_assert_eq!(buf.summary(), TextSummary::from_inline_str(&oracle));
             }
 
             if let Some((snap_buf, snap_str)) = saved_snapshot {

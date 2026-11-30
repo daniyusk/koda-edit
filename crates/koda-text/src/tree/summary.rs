@@ -1,9 +1,10 @@
 //! Coordenadas fundamentais e sumário monoidal associativo [`TextSummary`].
 //!
 //! Define a coordenada canônica [`ByteOffset`], as projeções derivadas [`Point`]
-//! e [`PointUtf16`], e o monóide [`TextSummary`] de exatamente **40 bytes**
-//! (alinhamento de 8 bytes em arquiteturas 64-bit), usado na indexação em
-//! $O(\log N)$ da B+ Tree.
+//! e [`PointUtf16`], [`PieceSummary`] de **40 bytes** (para peças Tier 2 em
+//! disco) e o monóide [`TextSummary`] de exatamente **48 bytes** (com
+//! `inline_bytes: u64` e alinhamento de 8 bytes em arquiteturas 64-bit), usado
+//! na indexação em $O(\log N)$ da B+ Tree.
 
 use core::iter::Sum;
 use core::ops::{Add, AddAssign};
@@ -87,9 +88,108 @@ impl PointUtf16 {
     }
 }
 
-/// Sumário monoidal associativo de uma fatia ou subárvore de texto.
+/// Sumário compacto de métricas textuais de uma peça imutável em disco ([`FilePiece`]).
 ///
 /// Mantém layout exato de **40 bytes** com alinhamento de **8 bytes** (zero
+/// padding em plataformas 64-bit), omitindo `inline_bytes` porque peças em
+/// disco possuem sempre `inline_bytes == 0`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PieceSummary {
+    /// Comprimento total em bytes UTF-8.
+    pub bytes: usize,
+    /// Quantidade total de unidades de código UTF-16.
+    pub utf16_units: usize,
+    /// Quantidade de quebras de linha normalizadas (`\n` e `\r\n`).
+    pub lines: u32,
+    /// Bytes da primeira linha antes da primeira quebra (excluindo `\n`/`\r\n`).
+    pub first_line_bytes: u32,
+    /// Bytes da última linha após a última quebra.
+    pub last_line_bytes: u32,
+    /// Unidades de código UTF-16 da última linha após a última quebra.
+    pub last_line_utf16: u32,
+    /// Índice 0-based da primeira linha que atinge `longest_row_bytes`.
+    pub longest_row: u32,
+    /// Comprimento em bytes da maior linha na peça (excluindo `\n`/`\r\n`).
+    pub longest_row_bytes: u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PieceSummary>() == 40);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::align_of::<PieceSummary>() == 8);
+
+impl PieceSummary {
+    /// Elemento neutro (fatia vazia `""`).
+    pub const ZERO: Self = Self {
+        bytes: 0,
+        utf16_units: 0,
+        lines: 0,
+        first_line_bytes: 0,
+        last_line_bytes: 0,
+        last_line_utf16: 0,
+        longest_row: 0,
+        longest_row_bytes: 0,
+    };
+
+    /// Cria um sumário provisório para uma peça Tier 2 ainda não indexada.
+    #[inline]
+    pub const fn unindexed_bytes(bytes: usize) -> Self {
+        Self {
+            bytes,
+            utf16_units: 0,
+            lines: 0,
+            first_line_bytes: 0,
+            last_line_bytes: 0,
+            last_line_utf16: 0,
+            longest_row: 0,
+            longest_row_bytes: 0,
+        }
+    }
+
+    /// Calcula o [`PieceSummary`] de uma fatia UTF-8 utilizando os kernels SWAR
+    /// de 64 bits em passo único.
+    #[inline]
+    pub fn from_str_slice(text: &str) -> Self {
+        let m = scan_str_metrics(text);
+        Self {
+            bytes: m.bytes,
+            utf16_units: m.utf16_units,
+            lines: m.lines,
+            first_line_bytes: m.first_line_bytes,
+            last_line_bytes: m.last_line_bytes,
+            last_line_utf16: m.last_line_utf16,
+            longest_row: m.longest_row,
+            longest_row_bytes: m.longest_row_bytes,
+        }
+    }
+
+    /// Projeta este sumário de peça em disco para [`TextSummary`] com `inline_bytes = 0`.
+    #[inline]
+    pub const fn to_text_summary(self) -> TextSummary {
+        TextSummary {
+            bytes: self.bytes,
+            utf16_units: self.utf16_units,
+            inline_bytes: 0,
+            lines: self.lines,
+            first_line_bytes: self.first_line_bytes,
+            last_line_bytes: self.last_line_bytes,
+            last_line_utf16: self.last_line_utf16,
+            longest_row: self.longest_row,
+            longest_row_bytes: self.longest_row_bytes,
+        }
+    }
+}
+
+impl From<PieceSummary> for TextSummary {
+    #[inline]
+    fn from(piece: PieceSummary) -> Self {
+        piece.to_text_summary()
+    }
+}
+
+/// Sumário monoidal associativo de uma fatia ou subárvore de texto.
+///
+/// Mantém layout exato de **48 bytes** com alinhamento de **8 bytes** (zero
 /// padding em plataformas 64-bit), validado em tempo de compilação.
 ///
 /// # Invariantes
@@ -101,12 +201,17 @@ impl PointUtf16 {
 /// - Em caso de empate de comprimento em `longest_row_bytes`, `longest_row`
 ///   armazena sempre o **menor** índice de linha (primeira ocorrência),
 ///   garantindo associatividade estrita `(A + B) + C == A + (B + C)`.
+/// - `inline_bytes` contabiliza exatamente os bytes residentes em folhas
+///   [`LeafNode::Inline`](crate::tree::node::LeafNode) na subárvore (`0` para
+///   peças respaldadas em disco).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextSummary {
     /// Comprimento total em bytes UTF-8.
     pub bytes: usize,
     /// Quantidade total de unidades de código UTF-16.
     pub utf16_units: usize,
+    /// Bytes residentes em memória em folhas `LeafNode::Inline` (Tier 1).
+    pub inline_bytes: u64,
     /// Quantidade de quebras de linha normalizadas (`\n` e `\r\n`).
     pub lines: u32,
     /// Bytes da primeira linha antes da primeira quebra (excluindo `\n`/`\r\n`).
@@ -122,15 +227,16 @@ pub struct TextSummary {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<TextSummary>() == 40);
+const _: () = assert!(core::mem::size_of::<TextSummary>() == 48);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::align_of::<TextSummary>() == 8);
+const _: () = assert!(core::mem::align_of::<TextSummary>() == 8);
 
 impl TextSummary {
     /// Elemento neutro do monóide (representa uma fatia vazia `""`).
     pub const ZERO: Self = Self {
         bytes: 0,
         utf16_units: 0,
+        inline_bytes: 0,
         lines: 0,
         first_line_bytes: 0,
         last_line_bytes: 0,
@@ -147,6 +253,7 @@ impl TextSummary {
         Self {
             bytes,
             utf16_units: 0,
+            inline_bytes: 0,
             lines: 0,
             first_line_bytes: 0,
             last_line_bytes: 0,
@@ -157,20 +264,33 @@ impl TextSummary {
     }
 
     /// Calcula o [`TextSummary`] de uma fatia UTF-8 utilizando os kernels SWAR
-    /// de 64 bits em passo único.
+    /// de 64 bits em passo único (com `inline_bytes = 0`).
     #[inline]
     pub fn from_str_slice(text: &str) -> Self {
-        let m = scan_str_metrics(text);
-        Self {
-            bytes: m.bytes,
-            utf16_units: m.utf16_units,
-            lines: m.lines,
-            first_line_bytes: m.first_line_bytes,
-            last_line_bytes: m.last_line_bytes,
-            last_line_utf16: m.last_line_utf16,
-            longest_row: m.longest_row,
-            longest_row_bytes: m.longest_row_bytes,
-        }
+        PieceSummary::from_str_slice(text).to_text_summary()
+    }
+
+    /// Calcula o [`TextSummary`] de uma folha Tier 1 *inline*, preenchendo
+    /// `inline_bytes = text.len() as u64`.
+    #[inline]
+    pub fn from_inline_str(text: &str) -> Self {
+        let mut s = Self::from_str_slice(text);
+        s.inline_bytes = text.len() as u64;
+        s
+    }
+
+    /// Compara todas as métricas textuais ignorando `inline_bytes`, permitindo
+    /// igualdade semântica entre buffers Tier 1 e Tier 2 com o mesmo conteúdo.
+    #[inline]
+    pub const fn same_text_metrics(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+            && self.utf16_units == other.utf16_units
+            && self.lines == other.lines
+            && self.first_line_bytes == other.first_line_bytes
+            && self.last_line_bytes == other.last_line_bytes
+            && self.last_line_utf16 == other.last_line_utf16
+            && self.longest_row == other.longest_row
+            && self.longest_row_bytes == other.longest_row_bytes
     }
 
     /// Combina dois sumários adjacentes (`self` à esquerda, `rhs` à direita) de
@@ -214,6 +334,7 @@ impl TextSummary {
         Self {
             bytes: self.bytes.saturating_add(rhs.bytes),
             utf16_units: self.utf16_units.saturating_add(rhs.utf16_units),
+            inline_bytes: self.inline_bytes.saturating_add(rhs.inline_bytes),
             lines: self.lines.saturating_add(rhs.lines),
             first_line_bytes,
             last_line_bytes,
@@ -283,6 +404,7 @@ mod tests {
         TextSummary {
             bytes: s.len(),
             utf16_units: s.encode_utf16().count(),
+            inline_bytes: 0,
             lines,
             first_line_bytes,
             last_line_bytes,

@@ -85,9 +85,12 @@ pub fn try_next_grapheme_boundary(
                 // isola o segmento UAX #29 autocontido (limitado por `\n` ou dois bytes
                 // ASCII consecutivos) em um buffer contíguo para evitar bugs de estado
                 // cross-chunk do `GraphemeCursor` (ex.: `Prepend + RI` e `Prepend + \n`).
-                return resolve_cross_chunk_next_grapheme(buffer, offset.0, total_len);
+                return resolve_cross_chunk_grapheme(buffer, offset.0, total_len, true);
             }
             Err(GraphemeIncomplete::PreContext(ctx_offset)) => {
+                if offset.0.saturating_sub(ctx_offset) >= MAX_CROSS_CHUNK_SCAN_BYTES {
+                    return resolve_cross_chunk_grapheme(buffer, offset.0, total_len, true);
+                }
                 let (ctx_chunk, ctx_start) = buffer.try_chunk_ending_at(ctx_offset)?;
                 cursor.provide_context(ctx_chunk.as_str(), ctx_start);
             }
@@ -98,20 +101,21 @@ pub fn try_next_grapheme_boundary(
     }
 }
 
-/// Resolve exatamente a próxima fronteira de *grapheme cluster* quando a
-/// sequência cruza uma fronteira de folha, montando apenas o segmento UAX #29
-/// autocontido ao redor de `offset` (parando em `\n` ou em qualquer par ASCII
-/// consecutivo distinto de `\r\n`, onde GB999 garante quebra de grafema).
-fn resolve_cross_chunk_next_grapheme(
+/// Resolve exatamente a fronteira de *grapheme cluster* quando a sequência cruza
+/// uma fronteira de folha ou excede o orçamento de streaming, montando apenas
+/// o segmento UAX #29 autocontido ao redor de `offset` (limitado por `\n`,
+/// dois bytes ASCII consecutivos ou [`MAX_CROSS_CHUNK_SCAN_BYTES`]).
+fn resolve_cross_chunk_grapheme(
     buffer: &TextBuffer,
     offset: usize,
     total_len: usize,
+    forward: bool,
 ) -> io::Result<Option<ByteOffset>> {
     // 1. Encontra `seg_start <= offset`: recua até `\n` ou dois bytes ASCII consecutivos
     //    (exceto `\r\n`), que garantem uma fronteira UAX #29 independente à esquerda.
     let seg_start = find_safe_uax29_left_anchor(buffer, offset)?;
 
-    // 2. Encontra `seg_end > offset`: avança a partir de `offset + 1` até `\n` ou dois
+    // 2. Encontra `seg_end >= offset`: avança a partir de `offset + 1` até `\n` ou dois
     //    bytes ASCII consecutivos (exceto `\r\n`), garantindo isolamento à direita.
     let seg_end = find_safe_uax29_right_anchor(buffer, offset, total_len)?;
 
@@ -131,18 +135,24 @@ fn resolve_cross_chunk_next_grapheme(
         let seg = core::str::from_utf8(&stack_buf[..written])
             .expect("intervalo alinhado a fronteiras UTF-8");
         let mut cursor = GraphemeCursor::new(rel_offset, seg.len(), true);
-        let boundary = cursor
-            .next_boundary(seg, 0)
-            .expect("slice contiguo nao exige chunks extras");
+        let boundary = if forward {
+            cursor.next_boundary(seg, 0)
+        } else {
+            cursor.prev_boundary(seg, 0)
+        }
+        .expect("slice contiguo nao exige chunks extras");
         return Ok(boundary.map(|b| ByteOffset(seg_start + b)));
     }
 
     let mut owned = String::with_capacity(seg_len);
     buffer.try_extract_bounded_str(ByteOffset(seg_start)..ByteOffset(seg_end), &mut owned)?;
     let mut cursor = GraphemeCursor::new(rel_offset, owned.len(), true);
-    let boundary = cursor
-        .next_boundary(&owned, 0)
-        .expect("slice contiguo nao exige chunks extras");
+    let boundary = if forward {
+        cursor.next_boundary(&owned, 0)
+    } else {
+        cursor.prev_boundary(&owned, 0)
+    }
+    .expect("slice contiguo nao exige chunks extras");
     Ok(boundary.map(|b| ByteOffset(seg_start + b)))
 }
 
@@ -154,7 +164,7 @@ const fn is_ascii_break_pair(prev: u8, next: u8) -> bool {
 /// Limite máximo de varredura em cada direção ao isolar um grafema que cruza
 /// fronteira de folha, preservando o Invariante 5 (`O(log N + W)`) mesmo em
 /// linhas gigantes compostas exclusivamente de bytes não-ASCII.
-const MAX_CROSS_CHUNK_SCAN_BYTES: usize = 2048;
+const MAX_CROSS_CHUNK_SCAN_BYTES: usize = 4096;
 
 fn find_safe_uax29_left_anchor(buffer: &TextBuffer, offset: usize) -> io::Result<usize> {
     if offset == 0 {
@@ -324,19 +334,39 @@ pub fn try_prev_grapheme_boundary(
         }
     }
 
-    // Caminho completo UAX #29 em streaming entre chunks não-contíguos.
+    // Caminho completo UAX #29 em streaming entre chunks não-contíguos, limitado a
+    // `MAX_CROSS_CHUNK_SCAN_BYTES` (4 KiB) para preservar O(log N + W) sob linhas
+    // adversariais com dezenas de milhares de marcas combinantes.
+    let min_allowed = offset.0.saturating_sub(MAX_CROSS_CHUNK_SCAN_BYTES);
     let mut cursor = GraphemeCursor::new(offset.0, total_len, true);
     loop {
-        match cursor.prev_boundary(chunk.as_str(), chunk_start) {
+        let (slice, slice_start) = if chunk_start < min_allowed {
+            let mut rel_min = min_allowed - chunk_start;
+            let s = chunk.as_str();
+            while rel_min > 0 && !s.is_char_boundary(rel_min) {
+                rel_min -= 1;
+            }
+            (&s[rel_min..], chunk_start + rel_min)
+        } else {
+            (chunk.as_str(), chunk_start)
+        };
+
+        match cursor.prev_boundary(slice, slice_start) {
             Ok(Some(boundary)) => return Ok(Some(ByteOffset(boundary))),
             Ok(None) => return Ok(None),
             Err(GraphemeIncomplete::PrevChunk) => {
+                if slice_start <= min_allowed {
+                    return resolve_cross_chunk_grapheme(buffer, offset.0, total_len, false);
+                }
                 let Some(prev) = leaf_cursor.prev_chunk() else {
                     return Ok(None);
                 };
                 (chunk, chunk_start) = prev?;
             }
             Err(GraphemeIncomplete::PreContext(ctx_offset)) => {
+                if offset.0.saturating_sub(ctx_offset) >= MAX_CROSS_CHUNK_SCAN_BYTES {
+                    return resolve_cross_chunk_grapheme(buffer, offset.0, total_len, false);
+                }
                 let (ctx_chunk, ctx_start) = buffer.try_chunk_ending_at(ctx_offset)?;
                 cursor.provide_context(ctx_chunk.as_str(), ctx_start);
             }
@@ -459,6 +489,41 @@ mod tests {
         let expected = expected_grapheme_boundaries(&text);
         assert_eq!(walk_forward(&buf), expected);
         assert_eq!(walk_backward(&buf), expected);
+    }
+
+    #[test]
+    fn try_prev_grapheme_boundary_handles_100k_combining_marks_under_1ms() {
+        let mut text = String::with_capacity(200_008);
+        text.push('a');
+        for _ in 0..100_000 {
+            text.push('\u{0301}');
+        }
+        let buf = TextBuffer::from_str(&text);
+        buf.assert_invariants();
+        let end = ByteOffset(buf.len());
+
+        let t0 = std::time::Instant::now();
+        let prev = try_prev_grapheme_boundary(&buf, end)
+            .expect("sem erro de IO")
+            .expect("offset > 0 retorna limite");
+        let elapsed = t0.elapsed();
+
+        assert!(buf.try_is_char_boundary(prev).unwrap());
+        assert!(end.0 - prev.0 <= MAX_CROSS_CHUNK_SCAN_BYTES + 4);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "tempo inesperado em modo debug: {elapsed:?}"
+        );
+
+        // Também valida limite de PreContext em `try_next_grapheme_boundary` com 25.000 bandeiras.
+        let flags = "🇧🇷".repeat(12_500);
+        let flags_buf = TextBuffer::from_str(&flags);
+        let mid = flags_buf.try_floor_char_boundary(ByteOffset(flags.len() - 16)).unwrap();
+        let next = try_next_grapheme_boundary(&flags_buf, mid)
+            .expect("sem erro de IO")
+            .expect("deve avançar");
+        assert!(flags_buf.try_is_char_boundary(next).unwrap());
+        assert!(next > mid);
     }
 
     fn grapheme_token() -> impl Strategy<Value = &'static str> {

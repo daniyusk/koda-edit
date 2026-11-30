@@ -27,7 +27,7 @@ use crate::tree::node::{
 use crate::tree::rope::{
     Root, TextBuffer, build_root_from_leaves, replace_leaf_at_byte_offset,
 };
-use crate::tree::summary::TextSummary;
+use crate::tree::summary::{PieceSummary, TextSummary};
 
 use super::cache::DEFAULT_CACHE_BUDGET_BYTES;
 use super::reader::{FileId, OsFileReader, PositionalReader};
@@ -332,7 +332,7 @@ pub fn open_reader_with_config(
         if sync_bytes_accum < config.sync_prefix_bytes {
             let unindexed = FilePiece::unindexed(file_id.0, file_offset, byte_len);
             let chunk = storage.read_piece_text(&unindexed)?;
-            let summary = TextSummary::from_str_slice(chunk.as_str());
+            let summary = PieceSummary::from_str_slice(chunk.as_str());
             index_state.set_by_index(idx, summary);
             all_pieces.push(FilePiece::indexed(file_id.0, file_offset, byte_len, summary));
             sync_indexed_count += 1;
@@ -758,7 +758,7 @@ fn background_index_loop(
                             )
                         },
                     )?;
-                    let computed = TextSummary::from_str_slice(text);
+                    let computed = PieceSummary::from_str_slice(text);
                     index_state.set_by_index(p_idx, computed);
                     computed
                 };

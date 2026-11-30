@@ -16,7 +16,7 @@ use std::io;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::tree::node::FilePiece;
-use crate::tree::summary::TextSummary;
+use crate::tree::summary::PieceSummary;
 
 pub use cache::{CacheStats, DEFAULT_CACHE_BUDGET_BYTES, LruPageCache, PAGE_SIZE_BYTES, PageKey};
 pub use loader::{
@@ -222,7 +222,7 @@ impl PartialEq<&str> for TextChunk<'_> {
 pub(crate) struct FileIndexState {
     offsets: Box<[u64]>,
     lens: Box<[u32]>,
-    summaries: Box<[OnceLock<TextSummary>]>,
+    summaries: Box<[OnceLock<PieceSummary>]>,
 }
 
 impl FileIndexState {
@@ -241,13 +241,13 @@ impl FileIndexState {
 
     /// Consulta lock-free pelo índice canônico da peça na partição inicial.
     #[inline]
-    pub(crate) fn get_by_index(&self, idx: usize) -> Option<TextSummary> {
+    pub(crate) fn get_by_index(&self, idx: usize) -> Option<PieceSummary> {
         self.summaries.get(idx).and_then(|cell| cell.get().copied())
     }
 
     /// Registra o sumário exato da peça `idx` (idempotente sob corrida entre threads).
     #[inline]
-    pub(crate) fn set_by_index(&self, idx: usize, summary: TextSummary) {
+    pub(crate) fn set_by_index(&self, idx: usize, summary: PieceSummary) {
         if let Some(cell) = self.summaries.get(idx) {
             let _ = cell.set(summary);
         }
@@ -255,7 +255,7 @@ impl FileIndexState {
 
     /// Consulta lock-free por `(file_offset, byte_len)`, retornando `Some` apenas
     /// se ambos coincidirem exatamente com uma peça da partição inicial.
-    pub(crate) fn get_by_span(&self, file_offset: u64, byte_len: u32) -> Option<TextSummary> {
+    pub(crate) fn get_by_span(&self, file_offset: u64, byte_len: u32) -> Option<PieceSummary> {
         let idx = self.offsets.binary_search(&file_offset).ok()?;
         if self.lens[idx] != byte_len {
             return None;
@@ -264,7 +264,7 @@ impl FileIndexState {
     }
 
     /// Armazena o sumário para `(file_offset, byte_len)` caso corresponda a uma peça inicial.
-    pub(crate) fn set_by_span(&self, file_offset: u64, byte_len: u32, summary: TextSummary) {
+    pub(crate) fn set_by_span(&self, file_offset: u64, byte_len: u32, summary: PieceSummary) {
         if let Ok(idx) = self.offsets.binary_search(&file_offset)
             && self.lens[idx] == byte_len
         {
@@ -448,14 +448,14 @@ impl Tier2Storage {
 
     /// Consulta na tabela compartilhada se o sumário exato desta peça já foi calculado
     /// (pelo worker em background ou por uma consulta sob demanda anterior).
-    pub(crate) fn lookup_cached_piece_summary(&self, piece: &FilePiece) -> Option<TextSummary> {
+    pub(crate) fn lookup_cached_piece_summary(&self, piece: &FilePiece) -> Option<PieceSummary> {
         let state = self.get_index_state(FileId(piece.file_id))?;
         state.get_by_span(piece.file_offset, piece.byte_len)
     }
 
-    /// Obtém o [`TextSummary`] exato de `piece`, consultando primeiro o `FileIndexState`
+    /// Obtém o [`PieceSummary`] exato de `piece`, consultando primeiro o `FileIndexState`
     /// lock-free e, em caso de ausência, lendo via LRU Cache + SWAR e publicando no `OnceLock`.
-    pub(crate) fn resolve_piece_summary(&self, piece: &FilePiece) -> io::Result<TextSummary> {
+    pub(crate) fn resolve_piece_summary(&self, piece: &FilePiece) -> io::Result<PieceSummary> {
         let file_id = FileId(piece.file_id);
         let state = self.get_index_state(file_id);
         if let Some(ref st) = state
@@ -465,7 +465,7 @@ impl Tier2Storage {
         }
 
         let chunk = self.read_piece_text(piece)?;
-        let summary = TextSummary::from_str_slice(chunk.as_str());
+        let summary = PieceSummary::from_str_slice(chunk.as_str());
         if let Some(ref st) = state {
             st.set_by_span(piece.file_offset, piece.byte_len, summary);
         }

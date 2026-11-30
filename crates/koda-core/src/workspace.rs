@@ -918,6 +918,47 @@ impl Workspace {
     }
 
     /// Reinicia o `DisplayMap` e garante seleções válidas em todas as views de
+    /// `doc_id` após uma aplicação em lote (`apply_bulk_changeset`), projetando
+    /// as seleções de outras views pelo `changeset` e preservando `origin_view`.
+    pub fn sync_views_after_bulk_edit(
+        &mut self,
+        doc_id: DocumentId,
+        origin_view: Option<ViewId>,
+        changeset: &ChangeSet,
+    ) {
+        let Some((buffer_clone, marks_clone, labels_clone, fold_snap)) =
+            self.documents.get(doc_id).map(|d| {
+                (
+                    d.buffer().clone(),
+                    d.marks().clone(),
+                    d.inlays().shared_labels(),
+                    d.fold_snapshot(),
+                )
+            })
+        else {
+            return;
+        };
+        for (view_id, view) in self.views.iter_mut() {
+            if view.doc_id() != doc_id {
+                continue;
+            }
+            if origin_view != Some(view_id) {
+                view.transform_selections_for_external_edit(changeset, &buffer_clone);
+            } else {
+                view.clamp_selections_to_buffer(&buffer_clone);
+            }
+            view.reset_snapshot(&buffer_clone);
+            view.sync_inlays(
+                marks_clone.clone(),
+                labels_clone.clone(),
+                koda_text::DEFAULT_INLAY_MAX_BYTES,
+                koda_text::DEFAULT_INLAY_MAX_LINE_BYTES,
+            );
+            view.sync_folds(fold_snap.clone());
+        }
+    }
+
+    /// Reinicia o `DisplayMap` e garante seleções válidas em todas as views de
     /// `doc_id` (ex.: após reload completo do disco ou `Replace All` em lote).
     pub fn reset_views_for_document(&mut self, doc_id: DocumentId) {
         let Some((buffer_clone, marks_clone, labels_clone, fold_snap)) =

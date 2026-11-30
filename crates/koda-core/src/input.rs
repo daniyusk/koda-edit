@@ -117,6 +117,13 @@ pub enum InputEvent {
     },
     /// Texto entregue pelo host em resposta a [`crate::CoreEffect::RequestClipboardPaste`].
     ClipboardPaste(String),
+    /// Sinaliza que o token de sequência do clipboard externo permaneceu inalterado
+    /// desde a última cópia interna, permitindo colagem zero-copy do [`crate::ClipboardPayload`]
+    /// interno via `apply_bulk_single_pass` sem alocação de `String`.
+    ClipboardPasteInternal,
+    /// Buffer Tier 2 promovido em arquivo temporário quando uma colagem externa
+    /// ultrapassou o limiar `TIER2_THRESHOLD_BYTES` (64 MiB).
+    ClipboardPasteBuffer(TextBuffer),
     /// Colagem atômica de primeira classe (ex.: *Bracketed Paste* do terminal),
     /// inserida como uma única transação `ChangeSet` e um único nó no `History`,
     /// sem disparar atalhos nem auto-indentação intermediária.

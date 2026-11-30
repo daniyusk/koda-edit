@@ -617,7 +617,14 @@ impl EditorCore {
                     line
                 });
             if !copied.is_empty() {
-                effects.push(CoreEffect::SetClipboard(copied));
+                crate::editor::push_clipboard_effect_into(
+                    &mut self.internal_clipboard,
+                    &mut self.internal_clipboard_seq_token,
+                    CoreEffect::SetClipboard(crate::effect::ClipboardPayload::Inline(
+                        CompactString::from(copied),
+                    )),
+                    effects,
+                );
             }
             just_exit = true;
         }
@@ -727,7 +734,12 @@ impl EditorCore {
         if out.is_empty() {
             self.status_notice = Some(CompactString::const_new("Last command output is outside current viewport"));
         } else {
-            effects.push(CoreEffect::SetClipboard(out));
+            self.push_clipboard_effect(
+                CoreEffect::SetClipboard(crate::effect::ClipboardPayload::Inline(
+                    CompactString::from(out),
+                )),
+                effects,
+            );
             self.status_notice = Some(CompactString::const_new("Copied last command output"));
         }
     }

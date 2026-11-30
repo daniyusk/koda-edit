@@ -32,6 +32,8 @@ use koda_render::{
     WgpuBackend,
 };
 
+use koda_runtime::ClipboardPort;
+
 use crate::clipboard::SystemClipboard;
 use koda_syntax::{LanguageRegistration, ParsedTree, ViewportHighlighter};
 use koda_text::{BufferSnapshot, PluginId};
@@ -504,22 +506,38 @@ impl KodaApp {
                         file_name,
                     });
                 }
-                CoreEffect::SetClipboard(text) => {
-                    if let Some(cb) = self.ensure_clipboard()
-                        && let Err(err) = cb.set_text(&text)
-                    {
-                        eprintln!("koda: falha ao gravar clipboard: {err}");
+                CoreEffect::SetClipboard(payload) => {
+                    let max_os_bytes = self.editor.config().clipboard_os_max_bytes;
+                    if let Some(cb) = self.ensure_clipboard() {
+                        match cb.set_payload(&payload, max_os_bytes) {
+                            Ok(outcome) => {
+                                self.editor
+                                    .set_internal_clipboard_seq_token(outcome.seq_token);
+                                if let Some(notice) = outcome.notice {
+                                    self.editor.set_status_notice(notice);
+                                    self.dirty |= DirtyFlags::CONTENT;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("koda: falha ao gravar clipboard: {err}");
+                            }
+                        }
                     }
                 }
                 CoreEffect::RequestClipboardPaste => {
-                    let pasted = self.ensure_clipboard().and_then(|cb| cb.get_text().ok());
-                    if let Some(text) = pasted
-                        && !text.is_empty()
-                    {
+                    let sender = self.workers.clipboard_paste_sender();
+                    let cur_seq = self
+                        .ensure_clipboard()
+                        .map_or(0, |cb| cb.sequence_token());
+                    if self.editor.has_unchanged_internal_clipboard(cur_seq) {
                         self.dispatch_core_event(
-                            InputEvent::ClipboardPaste(text),
+                            InputEvent::ClipboardPasteInternal,
                             DirtyFlags::CONTENT | DirtyFlags::SELECTION | DirtyFlags::CURSOR,
                         );
+                    } else if let Some(cb) = self.ensure_clipboard()
+                        && let Err(err) = cb.request_paste(sender)
+                    {
+                        eprintln!("koda: falha ao solicitar colagem: {err}");
                     }
                 }
                 CoreEffect::UpdateImeArea(rect) => {
@@ -1533,6 +1551,31 @@ impl KodaApp {
                         DirtyFlags::CONTENT | DirtyFlags::CURSOR,
                     );
                 }
+                WorkerEvent::ClipboardPasteReady(res) => match res {
+                    koda_runtime::ClipboardPasteResult::Text(text) => {
+                        if !text.is_empty() {
+                            self.dispatch_core_event(
+                                InputEvent::ClipboardPaste(text),
+                                DirtyFlags::CONTENT | DirtyFlags::SELECTION | DirtyFlags::CURSOR,
+                            );
+                        }
+                    }
+                    koda_runtime::ClipboardPasteResult::Buffer(buffer) => {
+                        if !buffer.is_empty() {
+                            self.dispatch_core_event(
+                                InputEvent::ClipboardPasteBuffer(buffer),
+                                DirtyFlags::CONTENT
+                                    | DirtyFlags::SELECTION
+                                    | DirtyFlags::CURSOR
+                                    | DirtyFlags::LAYOUT,
+                            );
+                        }
+                    }
+                    koda_runtime::ClipboardPasteResult::Notice(msg) => {
+                        self.editor.set_status_notice(msg);
+                        self.dirty |= DirtyFlags::CONTENT;
+                    }
+                },
                 WorkerEvent::IoError {
                     operation,
                     path,

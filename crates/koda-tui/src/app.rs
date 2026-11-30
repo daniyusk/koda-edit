@@ -609,16 +609,31 @@ impl TuiApp {
                         file_name,
                     });
                 }
-                CoreEffect::SetClipboard(text) => {
-                    if let Err(err) = self.clipboard.set_text(&text) {
-                        eprintln!("koda-tui: falha ao gravar OSC 52: {err}");
+                CoreEffect::SetClipboard(payload) => {
+                    let max_os_bytes = self.editor.config().clipboard_os_max_bytes;
+                    match self.clipboard.set_payload(&payload, max_os_bytes) {
+                        Ok(outcome) => {
+                            self.editor
+                                .set_internal_clipboard_seq_token(outcome.seq_token);
+                            if let Some(notice) = outcome.notice {
+                                self.editor.set_status_notice(notice);
+                                self.needs_redraw = true;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("koda-tui: falha ao gravar clipboard: {err}");
+                        }
                     }
                 }
                 CoreEffect::RequestClipboardPaste => {
-                    if let Ok(text) = self.clipboard.get_text()
-                        && !text.is_empty()
-                    {
-                        self.dispatch_core_event(InputEvent::ClipboardPaste(text));
+                    let cur_seq = self.clipboard.sequence_token();
+                    if self.editor.has_unchanged_internal_clipboard(cur_seq) {
+                        self.dispatch_core_event(InputEvent::ClipboardPasteInternal);
+                    } else {
+                        let sender = self.workers.clipboard_paste_sender();
+                        if let Err(err) = self.clipboard.request_paste(sender) {
+                            eprintln!("koda-tui: falha ao solicitar colagem: {err}");
+                        }
                     }
                 }
                 CoreEffect::UpdateImeArea(_) => {}
@@ -1532,6 +1547,22 @@ impl TuiApp {
                 WorkerEvent::TermExited { term_id, exit_code } => {
                     self.dispatch_core_event(InputEvent::TermExited { term_id, exit_code });
                 }
+                WorkerEvent::ClipboardPasteReady(res) => match res {
+                    koda_runtime::ClipboardPasteResult::Text(text) => {
+                        if !text.is_empty() {
+                            self.dispatch_core_event(InputEvent::ClipboardPaste(text));
+                        }
+                    }
+                    koda_runtime::ClipboardPasteResult::Buffer(buffer) => {
+                        if !buffer.is_empty() {
+                            self.dispatch_core_event(InputEvent::ClipboardPasteBuffer(buffer));
+                        }
+                    }
+                    koda_runtime::ClipboardPasteResult::Notice(msg) => {
+                        self.editor.set_status_notice(msg);
+                        self.needs_redraw = true;
+                    }
+                },
                 WorkerEvent::IoError {
                     operation,
                     path,

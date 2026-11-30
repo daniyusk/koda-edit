@@ -5,11 +5,309 @@
 //! testes) executa os efeitos retornados por [`crate::EditorCore::dispatch`].
 
 use core::ops::Range;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_text::{BufferSnapshot, PluginId, PluginMarkSpec, TextEditEvent};
+
+/// Limiar em bytes até o qual cópias para o clipboard são materializadas inline
+/// em [`CompactString`] sem reter um [`BufferSnapshot`] (`4 KiB`).
+pub const CLIPBOARD_INLINE_THRESHOLD_BYTES: usize = 4 * 1024;
+
+/// Contêiner inline-1 para intervalos de bytes selecionados sem dependência externa.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InlineRanges {
+    /// Nenhum intervalo selecionado.
+    #[default]
+    Empty,
+    /// Caso comum (cursor único / `Ctrl+A`): zero alocações na heap.
+    Single(Range<usize>),
+    /// Múltiplas seleções disjuntas.
+    Many(Vec<Range<usize>>),
+}
+
+impl InlineRanges {
+    /// Cria um contêiner vazio.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::Empty
+    }
+
+    /// Cria um contêiner contendo exatamente um intervalo sem alocar na heap.
+    #[inline]
+    #[must_use]
+    pub const fn from_single(range: Range<usize>) -> Self {
+        Self::Single(range)
+    }
+
+    /// Adiciona um intervalo ao contêiner.
+    pub fn push(&mut self, range: Range<usize>) {
+        match self {
+            Self::Empty => *self = Self::Single(range),
+            Self::Single(first) => {
+                let first = first.clone();
+                *self = Self::Many(vec![first, range]);
+            }
+            Self::Many(vec) => vec.push(range),
+        }
+    }
+
+    /// Quantidade de intervalos armazenados.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => 1,
+            Self::Many(vec) => vec.len(),
+        }
+    }
+
+    /// Retorna `true` se não houver intervalos armazenados.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Itera sobre os intervalos em ordem crescente.
+    #[inline]
+    pub fn iter(&self) -> InlineRangesIter<'_> {
+        match self {
+            Self::Empty => InlineRangesIter::Slice(&[]),
+            Self::Single(r) => InlineRangesIter::Single(Some(r)),
+            Self::Many(vec) => InlineRangesIter::Slice(vec.as_slice()),
+        }
+    }
+}
+
+/// Iterador sobre os intervalos armazenados em [`InlineRanges`].
+#[derive(Debug, Clone)]
+pub enum InlineRangesIter<'a> {
+    /// Iteração inline sem alocação sobre um único intervalo.
+    Single(Option<&'a Range<usize>>),
+    /// Iteração sobre fatia contígua.
+    Slice(&'a [Range<usize>]),
+}
+
+impl<'a> Iterator for InlineRangesIter<'a> {
+    type Item = &'a Range<usize>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(slot) => slot.take(),
+            Self::Slice(slice) => {
+                let (first, rest) = slice.split_first()?;
+                *slice = rest;
+                Some(first)
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = match self {
+            Self::Single(Some(_)) => 1,
+            Self::Single(None) => 0,
+            Self::Slice(slice) => slice.len(),
+        };
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for InlineRangesIter<'_> {}
+
+/// Carga útil em duas camadas para operações de área de transferência ([`CoreEffect::SetClipboard`]).
+///
+/// - Seleções curtas (`<= 4 KiB`) são materializadas inline em [`CompactString`].
+/// - Seleções maiores capturam um [`BufferSnapshot`] CoW (`Arc`) em $O(1)$ sem alocar `String`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    /// Texto curto inlineado (`<= CLIPBOARD_INLINE_THRESHOLD_BYTES`).
+    Inline(CompactString),
+    /// Captura zero-copy em $O(1)$ sobre nós CoW da B+ Tree.
+    SnapshotSlice {
+        /// Snapshot imutável CoW da B+ Tree no instante da cópia.
+        snapshot: BufferSnapshot,
+        /// Intervalos UTF-8 selecionados (inline-1 sem dependência externa).
+        ranges: InlineRanges,
+        /// Comprimento total em bytes UTF-8 (incluindo `\n` entre multi-seleções).
+        total_bytes: u64,
+        /// Token de sequência do clipboard externo associado (`0` = não rastreado).
+        os_seq_token: u64,
+        /// Indica conteúdo grande ou sensível para sinalização de histórico/cloud do SO.
+        sensitive: bool,
+    },
+}
+
+impl ClipboardPayload {
+    /// Comprimento total em bytes UTF-8 desta carga útil.
+    #[inline]
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        match self {
+            Self::Inline(s) => s.len() as u64,
+            Self::SnapshotSlice { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    /// Retorna `true` se o conteúdo do payload for vazio.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.total_bytes() == 0
+    }
+
+    /// Token de sequência do clipboard externo registrado para esta cópia (`0` = não rastreado).
+    #[inline]
+    #[must_use]
+    pub const fn os_seq_token(&self) -> u64 {
+        match self {
+            Self::Inline(_) => 0,
+            Self::SnapshotSlice { os_seq_token, .. } => *os_seq_token,
+        }
+    }
+
+    /// Atualiza `os_seq_token` após publicação na Camada 2.
+    #[inline]
+    pub fn set_os_seq_token(&mut self, token: u64) {
+        if let Self::SnapshotSlice { os_seq_token, .. } = self {
+            *os_seq_token = token;
+        }
+    }
+
+    /// Indica se o payload foi marcado como sensível.
+    #[inline]
+    #[must_use]
+    pub const fn is_sensitive(&self) -> bool {
+        match self {
+            Self::Inline(_) => false,
+            Self::SnapshotSlice { sensitive, .. } => *sensitive,
+        }
+    }
+
+    /// Retorna o texto inline se a variante for [`ClipboardPayload::Inline`].
+    #[inline]
+    #[must_use]
+    pub fn as_inline_str(&self) -> Option<&str> {
+        match self {
+            Self::Inline(s) => Some(s.as_str()),
+            Self::SnapshotSlice { .. } => None,
+        }
+    }
+
+    /// Transmite o conteúdo UTF-8 em blocos limitados sem poluir o `LruPageCache` no Tier 2.
+    ///
+    /// `chunk_buf` deve possuir ao menos `4` bytes para acomodar qualquer ponto de código UTF-8.
+    pub fn for_each_chunk_bypass_lru<F>(
+        &self,
+        chunk_buf: &mut [u8],
+        mut f: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(&str) -> io::Result<()>,
+    {
+        match self {
+            Self::Inline(s) => {
+                if !s.is_empty() {
+                    f(s.as_str())?;
+                }
+                Ok(())
+            }
+            Self::SnapshotSlice {
+                snapshot, ranges, ..
+            } => {
+                if chunk_buf.len() < 4 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "chunk_buf precisa de ao menos 4 bytes para fronteira UTF-8",
+                    ));
+                }
+                for (i, range) in ranges.iter().enumerate() {
+                    if i > 0 {
+                        f("\n")?;
+                    }
+                    let mut pos = range.start;
+                    while pos < range.end {
+                        let want = (range.end - pos).min(chunk_buf.len());
+                        let s = snapshot.read_range_bypass_lru(pos, &mut chunk_buf[..want])?;
+                        if s.is_empty() {
+                            break;
+                        }
+                        pos += s.len();
+                        f(s)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Materializa o texto integral somente se `total_bytes() <= max_bytes`.
+    pub fn extract_text_within(&self, max_bytes: usize) -> io::Result<Option<String>> {
+        let total = self.total_bytes();
+        if total > max_bytes as u64 {
+            return Ok(None);
+        }
+        match self {
+            Self::Inline(s) => Ok(Some(s.as_str().to_owned())),
+            Self::SnapshotSlice { .. } => {
+                let cap = total as usize;
+                let mut out = String::with_capacity(cap);
+                let mut scratch = vec![0u8; (64 * 1024).min(cap.max(4))];
+                self.for_each_chunk_bypass_lru(&mut scratch, |chunk| {
+                    out.push_str(chunk);
+                    Ok(())
+                })?;
+                Ok(Some(out))
+            }
+        }
+    }
+
+    /// Materializa um prefixo UTF-8 válido limitado a `max_bytes`, retornando `(texto, truncado)`.
+    pub fn extract_prefix_utf8(&self, max_bytes: usize) -> io::Result<(String, bool)> {
+        let total = self.total_bytes();
+        if max_bytes == 0 || total == 0 {
+            return Ok((String::new(), total > 0));
+        }
+        if let Self::Inline(s) = self {
+            if s.len() <= max_bytes {
+                return Ok((s.as_str().to_owned(), false));
+            }
+            let mut end = max_bytes;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            return Ok((s[..end].to_owned(), true));
+        }
+
+        let target = total.min(max_bytes as u64) as usize;
+        let truncated = total > max_bytes as u64;
+        let mut out = String::with_capacity(target);
+        let mut scratch = vec![0u8; (64 * 1024).min(target.max(4))];
+        self.for_each_chunk_bypass_lru(&mut scratch, |chunk| {
+            let rem = target.saturating_sub(out.len());
+            if rem == 0 {
+                return Ok(());
+            }
+            if chunk.len() <= rem {
+                out.push_str(chunk);
+            } else {
+                let mut end = rem;
+                while end > 0 && !chunk.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&chunk[..end]);
+            }
+            Ok(())
+        })?;
+        Ok((out, truncated))
+    }
+}
 
 use crate::arena::{DocumentId, TermId};
 use crate::config::EditorConfig;
@@ -75,8 +373,9 @@ pub enum CoreEffect {
         /// Nome do arquivo dentro de `parent_dir` usado para filtrar eventos.
         file_name: CompactString,
     },
-    /// Atualiza o conteúdo textual da área de transferência do sistema.
-    SetClipboard(String),
+    /// Atualiza a área de transferência do sistema com carga útil em duas camadas
+    /// (inline `<= 4 KiB` ou [`ClipboardPayload::SnapshotSlice`] zero-copy).
+    SetClipboard(ClipboardPayload),
     /// Solicita ao host o conteúdo atual da área de transferência (entregue via
     /// [`crate::InputEvent::ClipboardPaste`]).
     RequestClipboardPaste,

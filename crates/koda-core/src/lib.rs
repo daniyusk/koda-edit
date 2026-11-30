@@ -54,13 +54,17 @@ pub use completion::{
     extract_completion_prefix,
 };
 pub use config::{
-    ConfigDiagnostic, ConfigParseOutcome, DEFAULT_TERMINAL_INTERCEPT_KEYS, EditorConfig,
+    ConfigDiagnostic, ConfigParseOutcome, DEFAULT_CLIPBOARD_OS_MAX_BYTES, DEFAULT_OSC52_MAX_BYTES,
+    DEFAULT_OSC5522_MAX_BYTES, DEFAULT_TERMINAL_INTERCEPT_KEYS, EditorConfig,
     Osc52TmuxPassthrough, TerminalConfig, ThemePreset, TuiColorMode, TuiConfig, TuiUndercurlMode,
     default_config_toml_template, parse_editor_config_toml, span_to_line_col,
 };
 pub use document::{Document, LineEnding, Tier2IndexingState};
 pub use editor::{AcceptedLspResponse, EditorCore, MAX_REGEX_REPLACE_SELECTION_BYTES};
-pub use effect::{CoreEffect, FormatTrigger, PluginMarkBatch};
+pub use effect::{
+    CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, InlineRanges,
+    InlineRangesIter, PluginMarkBatch,
+};
 pub use file_tree::{
     DirEntryData, DirReadRequest, FileTreeState, FilteredTreeRow, NodeId, TreeNode,
     VisibleRowDisplay, compare_entries, natural_cmp_ignore_ascii_case, path_touches_git_dir,

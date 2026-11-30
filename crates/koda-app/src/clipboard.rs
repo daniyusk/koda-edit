@@ -5,7 +5,14 @@
 //! clipboard como [`ClipboardError`].
 
 use core::fmt;
-use koda_runtime::{ClipboardPort, ClipboardPortError};
+use std::thread;
+
+use compact_str::CompactString;
+use koda_core::ClipboardPayload;
+use koda_runtime::{
+    ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome,
+    format_bytes_human,
+};
 
 /// Erros ao acessar a área de transferência do sistema operacional.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,11 +54,6 @@ impl SystemClipboard {
         Ok(Self { inner })
     }
 
-    /// Lê o conteúdo textual atual da área de transferência.
-    pub(crate) fn get_text(&mut self) -> Result<String, ClipboardError> {
-        self.inner.get_text().map_err(ClipboardError::new)
-    }
-
     /// Grava `text` na área de transferência do sistema.
     pub(crate) fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
         self.inner.set_text(text).map_err(ClipboardError::new)
@@ -59,11 +61,52 @@ impl SystemClipboard {
 }
 
 impl ClipboardPort for SystemClipboard {
-    fn get_text(&mut self) -> Result<String, ClipboardPortError> {
-        Self::get_text(self).map_err(|e| ClipboardPortError::new(e.to_string()))
+    fn sequence_token(&self) -> u64 {
+        0
     }
 
-    fn set_text(&mut self, text: &str) -> Result<(), ClipboardPortError> {
-        Self::set_text(self, text).map_err(|e| ClipboardPortError::new(e.to_string()))
+    fn set_payload(
+        &mut self,
+        payload: &ClipboardPayload,
+        max_os_bytes: usize,
+    ) -> Result<ClipboardWriteOutcome, ClipboardPortError> {
+        let total = payload.total_bytes();
+        if total > max_os_bytes as u64 {
+            return Ok(ClipboardWriteOutcome {
+                seq_token: 0,
+                notice: Some(CompactString::new(format!(
+                    "Copied internally ({}); OS clipboard limit is {}",
+                    format_bytes_human(total),
+                    format_bytes_human(max_os_bytes as u64),
+                ))),
+            });
+        }
+        let Some(text) = payload
+            .extract_text_within(max_os_bytes)
+            .map_err(|e| ClipboardPortError::new(e.to_string()))?
+        else {
+            return Ok(ClipboardWriteOutcome::default());
+        };
+        Self::set_text(self, &text).map_err(|e| ClipboardPortError::new(e.to_string()))?;
+        Ok(ClipboardWriteOutcome::default())
+    }
+
+    fn request_paste(&mut self, reply: ClipboardPasteSender) -> Result<(), ClipboardPortError> {
+        thread::Builder::new()
+            .name("koda-clipboard-paste".to_owned())
+            .spawn(move || {
+                let text = arboard::Clipboard::new().and_then(|mut cb| cb.get_text());
+                match text {
+                    Ok(s) => reply.send_text(s),
+                    Err(arboard::Error::ContentNotAvailable) => {}
+                    Err(err) => {
+                        reply.send_notice(CompactString::new(format!(
+                            "Clipboard read failed: {err}"
+                        )));
+                    }
+                }
+            })
+            .map_err(|e| ClipboardPortError::new(e.to_string()))?;
+        Ok(())
     }
 }

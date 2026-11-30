@@ -421,11 +421,15 @@ fn clipboard_copy_cut_and_paste_emit_effects_and_mutate_buffer() {
     );
     let copy_eff = core.dispatch(InputEvent::Action(Action::Copy), &measurer);
     assert_eq!(copy_eff.len(), 1);
-    assert!(matches!(&copy_eff[0], CoreEffect::SetClipboard(s) if s == "beta"));
+    assert!(
+        matches!(&copy_eff[0], CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("beta"))
+    );
 
     // Cut remove "beta" e emite SetClipboard
     let cut_eff = core.dispatch(InputEvent::Action(Action::Cut), &measurer);
-    assert!(matches!(&cut_eff[0], CoreEffect::SetClipboard(s) if s == "beta"));
+    assert!(
+        matches!(&cut_eff[0], CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("beta"))
+    );
     let doc_id = core.workspace().active_document_id().expect("doc");
     assert_eq!(
         core.workspace()
@@ -2867,7 +2871,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     );
     assert!(
         cmd_out_effs.iter().any(
-            |e| matches!(e, CoreEffect::SetClipboard(s) if s == "hello link")
+            |e| matches!(e, CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("hello link"))
         ),
         "CopyLastCommandOutput deve copiar a saída do último comando: {cmd_out_effs:?}"
     );
@@ -2942,7 +2946,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     assert!(
         copy_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::SetClipboard(s) if s == "hello")),
+            .any(|e| matches!(e, CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("hello"))),
         "Shift+Drag + Ctrl+Shift+C deve copiar seleção mesmo com mouse reporting ativo: {copy_effs:?}"
     );
 
@@ -2987,7 +2991,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     assert!(
         yank_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::SetClipboard(s) if s == "$ e")),
+            .any(|e| matches!(e, CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("$ e"))),
         "Copy Mode yank deve copiar faixa selecionada e sair para Terminal: {yank_effs:?}"
     );
     assert_eq!(core.focus(), FocusTarget::Terminal(term_id));
@@ -3012,4 +3016,190 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
             .any(|t| t.item == PaneItem::Terminal(split_tid))
     );
     let _ = PackedColor::DEFAULT;
+}
+
+#[test]
+fn build_pane_frame_filters_5000_cursors_and_preserves_ctrl_a_across_viewport() {
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+
+    let mut content = String::new();
+    for i in 0..10_000u32 {
+        content.push_str(&format!("line_{i:05}_payload\n"));
+    }
+    let line_stride = "line_00000_payload\n".len();
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("many_cursors.txt"),
+            buffer: TextBuffer::from_str(&content),
+        },
+        &measurer,
+    );
+
+    // Posiciona o viewport na metade do arquivo (linha 5000) e injeta 5.000 cursores/seleções.
+    core.dispatch(InputEvent::Action(Action::GoToLine(5000)), &measurer);
+    let mut ranges = Vec::with_capacity(5000);
+    for i in 0..5000usize {
+        let start = (i * 2) * line_stride;
+        ranges.push(koda_text::SelectionRange::new(
+            ByteOffset(start),
+            ByteOffset(start + 4),
+        ));
+    }
+    let vid = core.workspace().active_view_id().expect("view");
+    core.workspace_mut()
+        .view_mut(vid)
+        .expect("view")
+        .selections = koda_text::SelectionSet::new(ranges, 2500).expect("5000 selections");
+
+    let frame = core.build_render_frame((800.0, 400.0), &measurer);
+    let pane = &frame.panes[0];
+    // Apenas os cursores/seleções dentro das linhas visíveis devem ser projetados (~10 de 5000).
+    assert!(!pane.rows.is_empty());
+    assert!(
+        !pane.cursors.is_empty() && pane.cursors.len() <= pane.rows.len(),
+        "esperado projeção apenas dos cursores visíveis, obtido {} em {} linhas",
+        pane.cursors.len(),
+        pane.rows.len()
+    );
+    assert!(
+        !pane.selections.is_empty() && pane.selections.len() <= pane.rows.len(),
+        "esperado projeção apenas das seleções visíveis, obtido {}",
+        pane.selections.len()
+    );
+
+    // Seleciona tudo (`Ctrl+A`, 0..len) e rola para o meio: toda linha visível deve ter retângulo de seleção!
+    core.dispatch(InputEvent::Action(Action::SelectAll), &measurer);
+    core.dispatch(InputEvent::Scroll {
+        dx: 0.0,
+        dy: -5000.0,
+        in_pixels: false,
+    }, &measurer);
+    let ctrl_a_frame = core.build_render_frame((800.0, 400.0), &measurer);
+    let ctrl_a_pane = &ctrl_a_frame.panes[0];
+    assert_eq!(
+        ctrl_a_pane.selections.len(),
+        ctrl_a_pane.rows.len(),
+        "Ctrl+A deve projetar seleção em todas as {} linhas visíveis mesmo começando antes do viewport",
+        ctrl_a_pane.rows.len()
+    );
+}
+
+#[test]
+fn snapshot_slice_clipboard_over_64mib_tier2_copy_cut_and_cow_paste() {
+    use std::io;
+    use std::sync::Arc;
+    use koda_core::ClipboardPayload;
+    use koda_text::{OpenConfig, PositionalReader, TIER2_THRESHOLD_BYTES};
+
+    #[derive(Debug)]
+    struct BigClipboardReader {
+        total_bytes: u64,
+    }
+
+    impl PositionalReader for BigClipboardReader {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            const PAT: &[u8; 32] = b"koda_clipboard_tier2_line_0000\r\n";
+            if offset >= self.total_bytes || buf.is_empty() {
+                return Ok(0);
+            }
+            let avail = (self.total_bytes - offset).min(buf.len() as u64) as usize;
+            let mut cur = (offset as usize) % PAT.len();
+            let mut written = 0usize;
+            while written < avail {
+                let take = (PAT.len() - cur).min(avail - written);
+                buf[written..written + take].copy_from_slice(&PAT[cur..cur + take]);
+                written += take;
+                cur = 0;
+            }
+            Ok(avail)
+        }
+
+        fn byte_len(&self) -> io::Result<u64> {
+            Ok(self.total_bytes)
+        }
+    }
+
+    let total_bytes = (TIER2_THRESHOLD_BYTES as u64) + 1024 * 1024; // 65 MiB
+    let reader = Arc::new(BigClipboardReader { total_bytes });
+    let mut buf = TextBuffer::open_reader(reader, OpenConfig::default()).expect("open 65 MiB");
+    while !buf.is_fully_indexed() {
+        let _ = buf.sync_indexing();
+        std::thread::yield_now();
+    }
+
+    let measurer = MonospaceMeasurer::new(10.0, 4);
+    let mut core = EditorCore::new();
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("big_clip.log"),
+            buffer: buf,
+        },
+        &measurer,
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+
+    // Ctrl+A -> Ctrl+C captura SnapshotSlice em O(1) sem corte silencioso de 16 MiB.
+    core.dispatch(InputEvent::Action(Action::SelectAll), &measurer);
+    let copy_eff = core.dispatch(InputEvent::Action(Action::Copy), &measurer);
+    assert!(matches!(
+        copy_eff.as_slice(),
+        [CoreEffect::SetClipboard(ClipboardPayload::SnapshotSlice { total_bytes: n, os_seq_token: 0, .. })]
+            if *n == total_bytes
+    ));
+
+    // Registra token de sequência do SO e valida detecção O(1) de alteração externa.
+    core.set_internal_clipboard_seq_token(77);
+    assert!(core.has_unchanged_internal_clipboard(77));
+    assert!(!core.has_unchanged_internal_clipboard(78));
+    assert!(!core.has_unchanged_internal_clipboard(0));
+
+    // Prefix streaming respeita fronteira UTF-8 sem materializar os 65 MiB.
+    let (prefix, truncated) = core
+        .internal_clipboard()
+        .expect("internal clipboard")
+        .extract_prefix_utf8(32)
+        .expect("prefix");
+    assert!(truncated);
+    assert_eq!(prefix, "koda_clipboard_tier2_line_0000\r\n");
+
+    // Ctrl+X recorta integralmente os 65 MiB sem falha silenciosa.
+    let cut_eff = core.dispatch(InputEvent::Action(Action::Cut), &measurer);
+    assert!(
+        cut_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::SetClipboard(ClipboardPayload::SnapshotSlice { total_bytes: n, .. })
+                if *n == total_bytes
+        )),
+        "esperado SetClipboard(SnapshotSlice) em Cut: {cut_eff:?}"
+    );
+    assert_eq!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .buffer()
+            .len(),
+        0
+    );
+
+    // Undo restaura o buffer Tier 2 com FilePieces e Ctrl+V interno cola duplicando via CoW.
+    core.dispatch(InputEvent::Action(Action::Undo), &measurer);
+    assert_eq!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .buffer()
+            .len(),
+        total_bytes as usize
+    );
+    core.dispatch(InputEvent::Action(Action::DocStart { extend_selection: false }), &measurer);
+    core.dispatch(InputEvent::ClipboardPasteInternal, &measurer);
+
+    let after_buf = core.workspace().document(doc_id).expect("doc").buffer();
+    assert_eq!(after_buf.len(), (total_bytes as usize) * 2);
+    let (inline_leaves, file_piece_leaves) = after_buf.tier_counts();
+    assert!(
+        file_piece_leaves > 0 && inline_leaves == 0,
+        "colagem interna no mesmo documento Tier 2 deve compartilhar FilePieces CoW (inline={inline_leaves}, file={file_piece_leaves})"
+    );
 }

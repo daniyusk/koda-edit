@@ -75,6 +75,15 @@ pub enum Osc52TmuxPassthrough {
     Dcs,
 }
 
+/// Teto padrão em bytes para exportação ao clipboard do SO (`128 MiB`).
+pub const DEFAULT_CLIPBOARD_OS_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Teto padrão em bytes brutos para transmissão chunked via OSC 5522 (`4 MiB`).
+pub const DEFAULT_OSC5522_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Teto padrão em bytes brutos antes da codificação Base64 no OSC 52 (`74_984`).
+pub const DEFAULT_OSC52_MAX_BYTES: usize = 74_984;
+
 /// Configurações específicas do frontend terminal nativo (`[tui]` em `config.toml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TuiConfig {
@@ -86,6 +95,8 @@ pub struct TuiConfig {
     pub escape_timeout_ms: u64,
     /// Habilita relatórios de movimento do mouse sem botão pressionado (padrão `false`).
     pub mouse_hover: bool,
+    /// Limite máximo em bytes brutos transmitidos em chunks via OSC 5522 (padrão `4 MiB`).
+    pub osc5522_max_bytes: usize,
     /// Limite máximo em bytes brutos antes da codificação Base64 no OSC 52 (padrão `74_984`).
     pub osc52_max_bytes: usize,
     /// Política de passthrough OSC 52 no `tmux` (`"auto" | "raw" | "dcs"`, padrão `"auto"`).
@@ -100,7 +111,8 @@ impl Default for TuiConfig {
             color_mode: TuiColorMode::Auto,
             escape_timeout_ms: 35,
             mouse_hover: false,
-            osc52_max_bytes: 74_984,
+            osc5522_max_bytes: DEFAULT_OSC5522_MAX_BYTES,
+            osc52_max_bytes: DEFAULT_OSC52_MAX_BYTES,
             osc52_tmux_passthrough: Osc52TmuxPassthrough::Auto,
         }
     }
@@ -203,6 +215,8 @@ pub struct EditorConfig {
     pub cursor_blink: bool,
     /// Habilita interpolação suave na roda do mouse (`LineDelta`).
     pub smooth_scroll: bool,
+    /// Limite máximo em bytes exportado para a área de transferência do SO (padrão `128 MiB`).
+    pub clipboard_os_max_bytes: usize,
 
     // --- Métricas geométricas de layout ---
     /// Espaçamento horizontal (em cada lado) dentro da calha de números de linha.
@@ -285,6 +299,7 @@ impl Default for EditorConfig {
             theme: ThemePreset::Dark,
             cursor_blink: true,
             smooth_scroll: true,
+            clipboard_os_max_bytes: DEFAULT_CLIPBOARD_OS_MAX_BYTES,
             gutter_padding_px: 10.0,
             status_bar_height_px: 24.0,
             tab_bar_height_px: 30.0,
@@ -324,7 +339,8 @@ pub const fn default_config_toml_template() -> &'static str {
         "tab_size = 4            # 1..=16\n",
         "word_wrap = false\n",
         "cursor_blink = true\n",
-        "smooth_scroll = true\n\n",
+        "smooth_scroll = true\n",
+        "clipboard_os_max_bytes = 134217728 # 128 MiB\n\n",
         "[font]\n",
         "family = \"\"             # e.g. \"JetBrains Mono\", \"Cascadia Mono\"\n",
         "size = 14.0             # 8.0..=72.0\n\n",
@@ -356,6 +372,7 @@ pub const fn default_config_toml_template() -> &'static str {
         "color_mode = \"auto\"           # \"auto\" | \"truecolor\" | \"256\" | \"16\"\n",
         "escape_timeout_ms = 35        # 5..=5000\n",
         "mouse_hover = false\n",
+        "osc5522_max_bytes = 4194304   # 0..=67108864 (4 MiB)\n",
         "osc52_max_bytes = 74984       # 0..=1048576\n",
         "osc52_tmux_passthrough = \"auto\" # \"auto\" | \"raw\" | \"dcs\"\n\n",
         "[terminal]\n",
@@ -570,6 +587,23 @@ fn parse_editor_section(
                     source,
                     item.span(),
                     "editor.smooth_scroll must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "clipboard_os_max_bytes" => match item.as_i64() {
+                Some(v) if (0..=1_073_741_824).contains(&v) => {
+                    cfg.clipboard_os_max_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "editor.clipboard_os_max_bytes must be between 0 and 1073741824",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "editor.clipboard_os_max_bytes must be an integer",
                     diagnostics,
                 ),
             },
@@ -1063,6 +1097,23 @@ fn parse_tui_section(
                     diagnostics,
                 ),
             },
+            "osc5522_max_bytes" => match item.as_i64() {
+                Some(v) if (0..=67_108_864).contains(&v) => {
+                    cfg.tui.osc5522_max_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "tui.osc5522_max_bytes must be between 0 and 67108864",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "tui.osc5522_max_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
             "osc52_max_bytes" => match item.as_i64() {
                 Some(v) if (0..=1_048_576).contains(&v) => cfg.tui.osc52_max_bytes = v as usize,
                 Some(_) => push_diag(
@@ -1345,6 +1396,8 @@ size = \"large\"
         assert_eq!(defaults.tui.color_mode, TuiColorMode::Auto);
         assert_eq!(defaults.tui.escape_timeout_ms, 35);
         assert!(!defaults.tui.mouse_hover);
+        assert_eq!(defaults.clipboard_os_max_bytes, 128 * 1024 * 1024);
+        assert_eq!(defaults.tui.osc5522_max_bytes, 4 * 1024 * 1024);
         assert_eq!(defaults.tui.osc52_max_bytes, 74_984);
         assert_eq!(
             defaults.tui.osc52_tmux_passthrough,
@@ -1352,21 +1405,27 @@ size = \"large\"
         );
 
         let valid = r#"
+[editor]
+clipboard_os_max_bytes = 67108864
+
 [tui]
 undercurl = "force"
 color_mode = "256"
 escape_timeout_ms = 50
 mouse_hover = true
+osc5522_max_bytes = 8388608
 osc52_max_bytes = 32768
 osc52_tmux_passthrough = "dcs"
 "#;
         let parsed = parse_editor_config_toml(valid);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let cfg = parsed.config.expect("valid [tui] overrides");
+        assert_eq!(cfg.clipboard_os_max_bytes, 64 * 1024 * 1024);
         assert_eq!(cfg.tui.undercurl, TuiUndercurlMode::Force);
         assert_eq!(cfg.tui.color_mode, TuiColorMode::Color256);
         assert_eq!(cfg.tui.escape_timeout_ms, 50);
         assert!(cfg.tui.mouse_hover);
+        assert_eq!(cfg.tui.osc5522_max_bytes, 8 * 1024 * 1024);
         assert_eq!(cfg.tui.osc52_max_bytes, 32_768);
         assert_eq!(cfg.tui.osc52_tmux_passthrough, Osc52TmuxPassthrough::Dcs);
 

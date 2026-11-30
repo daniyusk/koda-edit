@@ -884,6 +884,8 @@ pub enum WorkerEvent {
         /// Código de saída retornado pelo processo filho.
         exit_code: Option<i32>,
     },
+    /// Resultado assíncrono de colagem externa do clipboard.
+    ClipboardPasteReady(crate::ClipboardPasteResult),
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -2060,6 +2062,13 @@ impl WorkerHub {
     #[inline]
     pub fn try_recv(&self) -> Option<WorkerEvent> {
         self.event_rx.try_recv().ok()
+    }
+
+    /// Cria um [`crate::ClipboardPasteSender`] conectado ao canal de eventos e waker deste hub.
+    #[inline]
+    #[must_use]
+    pub fn clipboard_paste_sender(&self) -> crate::ClipboardPasteSender {
+        crate::ClipboardPasteSender::new(self.event_tx.clone(), self.wake.clone())
     }
 
     /// Encerra canais, cancela buscas/pickers/parsers em curso, derruba o watcher `notify` e aguarda threads OS.

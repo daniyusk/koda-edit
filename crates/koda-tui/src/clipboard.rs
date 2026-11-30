@@ -5,7 +5,10 @@
 //! encapsulamento opcional em DCS `tmux` (`\x1bPtmux;...\x1b\\`) e leitura
 //! estritamente não bloqueante em [`ClipboardPort::get_text`].
 
-use koda_runtime::{ClipboardPort, ClipboardPortError};
+use koda_core::ClipboardPayload;
+use koda_runtime::{
+    ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome,
+};
 
 /// Limite padrão de bytes de entrada UTF-8 antes da codificação Base64 (~100 KiB em Base64).
 pub const DEFAULT_OSC52_MAX_BYTES: usize = 74_984;
@@ -117,21 +120,32 @@ impl Osc52Clipboard {
 }
 
 impl ClipboardPort for Osc52Clipboard {
-    fn get_text(&mut self) -> Result<String, ClipboardPortError> {
-        // Nunca bloqueia esperando resposta `OSC 52 ; ?` do terminal (Bracketed Paste
-        // cuida da colagem externa do SO). Retorna o último texto copiado na sessão ou vazio.
-        if self.last_copied.is_empty() {
-            Ok(String::new())
-        } else {
-            Ok(self.last_copied.clone())
-        }
+    fn sequence_token(&self) -> u64 {
+        1
     }
 
-    fn set_text(&mut self, text: &str) -> Result<(), ClipboardPortError> {
+    fn set_payload(
+        &mut self,
+        payload: &ClipboardPayload,
+        _max_os_bytes: usize,
+    ) -> Result<ClipboardWriteOutcome, ClipboardPortError> {
+        let (text, _truncated) = payload
+            .extract_prefix_utf8(self.max_bytes)
+            .map_err(|e| ClipboardPortError::new(e.to_string()))?;
         self.last_copied.clear();
-        self.last_copied.push_str(text);
+        self.last_copied.push_str(&text);
         self.pending_out.clear();
-        encode_osc52_into(text, self.max_bytes, self.tmux_dcs, &mut self.pending_out);
+        encode_osc52_into(&text, self.max_bytes, self.tmux_dcs, &mut self.pending_out);
+        Ok(ClipboardWriteOutcome {
+            seq_token: 1,
+            notice: None,
+        })
+    }
+
+    fn request_paste(&mut self, reply: ClipboardPasteSender) -> Result<(), ClipboardPortError> {
+        if !self.last_copied.is_empty() {
+            reply.send_text(self.last_copied.clone());
+        }
         Ok(())
     }
 }
@@ -163,21 +177,17 @@ mod tests {
     fn osc52_respects_utf8_cap_tmux_dcs_and_nonblocking_get() {
         let mut cb = Osc52Clipboard::new(5, false);
         // "ab🦀" tem 6 bytes; cap 5 deve truncar na fronteira UTF-8 para "ab" (2 bytes).
-        cb.set_text("ab🦀").unwrap();
+        cb.set_payload(&ClipboardPayload::Inline("ab🦀".into()), usize::MAX)
+            .unwrap();
         let mut buf = Vec::new();
         let seq = cb.drain_pending(&mut buf);
         assert_eq!(seq, b"\x1b]52;c;YWI=\x1b\\");
 
         // Modo DCS tmux envelopa escapes internos dobrados.
         cb.reconfigure(DEFAULT_OSC52_MAX_BYTES, true);
-        cb.set_text("hi").unwrap();
+        cb.set_payload(&ClipboardPayload::Inline("hi".into()), usize::MAX)
+            .unwrap();
         let seq_tmux = cb.drain_pending(&mut buf);
         assert_eq!(seq_tmux, b"\x1bPtmux;\x1b\x1b]52;c;aGk=\x1b\x1b\\\x1b\\");
-
-        // Leitura nunca bloqueia.
-        let empty = Osc52Clipboard::new(DEFAULT_OSC52_MAX_BYTES, false)
-            .get_text()
-            .unwrap();
-        assert!(empty.is_empty());
     }
 }

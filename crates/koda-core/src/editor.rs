@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_text::{
-    Assoc, BufferSnapshot, ByteOffset, ChangeSet, DisplayPoint, MARK_DIAG_LAYERS_MASK, MatchSpan,
-    Point, ResolvedSpan, SelectionRange, SelectionSet, TextBuffer, TextEditEvent, TextMeasurer,
-    Transaction, VisualRow, VisualSpan, VisualSpanKind, WrapMode, try_next_word_boundary,
-    try_prev_word_boundary, try_word_range_at,
+    Assoc, BufferSnapshot, ByteOffset, ChangeSet, ChangeSetBuilder, DisplayPoint,
+    MARK_DIAG_LAYERS_MASK, MatchSpan, Point, ResolvedSpan, SelectionRange, SelectionSet,
+    TextBuffer, TextEditEvent, TextMeasurer, Transaction, VisualRow, VisualSpan, VisualSpanKind,
+    WrapMode, try_next_word_boundary, try_prev_word_boundary, try_word_range_at,
 };
 
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
@@ -25,7 +25,9 @@ use crate::arena::{Arena, DocumentId, PaneId, TermId, ViewId};
 use crate::completion::CompletionSession;
 use crate::config::{ConfigDiagnostic, EditorConfig, ThemePreset};
 use crate::editor_lsp::PendingWorkspaceEditTx;
-use crate::effect::{CoreEffect, FormatTrigger};
+use crate::effect::{
+    CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, InlineRanges,
+};
 use crate::file_tree::{FileTreeState, NodeId};
 use crate::git::{GIT_DIFF_DEBOUNCE_MS, GitHeadInfo, GitHunkKind, GitStatusIndex};
 use crate::hit_test::{
@@ -64,10 +66,6 @@ use crate::trust::{
     CommandBlockReason, CommandOrigin, TrustState, authorize_command, is_privileged_command_id,
 };
 use crate::workspace::{DividerLayout, PaneItem, PaneLayout, SplitAxis, Workspace};
-
-/// Limite máximo de bytes copiados por operação de clipboard para evitar OOM
-/// acidental em seleções gigantescas sobre arquivos Tier 2.
-const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Limite máximo de bytes de uma seleção extraída para expansão de grupos de captura
 /// regex em [`EditorCore::replace_current_match`] (1 MiB), impedindo picos de RAM
@@ -415,6 +413,10 @@ pub struct EditorCore {
     last_scroll_applied: (f32, f64),
     /// Buffers scratch e pools de reciclagem para `build_render_frame_*_into`.
     pub(crate) frame_scratch: FrameScratch,
+    /// Carga útil interna da área de transferência (Camada 1 zero-copy).
+    pub(crate) internal_clipboard: Option<ClipboardPayload>,
+    /// Último token de sequência externo associado a `internal_clipboard` (`None` = não rastreado).
+    pub(crate) internal_clipboard_seq_token: Option<u64>,
 }
 
 impl Default for EditorCore {
@@ -506,6 +508,8 @@ impl EditorCore {
             last_pointer_px: (-1.0, -1.0),
             last_scroll_applied: (0.0, 0.0),
             frame_scratch: FrameScratch::default(),
+            internal_clipboard: None,
+            internal_clipboard_seq_token: None,
         }
     }
 
@@ -729,6 +733,45 @@ impl EditorCore {
     #[must_use]
     pub const fn last_scroll_applied(&self) -> (f32, f64) {
         self.last_scroll_applied
+    }
+
+    /// Referência somente-leitura à carga útil interna do clipboard (Camada 1 zero-copy).
+    #[inline]
+    #[must_use]
+    pub fn internal_clipboard(&self) -> Option<&ClipboardPayload> {
+        self.internal_clipboard.as_ref()
+    }
+
+    /// Atualiza o token de sequência externo associado à última cópia interna.
+    #[inline]
+    pub fn set_internal_clipboard_seq_token(&mut self, token: u64) {
+        self.internal_clipboard_seq_token = (token != 0).then_some(token);
+        if let Some(ref mut payload) = self.internal_clipboard {
+            payload.set_os_seq_token(token);
+        }
+    }
+
+    /// Retorna `true` se existe cópia interna ativa e o token do clipboard externo
+    /// (`seq_token != 0`) permaneceu idêntico desde o último [`CoreEffect::SetClipboard`].
+    #[inline]
+    #[must_use]
+    pub fn has_unchanged_internal_clipboard(&self, seq_token: u64) -> bool {
+        self.internal_clipboard.is_some()
+            && seq_token != 0
+            && self.internal_clipboard_seq_token == Some(seq_token)
+    }
+
+    pub(crate) fn push_clipboard_effect(
+        &mut self,
+        effect: CoreEffect,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        push_clipboard_effect_into(
+            &mut self.internal_clipboard,
+            &mut self.internal_clipboard_seq_token,
+            effect,
+            effects,
+        );
     }
 
     /// Estado atual de *Workspace Trust* (`Restricted`, `Trusted` ou `StaleConfig`).
@@ -1098,6 +1141,12 @@ impl EditorCore {
             }
             InputEvent::ClipboardPaste(text) => {
                 self.handle_paste_text(&text, measurer, &mut effects);
+            }
+            InputEvent::ClipboardPasteInternal => {
+                self.handle_internal_clipboard_paste(measurer, &mut effects);
+            }
+            InputEvent::ClipboardPasteBuffer(buffer) => {
+                self.handle_buffer_clipboard_paste(buffer, measurer, &mut effects);
             }
             InputEvent::Paste(text) => {
                 self.handle_paste_text(&text, measurer, &mut effects);
@@ -2230,18 +2279,19 @@ impl EditorCore {
             }
             Action::Copy => {
                 let term_copied = match self.focus {
-                    FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t) => {
-                        self.extract_terminal_selection_text(t)
-                    }
+                    FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t) => self
+                        .extract_terminal_selection_text(t)
+                        .map(|s| ClipboardPayload::Inline(CompactString::from(s))),
                     _ => None,
                 };
-                if let Some(copied) = term_copied.or_else(|| self.extract_active_selection_text()) {
-                    effects.push(CoreEffect::SetClipboard(copied));
+                if let Some(payload) = term_copied.or_else(|| self.capture_active_selection_payload())
+                {
+                    self.push_clipboard_effect(CoreEffect::SetClipboard(payload), effects);
                 }
             }
             Action::Cut => {
-                if let Some(copied) = self.extract_active_selection_text() {
-                    effects.push(CoreEffect::SetClipboard(copied));
+                if let Some(payload) = self.capture_active_selection_payload() {
+                    self.push_clipboard_effect(CoreEffect::SetClipboard(payload), effects);
                     self.insert_str_at_active_view("", measurer, effects);
                 }
             }
@@ -3047,7 +3097,7 @@ impl EditorCore {
                 if let Some(ref mut prompt) = self.rename_prompt {
                     let (_, clipboard_eff) = apply_mini_input_key(&mut prompt.input, stroke, text);
                     if let Some(eff) = clipboard_eff {
-                        effects.push(eff);
+                        self.push_clipboard_effect(eff, effects);
                     }
                 }
             }
@@ -3105,7 +3155,12 @@ impl EditorCore {
         };
         let (changed, clipboard_eff) = apply_mini_input_key(&mut picker.input, stroke, text);
         if let Some(eff) = clipboard_eff {
-            effects.push(eff);
+            push_clipboard_effect_into(
+                &mut self.internal_clipboard,
+                &mut self.internal_clipboard_seq_token,
+                eff,
+                effects,
+            );
         }
         if changed {
             self.picker_generation = self.picker_generation.saturating_add(1);
@@ -3180,7 +3235,7 @@ impl EditorCore {
         let (changed, clipboard_eff) =
             apply_mini_input_key(self.find_state.active_input_mut(), stroke, text);
         if let Some(eff) = clipboard_eff {
-            effects.push(eff);
+            self.push_clipboard_effect(eff, effects);
         }
         if changed && is_query {
             self.trigger_find_search(effects);
@@ -4298,6 +4353,171 @@ impl EditorCore {
         }
     }
 
+    fn handle_internal_clipboard_paste(
+        &mut self,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some(payload) = self.internal_clipboard.clone() else {
+            return;
+        };
+        match payload {
+            ClipboardPayload::Inline(text) => {
+                self.handle_paste_text(&text, measurer, effects);
+            }
+            ClipboardPayload::SnapshotSlice {
+                snapshot, ranges, ..
+            } => {
+                if self.focus == FocusTarget::Editor {
+                    self.paste_snapshot_ranges(&snapshot, &ranges, measurer, effects);
+                } else {
+                    self.paste_snapshot_bounded_for_non_editor(
+                        &snapshot, &ranges, measurer, effects,
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_buffer_clipboard_paste(
+        &mut self,
+        buffer: TextBuffer,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let total = buffer.len();
+        if total == 0 {
+            return;
+        }
+        let snapshot = BufferSnapshot::from_buffer(&buffer, 0);
+        let ranges = InlineRanges::from_single(0..total);
+        if self.focus == FocusTarget::Editor {
+            self.paste_snapshot_ranges(&snapshot, &ranges, measurer, effects);
+        } else {
+            self.paste_snapshot_bounded_for_non_editor(&snapshot, &ranges, measurer, effects);
+        }
+    }
+
+    fn paste_snapshot_bounded_for_non_editor(
+        &mut self,
+        snapshot: &BufferSnapshot,
+        ranges: &InlineRanges,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        const MAX_NON_EDITOR_PASTE_BYTES: usize = 1024 * 1024;
+        let payload = ClipboardPayload::SnapshotSlice {
+            snapshot: snapshot.clone(),
+            ranges: ranges.clone(),
+            total_bytes: ranges
+                .iter()
+                .map(|r| (r.end - r.start) as u64)
+                .sum::<u64>()
+                .saturating_add(ranges.len().saturating_sub(1) as u64),
+            os_seq_token: 0,
+            sensitive: false,
+        };
+        if let Ok((text, truncated)) = payload.extract_prefix_utf8(MAX_NON_EDITOR_PASTE_BYTES) {
+            if truncated {
+                self.status_notice = Some(CompactString::const_new(
+                    "Clipboard truncated to 1 MiB for input/terminal",
+                ));
+            }
+            self.handle_paste_text(&text, measurer, effects);
+        }
+    }
+
+    fn paste_snapshot_ranges(
+        &mut self,
+        snapshot: &BufferSnapshot,
+        slice_ranges: &InlineRanges,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        if slice_ranges.is_empty() {
+            return;
+        }
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
+            return;
+        };
+
+        let changeset = {
+            let Some((doc, view)) = self.workspace.active_doc_and_view_mut() else {
+                return;
+            };
+            let doc_len = doc.buffer().len();
+            let view_ranges = view.selections.ranges();
+            let mut builder = ChangeSetBuilder::with_capacity(
+                view_ranges.len() * (slice_ranges.len() * 2 + 2) + 1,
+            );
+            let arc_snap = Arc::new(snapshot.clone());
+            let mut cursor = 0usize;
+            for &sel_range in view_ranges {
+                let from = sel_range.from().0;
+                let to = sel_range.to().0;
+                if from > cursor {
+                    builder.retain(from - cursor);
+                }
+                if to > from {
+                    builder.delete(to - from);
+                }
+                for (idx, src_range) in slice_ranges.iter().enumerate() {
+                    if idx > 0 {
+                        builder.insert("\n");
+                    }
+                    builder.insert_slice(Arc::clone(&arc_snap), src_range.clone());
+                }
+                cursor = to;
+            }
+            if doc_len > cursor {
+                builder.retain(doc_len - cursor);
+            }
+            builder.finish()
+        };
+
+        if changeset.is_identity() {
+            return;
+        }
+
+        let before_buf = {
+            let Some((doc, view)) = self.workspace.active_doc_and_view_mut() else {
+                return;
+            };
+            let before_buf = (doc.lsp_status() == LspSyncStatus::Open).then(|| doc.buffer().clone());
+            let Ok(result) = doc.apply_bulk_changeset(&changeset, &mut view.selections) else {
+                return;
+            };
+            if result.hunks_applied == 0 {
+                return;
+            }
+            view.preferred_x = None;
+            before_buf
+        };
+
+        self.workspace
+            .sync_views_after_bulk_edit(doc_id, Some(view_id), &changeset);
+
+        let lh = self.config.line_height_px;
+        if let Some(view) = self.workspace.view_mut(view_id) {
+            view.ensure_primary_cursor_visible(lh, measurer);
+        }
+
+        if let Some(before) = before_buf.as_ref() {
+            self.on_document_edited_lsp(doc_id, before, &changeset, None, effects);
+        } else {
+            self.cancel_lsp_requests_for_doc(doc_id, effects);
+        }
+        self.emit_update_syntax(doc_id, Vec::new(), true, effects);
+        self.schedule_git_diff_debounce(doc_id, effects);
+
+        if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
+            self.trigger_find_search(effects);
+        }
+    }
+
     fn insert_str_at_active_view(
         &mut self,
         text: &str,
@@ -4687,44 +4907,55 @@ impl EditorCore {
         view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
     }
 
-    fn extract_active_selection_text(&self) -> Option<String> {
+    fn capture_active_selection_payload(&self) -> Option<ClipboardPayload> {
         let view_id = self.workspace.active_view_id()?;
         let view = self.workspace.view(view_id)?;
         let doc = self.workspace.document(view.doc_id())?;
         let buf = doc.buffer();
 
-        let non_empty: Vec<SelectionRange> = view
-            .selections
-            .ranges()
-            .iter()
-            .copied()
-            .filter(|r| !r.is_empty())
-            .collect();
-        if non_empty.is_empty() {
-            return None;
-        }
-
-        let total_bytes: usize = non_empty.iter().map(|r| r.len()).sum();
-        if total_bytes > MAX_CLIPBOARD_BYTES {
-            return None;
-        }
-
-        let mut out = String::with_capacity(total_bytes + non_empty.len().saturating_sub(1));
-        for (i, range) in non_empty.iter().enumerate() {
-            if i > 0 {
-                out.push('\n');
+        let mut ranges = InlineRanges::new();
+        let mut raw_bytes = 0u64;
+        for &r in view.selections.ranges() {
+            if !r.is_empty() {
+                ranges.push(r.from().0..r.to().0);
+                raw_bytes = raw_bytes.saturating_add(r.len() as u64);
             }
-            let Ok(chunks) = buf.try_chunks_in_range(range.as_byte_range()) else {
-                return None;
-            };
-            for chunk_res in chunks {
-                let Ok(chunk) = chunk_res else {
+        }
+        if ranges.is_empty() {
+            return None;
+        }
+        let sep_bytes = ranges.len().saturating_sub(1) as u64;
+        let total_bytes = raw_bytes.saturating_add(sep_bytes);
+
+        if total_bytes <= CLIPBOARD_INLINE_THRESHOLD_BYTES as u64 {
+            let mut out = CompactString::default();
+            out.reserve(total_bytes as usize);
+            for (i, range) in ranges.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                let Ok(chunks) =
+                    buf.try_chunks_in_range(ByteOffset(range.start)..ByteOffset(range.end))
+                else {
                     return None;
                 };
-                out.push_str(chunk.as_str());
+                for chunk_res in chunks {
+                    let Ok(chunk) = chunk_res else {
+                        return None;
+                    };
+                    out.push_str(chunk.as_str());
+                }
             }
+            return Some(ClipboardPayload::Inline(out));
         }
-        Some(out)
+
+        Some(ClipboardPayload::SnapshotSlice {
+            snapshot: doc.snapshot(),
+            ranges,
+            total_bytes,
+            os_seq_token: 0,
+            sensitive: false,
+        })
     }
 
     fn extract_short_single_line_selection(&self) -> Option<String> {
@@ -4971,10 +5202,6 @@ impl EditorCore {
                 .try_estimate_point_for_byte(primary_head)
                 .map_or(Point::ZERO, |(p, _)| p);
 
-            self.frame_scratch.ranges_snapshot.clear();
-            self.frame_scratch
-                .ranges_snapshot
-                .extend_from_slice(view.selections.ranges());
             let ime_preedit_snapshot = view.ime_preedit.clone();
             let scroll_x = if matches!(view.wrap_mode(), WrapMode::None) {
                 view.scroll_x
@@ -4982,17 +5209,7 @@ impl EditorCore {
                 0.0
             };
 
-            self.frame_scratch.cursor_display_points.clear();
-            for (idx, r) in self.frame_scratch.ranges_snapshot.iter().enumerate() {
-                if let Ok(dp) = view.buffer_to_display_nonblocking(r.head, measurer) {
-                    self.frame_scratch
-                        .cursor_display_points
-                        .push((dp, idx == primary_idx));
-                }
-            }
-
-            let snapshot = view.display_map().snapshot().clone();
-            let (vp_byte_range, subpixel_y) = {
+            let (vp_is_empty, vp_byte_range, subpixel_y) = {
                 let (viewport, sub_y) = view
                     .project_viewport((text_rect.width, text_rect.height), lh, measurer)
                     .ok()?;
@@ -5000,8 +5217,42 @@ impl EditorCore {
                     (Some(first), Some(last)) => first.byte_range.start..last.byte_range.end,
                     _ => ByteOffset::ZERO..ByteOffset::ZERO,
                 };
-                (range, sub_y)
+                (viewport.rows.is_empty(), range, sub_y)
             };
+
+            // Filtra seleções visíveis em `O(log S)` usando `partition_point` sobre
+            // `sel.to() <= vp_byte_range.start` (preservando seleções que atravessam
+            // o viewport como `Ctrl+A` e cursores pontuais no início do viewport).
+            self.frame_scratch.ranges_snapshot.clear();
+            self.frame_scratch.cursor_display_points.clear();
+            if !vp_is_empty {
+                let all_ranges = view.selections.ranges();
+                let start_idx = all_ranges.partition_point(|sel| {
+                    sel.to() < vp_byte_range.start
+                        || (sel.to() == vp_byte_range.start
+                            && !sel.is_empty()
+                            && sel.is_reversed())
+                });
+                let end_idx = start_idx
+                    + all_ranges[start_idx..]
+                        .partition_point(|sel| sel.from() <= vp_byte_range.end);
+                self.frame_scratch
+                    .ranges_snapshot
+                    .extend_from_slice(&all_ranges[start_idx..end_idx]);
+
+                for (offset_idx, r) in self.frame_scratch.ranges_snapshot.iter().enumerate() {
+                    if r.head >= vp_byte_range.start
+                        && r.head <= vp_byte_range.end
+                        && let Ok(dp) = view.buffer_to_display_nonblocking(r.head, measurer)
+                    {
+                        self.frame_scratch
+                            .cursor_display_points
+                            .push((dp, start_idx + offset_idx == primary_idx));
+                    }
+                }
+            }
+
+            let snapshot = view.display_map().snapshot().clone();
 
             // Atualiza cache efêmero de syntax highlighting (~15 KiB) estritamente para o
             // `Viewport2D`; se o worker ainda estiver analisando `doc_rev`, preserva os spans
@@ -5081,6 +5332,7 @@ impl EditorCore {
         let mut git_cursor = 0usize;
         let mut match_cursor = 0usize;
         let mut diag_cursor = 0usize;
+        let mut sel_cursor = 0usize;
 
         let mut pane_frame = self
             .frame_scratch
@@ -5294,15 +5546,24 @@ impl EditorCore {
                 }
             }
 
-            // Seleções recortadas ao viewport.
-            for sel in &self.frame_scratch.ranges_snapshot {
+            // Seleções recortadas ao viewport com cursor monotônico `O(V_rows + S_vp)`.
+            let ranges_snapshot = &self.frame_scratch.ranges_snapshot;
+            while sel_cursor < ranges_snapshot.len()
+                && ranges_snapshot[sel_cursor].to() < line_range.start
+            {
+                sel_cursor += 1;
+            }
+            for &sel in &ranges_snapshot[sel_cursor..] {
+                if sel.from() > line_range.end {
+                    break;
+                }
                 if sel.is_empty() {
                     continue;
                 }
                 if let Some(sel_rect) = compute_row_selection_rect(
                     vrow,
                     line_range.clone(),
-                    *sel,
+                    sel,
                     text_rect,
                     row_y,
                     lh,
@@ -5412,15 +5673,25 @@ impl EditorCore {
 
         self.hit_layout.push_pane_rows(hit_pane);
 
-        // Projeta cursores e preedit IME nas linhas visíveis (casando por `fold_row`).
+        // Projeta cursores e preedit IME nas linhas visíveis em `O(V_rows + S_vp)`
+        // via cursor monotônico + busca binária (`row_fold_indices` é ordenado).
+        let mut row_cursor = 0usize;
+        let row_fold_indices = &self.frame_scratch.row_fold_indices;
         for &(dp, is_primary) in &self.frame_scratch.cursor_display_points {
-            if let Some((idx, _)) = self
-                .frame_scratch
-                .row_fold_indices
-                .iter()
-                .enumerate()
-                .find(|&(_, &(frow, wsub))| frow == dp.logical_row && wsub == dp.wrap_subrow)
-                && let Some(row) = pane_frame.rows.get(idx)
+            let target = (dp.logical_row, dp.wrap_subrow);
+            if row_fold_indices.get(row_cursor) != Some(&target) {
+                if row_cursor > 0
+                    && row_fold_indices
+                        .get(row_cursor)
+                        .is_some_and(|&cur| target < cur)
+                {
+                    row_cursor = 0;
+                }
+                row_cursor += row_fold_indices[row_cursor..]
+                    .partition_point(|&entry| entry < target);
+            }
+            if row_fold_indices.get(row_cursor) == Some(&target)
+                && let Some(row) = pane_frame.rows.get(row_cursor)
             {
                 let cx = text_rect.x + (dp.x - scroll_x);
                 if cx + cursor_w >= text_rect.x && cx <= text_rect.right() {
@@ -7579,6 +7850,19 @@ fn logical_line_span_no_materialize(buf: &TextBuffer, row: u32) -> Range<ByteOff
     start..end
 }
 
+pub(crate) fn push_clipboard_effect_into(
+    internal_clipboard: &mut Option<ClipboardPayload>,
+    internal_seq: &mut Option<u64>,
+    effect: CoreEffect,
+    effects: &mut Vec<CoreEffect>,
+) {
+    if let CoreEffect::SetClipboard(ref payload) = effect {
+        *internal_clipboard = Some(payload.clone());
+        *internal_seq = None;
+    }
+    effects.push(effect);
+}
+
 pub(crate) fn apply_mini_input_key(
     input: &mut MiniInput,
     stroke: KeyStroke,
@@ -7614,13 +7898,16 @@ pub(crate) fn apply_mini_input_key(
         CoreKey::Character('c') if ctrl && !alt => {
             let eff = input
                 .selected_text()
-                .map(|s| CoreEffect::SetClipboard(s.to_owned()));
+                .map(|s| CoreEffect::SetClipboard(ClipboardPayload::Inline(CompactString::new(s))));
             return (false, eff);
         }
         CoreKey::Character('x') if ctrl && !alt => {
-            if let Some(sel) = input.selected_text().map(str::to_owned) {
+            if let Some(sel) = input.selected_text().map(CompactString::new) {
                 let changed = input.backspace();
-                return (changed, Some(CoreEffect::SetClipboard(sel)));
+                return (
+                    changed,
+                    Some(CoreEffect::SetClipboard(ClipboardPayload::Inline(sel))),
+                );
             }
             return (false, None);
         }

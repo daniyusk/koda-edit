@@ -212,4 +212,57 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
         Some(&mut highlighter),
     );
     assert_eq!(frame, fresh);
+
+    // Multi-cursor + seleção atravessando o viewport também deve manter 0 alocações/frame.
+    let total_len = core
+        .workspace()
+        .document(doc_id)
+        .expect("doc")
+        .buffer()
+        .len();
+    let multi_ranges: Vec<koda_text::SelectionRange> = (0..1000)
+        .filter_map(|i| {
+            let off = i * 16;
+            (off + 4 <= total_len).then(|| {
+                koda_text::SelectionRange::new(ByteOffset(off), ByteOffset(off + 4))
+            })
+        })
+        .collect();
+    if let Some(vid) = core.workspace().active_view_id()
+        && let Some(view) = core.workspace_mut().view_mut(vid)
+    {
+        view.selections = koda_text::SelectionSet::new(multi_ranges, 0).expect("sel");
+    }
+    // 2 aquecimentos para estabilizar capacidades com seleções/cursores visíveis.
+    core.build_render_frame_with_syntax_into(
+        (1280.0, 800.0),
+        &measurer,
+        Some(&mut highlighter),
+        &mut frame,
+    );
+    core.build_render_frame_with_syntax_into(
+        (1280.0, 800.0),
+        &measurer,
+        Some(&mut highlighter),
+        &mut frame,
+    );
+    assert!(!frame.panes[0].selections.is_empty());
+    assert!(!frame.panes[0].cursors.is_empty());
+
+    let before_mc = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_mc = dhat::HeapStats::get();
+    assert_eq!(
+        after_mc.total_blocks - before_mc.total_blocks,
+        0,
+        "multi-cursor build_render_frame_with_syntax_into deve executar com 0 alocações"
+    );
+    assert_eq!(after_mc.total_bytes - before_mc.total_bytes, 0);
 }

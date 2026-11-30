@@ -455,7 +455,7 @@ impl EditorCore {
         let (changed, clipboard_eff) =
             apply_mini_input_key(self.file_tree.filter_input_mut(), stroke, text);
         if let Some(eff) = clipboard_eff {
-            effects.push(eff);
+            self.push_clipboard_effect(eff, effects);
         }
         if changed {
             self.file_tree.rebuild_filtered_rows();
@@ -514,7 +514,7 @@ impl EditorCore {
                 prompt.error = None;
             }
             if let Some(eff) = clipboard_eff {
-                effects.push(eff);
+                self.push_clipboard_effect(eff, effects);
             }
         }
     }

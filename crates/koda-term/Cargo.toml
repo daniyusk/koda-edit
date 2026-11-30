@@ -1,0 +1,16 @@
+[package]
+name = "koda-term"
+description = "Headless integrated VT terminal emulator and native OS PTY subsystem for koda-edit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+koda-core = { path = "../koda-core" }
+koda-text = { path = "../koda-text" }
+vte = { workspace = true }

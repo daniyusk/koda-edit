@@ -1,27 +1,9 @@
-//! Conversão de cores sRGBA, alpha blending inteiro e quantizadores RGB → 256 / ANSI-16.
+//! Conversão de cores sRGBA (reexportando [`koda_core::blend_over`]) e quantizadores RGB → 256 / ANSI-16.
 
-use koda_core::Rgba8;
+pub use koda_core::blend_over;
 
 /// Níveis padrão da paleta cúbica 6×6×6 do `xterm-256color`.
 const XTERM_CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-
-/// Mistura `src` sobre `dst` usando aritmética inteira pura (sem `f32`).
-#[inline]
-#[must_use]
-pub const fn blend_over(src: Rgba8, dst: Rgba8) -> Rgba8 {
-    match src.a {
-        0 => dst,
-        255 => src,
-        alpha => {
-            let a = alpha as u16;
-            let inv = 255 - a;
-            let r = ((src.r as u16 * a + dst.r as u16 * inv + 127) / 255) as u8;
-            let g = ((src.g as u16 * a + dst.g as u16 * inv + 127) / 255) as u8;
-            let b = ((src.b as u16 * a + dst.b as u16 * inv + 127) / 255) as u8;
-            Rgba8::rgb(r, g, b)
-        }
-    }
-}
 
 /// Mapeia um canal `0..=255` ao índice mais próximo (`0..=5`) do cubo `xterm-256color`.
 #[inline]

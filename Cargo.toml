@@ -7,6 +7,7 @@ members = [
     "crates/koda-plugin",
     "crates/koda-git",
     "crates/koda-core",
+    "crates/koda-term",
     "crates/koda-runtime",
     "crates/koda-render",
     "crates/koda-app",
@@ -22,6 +23,7 @@ imara-diff = "0.2.0"
 notify = "9.0.0"
 termina = "0.4.0"
 trash = "5.2"
+vte = { version = "0.15.0", default-features = false, features = ["std"] }
 
 [workspace.package]
 version = "0.1.0"
@@ -52,3 +54,34 @@ panic = "abort"
 inherits = "release"
 debug = "line-tables-only"
 strip = "none"
+
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.dist.package.koda-text]
+opt-level = 3
+
+[profile.dist.package.frizbee]
+opt-level = 3
+
+[profile.dist.package.imara-diff]
+opt-level = 3
+
+[profile.dist.package.memchr]
+opt-level = 3
+
+[profile.dist.package.vte]
+opt-level = 3
+
+[profile.dist.package.regex-automata]
+opt-level = 3
+
+[profile.dist.package.zeno]
+opt-level = 3

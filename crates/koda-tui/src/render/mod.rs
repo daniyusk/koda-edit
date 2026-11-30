@@ -7,7 +7,7 @@ pub mod diff;
 pub mod projector;
 
 pub use boxes::{BoxMaskGrid, dir, mask_to_box_char};
-pub use cell_grid::{Cell, CellFlags, CellGrid, CellStyle, PackedColor};
+pub use cell_grid::{CellFlags, CellGrid, CellStyle, PackedColor, ScreenCell};
 pub use color::{blend_over, rgb_to_ansi16, rgb_to_xterm256};
 pub use diff::CellDiffRenderer;
 pub use projector::{FrameProjector, ProjectionOutput};
@@ -39,8 +39,8 @@ mod tests {
 
     #[test]
     fn cell_size_is_exact_24_bytes_and_copy() {
-        assert_eq!(std::mem::size_of::<Cell>(), 24);
-        let c1 = Cell::blank(PackedColor::DEFAULT, PackedColor::DEFAULT);
+        assert_eq!(std::mem::size_of::<ScreenCell>(), 24);
+        let c1 = ScreenCell::blank(PackedColor::DEFAULT, PackedColor::DEFAULT);
         let c2 = c1; // Copy
         assert_eq!(c1, c2);
     }

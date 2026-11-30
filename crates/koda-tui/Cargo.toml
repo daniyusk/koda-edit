@@ -24,7 +24,6 @@ wasm-plugins = ["koda-runtime/wasm-plugins"]
 desktop-trash = ["koda-runtime/desktop-trash"]
 
 [dependencies]
-bitflags = { workspace = true }
 koda-core = { path = "../koda-core" }
 koda-runtime = { path = "../koda-runtime", default-features = false }
 koda-text = { path = "../koda-text" }

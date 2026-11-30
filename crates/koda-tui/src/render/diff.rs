@@ -6,7 +6,7 @@ use std::io;
 use crate::backend::{TtyBackend, WriteStatus};
 use crate::probe::{ResolvedColorMode, TerminalCapabilities};
 
-use super::cell_grid::{Cell, CellFlags, CellGrid, PackedColor};
+use super::cell_grid::{CellFlags, CellGrid, PackedColor, ScreenCell};
 use super::color::{rgb_to_ansi16, rgb_to_xterm256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,7 +224,7 @@ impl CellDiffRenderer {
     fn apply_style(
         &mut self,
         active: &mut Option<ActiveStyle>,
-        cell: &Cell,
+        cell: &ScreenCell,
         caps: &TerminalCapabilities,
     ) {
         let mut target_flags = cell.flags.sgr_mask();
@@ -431,9 +431,9 @@ impl CellDiffRenderer {
 /// Detecta sufixo de espaços uniformes no fim de `back_row` elegível para `CSI K` (`EL 0`).
 fn find_trailing_el_start(
     front: &CellGrid,
-    front_row: &[Cell],
+    front_row: &[ScreenCell],
     back: &CellGrid,
-    back_row: &[Cell],
+    back_row: &[ScreenCell],
 ) -> Option<u16> {
     let n = back_row.len();
     if n < 6 || front_row.len() != n {

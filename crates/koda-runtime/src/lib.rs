@@ -13,6 +13,7 @@
 pub mod crash;
 pub mod cli_tools;
 pub mod ports;
+pub mod session;
 #[cfg(feature = "term")]
 pub mod term_hub;
 pub mod ui_bridge;
@@ -30,6 +31,7 @@ pub use ports::{
     NoopPluginEngineFactory, PluginEngineFactory, PluginEngineOutput, PluginEngineRequest,
     ProgrammablePluginEngine, RuntimePorts, TrashAdapter, UnsupportedTrashAdapter,
 };
+pub use session::{HostDirtyHint, SessionConfig, SessionDriver, UiHost};
 #[cfg(feature = "term")]
 pub use term_hub::TermHub;
 #[cfg(feature = "syntax")]

@@ -273,7 +273,8 @@ fn bench_etapa3_cr4_cr5_cr6_cr7_targets() {
         let before = dhat::HeapStats::get();
         let t0 = Instant::now();
         let reader = Arc::new(ProceduralShortTier1Reader);
-        let buf = TextBuffer::open_reader(reader, OpenConfig::default()).unwrap();
+        let tier1_cfg = OpenConfig::default().with_tier2_threshold(64 * 1024 * 1024);
+        let buf = TextBuffer::open_reader(reader, tier1_cfg).unwrap();
         let elapsed = t0.elapsed();
         let after = dhat::HeapStats::get();
 

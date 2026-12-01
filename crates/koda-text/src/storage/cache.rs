@@ -15,8 +15,8 @@ use super::spill::BackingStore;
 /// Tamanho de cada página alinhada no LRU Page Cache (64 KiB).
 pub const PAGE_SIZE_BYTES: usize = 64 * 1024;
 
-/// Orçamento de memória padrão do LRU Page Cache (32 MiB = 512 páginas de 64 KiB).
-pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+/// Orçamento de memória padrão do LRU Page Cache (8 MiB = 128 páginas de 64 KiB).
+pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
 /// Índice sentinela indicando ausência de vizinho na lista duplamente encadeada.
 const NONE: usize = usize::MAX;

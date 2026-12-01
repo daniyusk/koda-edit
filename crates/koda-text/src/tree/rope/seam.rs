@@ -6,14 +6,10 @@ use std::sync::Arc;
 
 use arrayvec::ArrayVec;
 
-use crate::storage::Tier2Storage;
 use crate::storage::reader::FileId;
+use crate::storage::{PAGE_SIZE_BYTES, Tier2Storage};
 
-use super::super::node::{
-    FilePiece, LeafNode, MAX_CHILDREN, MAX_INLINE_BYTES, MIN_INLINE_BYTES, ceil_valid_boundary,
-    floor_valid_boundary,
-};
-use super::super::summary::PieceSummary;
+use super::super::node::{FilePiece, LeafNode, MAX_CHILDREN, MAX_INLINE_BYTES, MIN_INLINE_BYTES};
 
 /// Verifica se o último byte de `leaf` é `'\r'` (em $O(1)$, lendo apenas 1 byte
 /// via LRU Cache para `LeafNode::FilePieces`).
@@ -211,15 +207,14 @@ fn pop_last_cr_from_file_pieces(
         let _ = new_pieces.pop();
         new_mask &= !(1u16 << last_idx);
     } else {
-        let chunk = storage.read_piece_text(&last)?;
-        let text = chunk.as_str();
-        let trimmed = &text[..text.len() - 1];
-        new_pieces[last_idx] = FilePiece::indexed(
-            last.file_id,
+        let new_len = last.byte_len - 1;
+        let summary = storage.compute_span_summary_streaming(
+            FileId(last.file_id),
             last.file_offset,
-            trimmed.len() as u32,
-            PieceSummary::from_str_slice(trimmed),
-        );
+            new_len,
+            last.len() > PAGE_SIZE_BYTES,
+        )?;
+        new_pieces[last_idx] = FilePiece::indexed(last.file_id, last.file_offset, new_len, summary);
         new_mask |= 1u16 << last_idx;
     }
 
@@ -250,31 +245,37 @@ fn merge_inline_with_right_file_pieces(
 
     while idx < right_pieces.len() && buf.len() < MIN_INLINE_BYTES {
         let piece = right_pieces[idx];
-        let chunk = storage.read_piece_text(&piece)?;
-        let text = chunk.as_str();
+        let piece_len = piece.len();
         let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(buf.len());
         let desired = MAX_INLINE_BYTES.min(max_take);
 
-        if text.len() <= max_take
-            && (text.len() <= desired || text.len() - desired < MAX_INLINE_BYTES)
+        if piece_len <= max_take
+            && (piece_len <= desired || piece_len - desired < MAX_INLINE_BYTES)
         {
-            buf.push_str(text);
+            let text = storage.read_piece_subrange_string(&piece, 0..piece_len)?;
+            buf.push_str(&text);
             idx += 1;
             continue;
         }
 
-        let cut = floor_valid_boundary(text, desired.min(text.len()));
+        let cut = storage.floor_piece_valid_boundary(&piece, desired.min(piece_len))?;
         if cut == 0 {
             break;
         }
-        buf.push_str(&text[..cut]);
-        let rest_str = &text[cut..];
-        if !rest_str.is_empty() {
-            let summary = PieceSummary::from_str_slice(rest_str);
+        let taken = storage.read_piece_subrange_string(&piece, 0..cut)?;
+        buf.push_str(&taken);
+        let rest_len = piece_len - cut;
+        if rest_len > 0 {
+            let summary = storage.compute_span_summary_streaming(
+                FileId(piece.file_id),
+                piece.file_offset + cut as u64,
+                rest_len as u32,
+                piece_len > PAGE_SIZE_BYTES,
+            )?;
             rem_pieces.push(FilePiece::indexed(
                 piece.file_id,
                 piece.file_offset + cut as u64,
-                rest_str.len() as u32,
+                rest_len as u32,
                 summary,
             ));
             rem_mask |= 1u16;
@@ -286,29 +287,35 @@ fn merge_inline_with_right_file_pieces(
     // Se ainda houver costura `\r | \n` com a próxima peça restante, absorve pelo menos `\n` (até ~1 KiB).
     if buf.ends_with('\r') && rem_pieces.is_empty() && idx < right_pieces.len() {
         let piece = right_pieces[idx];
+        let piece_len = piece.len();
         let first_b = storage.read_single_byte(FileId(piece.file_id), piece.file_offset)?;
         if first_b == b'\n' {
-            let chunk = storage.read_piece_text(&piece)?;
-            let text = chunk.as_str();
             let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(buf.len());
             let desired = MAX_INLINE_BYTES.min(max_take).max(1);
-            let cut = if text.len() <= max_take && text.len() <= MAX_INLINE_BYTES {
-                text.len()
+            let cut = if piece_len <= max_take && piece_len <= MAX_INLINE_BYTES {
+                piece_len
             } else {
-                ceil_valid_boundary(text, 1)
-                    .max(floor_valid_boundary(text, desired.min(text.len())))
+                let c1 = storage.ceil_piece_valid_boundary(&piece, 1)?;
+                let c2 = storage.floor_piece_valid_boundary(&piece, desired.min(piece_len))?;
+                storage
+                    .floor_piece_valid_boundary(&piece, c1.max(c2).min(max_take))?
+                    .max(1)
             };
-            let cut = cut.min(max_take);
-            // Garante que `cut` nunca parte UTF-8 ou `\r\n` e inclui ao menos o `\n` inicial.
-            let cut = floor_valid_boundary(text, cut).max(1);
-            buf.push_str(&text[..cut]);
-            let rest_str = &text[cut..];
-            if !rest_str.is_empty() {
+            let taken = storage.read_piece_subrange_string(&piece, 0..cut)?;
+            buf.push_str(&taken);
+            let rest_len = piece_len - cut;
+            if rest_len > 0 {
+                let summary = storage.compute_span_summary_streaming(
+                    FileId(piece.file_id),
+                    piece.file_offset + cut as u64,
+                    rest_len as u32,
+                    piece_len > PAGE_SIZE_BYTES,
+                )?;
                 rem_pieces.push(FilePiece::indexed(
                     piece.file_id,
                     piece.file_offset + cut as u64,
-                    rest_str.len() as u32,
-                    PieceSummary::from_str_slice(rest_str),
+                    rest_len as u32,
+                    summary,
                 ));
                 rem_mask |= 1u16;
             }
@@ -349,36 +356,41 @@ fn merge_left_file_pieces_with_inline(
 
     while keep_count > 0 && inline_len < MIN_INLINE_BYTES {
         let piece = left_pieces[keep_count - 1];
-        let chunk = storage.read_piece_text(&piece)?;
-        let text = chunk.as_str();
+        let piece_len = piece.len();
         let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(inline_len);
         let desired = MAX_INLINE_BYTES.min(max_take);
 
-        if text.len() <= max_take
-            && (text.len() <= desired || text.len() - desired < MAX_INLINE_BYTES)
+        if piece_len <= max_take
+            && (piece_len <= desired || piece_len - desired < MAX_INLINE_BYTES)
         {
-            suffix_parts.push(text.to_owned());
-            inline_len += text.len();
+            let text = storage.read_piece_subrange_string(&piece, 0..piece_len)?;
+            suffix_parts.push(text);
+            inline_len += piece_len;
             keep_count -= 1;
             continue;
         }
 
-        let raw_cut = text.len().saturating_sub(desired);
-        let cut = ceil_valid_boundary(text, raw_cut);
-        if cut >= text.len() {
+        let raw_cut = piece_len.saturating_sub(desired);
+        let cut = storage.ceil_piece_valid_boundary(&piece, raw_cut)?;
+        if cut >= piece_len {
             break;
         }
-        let prefix = &text[..cut];
-        let taken = &text[cut..];
-        suffix_parts.push(taken.to_owned());
+        let taken = storage.read_piece_subrange_string(&piece, cut..piece_len)?;
         inline_len += taken.len();
+        suffix_parts.push(taken);
         keep_count -= 1;
-        if !prefix.is_empty() {
+        if cut > 0 {
+            let summary = storage.compute_span_summary_streaming(
+                FileId(piece.file_id),
+                piece.file_offset,
+                cut as u32,
+                piece_len > PAGE_SIZE_BYTES,
+            )?;
             trimmed_last = Some(FilePiece::indexed(
                 piece.file_id,
                 piece.file_offset,
-                prefix.len() as u32,
-                PieceSummary::from_str_slice(prefix),
+                cut as u32,
+                summary,
             ));
         }
         break;
@@ -393,27 +405,33 @@ fn merge_left_file_pieces_with_inline(
     // Se ainda houver costura `\r | \n` entre a peça restante à esquerda e `combined`, puxa o `\r`.
     if combined.starts_with('\n') && trimmed_last.is_none() && keep_count > 0 {
         let piece = left_pieces[keep_count - 1];
+        let piece_len = piece.len();
         let last_off = piece.file_offset + u64::from(piece.byte_len) - 1;
         if storage.read_single_byte(FileId(piece.file_id), last_off)? == b'\r' {
-            let chunk = storage.read_piece_text(&piece)?;
-            let text = chunk.as_str();
             let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(combined.len());
             let desired = MAX_INLINE_BYTES.min(max_take).max(1);
-            let raw_cut = text.len().saturating_sub(desired);
-            let cut = ceil_valid_boundary(text, raw_cut).min(text.len() - 1);
-            let prefix = &text[..cut];
-            let taken = &text[cut..];
+            let raw_cut = piece_len.saturating_sub(desired);
+            let cut = storage
+                .ceil_piece_valid_boundary(&piece, raw_cut)?
+                .min(piece_len - 1);
+            let taken = storage.read_piece_subrange_string(&piece, cut..piece_len)?;
             let mut next_combined = String::with_capacity(taken.len() + combined.len());
-            next_combined.push_str(taken);
+            next_combined.push_str(&taken);
             next_combined.push_str(&combined);
             combined = next_combined;
             keep_count -= 1;
-            if !prefix.is_empty() {
+            if cut > 0 {
+                let summary = storage.compute_span_summary_streaming(
+                    FileId(piece.file_id),
+                    piece.file_offset,
+                    cut as u32,
+                    piece_len > PAGE_SIZE_BYTES,
+                )?;
                 trimmed_last = Some(FilePiece::indexed(
                     piece.file_id,
                     piece.file_offset,
-                    prefix.len() as u32,
-                    PieceSummary::from_str_slice(prefix),
+                    cut as u32,
+                    summary,
                 ));
             }
         }

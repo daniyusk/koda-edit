@@ -1041,7 +1041,7 @@ impl Document {
         self.modified = self.saved_history_rev != Some(self.history.current_revision());
     }
 
-    /// Indica se este documento `[untitled]` excedeu `TIER2_THRESHOLD_BYTES` (64 MiB)
+    /// Indica se este documento `[untitled]` excedeu `TIER2_THRESHOLD_BYTES` (8 MiB)
     /// de `inline_bytes` e deve ser promovido em background para Tier 2 cifrado.
     #[inline]
     #[must_use]
@@ -1052,7 +1052,7 @@ impl Document {
     }
 
     /// Captura snapshot CoW `O(1)` e registra a revisão atual para promoção
-    /// assíncrona de `[untitled] > 64 MiB` com rebase seguro de edições concorrentes.
+    /// assíncrona de `[untitled] > 8 MiB` com rebase seguro de edições concorrentes.
     pub fn begin_untitled_promotion(&mut self) -> (BufferSnapshot, u64) {
         self.history.break_coalesce();
         let rev = self.revision;

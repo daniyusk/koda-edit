@@ -134,21 +134,10 @@ impl<'a> LeafCursor<'a> {
         }
     }
 
-    /// Lê o chunk atual (`Inline` zero-cópia ou `FilePiece` via LRU Cache).
-    pub(crate) fn current_chunk(&self) -> io::Result<(TextChunk<'a>, usize)> {
-        match self.leaf {
-            LeafNode::Inline { .. } => Ok((
-                TextChunk::borrowed(self.leaf.as_inline_str().expect("variante Inline")),
-                self.chunk_start,
-            )),
-            LeafNode::FilePieces { pieces, .. } => {
-                let storage = self.storage.ok_or_else(|| {
-                    io::Error::other("Tier2Storage ausente ao ler LeafNode::FilePieces")
-                })?;
-                let chunk = storage.read_piece_text(&pieces[self.piece_idx])?;
-                Ok((chunk, self.chunk_start))
-            }
-        }
+    /// Retorna o [`Tier2Storage`] associado ao cursor, se houver.
+    #[inline]
+    pub(crate) fn storage(&self) -> Option<&'a Tier2Storage> {
+        self.storage
     }
 
     /// Avança o cursor para a próxima peça ou próxima folha, retornando `false` no fim.
@@ -210,24 +199,6 @@ impl<'a> LeafCursor<'a> {
         }
         false
     }
-
-    /// Avança para o próximo chunk (peça ou folha) em Dual-Tier.
-    pub(crate) fn next_chunk(&mut self) -> Option<io::Result<(TextChunk<'a>, usize)>> {
-        if self.step_forward() {
-            Some(self.current_chunk())
-        } else {
-            None
-        }
-    }
-
-    /// Recua para o chunk anterior (peça ou folha) em Dual-Tier.
-    pub(crate) fn prev_chunk(&mut self) -> Option<io::Result<(TextChunk<'a>, usize)>> {
-        if self.step_backward() {
-            Some(self.current_chunk())
-        } else {
-            None
-        }
-    }
 }
 
 /// Iterador zero-alocação sobre as fatias `&str` contíguas de um [`TextBuffer`]
@@ -288,33 +259,50 @@ impl<'a> Iterator for TryChunks<'a> {
         }
 
         let cursor = self.cursor.as_mut()?;
-        let (chunk, chunk_start) = match cursor.current_chunk() {
-            Ok(v) => v,
-            Err(e) => {
-                self.cursor = None;
-                return Some(Err(e));
-            }
-        };
-        let chunk_end = chunk_start + chunk.len();
+        let (seg, seg_start) = cursor.current_segment();
+        match seg {
+            CursorSegment::Inline(_) => {
+                let leaf_str = cursor.leaf.as_inline_str().expect("variante Inline");
+                let seg_end = seg_start + leaf_str.len();
+                let slice_start = self.pos - seg_start;
+                let slice_end = self.end.min(seg_end) - seg_start;
+                let out = TextChunk::borrowed(&leaf_str[slice_start..slice_end]);
 
-        let slice_start = self.pos - chunk_start;
-        let slice_end = self.end.min(chunk_end) - chunk_start;
-        let out = if slice_start == 0 && slice_end == chunk.len() {
-            chunk
-        } else {
-            chunk.slice_local(slice_start..slice_end)
-        };
-
-        self.pos = self.end.min(chunk_end);
-        if self.pos < self.end {
-            if !cursor.step_forward() {
-                self.cursor = None;
+                self.pos = self.end.min(seg_end);
+                if self.pos < self.end {
+                    if !cursor.step_forward() {
+                        self.cursor = None;
+                    }
+                } else {
+                    self.cursor = None;
+                }
+                Some(Ok(out))
             }
-        } else {
-            self.cursor = None;
+            CursorSegment::FilePiece(piece) => {
+                let Some(storage) = cursor.storage() else {
+                    self.cursor = None;
+                    return Some(Err(io::Error::other(
+                        "Tier2Storage ausente ao ler LeafNode::FilePieces",
+                    )));
+                };
+                let piece_end = seg_start + piece.len();
+                let local_start = self.pos - seg_start;
+                let local_end = self.end.min(piece_end) - seg_start;
+                let out = match storage.read_piece_next_chunk(&piece, local_start, local_end) {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
+                        self.cursor = None;
+                        return Some(Err(e));
+                    }
+                };
+
+                self.pos += out.len();
+                if self.pos >= self.end || (self.pos == piece_end && !cursor.step_forward()) {
+                    self.cursor = None;
+                }
+                Some(Ok(out))
+            }
         }
-
-        Some(Ok(out))
     }
 }
 
@@ -489,16 +477,71 @@ impl TextBuffer {
         }
     }
 
-    /// Retorna a fatia da folha/peça que termina exatamente em `end_offset`
-    /// (`0 < end_offset <= self.len()`), junto ao deslocamento inicial dessa fatia.
+    /// Retorna uma fatia UTF-8 válida (<= ~64 KiB, sem dividir `\r\n`) que termina
+    /// exatamente em `end_offset` (`0 < end_offset <= self.len()`), junto ao
+    /// deslocamento inicial dessa fatia no documento.
     pub(crate) fn try_chunk_ending_at(
         &self,
         end_offset: usize,
     ) -> io::Result<(TextChunk<'_>, usize)> {
         debug_assert!(end_offset > 0 && end_offset <= self.len());
         let cursor = self.leaf_cursor_at(end_offset - 1);
-        let (chunk, chunk_start) = cursor.current_chunk()?;
-        let slice_len = end_offset - chunk_start;
-        Ok((chunk.slice_local(0..slice_len), chunk_start))
+        let (seg, seg_start) = cursor.current_segment();
+        match seg {
+            CursorSegment::Inline(_) => {
+                let leaf_str = cursor.leaf.as_inline_str().expect("variante Inline");
+                let slice_len = end_offset - seg_start;
+                Ok((TextChunk::borrowed(&leaf_str[..slice_len]), seg_start))
+            }
+            CursorSegment::FilePiece(piece) => {
+                let storage = self.require_storage()?;
+                let local_end = end_offset - seg_start;
+                let (chunk, local_start) = storage.read_piece_chunk_ending_at(&piece, local_end)?;
+                Ok((chunk, seg_start + local_start))
+            }
+        }
+    }
+
+    /// Retorna uma fatia UTF-8 válida (<= ~64 KiB, sem dividir `\r\n`) contendo
+    /// `start_offset` (`start_offset < self.len()` em fronteira UTF-8 válida),
+    /// junto ao deslocamento inicial dessa fatia no documento.
+    pub(crate) fn try_chunk_starting_at(
+        &self,
+        start_offset: usize,
+    ) -> io::Result<(TextChunk<'_>, usize)> {
+        debug_assert!(start_offset < self.len());
+        let cursor = self.leaf_cursor_at(start_offset);
+        let (seg, seg_start) = cursor.current_segment();
+        match seg {
+            CursorSegment::Inline(_) => {
+                let leaf_str = cursor.leaf.as_inline_str().expect("variante Inline");
+                Ok((TextChunk::borrowed(leaf_str), seg_start))
+            }
+            CursorSegment::FilePiece(piece) => {
+                let storage = self.require_storage()?;
+                let local_start = start_offset - seg_start;
+                let chunk = storage.read_piece_next_chunk(&piece, local_start, piece.len())?;
+                Ok((chunk, start_offset))
+            }
+        }
+    }
+
+    /// Lê um único byte em `offset` (`offset < self.len()`) em $O(\log N)$ via
+    /// `LruPageCache` sem materializar a peça inteira.
+    pub(crate) fn try_byte_at(&self, offset: usize) -> io::Result<u8> {
+        debug_assert!(offset < self.len());
+        let cursor = self.leaf_cursor_at(offset);
+        let (seg, seg_start) = cursor.current_segment();
+        let rel = offset - seg_start;
+        match seg {
+            CursorSegment::Inline(bytes) => Ok(bytes[rel]),
+            CursorSegment::FilePiece(piece) => {
+                let storage = self.require_storage()?;
+                storage.read_single_byte(
+                    crate::storage::reader::FileId(piece.file_id),
+                    piece.file_offset + rel as u64,
+                )
+            }
+        }
     }
 }

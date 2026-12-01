@@ -9,8 +9,8 @@ use arrayvec::ArrayVec;
 
 use crate::edit::{ChangeSet, ChangeSetBuilder, EditError, Operation};
 use crate::layout::BufferSnapshot;
-use crate::storage::Tier2Storage;
 use crate::storage::reader::FileId;
+use crate::storage::{PAGE_SIZE_BYTES, Tier2Storage};
 
 use super::super::node::{
     ChildArray, FilePiece, InternalNode, LeafNode, MAX_CHILDREN, MAX_INLINE_BYTES,
@@ -18,7 +18,7 @@ use super::super::node::{
 };
 use super::super::summary::ByteOffset;
 use super::build_index::build_root_from_leaves;
-use super::cursor::LeafCursor;
+use super::cursor::{CursorSegment, LeafCursor};
 use super::seam::{join_seam_leaves, seam_needs_repair};
 use super::{Root, TextBuffer};
 
@@ -145,7 +145,11 @@ impl<'s> BulkLeafWriter<'s> {
 }
 
 enum PartialChunkTarget<'a, 's> {
-    Retain(&'a mut BulkLeafWriter<'s>),
+    Retain {
+        writer: &'a mut BulkLeafWriter<'s>,
+        can_reuse_tier2: bool,
+        remap: Option<(&'a Tier2Storage, &'a Tier2Storage)>,
+    },
     Delete(Option<(&'a mut ChangeSetBuilder, &'a mut usize)>),
 }
 
@@ -156,11 +160,31 @@ fn validate_cursor_boundary_at(
     let Some(cur) = cursor else {
         return Ok(());
     };
-    let (_, chunk_start) = cur.current_segment();
+    let (seg, chunk_start) = cur.current_segment();
     if pos > chunk_start {
-        let (chunk, c_start) = cur.current_chunk()?;
-        let local = pos - c_start;
-        if !chunk.as_str().is_char_boundary(local) {
+        let local = pos - chunk_start;
+        let is_boundary = match seg {
+            CursorSegment::Inline(bytes) => {
+                local <= bytes.len() && (local == bytes.len() || (bytes[local] & 0xC0) != 0x80)
+            }
+            CursorSegment::FilePiece(piece) => {
+                if local == piece.len() {
+                    true
+                } else if local > piece.len() {
+                    false
+                } else {
+                    let storage = cur.storage().ok_or_else(|| {
+                        io::Error::other("Tier2Storage ausente em validate_cursor_boundary_at")
+                    })?;
+                    let b = storage.read_single_byte(
+                        FileId(piece.file_id),
+                        piece.file_offset + local as u64,
+                    )?;
+                    (b & 0xC0) != 0x80
+                }
+            }
+        };
+        if !is_boundary {
             return Err(EditError::InvalidUtf8Boundary {
                 offset: ByteOffset(pos),
             });
@@ -169,8 +193,9 @@ fn validate_cursor_boundary_at(
     Ok(())
 }
 
-/// Processa uma fatia parcial `[pos, pos + take)` do chunk atual, validando
-/// fronteiras UTF-8 e avançando `cursor`, `pos` e `rem`.
+/// Processa uma fatia parcial `[pos, pos + take)` do segmento atual, validando
+/// fronteiras UTF-8 em $O(1)$ e preservando sub-faixas longas de `FilePiece`
+/// (`> 2 KiB`) em disco sem materializá-las em RAM.
 fn step_partial_chunk(
     cursor: &mut Option<LeafCursor<'_>>,
     pos: &mut usize,
@@ -178,38 +203,126 @@ fn step_partial_chunk(
     target: PartialChunkTarget<'_, '_>,
 ) -> Result<(), EditError> {
     let cur = cursor.as_mut().expect("cursor presente");
-    let (chunk, c_start) = cur.current_chunk()?;
-    let c_str = chunk.as_str();
-    let c_end = c_start + c_str.len();
-    let local_start = *pos - c_start;
-    let take = (*rem).min(c_end - *pos);
-    let local_end = local_start + take;
+    let (seg, c_start) = cur.current_segment();
+    match seg {
+        CursorSegment::Inline(_) => {
+            let c_str = cur.current_leaf().0.as_inline_str().expect("variante Inline");
+            let c_end = c_start + c_str.len();
+            let local_start = *pos - c_start;
+            let take = (*rem).min(c_end - *pos);
+            let local_end = local_start + take;
 
-    if !c_str.is_char_boundary(local_start) {
-        return Err(EditError::InvalidUtf8Boundary {
-            offset: ByteOffset(*pos),
-        });
-    }
-    if !c_str.is_char_boundary(local_end) {
-        return Err(EditError::InvalidUtf8Boundary {
-            offset: ByteOffset(*pos + take),
-        });
-    }
+            if !c_str.is_char_boundary(local_start) {
+                return Err(EditError::InvalidUtf8Boundary {
+                    offset: ByteOffset(*pos),
+                });
+            }
+            if !c_str.is_char_boundary(local_end) {
+                return Err(EditError::InvalidUtf8Boundary {
+                    offset: ByteOffset(*pos + take),
+                });
+            }
 
-    let slice = &c_str[local_start..local_end];
-    match target {
-        PartialChunkTarget::Retain(writer) => writer.push_inline(slice)?,
-        PartialChunkTarget::Delete(Some((inv, inv_inline_bytes))) => {
-            inv.insert(slice);
-            *inv_inline_bytes = inv_inline_bytes.saturating_add(take);
+            let slice = &c_str[local_start..local_end];
+            match target {
+                PartialChunkTarget::Retain { writer, .. } => writer.push_inline(slice)?,
+                PartialChunkTarget::Delete(Some((inv, inv_inline_bytes))) => {
+                    inv.insert(slice);
+                    *inv_inline_bytes = inv_inline_bytes.saturating_add(take);
+                }
+                PartialChunkTarget::Delete(None) => {}
+            }
+
+            *pos += take;
+            *rem -= take;
+            if *pos == c_end && !cur.step_forward() {
+                *cursor = None;
+            }
         }
-        PartialChunkTarget::Delete(None) => {}
-    }
+        CursorSegment::FilePiece(piece) => {
+            let storage = cur.storage().ok_or_else(|| {
+                io::Error::other("Tier2Storage ausente em step_partial_chunk")
+            })?;
+            let piece_len = piece.len();
+            let c_end = c_start + piece_len;
+            let local_start = *pos - c_start;
+            let take = (*rem).min(c_end - *pos);
+            let local_end = local_start + take;
 
-    *pos += take;
-    *rem -= take;
-    if *pos == c_end && !cur.step_forward() {
-        *cursor = None;
+            if local_start > 0 && local_start < piece_len {
+                let b = storage.read_single_byte(
+                    FileId(piece.file_id),
+                    piece.file_offset + local_start as u64,
+                )?;
+                if (b & 0xC0) == 0x80 {
+                    return Err(EditError::InvalidUtf8Boundary {
+                        offset: ByteOffset(*pos),
+                    });
+                }
+            }
+            if local_end > 0 && local_end < piece_len {
+                let b = storage.read_single_byte(
+                    FileId(piece.file_id),
+                    piece.file_offset + local_end as u64,
+                )?;
+                if (b & 0xC0) == 0x80 {
+                    return Err(EditError::InvalidUtf8Boundary {
+                        offset: ByteOffset(*pos + take),
+                    });
+                }
+            }
+
+            match target {
+                PartialChunkTarget::Retain {
+                    writer,
+                    can_reuse_tier2,
+                    remap,
+                } => {
+                    if can_reuse_tier2 && take > 2 * MAX_INLINE_BYTES {
+                        let file_offset = piece.file_offset + local_start as u64;
+                        let summary = storage.compute_span_summary_streaming(
+                            FileId(piece.file_id),
+                            file_offset,
+                            take as u32,
+                            take > PAGE_SIZE_BYTES,
+                        )?;
+                        let dst_file_id = if let Some((src_s, dst_s)) = remap {
+                            dst_s.import_reader_from(src_s, FileId(piece.file_id))?.0
+                        } else {
+                            piece.file_id
+                        };
+                        let mut pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+                        pieces.push(FilePiece::indexed(
+                            dst_file_id,
+                            file_offset,
+                            take as u32,
+                            summary,
+                        ));
+                        writer.push_leaf(Arc::new(LeafNode::from_file_pieces(pieces, 1u16)))?;
+                    } else {
+                        let mut sub = local_start;
+                        while sub < local_end {
+                            let chunk = storage.read_piece_next_chunk(&piece, sub, local_end)?;
+                            writer.push_inline(chunk.as_str())?;
+                            sub += chunk.len();
+                        }
+                    }
+                }
+                PartialChunkTarget::Delete(Some((inv, inv_inline_bytes))) => {
+                    let slice =
+                        storage.read_piece_subrange_string(&piece, local_start..local_end)?;
+                    inv.insert(&slice);
+                    *inv_inline_bytes = inv_inline_bytes.saturating_add(take);
+                }
+                PartialChunkTarget::Delete(None) => {}
+            }
+
+            *pos += take;
+            *rem -= take;
+            if *pos == c_end && !cur.step_forward() {
+                *cursor = None;
+            }
+        }
     }
     Ok(())
 }
@@ -314,7 +427,11 @@ fn apply_bulk_single_pass(
                         &mut cursor,
                         &mut src_pos,
                         &mut rem,
-                        PartialChunkTarget::Retain(&mut writer),
+                        PartialChunkTarget::Retain {
+                            writer: &mut writer,
+                            can_reuse_tier2: true,
+                            remap: None,
+                        },
                     )?;
                 }
             }
@@ -514,7 +631,11 @@ fn append_snapshot_slice_to_bulk(
             &mut cursor,
             &mut pos,
             &mut rem,
-            PartialChunkTarget::Retain(writer),
+            PartialChunkTarget::Retain {
+                writer,
+                can_reuse_tier2,
+                remap,
+            },
         )?;
     }
 

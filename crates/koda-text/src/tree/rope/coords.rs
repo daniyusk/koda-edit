@@ -40,8 +40,11 @@ impl TextBuffer {
                     return Ok(true);
                 }
                 let storage = self.require_storage()?;
-                let chunk = storage.read_piece_text(piece)?;
-                Ok(chunk.as_str().is_char_boundary(piece_local))
+                let b = storage.read_single_byte(
+                    FileId(piece.file_id),
+                    piece.file_offset + piece_local as u64,
+                )?;
+                Ok((b & 0xC0) != 0x80)
             }
         }
     }
@@ -478,20 +481,34 @@ impl TextBuffer {
             return Ok(ByteOffset(total));
         }
 
-        let cursor = self.leaf_cursor_at(offset.0);
-        let (chunk, chunk_start) = cursor.current_chunk()?;
-        let s = chunk.as_str();
-        let mut local = offset.0 - chunk_start;
-        if ceil {
-            while local < s.len() && !s.is_char_boundary(local) {
-                local += 1;
+        let (leaf, local) = find_leaf_at(&self.root, offset.0);
+        match leaf {
+            LeafNode::Inline { .. } => {
+                let s = leaf.as_inline_str().expect("variante Inline");
+                let chunk_start = offset.0 - local;
+                let mut pos = local;
+                if ceil {
+                    while pos < s.len() && !s.is_char_boundary(pos) {
+                        pos += 1;
+                    }
+                } else {
+                    while pos > 0 && !s.is_char_boundary(pos) {
+                        pos -= 1;
+                    }
+                }
+                Ok(ByteOffset(chunk_start + pos))
             }
-        } else {
-            while local > 0 && !s.is_char_boundary(local) {
-                local -= 1;
+            LeafNode::FilePieces { pieces, .. } => {
+                let (piece, piece_local) = find_piece_in_slice(pieces, local);
+                let storage = self.require_storage()?;
+                let snapped = if ceil {
+                    storage.ceil_piece_char_boundary(piece, piece_local)?
+                } else {
+                    storage.floor_piece_char_boundary(piece, piece_local)?
+                };
+                Ok(ByteOffset(offset.0 - piece_local + snapped))
             }
         }
-        Ok(ByteOffset(chunk_start + local))
     }
 
     /// Anexa em `out` exclusivamente os bytes contidos na janela limitada `range`.

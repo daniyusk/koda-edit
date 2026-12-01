@@ -28,11 +28,39 @@ pub const MAX_INLINE_BYTES: usize = 1024;
 /// Ocupação mínima alvo em bytes UTF-8 de uma folha *inline* não-raiz.
 pub const MIN_INLINE_BYTES: usize = 512;
 
-/// Tamanho alvo em bytes de cada descritor [`FilePiece`] no Tier 2 (64 KiB).
+/// Tamanho alvo padrão em bytes de cada descritor [`FilePiece`] no Tier 2 (64 KiB,
+/// usado para arquivos `<= 1 GiB` e para o prefixo síncrono inicial).
 pub const FILE_PIECE_BYTES: u32 = 64 * 1024;
 
-/// Limiar padrão em bytes acima do qual arquivos são abertos no Tier 2 (64 MiB).
-pub const TIER2_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+/// Tamanho alvo adaptativo de [`FilePiece`] para arquivos entre `1 GiB` e `16 GiB` (1 MiB).
+pub const FILE_PIECE_MEDIUM_BYTES: u32 = 1024 * 1024;
+
+/// Tamanho alvo adaptativo de [`FilePiece`] para arquivos acima de `16 GiB` (4 MiB).
+pub const FILE_PIECE_LARGE_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Limiar de arquivo (`1 GiB`) a partir do qual o tamanho adaptativo de peça passa para `1 MiB`.
+pub const ADAPTIVE_PIECE_1MIB_THRESHOLD: u64 = 1024 * 1024 * 1024;
+
+/// Limiar de arquivo (`16 GiB`) a partir do qual o tamanho adaptativo de peça passa para `4 MiB`.
+pub const ADAPTIVE_PIECE_4MIB_THRESHOLD: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Seleciona o tamanho alvo de [`FilePiece`] conforme o comprimento total do arquivo:
+/// - `<= 1 GiB`: `64 KiB` ([`FILE_PIECE_BYTES`])
+/// - `1 GiB ..= 16 GiB`: `1 MiB` ([`FILE_PIECE_MEDIUM_BYTES`])
+/// - `> 16 GiB`: `4 MiB` ([`FILE_PIECE_LARGE_BYTES`])
+#[inline]
+pub const fn adaptive_piece_bytes(file_len: u64) -> u32 {
+    if file_len > ADAPTIVE_PIECE_4MIB_THRESHOLD {
+        FILE_PIECE_LARGE_BYTES
+    } else if file_len > ADAPTIVE_PIECE_1MIB_THRESHOLD {
+        FILE_PIECE_MEDIUM_BYTES
+    } else {
+        FILE_PIECE_BYTES
+    }
+}
+
+/// Limiar padrão em bytes acima do qual arquivos são abertos no Tier 2 (8 MiB).
+pub const TIER2_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 
 /// Meia-janela de materialização Tier 2 -> Tier 1 ao editar uma [`FilePiece`]
 /// (~2 KiB a ~4 KiB materializados ao redor do ponto de edição).

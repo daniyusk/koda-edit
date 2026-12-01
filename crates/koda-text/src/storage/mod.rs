@@ -141,30 +141,6 @@ impl<'a> TextChunk<'a> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
-    /// Recorta `self` para o sub-intervalo `range` (que deve respeitar fronteiras UTF-8),
-    /// preservando zero-cópia para variantes `Borrowed` e `Cached`.
-    pub(crate) fn slice_local(self, range: Range<usize>) -> Self {
-        debug_assert!(range.start <= range.end && range.end <= self.len());
-        debug_assert!(self.as_str().is_char_boundary(range.start));
-        debug_assert!(self.as_str().is_char_boundary(range.end));
-
-        match self.repr {
-            TextChunkRepr::Borrowed(s) => Self {
-                repr: TextChunkRepr::Borrowed(&s[range]),
-            },
-            TextChunkRepr::Cached { page, start, .. } => Self {
-                repr: TextChunkRepr::Cached {
-                    page,
-                    start: start + range.start,
-                    len: range.len(),
-                },
-            },
-            TextChunkRepr::Owned(s) => Self {
-                repr: TextChunkRepr::Owned(s[range].into()),
-            },
-        }
-    }
 }
 
 impl Deref for TextChunk<'_> {
@@ -498,6 +474,25 @@ impl Tier2Storage {
             .and_then(|entry| entry.index_state.as_ref().map(Arc::clone))
     }
 
+    /// Libera a tabela auxiliar [`FileIndexState`] de `file_id` após a conclusão
+    /// da indexação na B+ Tree, recuperando ~1 MiB por GiB de arquivo.
+    ///
+    /// Eventuais snapshots antigos que ainda contenham peças não indexadas
+    /// continuam 100% funcionais via fallback posicional em [`Self::resolve_piece_summary`].
+    pub(crate) fn clear_index_state(&self, file_id: FileId) -> bool {
+        let mut guard = self.files.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(file_id.0 as usize) {
+            return entry.index_state.take().is_some();
+        }
+        false
+    }
+
+    /// Indica se algum arquivo registrado neste armazenamento ainda retém [`FileIndexState`].
+    pub fn has_retained_index_state(&self) -> bool {
+        let guard = self.files.read().unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|entry| entry.index_state.is_some())
+    }
+
     /// Lê uma página alinhada de até [`PAGE_SIZE_BYTES`] bytes usando o [`LruPageCache`].
     ///
     /// Nunca mantém o lock do cache durante chamadas de I/O posicional.
@@ -611,7 +606,351 @@ impl Tier2Storage {
             remaining -= take;
         }
 
+        let chunk = TextChunk::from_owned_bytes(combined)?;
+        Ok(chunk)
+    }
+
+    /// Maior fronteira UTF-8 válida `<= local` dentro de `piece` (no máximo 3 leituras de 1 byte).
+    pub(crate) fn floor_piece_char_boundary(
+        &self,
+        piece: &FilePiece,
+        local: usize,
+    ) -> io::Result<usize> {
+        let mut pos = local.min(piece.len());
+        if pos == 0 || pos == piece.len() {
+            return Ok(pos);
+        }
+        let file_id = FileId(piece.file_id);
+        while pos > 0 {
+            let b = self.read_single_byte(file_id, piece.file_offset + pos as u64)?;
+            if (b & 0xC0) != 0x80 {
+                break;
+            }
+            pos -= 1;
+        }
+        Ok(pos)
+    }
+
+    /// Menor fronteira UTF-8 válida `>= local` dentro de `piece` (no máximo 3 leituras de 1 byte).
+    pub(crate) fn ceil_piece_char_boundary(
+        &self,
+        piece: &FilePiece,
+        local: usize,
+    ) -> io::Result<usize> {
+        let piece_len = piece.len();
+        let mut pos = local.min(piece_len);
+        if pos == 0 || pos == piece_len {
+            return Ok(pos);
+        }
+        let file_id = FileId(piece.file_id);
+        while pos < piece_len {
+            let b = self.read_single_byte(file_id, piece.file_offset + pos as u64)?;
+            if (b & 0xC0) != 0x80 {
+                break;
+            }
+            pos += 1;
+        }
+        Ok(pos)
+    }
+
+    /// Maior fronteira válida (UTF-8 e sem dividir `\r\n`) `<= local` dentro de `piece`.
+    pub(crate) fn floor_piece_valid_boundary(
+        &self,
+        piece: &FilePiece,
+        local: usize,
+    ) -> io::Result<usize> {
+        let mut pos = self.floor_piece_char_boundary(piece, local)?;
+        if pos > 0 && pos < piece.len() {
+            let file_id = FileId(piece.file_id);
+            if self.read_single_byte(file_id, piece.file_offset + pos as u64)? == b'\n'
+                && self.read_single_byte(file_id, piece.file_offset + (pos - 1) as u64)? == b'\r'
+            {
+                pos -= 1;
+            }
+        }
+        Ok(pos)
+    }
+
+    /// Menor fronteira válida (UTF-8 e sem dividir `\r\n`) `>= local` dentro de `piece`.
+    pub(crate) fn ceil_piece_valid_boundary(
+        &self,
+        piece: &FilePiece,
+        local: usize,
+    ) -> io::Result<usize> {
+        let mut pos = self.ceil_piece_char_boundary(piece, local)?;
+        if pos > 0 && pos < piece.len() {
+            let file_id = FileId(piece.file_id);
+            if self.read_single_byte(file_id, piece.file_offset + pos as u64)? == b'\n'
+                && self.read_single_byte(file_id, piece.file_offset + (pos - 1) as u64)? == b'\r'
+            {
+                pos += 1;
+            }
+        }
+        Ok(pos)
+    }
+
+    /// Lê uma sub-fatia UTF-8 válida (sem dividir `\r\n`) com no máximo ~`64 KiB`
+    /// que termina exatamente em `local_end` (`0 < local_end <= piece.len()`),
+    /// retornando `(chunk, local_start)` com `local_start + chunk.len() == local_end`.
+    ///
+    /// - Fast-path intra-página: retorna `TextChunk::Cached` com **zero alocações**.
+    /// - Quando o último escalar UTF-8 (2–4 B) ou par `\r\n` cruza exatamente a
+    ///   fronteira de `64 KiB`, monta apenas esse único token (2–4 B).
+    pub(crate) fn read_piece_chunk_ending_at(
+        &self,
+        piece: &FilePiece,
+        local_end: usize,
+    ) -> io::Result<(TextChunk<'static>, usize)> {
+        debug_assert!(local_end > 0 && local_end <= piece.len());
+        let file_id = FileId(piece.file_id);
+        let abs_end = piece
+            .file_offset
+            .checked_add(local_end as u64)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "overflow de offset em FilePiece")
+            })?;
+        let page_start = PageKey::aligned(file_id, abs_end - 1).block_offset;
+        let raw_local_start = page_start.saturating_sub(piece.file_offset) as usize;
+
+        if raw_local_start == 0 {
+            let rel_start = (piece.file_offset - page_start) as usize;
+            let page = self.read_aligned_page(file_id, page_start, rel_start + local_end)?;
+            let chunk = TextChunk::from_cached_page(page, rel_start, local_end)?;
+            return Ok((chunk, 0));
+        }
+
+        // Tenta alinhar o início para dentro da mesma página (zero alocação).
+        let mut cand = self.ceil_piece_char_boundary(piece, raw_local_start)?;
+        if cand > 0
+            && cand < local_end
+            && self.read_single_byte(file_id, piece.file_offset + cand as u64)? == b'\n'
+            && self.read_single_byte(file_id, piece.file_offset + (cand - 1) as u64)? == b'\r'
+        {
+            cand += 1;
+        }
+        if cand < local_end {
+            let abs_start = piece.file_offset + cand as u64;
+            let rel_start = (abs_start - page_start) as usize;
+            let len = local_end - cand;
+            let page = self.read_aligned_page(file_id, page_start, rel_start + len)?;
+            let chunk = TextChunk::from_cached_page(page, rel_start, len)?;
+            return Ok((chunk, cand));
+        }
+
+        // O próprio token encerrado em `local_end` (2..=4 B) cruza `page_start`.
+        let mut local_start = self.floor_piece_char_boundary(piece, raw_local_start)?;
+        if local_start > 0
+            && self.read_single_byte(file_id, piece.file_offset + local_start as u64)? == b'\n'
+            && self.read_single_byte(file_id, piece.file_offset + (local_start - 1) as u64)?
+                == b'\r'
+        {
+            local_start -= 1;
+        }
+        let len = local_end - local_start;
+        let mut combined = Vec::with_capacity(len);
+        let mut cursor = piece.file_offset + local_start as u64;
+        let mut rem = len;
+        while rem > 0 {
+            let block_offset = PageKey::aligned(file_id, cursor).block_offset;
+            let rel = (cursor - block_offset) as usize;
+            let take = rem.min(PAGE_SIZE_BYTES - rel);
+            let page = self.read_aligned_page(file_id, block_offset, rel + take)?;
+            combined.extend_from_slice(&page[rel..rel + take]);
+            cursor += take as u64;
+            rem -= take;
+        }
+        let chunk = TextChunk::from_owned_bytes(combined)?;
+        Ok((chunk, local_start))
+    }
+
+    /// Lê a próxima sub-fatia UTF-8 válida (sem dividir `\r\n`) a partir de
+    /// `local_start` dentro de `piece` limitada a `local_end`, consumindo no
+    /// máximo uma página alinhada de `64 KiB` do [`LruPageCache`].
+    ///
+    /// - Fast-path intra-página: retorna `TextChunk::Cached` com **zero alocações**.
+    /// - Quando um escalar UTF-8 multibyte (2–4 B) ou par `\r\n` cruza exatamente
+    ///   a fronteira de `64 KiB`, monta apenas esse único token (2–4 B) sem
+    ///   materializar a peça inteira.
+    pub(crate) fn read_piece_next_chunk(
+        &self,
+        piece: &FilePiece,
+        local_start: usize,
+        local_end: usize,
+    ) -> io::Result<TextChunk<'static>> {
+        debug_assert!(local_start < local_end && local_end <= piece.len());
+        let file_id = FileId(piece.file_id);
+        let abs_start = piece
+            .file_offset
+            .checked_add(local_start as u64)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "overflow de offset em FilePiece")
+            })?;
+        let rem = local_end - local_start;
+        let block_offset = PageKey::aligned(file_id, abs_start).block_offset;
+        let rel_start = (abs_start - block_offset) as usize;
+        let avail_in_page = PAGE_SIZE_BYTES - rel_start;
+
+        if rem <= avail_in_page {
+            let page = self.read_aligned_page(file_id, block_offset, rel_start + rem)?;
+            return TextChunk::from_cached_page(page, rel_start, rem);
+        }
+
+        let page = self.read_aligned_page(file_id, block_offset, PAGE_SIZE_BYTES)?;
+        let slice = &page[rel_start..PAGE_SIZE_BYTES];
+        let mut safe_len = floor_complete_utf8_prefix(slice);
+
+        // Nunca encerra o chunk em `\r` no último byte da página se houver risco de o
+        // próximo byte na página seguinte ser `\n`: recua 1 byte para manter `\r\n` indivisível.
+        if safe_len == avail_in_page && slice[safe_len - 1] == b'\r' {
+            if safe_len > 1 {
+                safe_len -= 1;
+            } else {
+                let next_block = block_offset + PAGE_SIZE_BYTES as u64;
+                let next_page = self.read_aligned_page(file_id, next_block, 1)?;
+                if next_page[0] == b'\n' && rem >= 2 {
+                    return TextChunk::from_owned_bytes(vec![b'\r', b'\n']);
+                }
+                return TextChunk::from_cached_page(page, rel_start, 1);
+            }
+        }
+
+        if safe_len > 0 {
+            return TextChunk::from_cached_page(page, rel_start, safe_len);
+        }
+
+        // `rel_start` aponta para um escalar UTF-8 de 2..=4 bytes que cruza a borda de 64 KiB.
+        let lead = slice[0];
+        let char_w = utf8_lead_width(lead);
+        if char_w == 0 || char_w > rem {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sequência UTF-8 inválida cruzando fronteira de página em {abs_start}"),
+            ));
+        }
+        let first_part = avail_in_page;
+        let second_part = char_w - first_part;
+        let next_block = block_offset + PAGE_SIZE_BYTES as u64;
+        let next_page = self.read_aligned_page(file_id, next_block, second_part)?;
+        let mut combined = Vec::with_capacity(char_w);
+        combined.extend_from_slice(&slice[..first_part]);
+        combined.extend_from_slice(&next_page[..second_part]);
         TextChunk::from_owned_bytes(combined)
+    }
+
+    /// Lê estritamente o sub-intervalo `local_range` de `piece` em `String`,
+    /// iterando página a página de `64 KiB` sem materializar a peça inteira.
+    pub(crate) fn read_piece_subrange_string(
+        &self,
+        piece: &FilePiece,
+        local_range: Range<usize>,
+    ) -> io::Result<String> {
+        let len = local_range.end.saturating_sub(local_range.start);
+        if len == 0 {
+            return Ok(String::new());
+        }
+        let mut out = String::with_capacity(len);
+        let mut cur = local_range.start;
+        while cur < local_range.end {
+            let chunk = self.read_piece_next_chunk(piece, cur, local_range.end)?;
+            debug_assert!(!chunk.is_empty());
+            out.push_str(chunk.as_str());
+            cur += chunk.len();
+        }
+        Ok(out)
+    }
+
+    /// Calcula o [`PieceSummary`] exato de qualquer faixa `[file_offset .. file_offset + byte_len)`
+    /// combinando sub-blocos de até `64 KiB` via [`PieceSummary::combine`], sem jamais
+    /// alocar um buffer do tamanho de peças grandes (`1–4 MiB`).
+    ///
+    /// Quando `bypass_lru` é `true` ou `byte_len > PAGE_SIZE_BYTES`, utiliza leitura posicional
+    /// direta com um único buffer reutilizável de `64 KiB` (evitando poluir o `LruPageCache`).
+    pub(crate) fn compute_span_summary_streaming(
+        &self,
+        file_id: FileId,
+        file_offset: u64,
+        byte_len: u32,
+        bypass_lru: bool,
+    ) -> io::Result<PieceSummary> {
+        let total = byte_len as usize;
+        if total == 0 {
+            return Ok(PieceSummary::ZERO);
+        }
+
+        if !bypass_lru && total <= PAGE_SIZE_BYTES {
+            let probe = FilePiece::unindexed(file_id.0, file_offset, byte_len);
+            let mut acc = PieceSummary::ZERO;
+            let mut cur = 0usize;
+            while cur < total {
+                let chunk = self.read_piece_next_chunk(&probe, cur, total)?;
+                acc = acc.combine(PieceSummary::from_str_slice(chunk.as_str()));
+                cur += chunk.len();
+            }
+            return Ok(acc);
+        }
+
+        let reader = self.get_reader(file_id)?;
+        let buf_cap = total.min(PAGE_SIZE_BYTES);
+        let mut buf = vec![0u8; buf_cap];
+        let mut acc = PieceSummary::ZERO;
+        let mut read_cursor = file_offset;
+        let end_offset = file_offset.checked_add(u64::from(byte_len)).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "overflow de offset em streaming summary")
+        })?;
+        let mut carry = 0usize;
+
+        while read_cursor < end_offset {
+            let rem_file = (end_offset - read_cursor) as usize;
+            let to_read = rem_file.min(buf.len() - carry);
+            reader.read_exact_at(read_cursor, &mut buf[carry..carry + to_read])?;
+            read_cursor += to_read as u64;
+            let filled = carry + to_read;
+            let at_end = read_cursor == end_offset;
+
+            let mut cut = if at_end {
+                filled
+            } else {
+                let valid = floor_complete_utf8_prefix(&buf[..filled]);
+                if valid > 0 && buf[valid - 1] == b'\r' {
+                    valid - 1
+                } else {
+                    valid
+                }
+            };
+
+            if cut == 0 {
+                if !at_end && filled < buf.len() {
+                    carry = filled;
+                    continue;
+                }
+                cut = filled;
+            }
+
+            let text = core::str::from_utf8(&buf[..cut]).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("arquivo de suporte contém UTF-8 inválido: {e}"),
+                )
+            })?;
+            acc = acc.combine(PieceSummary::from_str_slice(text));
+
+            carry = filled - cut;
+            if carry > 0 {
+                buf.copy_within(cut..filled, 0);
+            }
+        }
+
+        if carry > 0 {
+            let text = core::str::from_utf8(&buf[..carry]).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("arquivo de suporte contém UTF-8 inválido: {e}"),
+                )
+            })?;
+            acc = acc.combine(PieceSummary::from_str_slice(text));
+        }
+
+        Ok(acc)
     }
 
     /// Lê um único byte em `(file_id, file_offset)` utilizando o [`LruPageCache`].
@@ -632,7 +971,8 @@ impl Tier2Storage {
     }
 
     /// Obtém o [`PieceSummary`] exato de `piece`, consultando primeiro o `FileIndexState`
-    /// lock-free e, em caso de ausência, lendo via LRU Cache + SWAR e publicando no `OnceLock`.
+    /// lock-free e, em caso de ausência, calculando via streaming de `64 KiB` + SWAR
+    /// e publicando no `OnceLock`.
     pub(crate) fn resolve_piece_summary(&self, piece: &FilePiece) -> io::Result<PieceSummary> {
         let file_id = FileId(piece.file_id);
         let state = self.get_index_state(file_id);
@@ -642,8 +982,12 @@ impl Tier2Storage {
             return Ok(cached);
         }
 
-        let chunk = self.read_piece_text(piece)?;
-        let summary = PieceSummary::from_str_slice(chunk.as_str());
+        let summary = self.compute_span_summary_streaming(
+            file_id,
+            piece.file_offset,
+            piece.byte_len,
+            false,
+        )?;
         if let Some(ref st) = state {
             st.set_by_span(piece.file_offset, piece.byte_len, summary);
         }
@@ -663,6 +1007,48 @@ impl Tier2Storage {
     /// Retorna o orçamento configurado do [`LruPageCache`] em bytes.
     pub fn cache_budget_bytes(&self) -> usize {
         self.cache.max_bytes()
+    }
+}
+
+/// Retorna a largura esperada em bytes de um escalar UTF-8 pelo seu byte líder,
+/// ou `0` caso `b` seja byte de continuação ou inválido.
+#[inline]
+pub(crate) const fn utf8_lead_width(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >= 0xC2 && b < 0xE0 {
+        2
+    } else if b >= 0xE0 && b < 0xF0 {
+        3
+    } else if b >= 0xF0 && b <= 0xF4 {
+        4
+    } else {
+        0
+    }
+}
+
+/// Retorna o maior prefixo de `slice` que não termina no meio de uma sequência
+/// UTF-8 multibyte incompleta (recuando no máximo 3 bytes na borda direita).
+#[inline]
+pub(crate) fn floor_complete_utf8_prefix(slice: &[u8]) -> usize {
+    let len = slice.len();
+    if len == 0 {
+        return 0;
+    }
+    if slice[len - 1] < 0x80 {
+        return len;
+    }
+    // Recua no máximo 3 bytes até encontrar o byte líder do último escalar.
+    let mut i = len - 1;
+    let floor = len.saturating_sub(4);
+    while i > floor && (slice[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    let w = utf8_lead_width(slice[i]);
+    if w > 0 && i + w <= len {
+        len
+    } else {
+        i
     }
 }
 

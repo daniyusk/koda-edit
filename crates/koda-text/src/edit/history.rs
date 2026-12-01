@@ -5,7 +5,7 @@
 //! fatias CoW [`SnapshotSlice`](super::changeset::SnapshotSlice) compartilhadas
 //! por revisão acima de [`MAX_UNDO_INLINE_DELETE_BYTES`] (`64 KiB`) — e jamais
 //! descarta silenciosamente `current.parent`: quando a RAM retida ultrapassa o
-//! orçamento dinâmico (`max(64 MiB, 1.5 * doc_inline_bytes)`), revisões frias
+//! orçamento dinâmico (`max(16 MiB, 1.5 * doc_inline_bytes)`), revisões frias
 //! são marcadas como elegíveis para transbordo assíncrono mantendo a cadeia de
 //! Undo integralmente intacta.
 
@@ -24,8 +24,8 @@ use super::selection::{Range as SelectionRange, SelectionSet};
 /// Janela temporal padrão para coalescência de rajadas contíguas de digitação (500 ms).
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
-/// Orçamento padrão de memória retida em RAM na árvore de histórico (64 MiB).
-pub const DEFAULT_HISTORY_RAM_BUDGET: usize = 64 * 1024 * 1024;
+/// Orçamento padrão de memória retida em RAM na árvore de histórico (16 MiB).
+pub const DEFAULT_HISTORY_RAM_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Alias de compatibilidade para [`DEFAULT_HISTORY_RAM_BUDGET`].
 pub const DEFAULT_HISTORY_BUDGET_BYTES: usize = DEFAULT_HISTORY_RAM_BUDGET;

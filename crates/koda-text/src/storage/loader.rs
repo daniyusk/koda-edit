@@ -20,9 +20,9 @@ use std::thread;
 use arrayvec::ArrayVec;
 
 use crate::tree::node::{
-    FILE_PIECE_BYTES, FilePiece, LeafNode, MAX_CHILDREN, MAX_INLINE_BYTES,
-    MAX_TWO_LEAF_SPLIT_BYTES, TIER2_THRESHOLD_BYTES, balanced_valid_split, floor_valid_boundary,
-    full_mask,
+    FILE_PIECE_BYTES, FILE_PIECE_LARGE_BYTES, FilePiece, LeafNode, MAX_CHILDREN, MAX_INLINE_BYTES,
+    MAX_TWO_LEAF_SPLIT_BYTES, TIER2_THRESHOLD_BYTES, adaptive_piece_bytes, balanced_valid_split,
+    floor_valid_boundary, full_mask,
 };
 use crate::tree::rope::{
     Root, TextBuffer, build_root_from_leaves, replace_leaf_at_byte_offset,
@@ -49,14 +49,17 @@ pub type IndexingNotifier = Arc<dyn Fn() + Send + Sync>;
 /// Configurações de abertura Dual-Tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenConfig {
-    /// Limiar em bytes acima do qual o arquivo é aberto no Tier 2 (padrão: 64 MiB).
+    /// Limiar em bytes acima do qual o arquivo é aberto no Tier 2 (padrão: 8 MiB).
     pub tier2_threshold_bytes: usize,
     /// Quantidade de bytes iniciais indexados sincronamente antes de retornar (padrão: 256 KiB).
     pub sync_prefix_bytes: usize,
-    /// Orçamento máximo de memória do [`LruPageCache`] em bytes (padrão: 32 MiB).
+    /// Orçamento máximo de memória do [`LruPageCache`] em bytes (padrão: 8 MiB).
     pub cache_budget_bytes: usize,
     /// Tamanho alvo dos lotes de leitura sequencial do worker em background (padrão: 4 MiB).
     pub worker_batch_bytes: usize,
+    /// Tamanho explícito das peças [`FilePiece`] acima do prefixo síncrono (`None` = adaptativo:
+    /// `64 KiB` até `1 GiB`, `1 MiB` até `16 GiB`, `4 MiB` acima de `16 GiB`).
+    pub piece_size_bytes: Option<u32>,
 }
 
 impl Default for OpenConfig {
@@ -66,6 +69,7 @@ impl Default for OpenConfig {
             sync_prefix_bytes: DEFAULT_SYNC_PREFIX_BYTES,
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_BYTES,
             worker_batch_bytes: DEFAULT_WORKER_BATCH_BYTES,
+            piece_size_bytes: None,
         }
     }
 }
@@ -98,6 +102,32 @@ impl OpenConfig {
         self.worker_batch_bytes = bytes;
         self
     }
+
+    /// Fixa o tamanho alvo de [`FilePiece`] acima do prefixo síncrono (clampado em
+    /// `[FILE_PIECE_BYTES, FILE_PIECE_LARGE_BYTES]`).
+    #[inline]
+    pub const fn with_piece_size_bytes(mut self, bytes: u32) -> Self {
+        let clamped = if bytes < FILE_PIECE_BYTES {
+            FILE_PIECE_BYTES
+        } else if bytes > FILE_PIECE_LARGE_BYTES {
+            FILE_PIECE_LARGE_BYTES
+        } else {
+            bytes
+        };
+        self.piece_size_bytes = Some(clamped);
+        self
+    }
+
+    /// Resolve o tamanho alvo efetivo de [`FilePiece`] para um arquivo de `file_len` bytes.
+    #[inline]
+    pub const fn resolved_piece_size(&self, file_len: u64) -> u32 {
+        match self.piece_size_bytes {
+            Some(bytes) if bytes < FILE_PIECE_BYTES => FILE_PIECE_BYTES,
+            Some(bytes) if bytes > FILE_PIECE_LARGE_BYTES => FILE_PIECE_LARGE_BYTES,
+            Some(bytes) => bytes,
+            None => adaptive_piece_bytes(file_len),
+        }
+    }
 }
 
 /// Progresso observável da indexação incremental em background de um arquivo Tier 2.
@@ -113,7 +143,8 @@ pub struct IndexingProgress {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PublishedSnapshot {
-    pub(crate) root: Root,
+    pub(crate) root: Option<Root>,
+    pub(crate) summary: TextSummary,
     pub(crate) version: u64,
 }
 
@@ -176,6 +207,7 @@ struct IndexerDoneState {
 #[derive(Debug)]
 pub(crate) struct BackgroundIndexer {
     shared: Arc<IndexerShared>,
+    file_id: FileId,
     storage: Weak<Tier2Storage>,
     join_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -197,6 +229,12 @@ impl Drop for BackgroundIndexer {
 }
 
 impl BackgroundIndexer {
+    /// Identificador do arquivo registrado em [`Tier2Storage`] associado a este indexador.
+    #[inline]
+    pub(crate) const fn file_id(&self) -> FileId {
+        self.file_id
+    }
+
     /// Retorna o sumário do último snapshot publicado em $O(1)$ sem bloquear leitores.
     #[inline]
     pub(crate) fn latest_summary(&self) -> TextSummary {
@@ -205,18 +243,63 @@ impl BackgroundIndexer {
             .published
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        guard.root.summary()
+        guard.summary
     }
 
-    /// Clona o último [`Root`] publicado (`Arc` em $O(1)$) junto à sua versão.
+    /// Clona o último [`Root`] publicado (`Arc` em $O(1)$) junto à sua versão, ou
+    /// `None` caso o snapshot já tenha sido liberado após conclusão da indexação.
     #[inline]
-    pub(crate) fn latest_snapshot(&self) -> (Root, u64) {
+    pub(crate) fn latest_snapshot(&self) -> Option<(Root, u64)> {
         let guard = self
             .shared
             .published
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        (guard.root.clone(), guard.version)
+        guard.root.as_ref().map(|r| (r.clone(), guard.version))
+    }
+
+    /// Indica se o worker em background já concluiu integralmente sem erros.
+    #[inline]
+    pub(crate) fn is_finished_ok(&self) -> bool {
+        let guard = self
+            .shared
+            .done_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.finished && guard.error.is_none()
+    }
+
+    /// Libera o `Root` retido em `PublishedSnapshot` e descarta o `JoinHandle`
+    /// após a conclusão sem erros do worker, evitando que edições posteriores
+    /// mantenham a B+ Tree original viva em RAM enquanto preserva [`Self::progress`].
+    pub(crate) fn release_published_root(&self) {
+        if !self.is_finished_ok() {
+            return;
+        }
+        {
+            let mut guard = self
+                .shared
+                .published
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.root = None;
+        }
+        let _ = self
+            .join_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Indica se este indexador ainda retém um `Root` publicado em memória.
+    #[inline]
+    pub(crate) fn has_published_root(&self) -> bool {
+        self.shared
+            .published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .root
+            .is_some()
     }
 
     /// Retorna o progresso atual da indexação em background.
@@ -384,14 +467,23 @@ pub fn open_reader_with_notifier(
         )
     })?;
 
-    // Passo 1: particionamento lógico de ~64 KiB respeitando UTF-8 e `\r\n` nas bordas.
-    let piece_specs = partition_file_pieces(reader.as_ref(), file_len)?;
+    // Passo 1: particionamento lógico respeitando UTF-8 e `\r\n` nas bordas
+    // (64 KiB no prefixo síncrono inicial + tamanho adaptativo 64 KiB / 1 MiB / 4 MiB no restante).
+    let target_piece_bytes = config.resolved_piece_size(file_len);
+    let piece_specs = partition_file_pieces_adaptive(
+        reader.as_ref(),
+        file_len,
+        config.sync_prefix_bytes as u64,
+        target_piece_bytes,
+    )?;
     let total_pieces = piece_specs.len();
 
-    // Passo 2: registro no Tier2Storage com tabela lock-free compartilhada.
+    // Passo 2: registro no Tier2Storage com tabela lock-free compartilhada apenas
+    // quando houver peças pendentes para o worker em background.
     let storage = Arc::new(Tier2Storage::new(config.cache_budget_bytes));
-    let index_state = Arc::new(FileIndexState::new(&piece_specs));
-    let file_id = storage.register_reader(Arc::clone(&reader), Some(Arc::clone(&index_state)));
+    let needs_bg_index = file_len > config.sync_prefix_bytes as u64;
+    let index_state = needs_bg_index.then(|| Arc::new(FileIndexState::new(&piece_specs)));
+    let file_id = storage.register_reader(Arc::clone(&reader), index_state.clone());
 
     // Passo 3: indexação síncrona apenas do prefixo inicial (~256 KiB) para viewport instantâneo.
     let mut all_pieces: Vec<FilePiece> = Vec::with_capacity(total_pieces);
@@ -400,10 +492,15 @@ pub fn open_reader_with_notifier(
 
     for (idx, &(file_offset, byte_len)) in piece_specs.iter().enumerate() {
         if sync_bytes_accum < config.sync_prefix_bytes {
-            let unindexed = FilePiece::unindexed(file_id.0, file_offset, byte_len);
-            let chunk = storage.read_piece_text(&unindexed)?;
-            let summary = PieceSummary::from_str_slice(chunk.as_str());
-            index_state.set_by_index(idx, summary);
+            let summary = storage.compute_span_summary_streaming(
+                file_id,
+                file_offset,
+                byte_len,
+                false,
+            )?;
+            if let Some(ref st) = index_state {
+                st.set_by_index(idx, summary);
+            }
             all_pieces.push(FilePiece::indexed(file_id.0, file_offset, byte_len, summary));
             sync_indexed_count += 1;
             sync_bytes_accum += byte_len as usize;
@@ -416,15 +513,20 @@ pub fn open_reader_with_notifier(
     let (leaves, leaves_meta) = pack_pieces_into_leaves(&all_pieces, sync_indexed_count);
     let root = build_root_from_leaves(leaves);
 
-    // Se todas as peças já foram indexadas sincronamente, não há trabalho para background.
+    // Se todas as peças já foram indexadas sincronamente, libera qualquer `FileIndexState`
+    // e retorna sem disparar worker em background.
     if sync_indexed_count >= total_pieces {
+        storage.clear_index_state(file_id);
         return Ok(TextBuffer::from_tier2_parts(root, storage, None));
     }
+
+    let index_state = index_state.unwrap_or_else(|| Arc::new(FileIndexState::new(&piece_specs)));
 
     // Passo 5: disparo do worker incremental em background com publicação atômica de snapshots.
     let shared = Arc::new(IndexerShared {
         published: RwLock::new(PublishedSnapshot {
-            root: root.clone(),
+            summary: root.summary(),
+            root: Some(root.clone()),
             version: 0,
         }),
         indexed_pieces: AtomicUsize::new(sync_indexed_count),
@@ -441,7 +543,10 @@ pub fn open_reader_with_notifier(
     let worker_shared = Arc::clone(&shared);
     let worker_root = root.clone();
     let worker_storage = Arc::clone(&storage);
-    let batch_budget = config.worker_batch_bytes.max(FILE_PIECE_BYTES as usize);
+    let batch_budget = config
+        .worker_batch_bytes
+        .max(target_piece_bytes as usize)
+        .max(FILE_PIECE_BYTES as usize);
 
     let spawn_result = thread::Builder::new()
         .name("koda-text-indexer".to_owned())
@@ -465,6 +570,7 @@ pub fn open_reader_with_notifier(
         Ok(handle) => {
             let indexer = Arc::new(BackgroundIndexer {
                 shared,
+                file_id,
                 storage: Arc::downgrade(&storage),
                 join_handle: Mutex::new(Some(handle)),
             });
@@ -564,19 +670,42 @@ fn load_tier1_streaming(reader: &dyn PositionalReader, file_len: u64) -> io::Res
 /// até [`FILE_PIECE_BYTES`] (64 KiB), inspecionando apenas uma janela de 8 bytes
 /// em cada fronteira interna via I/O posicional para nunca dividir sequências
 /// UTF-8 nem pares `\r\n`.
+#[cfg(test)]
 pub(crate) fn partition_file_pieces(
     reader: &dyn PositionalReader,
     file_len: u64,
 ) -> io::Result<Vec<(u64, u32)>> {
+    partition_file_pieces_adaptive(reader, file_len, file_len, FILE_PIECE_BYTES)
+}
+
+/// Particiona logicamente um arquivo em blocos de `64 KiB` até `sync_prefix_bytes`
+/// e `target_piece_bytes` (`64 KiB` / `1 MiB` / `4 MiB`) no restante do arquivo,
+/// inspecionando apenas uma janela de 8 bytes em cada fronteira interna.
+pub(crate) fn partition_file_pieces_adaptive(
+    reader: &dyn PositionalReader,
+    file_len: u64,
+    sync_prefix_bytes: u64,
+    target_piece_bytes: u32,
+) -> io::Result<Vec<(u64, u32)>> {
     debug_assert!(file_len > 0);
-    let estimated = (file_len as usize).div_ceil(FILE_PIECE_BYTES as usize) + 1;
+    let step_large = target_piece_bytes.max(FILE_PIECE_BYTES);
+    let prefix_len = sync_prefix_bytes.min(file_len);
+    let tail_len = file_len.saturating_sub(prefix_len);
+    let estimated = (prefix_len as usize).div_ceil(FILE_PIECE_BYTES as usize)
+        + (tail_len as usize).div_ceil(step_large as usize)
+        + 2;
     let mut specs = Vec::with_capacity(estimated);
 
     let mut start = 0u64;
     let mut boundary_buf = [0u8; 8];
 
     while start < file_len {
-        let raw_end = start.saturating_add(u64::from(FILE_PIECE_BYTES)).min(file_len);
+        let step = if start < sync_prefix_bytes {
+            FILE_PIECE_BYTES
+        } else {
+            step_large
+        };
+        let raw_end = start.saturating_add(u64::from(step)).min(file_len);
         if raw_end == file_len {
             let len = (file_len - start) as u32;
             specs.push((start, len));
@@ -775,8 +904,8 @@ fn background_index_loop(
         .position(|m| m.piece_start + m.piece_count > sync_indexed_count)
         .unwrap_or(leaves_meta.len());
 
-    // Pré-aloca `read_buf` com capacidade exata (`batch_budget + 1 MiB`, limitado ao
-    // restante do arquivo), eliminando realocações por duplicação (~7,5 MiB) no 2º lote.
+    // Mantém `read_buf` estritamente limitado a `batch_budget` (<= 4 MiB padrão),
+    // mesmo quando cada folha `LeafNode::FilePieces` cobre 16 × 1 MiB ou 16 × 4 MiB.
     let remaining_bytes = piece_specs
         .last()
         .and_then(|&(last_off, last_len)| {
@@ -785,34 +914,32 @@ fn background_index_loop(
             })
         })
         .unwrap_or(0) as usize;
-    let initial_cap = remaining_bytes.min(batch_budget.saturating_add(1024 * 1024));
+    let initial_cap = remaining_bytes.min(batch_budget);
     let mut read_buf: Vec<u8> = Vec::with_capacity(initial_cap);
     let mut version = 0u64;
-    let mut indexed_so_far = sync_indexed_count;
+    let mut piece_cursor = sync_indexed_count;
 
-    while leaf_idx < leaves_meta.len() {
+    while piece_cursor < piece_specs.len() {
         if shared.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
 
-        // Seleciona um lote contíguo de folhas inteiras até `batch_budget` (~4 MiB).
-        let batch_leaf_start = leaf_idx;
-        let first_piece_idx = leaves_meta[batch_leaf_start].piece_start.max(sync_indexed_count);
-        let batch_file_start = piece_specs[first_piece_idx].0;
-
-        let mut batch_leaf_end = batch_leaf_start;
+        // Seleciona um lote contíguo de peças cujo total em bytes não exceda `batch_budget`
+        // (garantindo sempre pelo menos 1 peça por iteração).
+        let batch_p_start = piece_cursor;
+        let batch_file_start = piece_specs[batch_p_start].0;
+        let mut batch_p_end = batch_p_start;
         let mut batch_byte_end = batch_file_start;
 
-        while batch_leaf_end < leaves_meta.len() {
-            let m = leaves_meta[batch_leaf_end];
-            let last_p = m.piece_start + m.piece_count - 1;
-            let leaf_end_off = piece_specs[last_p].0 + u64::from(piece_specs[last_p].1);
-            let candidate_span = (leaf_end_off - batch_file_start) as usize;
-            if batch_leaf_end > batch_leaf_start && candidate_span > batch_budget {
+        while batch_p_end < piece_specs.len() {
+            let (off, len) = piece_specs[batch_p_end];
+            let next_end = off + u64::from(len);
+            let candidate_span = (next_end - batch_file_start) as usize;
+            if batch_p_end > batch_p_start && candidate_span > batch_budget {
                 break;
             }
-            batch_byte_end = leaf_end_off;
-            batch_leaf_end += 1;
+            batch_byte_end = next_end;
+            batch_p_end += 1;
         }
 
         // Lê todo o lote contíguo em uma única chamada posicional (reutilizando `read_buf`).
@@ -823,12 +950,37 @@ fn background_index_loop(
         let batch_slice = &mut read_buf[..span_len];
         reader.read_exact_at(batch_file_start, batch_slice)?;
 
-        // Computa os sumários SWAR das peças deste lote e atualiza as folhas via CoW.
-        for m in &leaves_meta[batch_leaf_start..batch_leaf_end] {
+        // Computa e publica em `index_state` os sumários SWAR das peças deste lote.
+        for (offset_in_batch, &(file_offset, byte_len)) in
+            piece_specs[batch_p_start..batch_p_end].iter().enumerate()
+        {
             if shared.cancelled.load(Ordering::Acquire) {
                 return Ok(());
             }
+            let p_idx = batch_p_start + offset_in_batch;
+            if index_state.get_by_index(p_idx).is_none() {
+                let rel_start = (file_offset - batch_file_start) as usize;
+                let rel_end = rel_start + byte_len as usize;
+                let text = core::str::from_utf8(&batch_slice[rel_start..rel_end]).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "UTF-8 inválido durante indexação em background no offset {file_offset}: {e}"
+                        ),
+                    )
+                })?;
+                let computed = PieceSummary::from_str_slice(text);
+                index_state.set_by_index(p_idx, computed);
+            }
+        }
 
+        // Atualiza via CoW todas as folhas cujas peças já foram integralmente indexadas.
+        let mut leaves_updated = false;
+        while leaf_idx < leaves_meta.len() {
+            let m = leaves_meta[leaf_idx];
+            if m.piece_start + m.piece_count > batch_p_end {
+                break;
+            }
             let mut updated_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
             for (p_idx, &(file_offset, byte_len)) in piece_specs
                 .iter()
@@ -836,55 +988,37 @@ fn background_index_loop(
                 .skip(m.piece_start)
                 .take(m.piece_count)
             {
-                let summary = if let Some(existing) = index_state.get_by_index(p_idx) {
-                    existing
-                } else {
-                    let rel_start = (file_offset - batch_file_start) as usize;
-                    let rel_end = rel_start + byte_len as usize;
-                    let text = core::str::from_utf8(&batch_slice[rel_start..rel_end]).map_err(
-                        |e| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("UTF-8 inválido durante indexação em background no offset {file_offset}: {e}"),
-                            )
-                        },
-                    )?;
-                    let computed = PieceSummary::from_str_slice(text);
-                    index_state.set_by_index(p_idx, computed);
-                    computed
-                };
-
+                let summary = index_state
+                    .get_by_index(p_idx)
+                    .expect("todas as peças da folha já foram indexadas");
                 updated_pieces.push(FilePiece::indexed(file_id.0, file_offset, byte_len, summary));
             }
-
             let new_leaf = Arc::new(LeafNode::from_file_pieces(
                 updated_pieces,
                 full_mask(m.piece_count),
             ));
             replace_leaf_at_byte_offset(working_root, m.leaf_byte_start, new_leaf);
-
-            let leaf_end_piece = m.piece_start + m.piece_count;
-            if leaf_end_piece > indexed_so_far {
-                indexed_so_far = leaf_end_piece;
-            }
+            leaf_idx += 1;
+            leaves_updated = true;
         }
 
-        let indexed_bytes_so_far = if indexed_so_far < piece_specs.len() {
-            piece_specs[indexed_so_far].0 as usize
+        piece_cursor = batch_p_end;
+        let indexed_bytes_so_far = if piece_cursor < piece_specs.len() {
+            piece_specs[piece_cursor].0 as usize
         } else if let Some(&(last_off, last_len)) = piece_specs.last() {
             (last_off + u64::from(last_len)) as usize
         } else {
             0
         };
 
-        // Publica o snapshot atualizado com lock mínimo (~50 ns apenas para trocar `Root`).
-        version += 1;
-        {
+        if leaves_updated {
+            version += 1;
             let mut pub_guard = shared
                 .published
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            pub_guard.root = working_root.clone();
+            pub_guard.summary = working_root.summary();
+            pub_guard.root = Some(working_root.clone());
             pub_guard.version = version;
         }
         shared
@@ -892,14 +1026,12 @@ fn background_index_loop(
             .store(indexed_bytes_so_far, Ordering::Release);
         shared
             .indexed_pieces
-            .store(indexed_so_far, Ordering::Release);
+            .store(piece_cursor, Ordering::Release);
         if !shared.cancelled.load(Ordering::Acquire)
             && let Some(notify) = notifier
         {
             notify();
         }
-
-        leaf_idx = batch_leaf_end;
     }
 
     Ok(())

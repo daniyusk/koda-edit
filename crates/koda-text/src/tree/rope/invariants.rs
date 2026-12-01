@@ -1,12 +1,13 @@
 //! Verificador exaustivo de invariantes da B+ Tree Dual-Tier (`#[cfg(test)]`).
 
 use crate::storage::Tier2Storage;
+use crate::storage::reader::FileId;
 
 use super::super::node::{
     ChildArray, FilePiece, InternalNode, LeafNode, MAX_CHILDREN, MAX_INLINE_BYTES, MIN_CHILDREN,
     MIN_INLINE_BYTES, full_mask,
 };
-use super::super::summary::{PieceSummary, TextSummary};
+use super::super::summary::TextSummary;
 use super::seam::{leaf_ends_with_cr, leaf_starts_with_lf};
 use super::{Root, TextBuffer};
 
@@ -109,21 +110,27 @@ fn assert_leaf_invariants(leaf: &LeafNode, is_root: bool, storage: Option<&Tier2
             for (i, piece) in pieces.iter().enumerate() {
                 assert!(piece.byte_len > 0);
                 assert_eq!(piece.summary.bytes, piece.len());
-                let chunk = storage
-                    .read_piece_text(piece)
-                    .expect("leitura válida em assert_leaf_invariants");
+                let fid = FileId(piece.file_id);
+                let first_b = storage
+                    .read_single_byte(fid, piece.file_offset)
+                    .expect("leitura do primeiro byte em assert_leaf_invariants");
+                let last_b = storage
+                    .read_single_byte(fid, piece.file_offset + u64::from(piece.byte_len) - 1)
+                    .expect("leitura do último byte em assert_leaf_invariants");
                 assert!(
-                    !(prev_cr && chunk.as_bytes().first() == Some(&b'\n')),
+                    !(prev_cr && first_b == b'\n'),
                     "par \\r\\n dividido entre peças internas {i}"
                 );
+                let recomputed = storage
+                    .compute_span_summary_streaming(fid, piece.file_offset, piece.byte_len, true)
+                    .expect("leitura válida em assert_leaf_invariants");
                 if (*indexed_mask & (1u16 << i)) != 0 {
                     assert_eq!(
-                        piece.summary,
-                        PieceSummary::from_str_slice(chunk.as_str()),
+                        piece.summary, recomputed,
                         "sumário da peça indexada {i} diverge do conteúdo real"
                     );
                 }
-                prev_cr = chunk.as_bytes().last() == Some(&b'\r');
+                prev_cr = last_b == b'\r';
             }
         }
     }

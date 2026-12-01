@@ -942,38 +942,23 @@ impl ChangeSet {
                             .get_or_insert_with(|| Arc::new(BufferSnapshot::from_buffer(before, 0)));
                         builder.insert_slice(Arc::clone(snap), del_start..del_end);
                     } else {
-                        // Seek direto O(log N) exclusivamente no intervalo deletado.
-                        let mut cursor = before.leaf_cursor_at(del_start);
-                        let mut rem = *n;
-                        let mut cur_pos = del_start;
-                        let mut deleted = CompactString::with_capacity(rem);
-                        while rem > 0 {
-                            let (chunk, c_start) = cursor.current_chunk()?;
-                            let c_str = chunk.as_str();
-                            let c_end = c_start + c_str.len();
-                            let local_start = cur_pos - c_start;
-                            let take = rem.min(c_end - cur_pos);
-                            let local_end = local_start + take;
-
-                            if !c_str.is_char_boundary(local_start) {
-                                return Err(EditError::InvalidUtf8Boundary {
-                                    offset: ByteOffset(cur_pos),
-                                });
-                            }
-                            if !c_str.is_char_boundary(local_end) {
-                                return Err(EditError::InvalidUtf8Boundary {
-                                    offset: ByteOffset(cur_pos + take),
-                                });
-                            }
-                            deleted.push_str(&c_str[local_start..local_end]);
-                            cur_pos += take;
-                            rem -= take;
-                            if cur_pos == c_end && !cursor.step_forward() && rem > 0 {
-                                return Err(EditError::LengthMismatch {
-                                    expected: self.len_before,
-                                    actual: cur_pos,
-                                });
-                            }
+                        // Seek direto O(log N) em streaming paginado (<= 64 KiB) no intervalo deletado.
+                        if !before.try_is_char_boundary(ByteOffset(del_start))? {
+                            return Err(EditError::InvalidUtf8Boundary {
+                                offset: ByteOffset(del_start),
+                            });
+                        }
+                        if !before.try_is_char_boundary(ByteOffset(del_end))? {
+                            return Err(EditError::InvalidUtf8Boundary {
+                                offset: ByteOffset(del_end),
+                            });
+                        }
+                        let mut deleted = CompactString::with_capacity(*n);
+                        for chunk in before
+                            .try_chunks_in_range(ByteOffset(del_start)..ByteOffset(del_end))?
+                        {
+                            let chunk = chunk?;
+                            deleted.push_str(chunk.as_str());
                         }
                         total_inline_bytes = total_inline_bytes.saturating_add(*n);
                         builder.insert_compact(deleted);

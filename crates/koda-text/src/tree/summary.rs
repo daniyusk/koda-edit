@@ -163,6 +163,48 @@ impl PieceSummary {
         }
     }
 
+    /// Combina dois [`PieceSummary`] adjacentes (`self` à esquerda, `rhs` à direita)
+    /// de forma exata e associativa, assumindo que pares `\r\n` não foram divididos
+    /// na fronteira entre ambos.
+    #[inline]
+    pub const fn combine(self, rhs: Self) -> Self {
+        let first_line_bytes = if self.lines == 0 {
+            self.first_line_bytes.saturating_add(rhs.first_line_bytes)
+        } else {
+            self.first_line_bytes
+        };
+
+        let (last_line_bytes, last_line_utf16) = if rhs.lines == 0 {
+            (
+                self.last_line_bytes.saturating_add(rhs.last_line_bytes),
+                self.last_line_utf16.saturating_add(rhs.last_line_utf16),
+            )
+        } else {
+            (rhs.last_line_bytes, rhs.last_line_utf16)
+        };
+
+        let crossing_bytes = self.last_line_bytes.saturating_add(rhs.first_line_bytes);
+        let (longest_row, longest_row_bytes) =
+            better_longest_row(self.longest_row, self.longest_row_bytes, self.lines, crossing_bytes);
+        let (longest_row, longest_row_bytes) = better_longest_row(
+            longest_row,
+            longest_row_bytes,
+            self.lines.saturating_add(rhs.longest_row),
+            rhs.longest_row_bytes,
+        );
+
+        Self {
+            bytes: self.bytes.saturating_add(rhs.bytes),
+            utf16_units: self.utf16_units.saturating_add(rhs.utf16_units),
+            lines: self.lines.saturating_add(rhs.lines),
+            first_line_bytes,
+            last_line_bytes,
+            last_line_utf16,
+            longest_row,
+            longest_row_bytes,
+        }
+    }
+
     /// Projeta este sumário de peça em disco para [`TextSummary`] com `inline_bytes = 0`.
     #[inline]
     pub const fn to_text_summary(self) -> TextSummary {

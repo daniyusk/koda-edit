@@ -66,6 +66,21 @@ pub(crate) const fn should_render_all_formats(
     total_bytes <= RENDER_ALL_FORMATS_MAX_BYTES && owner_before_open && owner_after_open
 }
 
+/// Interpreta o resultado de `SetClipboardData(uFormat, NULL)` (Delayed Rendering).
+///
+/// Segundo a especificação Win32, `SetClipboardData` devolve o próprio `hMem` em caso de
+/// sucesso; logo, quando `hMem == NULL`, o retorno é `NULL` tanto em sucesso quanto em falha.
+/// A distinção canônica exige chamar `SetLastError(0)` imediatamente antes e verificar
+/// `GetLastError() == 0` logo após.
+#[inline]
+pub(crate) const fn check_delayed_set_clipboard_error(last_error: u32) -> Result<(), u32> {
+    if last_error == 0 {
+        Ok(())
+    } else {
+        Err(last_error)
+    }
+}
+
 /// Codifica `payload` em unidades UTF-16LE em streaming de blocos de `64 KiB`
 /// (bypass LRU), escrevendo diretamente no buffer `dst` pré-dimensionado e
 /// adicionando o terminador NUL final.
@@ -101,6 +116,7 @@ pub(crate) fn encode_payload_utf16_into(
 
 #[cfg(target_os = "windows")]
 mod os {
+    use core::cell::{Cell, RefCell};
     use core::ffi::c_void;
     use core::ptr::null_mut;
     use std::fs::OpenOptions;
@@ -115,7 +131,7 @@ mod os {
     use koda_runtime::{ClipboardPasteSender, ClipboardWriteOutcome};
     use koda_text::{TIER2_THRESHOLD_BYTES, TempFileGuard, TextBuffer};
     use windows_sys::Win32::Foundation::{
-        GetLastError, GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM,
+        GetLastError, GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, SetLastError, WPARAM,
     };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
@@ -139,8 +155,8 @@ mod os {
         ClipboardError, IMMEDIATE_CLIPBOARD_THRESHOLD_BYTES, limit_exceeded_notice,
     };
     use super::{
-        compute_utf16_global_alloc_bytes, encode_payload_utf16_into, privacy_formats_for_payload,
-        should_render_all_formats,
+        check_delayed_set_clipboard_error, compute_utf16_global_alloc_bytes,
+        encode_payload_utf16_into, privacy_formats_for_payload, should_render_all_formats,
     };
 
     const WM_KODA_CMD: u32 = WM_APP + 1;
@@ -159,27 +175,32 @@ mod os {
 
     struct WindowState {
         rx: Receiver<Win32Cmd>,
-        pending_payload: Option<ClipboardPayload>,
-        privacy_atom_cache: [u32; 3],
+        /// Protegido por `RefCell` (nunca mantido emprestado durante chamadas Win32) porque
+        /// `EmptyClipboard` e `GetClipboardData` reentram `wnd_proc` sincronamente com
+        /// `WM_DESTROYCLIPBOARD` e `WM_RENDERFORMAT` na mesma thread.
+        pending_payload: RefCell<Option<ClipboardPayload>>,
+        privacy_atom_cache: [Cell<u32>; 3],
     }
 
     impl WindowState {
         fn new(rx: Receiver<Win32Cmd>) -> Self {
             Self {
                 rx,
-                pending_payload: None,
-                privacy_atom_cache: [0; 3],
+                pending_payload: RefCell::new(None),
+                privacy_atom_cache: [const { Cell::new(0) }; 3],
             }
         }
 
-        fn ensure_privacy_format_id(&mut self, idx: usize, name: &str) -> u32 {
-            if self.privacy_atom_cache[idx] == 0 {
-                let wide = to_wide_nul(name);
-                // SAFETY: `wide` é uma string UTF-16 terminada em NUL válida durante a chamada.
-                let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
-                self.privacy_atom_cache[idx] = id;
+        fn ensure_privacy_format_id(&self, idx: usize, name: &str) -> u32 {
+            let cached = self.privacy_atom_cache[idx].get();
+            if cached != 0 {
+                return cached;
             }
-            self.privacy_atom_cache[idx]
+            let wide = to_wide_nul(name);
+            // SAFETY: `wide` é uma string UTF-16 terminada em NUL válida durante a chamada.
+            let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+            self.privacy_atom_cache[idx].set(id);
+            id
         }
     }
 
@@ -432,30 +453,34 @@ mod os {
 
         match msg {
             WM_KODA_CMD => {
-                // SAFETY: `state_raw` é exclusivo desta thread de mensagens e não está aliased.
-                let state = unsafe { &mut *state_raw };
+                // SAFETY: `state_raw` é válido nesta thread até `WM_DESTROY`; usamos referência
+                // compartilhada `&WindowState` porque `EmptyClipboard`/`GetClipboardData` podem
+                // reentrar `wnd_proc` sincronamente com `WM_DESTROYCLIPBOARD`/`WM_RENDERFORMAT`.
+                let state = unsafe { &*state_raw };
                 drain_commands(hwnd, state);
                 0
             }
             WM_RENDERFORMAT => {
                 if wparam as u16 == CF_UNICODETEXT {
-                    // SAFETY: `state_raw` é exclusivo desta thread; Win32 mantém o clipboard aberto
-                    // durante `WM_RENDERFORMAT`, portanto não chamamos `OpenClipboard`/`CloseClipboard`.
-                    let state = unsafe { &mut *state_raw };
+                    // SAFETY: `state_raw` é válido nesta thread até `WM_DESTROY`; Win32 mantém o
+                    // clipboard aberto durante `WM_RENDERFORMAT`, portanto não chamamos
+                    // `OpenClipboard`/`CloseClipboard`.
+                    let state = unsafe { &*state_raw };
                     handle_render_format(state);
                 }
                 0
             }
             WM_RENDERALLFORMATS => {
-                // SAFETY: `state_raw` é exclusivo desta thread de mensagens.
-                let state = unsafe { &mut *state_raw };
+                // SAFETY: `state_raw` é válido nesta thread até `WM_DESTROY`.
+                let state = unsafe { &*state_raw };
                 handle_render_all_formats(hwnd, state);
                 0
             }
             WM_DESTROYCLIPBOARD => {
-                // SAFETY: `state_raw` é exclusivo desta thread; libera o `Arc<BufferSnapshot>` retido.
-                let state = unsafe { &mut *state_raw };
-                state.pending_payload = None;
+                // SAFETY: `state_raw` é válido nesta thread até `WM_DESTROY`; libera o
+                // `Arc<BufferSnapshot>` retido.
+                let state = unsafe { &*state_raw };
+                *state.pending_payload.borrow_mut() = None;
                 0
             }
             WM_CLOSE => {
@@ -480,7 +505,7 @@ mod os {
         }
     }
 
-    fn drain_commands(hwnd: HWND, state: &mut WindowState) {
+    fn drain_commands(hwnd: HWND, state: &WindowState) {
         while let Ok(cmd) = state.rx.try_recv() {
             match cmd {
                 Win32Cmd::Set { payload, reply } => {
@@ -496,7 +521,7 @@ mod os {
 
     fn apply_set_payload(
         hwnd: HWND,
-        state: &mut WindowState,
+        state: &WindowState,
         payload: ClipboardPayload,
     ) -> Result<u64, ClipboardError> {
         let total = payload.total_bytes();
@@ -545,20 +570,25 @@ mod os {
                     "SetClipboardData(CF_UNICODETEXT) falhou (err={err})"
                 )))
             } else {
-                state.pending_payload = None;
+                *state.pending_payload.borrow_mut() = None;
                 Ok(())
             }
         } else {
-            // SAFETY: Delayed Rendering (`hMem == NULL`); `hwnd` receberá `WM_RENDERFORMAT` sob demanda.
-            let placed = unsafe { SetClipboardData(u32::from(CF_UNICODETEXT), null_mut()) };
-            if placed.is_null() {
-                // SAFETY: leitura do código de erro Win32 da thread atual após falha de `SetClipboardData`.
-                let err = unsafe { GetLastError() };
+            // SAFETY: em Delayed Rendering (`hMem == NULL`), `SetClipboardData` retorna `NULL`
+            // tanto em sucesso quanto em falha; zerar o erro da thread via `SetLastError(0)` antes
+            // da chamada permite distinguir sucesso (`GetLastError() == 0`) de falha real.
+            unsafe {
+                SetLastError(0);
+                let _ = SetClipboardData(u32::from(CF_UNICODETEXT), null_mut());
+            }
+            // SAFETY: consulta o código de erro Win32 da thread atual imediatamente após `SetClipboardData`.
+            let err = unsafe { GetLastError() };
+            if let Err(code) = check_delayed_set_clipboard_error(err) {
                 Err(ClipboardError::new(format!(
-                    "SetClipboardData(Delayed) falhou (err={err})"
+                    "SetClipboardData(Delayed) falhou (err={code})"
                 )))
             } else {
-                state.pending_payload = Some(payload.clone());
+                *state.pending_payload.borrow_mut() = Some(payload.clone());
                 Ok(())
             }
         };
@@ -577,7 +607,7 @@ mod os {
         Ok(u64::from(unsafe { GetClipboardSequenceNumber() }))
     }
 
-    fn attach_privacy_formats(state: &mut WindowState, payload: &ClipboardPayload) {
+    fn attach_privacy_formats(state: &WindowState, payload: &ClipboardPayload) {
         for (idx, spec) in privacy_formats_for_payload(payload).iter().enumerate() {
             let fmt_id = state.ensure_privacy_format_id(idx, spec.name);
             if fmt_id == 0 {
@@ -596,11 +626,13 @@ mod os {
         }
     }
 
-    fn handle_render_format(state: &mut WindowState) {
-        let Some(ref payload) = state.pending_payload else {
+    fn handle_render_format(state: &WindowState) {
+        // Clona o payload (custo O(1) em `Arc`/`CompactString`) e libera o borrow antes das
+        // chamadas Win32.
+        let Some(payload) = state.pending_payload.borrow().clone() else {
             return;
         };
-        if let Ok(hmem) = render_utf16_hglobal(payload) {
+        if let Ok(hmem) = render_utf16_hglobal(&payload) {
             // SAFETY: dentro de `WM_RENDERFORMAT`, o clipboard já está aberto para o solicitante.
             let placed = unsafe { SetClipboardData(u32::from(CF_UNICODETEXT), hmem) };
             if placed.is_null() {
@@ -612,8 +644,8 @@ mod os {
         }
     }
 
-    fn handle_render_all_formats(hwnd: HWND, state: &mut WindowState) {
-        let Some(payload) = state.pending_payload.take() else {
+    fn handle_render_all_formats(hwnd: HWND, state: &WindowState) {
+        let Some(payload) = state.pending_payload.borrow_mut().take() else {
             return;
         };
         // SAFETY: primeira checagem da guarda dupla antes de `OpenClipboard`.
@@ -971,5 +1003,12 @@ mod tests {
         assert!(!should_render_all_formats(1024, false, true));
         assert!(!should_render_all_formats(1024, true, false));
         assert!(!should_render_all_formats(1024, false, false));
+    }
+
+    #[test]
+    fn win32_delayed_set_clipboard_error_treats_zero_as_success() {
+        assert_eq!(check_delayed_set_clipboard_error(0), Ok(()));
+        assert_eq!(check_delayed_set_clipboard_error(5), Err(5));
+        assert_eq!(check_delayed_set_clipboard_error(1418), Err(1418));
     }
 }

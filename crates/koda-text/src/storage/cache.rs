@@ -6,9 +6,11 @@
 //! índices (sem `LinkedList`, sem ponteiros brutos e sem `unsafe`).
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use super::reader::FileId;
+use super::spill::BackingStore;
 
 /// Tamanho de cada página alinhada no LRU Page Cache (64 KiB).
 pub const PAGE_SIZE_BYTES: usize = 64 * 1024;
@@ -299,6 +301,33 @@ impl LruPageCache {
             entry_count: g.map.len(),
         }
     }
+
+    /// Consulta `key` no cache LRU e, em caso de miss, decodifica e decifra o
+    /// frame `frame_id` do [`BackingStore`] fora do mutex antes de inseri-lo no cache.
+    pub fn get_or_decode_spill_frame(
+        &self,
+        key: PageKey,
+        store: &BackingStore,
+        frame_id: u64,
+    ) -> io::Result<Arc<[u8]>> {
+        if let Some(page) = self.get(key) {
+            return Ok(page);
+        }
+        self.decode_spill_frame_on_miss(key, store, frame_id)
+    }
+
+    /// Decodifica e decifra o frame `frame_id` do [`BackingStore`] fora do mutex
+    /// após um cache miss já contabilizado e registra a página sob `key`.
+    pub(crate) fn decode_spill_frame_on_miss(
+        &self,
+        key: PageKey,
+        store: &BackingStore,
+        frame_id: u64,
+    ) -> io::Result<Arc<[u8]>> {
+        let page = store.read_frame_arc(frame_id)?;
+        self.insert(key, Arc::clone(&page));
+        Ok(page)
+    }
 }
 
 #[cfg(test)]
@@ -345,5 +374,31 @@ mod tests {
         assert!(cache.get(a).is_none());
         assert_eq!(cache.get(b).unwrap()[0], b'b');
         assert_eq!(cache.stats().current_bytes, 64);
+    }
+
+    #[test]
+    fn lru_decodes_encrypted_spill_frame_on_miss_and_serves_hit_from_ram() {
+        let store = BackingStore::new().expect("BackingStore::new");
+        let payload = b"conteudo decifrado sob demanda no LRU Page Cache\n".repeat(2000);
+        let frame = store.append_frame(&payload[..PAGE_SIZE_BYTES]).expect("append");
+
+        let cache = LruPageCache::new(DEFAULT_CACHE_BUDGET_BYTES);
+        let key = PageKey::aligned(FileId(7), 0);
+
+        let p1 = cache
+            .get_or_decode_spill_frame(key, &store, frame.frame_id)
+            .expect("miss decode");
+        assert_eq!(&*p1, &payload[..PAGE_SIZE_BYTES]);
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().hits, 0);
+        assert_eq!(cache.stats().current_bytes, PAGE_SIZE_BYTES);
+
+        // Segunda leitura deve acertar o cache sem redecifrar em disco.
+        let p2 = cache
+            .get_or_decode_spill_frame(key, &store, frame.frame_id)
+            .expect("hit");
+        assert!(Arc::ptr_eq(&p1, &p2));
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 1);
     }
 }

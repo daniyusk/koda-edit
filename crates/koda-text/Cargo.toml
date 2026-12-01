@@ -17,11 +17,24 @@ monospace = ["dep:unicode-width"]
 
 [dependencies]
 arrayvec = "0.7"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 compact_str = "0.8"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 memchr = "2.8"
 regex-cursor = { version = "0.1.5", default-features = false }
 unicode-segmentation = "1.13"
 unicode-width = { version = "0.2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 dhat = "0.3"

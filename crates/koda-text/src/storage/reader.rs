@@ -79,6 +79,17 @@ pub trait PositionalReader: Send + Sync + fmt::Debug {
     fn reopen_released_handle(&self) -> io::Result<()> {
         Ok(())
     }
+
+    /// Se este leitor for respaldado por frames cifrados de [`super::spill::BackingStore`],
+    /// retorna `(store, frame_id)` correspondente à página alinhada em `block_offset`.
+    fn spill_frame_at(&self, _block_offset: u64) -> Option<(&super::spill::BackingStore, u64)> {
+        None
+    }
+
+    /// Indica se este leitor pertence a um armazenamento efêmero de spill AEAD.
+    fn is_spill_backed(&self) -> bool {
+        false
+    }
 }
 
 /// Compara dois caminhos considerando diferenças triviais de normalização (`.` / `..` /

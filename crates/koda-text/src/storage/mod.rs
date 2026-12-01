@@ -9,6 +9,7 @@
 pub mod cache;
 pub mod loader;
 pub mod reader;
+pub mod spill;
 
 use core::fmt;
 use core::ops::{Deref, Range};
@@ -25,6 +26,11 @@ pub use loader::{
     OpenConfig,
 };
 pub use reader::{FileId, MemoryReader, OsFileReader, PositionalReader};
+pub use spill::{
+    BackingStore, SPILL_FLAG_LZ4, SPILL_FLAG_RAW, SPILL_FRAME_HEADER_BYTES,
+    SPILL_FRAME_SIZE_BYTES, SpillFrameHeader, SpillFrameRef, SpillPieceTemplate,
+    SpillStreamReader, SpilledTextStream, open_secure_temp_file, write_str_chunks_to_spill,
+};
 
 /// Fatia de texto UTF-8 válida produzida por leituras Dual-Tier (`try_chunks`,
 /// cursores internos e streaming de gravação).
@@ -438,10 +444,29 @@ impl Tier2Storage {
         }
 
         // Cache miss: I/O posicional executado estritamente FORA do lock do cache.
+        // Para leitores de spill AEAD, decodifica e autentica o frame de 64 KiB
+        // diretamente via `LruPageCache::decode_spill_frame_on_miss`.
+        let reader = self.get_reader(file_id)?;
+        if let Some((store, frame_id)) = reader.spill_frame_at(block_offset) {
+            let page = self
+                .cache
+                .decode_spill_frame_on_miss(key, store, frame_id)?;
+            if page.len() < min_required_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "frame de spill {frame_id} truncado no offset {block_offset}: \
+                         necessários pelo menos {min_required_len} bytes, obtidos {}",
+                        page.len()
+                    ),
+                ));
+            }
+            return Ok(page);
+        }
+
         // Aloca diretamente um único bloco contíguo (`ArcInner` + `[u8; PAGE_SIZE_BYTES]`)
         // via `Arc::new_zeroed_slice`, eliminando a alocação intermediária em `Vec<u8>`
         // e a segunda cópia de 64 KiB por cache miss.
-        let reader = self.get_reader(file_id)?;
         let mut page = alloc_zeroed_arc_slice(PAGE_SIZE_BYTES);
         let buf = Arc::get_mut(&mut page)
             .expect("Arc recém-alocado possui contagem forte única (1)");
@@ -576,4 +601,29 @@ fn alloc_zeroed_arc_slice(len: usize) -> Arc<[u8]> {
         .fill(core::mem::MaybeUninit::new(0));
     // SAFETY: todos os `len` elementos de `uninit` foram inicializados com `0u8` acima.
     unsafe { uninit.assume_init() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier2_storage_decodes_spill_stream_pieces_via_lru_cache() {
+        let store = Arc::new(BackingStore::new().expect("BackingStore::new"));
+        let raw_text = "bloco de texto Tier 2 cifrado em spill 🦀\n".repeat(4000);
+        let stream = write_str_chunks_to_spill(&store, [Ok(raw_text.as_str())]).expect("write spill");
+
+        let storage = Tier2Storage::default();
+        let file_id = storage.register_reader(Arc::clone(&stream.reader) as _, None);
+        assert!(stream.pieces.len() >= 2);
+
+        let mut reconstructed = String::with_capacity(raw_text.len());
+        for tpl in &stream.pieces {
+            let piece = FilePiece::indexed(file_id.0, tpl.virtual_offset, tpl.byte_len, tpl.summary);
+            let chunk = storage.read_piece_text(&piece).expect("read piece");
+            reconstructed.push_str(chunk.as_str());
+        }
+        assert_eq!(reconstructed, raw_text);
+        assert!(storage.cache_stats().misses >= 1);
+    }
 }

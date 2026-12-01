@@ -1585,17 +1585,15 @@ fn names_equal_platform(a: &str, b: &str) -> bool {
 }
 
 fn paths_equal_loose(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
-        strip_win_verbatim(&a.to_string_lossy())
-            .eq_ignore_ascii_case(strip_win_verbatim(&b.to_string_lossy()))
+        a == b
+            || strip_win_verbatim(&a.to_string_lossy())
+                .eq_ignore_ascii_case(strip_win_verbatim(&b.to_string_lossy()))
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 

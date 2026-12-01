@@ -126,7 +126,9 @@ pub(crate) fn run_spill_worker(
     }
 }
 
-fn ensure_backing_store(slot: &mut Option<Arc<BackingStore>>) -> std::io::Result<Arc<BackingStore>> {
+fn ensure_backing_store(
+    slot: &mut Option<Arc<BackingStore>>,
+) -> std::io::Result<Arc<BackingStore>> {
     if let Some(ref store) = *slot {
         return Ok(Arc::clone(store));
     }
@@ -309,12 +311,7 @@ mod tests {
             } => Some((doc_id, rev_id, spill_epoch, changes, inverse)),
             _ => None,
         });
-        assert!(doc2.apply_spilled_history_revision(
-            spilled.1,
-            spilled.2,
-            spilled.3,
-            spilled.4
-        ));
+        assert!(doc2.apply_spilled_history_revision(spilled.1, spilled.2, spilled.3, spilled.4));
         assert_eq!(
             doc2.history()
                 .revision(spilled.1)

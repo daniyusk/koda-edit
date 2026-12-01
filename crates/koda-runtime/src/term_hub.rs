@@ -249,7 +249,8 @@ impl TermSessionEntry {
 }
 
 static NEXT_HUB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static ACTIVE_HUBS: std::sync::Mutex<Vec<(u64, Sender<TermJob>)>> = std::sync::Mutex::new(Vec::new());
+static ACTIVE_HUBS: std::sync::Mutex<Vec<(u64, Sender<TermJob>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Sinaliza em emergência o encerramento imediato de todos os grupos/Job Objects de PTYs ativos
 /// antes de um `abort()` por pânico ou falha fatal.

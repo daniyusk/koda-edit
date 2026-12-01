@@ -531,7 +531,12 @@ impl LineAccumulator {
     }
 
     #[inline]
-    fn finish(mut self, total_bytes: usize, utf16_units: usize, last_line_utf16: usize) -> SliceMetrics {
+    fn finish(
+        mut self,
+        total_bytes: usize,
+        utf16_units: usize,
+        last_line_utf16: usize,
+    ) -> SliceMetrics {
         let last_line_bytes = saturating_u32(total_bytes - self.line_start);
         if self.lines == 0 {
             self.first_line_bytes = last_line_bytes;
@@ -670,7 +675,10 @@ mod tests {
             assert_eq!(m.bytes, slice.len());
             assert_eq!(m.utf16_units, slice.encode_utf16().count());
             assert_eq!(count_utf8_chars(slice.as_bytes()), slice.chars().count());
-            assert_eq!(count_utf16_units(slice.as_bytes()), slice.encode_utf16().count());
+            assert_eq!(
+                count_utf16_units(slice.as_bytes()),
+                slice.encode_utf16().count()
+            );
             assert_eq!(
                 count_byte_borrow_free(slice.as_bytes(), b'\n'),
                 slice.bytes().filter(|&b| b == b'\n').count()

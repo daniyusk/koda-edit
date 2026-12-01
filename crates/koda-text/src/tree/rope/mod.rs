@@ -315,10 +315,7 @@ impl TextBuffer {
 
     /// Abre qualquer [`PositionalReader`] (arquivo em disco, `MemoryReader` ou mock)
     /// com [`OpenConfig`] customizada.
-    pub fn open_reader(
-        reader: Arc<dyn PositionalReader>,
-        config: OpenConfig,
-    ) -> io::Result<Self> {
+    pub fn open_reader(reader: Arc<dyn PositionalReader>, config: OpenConfig) -> io::Result<Self> {
         open_reader_with_config(reader, config)
     }
 
@@ -479,10 +476,7 @@ impl TextBuffer {
             return exact;
         }
         let indexed_lines = self.summary().lines;
-        let indexed_bytes = self
-            .indexer
-            .as_ref()
-            .map_or(0, |idx| idx.indexed_bytes());
+        let indexed_bytes = self.indexer.as_ref().map_or(0, |idx| idx.indexed_bytes());
         if indexed_lines == 0 || indexed_bytes == 0 {
             return exact;
         }

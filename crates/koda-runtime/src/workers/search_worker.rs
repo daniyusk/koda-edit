@@ -124,7 +124,11 @@ pub fn run_search_worker(
     }
 }
 
-fn compile_query(pattern: &str, case_sensitive: bool, use_regex: bool) -> Result<SearchQuery, String> {
+fn compile_query(
+    pattern: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+) -> Result<SearchQuery, String> {
     if use_regex {
         SearchQuery::regex(pattern, case_sensitive).map_err(|e| e.to_string())
     } else if case_sensitive {
@@ -175,8 +179,11 @@ fn execute_streaming_search(
     // Para documentos <= 16 MiB ou regex (onde lookaround/multiline pode cruzar blocos),
     // executa varredura direta cancelável em passagem única.
     if doc_len <= STREAM_SEARCH_WINDOW_BYTES || query.is_regex() {
-        match query.search_snapshot(snapshot, SearchOptions::with_max_matches(max_matches), cancel)
-        {
+        match query.search_snapshot(
+            snapshot,
+            SearchOptions::with_max_matches(max_matches),
+            cancel,
+        ) {
             Ok(outcome) => {
                 if outcome.cancelled {
                     return;
@@ -362,8 +369,11 @@ fn execute_replace_all(
     let should_stream_to_disk = if is_tier2 {
         // Faz sonda limitada para decidir sem materializar milhões de operações em RAM.
         let probe_limit = (ram_budget_bytes / 1024).clamp(1024, 32_768);
-        match query.search_snapshot(snapshot, SearchOptions::with_max_matches(probe_limit), cancel)
-        {
+        match query.search_snapshot(
+            snapshot,
+            SearchOptions::with_max_matches(probe_limit),
+            cancel,
+        ) {
             Ok(probe) => {
                 if probe.cancelled {
                     return;
@@ -534,8 +544,8 @@ mod tests {
         let cfg = OpenConfig::default()
             .with_tier2_threshold(128 * 1024)
             .with_sync_prefix_bytes(64 * 1024);
-        let mut buf = TextBuffer::open_reader(reader as Arc<dyn PositionalReader>, cfg)
-            .expect("open tier2");
+        let mut buf =
+            TextBuffer::open_reader(reader as Arc<dyn PositionalReader>, cfg).expect("open tier2");
         buf.wait_for_indexing().expect("index");
 
         let mut arena: Arena<DocumentId, Document> = Arena::new();

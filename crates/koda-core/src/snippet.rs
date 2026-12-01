@@ -373,7 +373,10 @@ impl SnippetSession {
             let mut mark_ids = Vec::with_capacity(group.ranges.len());
             for r in &group.ranges {
                 let abs_start = base_offset.saturating_add(r.start).min(buf_len);
-                let abs_end = base_offset.saturating_add(r.end).min(buf_len).max(abs_start);
+                let abs_end = base_offset
+                    .saturating_add(r.end)
+                    .min(buf_len)
+                    .max(abs_start);
                 // `Bias::Left` no início e `Bias::Right` no fim para que digitar dentro
                 // do placeholder expanda o span acompanhando a edição em O(log M).
                 if let Ok(id) = marks.insert(
@@ -518,8 +521,14 @@ mod tests {
 
     #[test]
     fn parses_basic_placeholders_nested_choices_escapes_and_mirrors() {
-        let parsed = parse_snippet("fn ${1:name}(${2:arg}: ${3|i32,u64|}) -> \\$0 {\n    $1($0)\n}", "    ");
-        assert_eq!(parsed.text, "fn name(arg: i32) -> $0 {\n        name()\n    }");
+        let parsed = parse_snippet(
+            "fn ${1:name}(${2:arg}: ${3|i32,u64|}) -> \\$0 {\n    $1($0)\n}",
+            "    ",
+        );
+        assert_eq!(
+            parsed.text,
+            "fn name(arg: i32) -> $0 {\n        name()\n    }"
+        );
         assert_eq!(parsed.tabstops.len(), 4); // 1, 2, 3, 0
         assert_eq!(parsed.tabstops[0].index, 1);
         assert_eq!(parsed.tabstops[0].ranges.len(), 2); // mirror of $1
@@ -543,10 +552,14 @@ mod tests {
         let mut buf = TextBuffer::from_str(&parsed.text);
         let mut marks = MarkTree::new();
 
-        let (session_opt, sel1) = SnippetSession::start(doc_id, view_id, 0, &parsed, &mut marks, &buf);
+        let (session_opt, sel1) =
+            SnippetSession::start(doc_id, view_id, 0, &parsed, &mut marks, &buf);
         let mut session = session_opt.expect("active snippet session");
         let sel1 = sel1.expect("first stop selection");
-        assert_eq!(sel1.primary(), SelectionRange::new(ByteOffset(4), ByteOffset(9)));
+        assert_eq!(
+            sel1.primary(),
+            SelectionRange::new(ByteOffset(4), ByteOffset(9))
+        );
 
         // Usuário substitui "first" por "alpha_long" -> tab-stop 2 deve deslocar +5 bytes!
         let cs = ChangeSet::from_edits(buf.len(), [(ByteOffset(4)..ByteOffset(9), "alpha_long")])

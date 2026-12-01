@@ -108,26 +108,31 @@ pub fn compute_pane_sub_rects(
     total_logical_lines: u32,
 ) -> (Rect, Rect, Option<Rect>) {
     let sb_w = metrics.scrollbar_width;
-    let (body_w, scrollbar_rect) = if sb_w > 0.0 && content_rect.width > sb_w + metrics.pane_min_body_w
-    {
-        let bw = content_rect.width - sb_w;
-        (
-            bw,
-            Some(Rect::new(
-                content_rect.x + bw,
-                content_rect.y,
-                sb_w,
-                content_rect.height,
-            )),
-        )
-    } else {
-        (content_rect.width, None)
-    };
+    let (body_w, scrollbar_rect) =
+        if sb_w > 0.0 && content_rect.width > sb_w + metrics.pane_min_body_w {
+            let bw = content_rect.width - sb_w;
+            (
+                bw,
+                Some(Rect::new(
+                    content_rect.x + bw,
+                    content_rect.y,
+                    sb_w,
+                    content_rect.height,
+                )),
+            )
+        } else {
+            (content_rect.width, None)
+        };
 
     let digits = total_logical_lines.max(1).ilog10().saturating_add(1).max(3);
     let desired_gutter = (digits as f32) * metrics.cell_w + metrics.gutter_padding * 2.0;
     let gutter_w = desired_gutter.min(body_w * 0.4).floor();
-    let gutter_rect = Rect::new(content_rect.x, content_rect.y, gutter_w, content_rect.height);
+    let gutter_rect = Rect::new(
+        content_rect.x,
+        content_rect.y,
+        gutter_w,
+        content_rect.height,
+    );
     let text_rect = Rect::new(
         content_rect.x + gutter_w,
         content_rect.y,
@@ -141,9 +146,7 @@ pub fn compute_pane_sub_rects(
 #[inline]
 #[must_use]
 pub fn compute_gutter_slots(metrics: &ChromeMetrics, gutter_rect: Rect) -> GutterSlots {
-    let fold_col_w = metrics
-        .gutter_fold_col_max_w
-        .min(gutter_rect.width * 0.35);
+    let fold_col_w = metrics.gutter_fold_col_max_w.min(gutter_rect.width * 0.35);
     GutterSlots {
         fold_col_w,
         fold_hit_x: gutter_rect.right() - fold_col_w,
@@ -158,11 +161,10 @@ pub fn compute_tab_slot(
     x: f32,
     label_chars: usize,
 ) -> TabSlotGeometry {
-    let tab_w = ((label_chars as f32) * metrics.tab_cell_w
-        + metrics.tab_pad_x * 2.0
-        + metrics.tab_close_w)
-        .clamp(metrics.tab_min_w, metrics.tab_max_w)
-        .round();
+    let tab_w =
+        ((label_chars as f32) * metrics.tab_cell_w + metrics.tab_pad_x * 2.0 + metrics.tab_close_w)
+            .clamp(metrics.tab_min_w, metrics.tab_max_w)
+            .round();
     let tab_rect = Rect::new(x, bar_rect.y, tab_w, bar_rect.height);
     let close_rect = Rect::new(
         tab_rect.right() - metrics.tab_close_w - metrics.tab_close_right_margin,

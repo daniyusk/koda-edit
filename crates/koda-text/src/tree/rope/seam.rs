@@ -18,11 +18,9 @@ pub(super) fn leaf_ends_with_cr(
     storage: Option<&Tier2Storage>,
 ) -> io::Result<bool> {
     match leaf {
-        LeafNode::Inline { .. } => Ok(leaf
-            .as_inline_bytes()
-            .expect("variante Inline")
-            .last()
-            == Some(&b'\r')),
+        LeafNode::Inline { .. } => {
+            Ok(leaf.as_inline_bytes().expect("variante Inline").last() == Some(&b'\r'))
+        }
         LeafNode::FilePieces { pieces, .. } => {
             let last = pieces.last().expect("FilePieces não vazia");
             let storage = storage
@@ -40,11 +38,9 @@ pub(super) fn leaf_starts_with_lf(
     storage: Option<&Tier2Storage>,
 ) -> io::Result<bool> {
     match leaf {
-        LeafNode::Inline { .. } => Ok(leaf
-            .as_inline_bytes()
-            .expect("variante Inline")
-            .first()
-            == Some(&b'\n')),
+        LeafNode::Inline { .. } => {
+            Ok(leaf.as_inline_bytes().expect("variante Inline").first() == Some(&b'\n'))
+        }
         LeafNode::FilePieces { pieces, .. } => {
             let first = pieces.first().expect("FilePieces não vazia");
             let storage = storage
@@ -70,10 +66,7 @@ pub(super) fn seam_needs_repair(
                 return Ok(true);
             }
         }
-        (
-            LeafNode::FilePieces { pieces: lp, .. },
-            LeafNode::FilePieces { pieces: rp, .. },
-        ) => {
+        (LeafNode::FilePieces { pieces: lp, .. }, LeafNode::FilePieces { pieces: rp, .. }) => {
             if lp.len() + rp.len() <= MAX_CHILDREN {
                 return Ok(true);
             }
@@ -147,12 +140,13 @@ pub(super) fn join_seam_leaves(
 
             // Cura costura `\r | \n` entre duas folhas Tier 2: retira `\r` da última peça
             // de `left` e materializa o prefixo de `right` em uma folha Inline ponte.
-            let storage = storage
-                .ok_or_else(|| io::Error::other("Tier2Storage ausente na cura CRLF"))?;
+            let storage =
+                storage.ok_or_else(|| io::Error::other("Tier2Storage ausente na cura CRLF"))?;
             let (l_trimmed, popped_cr) = pop_last_cr_from_file_pieces(l_pieces, *l_mask, storage)?;
             debug_assert!(popped_cr);
             let inline_cr = Arc::new(LeafNode::from_str("\r"));
-            let bridge = merge_inline_with_right_file_pieces(inline_cr, r_pieces, *r_mask, storage)?;
+            let bridge =
+                merge_inline_with_right_file_pieces(inline_cr, r_pieces, *r_mask, storage)?;
 
             if let Some(l_leaf) = l_trimmed {
                 out.push(l_leaf);
@@ -249,8 +243,7 @@ fn merge_inline_with_right_file_pieces(
         let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(buf.len());
         let desired = MAX_INLINE_BYTES.min(max_take);
 
-        if piece_len <= max_take
-            && (piece_len <= desired || piece_len - desired < MAX_INLINE_BYTES)
+        if piece_len <= max_take && (piece_len <= desired || piece_len - desired < MAX_INLINE_BYTES)
         {
             let text = storage.read_piece_subrange_string(&piece, 0..piece_len)?;
             buf.push_str(&text);
@@ -360,8 +353,7 @@ fn merge_left_file_pieces_with_inline(
         let max_take = (2 * MAX_INLINE_BYTES).saturating_sub(inline_len);
         let desired = MAX_INLINE_BYTES.min(max_take);
 
-        if piece_len <= max_take
-            && (piece_len <= desired || piece_len - desired < MAX_INLINE_BYTES)
+        if piece_len <= max_take && (piece_len <= desired || piece_len - desired < MAX_INLINE_BYTES)
         {
             let text = storage.read_piece_subrange_string(&piece, 0..piece_len)?;
             suffix_parts.push(text);

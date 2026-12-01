@@ -188,7 +188,10 @@ impl TtyBackend for TerminaBackend {
 
 /// Grava integralmente `bytes` lidando com `EINTR`, `WouldBlock` (`O_NONBLOCK` herdado)
 /// e `BrokenPipe` sem pânico nem truncamento parcial de sequências ANSI.
-pub(crate) fn write_all_resilient<W: Write>(writer: &mut W, mut bytes: &[u8]) -> io::Result<WriteStatus> {
+pub(crate) fn write_all_resilient<W: Write>(
+    writer: &mut W,
+    mut bytes: &[u8],
+) -> io::Result<WriteStatus> {
     while !bytes.is_empty() {
         match writer.write(bytes) {
             Ok(0) => {

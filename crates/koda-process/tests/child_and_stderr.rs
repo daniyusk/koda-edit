@@ -21,21 +21,89 @@ fn main() -> ExitCode {
         return run_child_role(&role);
     }
 
-    let filters: Vec<String> = env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let tests: &[(&str, fn())] = &[
-        ("isolated_child_env_and_stdout", test_isolated_child_env_and_stdout),
-        ("isolated_child_timeout_kills_and_reaps", test_isolated_child_timeout_kills_and_reaps),
-        ("stderr_ring_eviction_and_line_truncation", test_stderr_ring_eviction_and_line_truncation),
-        ("stderr_bounded_drains_past_limit_without_deadlock", test_stderr_bounded_drains_past_limit_without_deadlock),
-        ("stderr_ring_drainer_handles_flood_without_deadlock", test_stderr_ring_drainer_handles_flood_without_deadlock),
+        (
+            "isolated_child_env_and_stdout",
+            test_isolated_child_env_and_stdout,
+        ),
+        (
+            "isolated_child_timeout_kills_and_reaps",
+            test_isolated_child_timeout_kills_and_reaps,
+        ),
+        (
+            "stderr_ring_eviction_and_line_truncation",
+            test_stderr_ring_eviction_and_line_truncation,
+        ),
+        (
+            "stderr_bounded_drains_past_limit_without_deadlock",
+            test_stderr_bounded_drains_past_limit_without_deadlock,
+        ),
+        (
+            "stderr_ring_drainer_handles_flood_without_deadlock",
+            test_stderr_ring_drainer_handles_flood_without_deadlock,
+        ),
     ];
+
+    run_libtest_harness("child_and_stderr", tests)
+}
+
+fn run_libtest_harness(suite: &str, tests: &[(&str, fn())]) -> ExitCode {
+    let mut list = false;
+    let mut ignored_only = false;
+    let mut exact = false;
+    let mut filters = Vec::new();
+    let mut skips = Vec::new();
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--ignored" => ignored_only = true,
+            "--exact" => exact = true,
+            "--skip" => {
+                if let Some(v) = args.next() {
+                    skips.push(v);
+                }
+            }
+            "--format" | "--color" | "--test-threads" | "--logfile" => {
+                let _ = args.next();
+            }
+            "--" => {
+                filters.extend(args);
+                break;
+            }
+            a if a.starts_with('-') => {}
+            _ => filters.push(arg),
+        }
+    }
+
+    let matches = |name: &str, needle: &str| {
+        if exact {
+            name == needle
+        } else {
+            name.contains(needle)
+        }
+    };
+    let selected = |name: &str| {
+        !ignored_only
+            && (filters.is_empty() || filters.iter().any(|f| matches(name, f)))
+            && !skips.iter().any(|s| matches(name, s))
+    };
+
+    if list {
+        for &(name, _) in tests {
+            if selected(name) {
+                println!("{name}: test");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
 
     let mut passed = 0usize;
     for &(name, func) in tests {
-        if !filters.is_empty() && !filters.iter().any(|f| name.contains(f.as_str())) {
+        if !selected(name) {
             continue;
         }
-        print!("test child_and_stderr::{name} ... ");
+        print!("test {suite}::{name} ... ");
         func();
         println!("ok");
         passed += 1;
@@ -53,11 +121,9 @@ fn run_child_role(role: &str) -> ExitCode {
             println!("removed={removed};kept={kept};inherited={inherited}");
             ExitCode::SUCCESS
         }
-        "sleep_forever" => {
-            loop {
-                std::thread::sleep(Duration::from_secs(10));
-            }
-        }
+        "sleep_forever" => loop {
+            std::thread::sleep(Duration::from_secs(10));
+        },
         "stderr_flood" => {
             let mut stderr = std::io::stderr().lock();
             let line = vec![b'x'; 200];
@@ -73,9 +139,7 @@ fn run_child_role(role: &str) -> ExitCode {
 
 fn test_isolated_child_env_and_stdout() {
     let exe = env::current_exe().expect("current_exe");
-    let env_pairs = [
-        ("KODA_REMOVE_ME".to_owned(), "should_not_exist".to_owned()),
-    ];
+    let env_pairs = [("KODA_REMOVE_ME".to_owned(), "should_not_exist".to_owned())];
     let (mut child, _stdin, mut stdout, stderr) = IsolatedChild::spawn_with_options(
         &exe,
         &[],

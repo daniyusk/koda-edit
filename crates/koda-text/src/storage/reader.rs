@@ -303,10 +303,7 @@ mod tests {
     #[test]
     fn os_file_reader_reads_positionally_across_offsets() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "koda_os_reader_test_{}.txt",
-            std::process::id()
-        ));
+        let path = dir.join(format!("koda_os_reader_test_{}.txt", std::process::id()));
         let content = "linha 1\r\nlinha 2 🦀\nlinha 3 final";
         std::fs::write(&path, content).unwrap();
 
@@ -318,7 +315,9 @@ mod tests {
         assert_eq!(&buf, b"linha 2");
 
         // Leitura fora do fim deve retornar UnexpectedEof sem panic.
-        let err = reader.read_exact_at(content.len() as u64, &mut buf).unwrap_err();
+        let err = reader
+            .read_exact_at(content.len() as u64, &mut buf)
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         drop(reader);

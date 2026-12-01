@@ -419,7 +419,9 @@ impl ThemeRole {
                 "constructor" => syntax_role::CONSTRUCTOR,
                 "operator" => syntax_role::OPERATOR,
                 "punctuation_bracket" | "punctuation.bracket" => syntax_role::PUNCTUATION_BRACKET,
-                "punctuation_delimiter" | "punctuation.delimiter" => syntax_role::PUNCTUATION_DELIMITER,
+                "punctuation_delimiter" | "punctuation.delimiter" => {
+                    syntax_role::PUNCTUATION_DELIMITER
+                }
                 "attribute" => syntax_role::ATTRIBUTE,
                 "label" => syntax_role::LABEL,
                 "tag" => syntax_role::TAG,
@@ -582,93 +584,100 @@ impl Theme {
 
         Self {
             styles: [
-                Style::fg_bg(editor_fg, editor_bg),                                       // EditorBg
-                Style::fg_bg(editor_fg, editor_bg),                                       // EditorFg
-                Style::fg_bg(editor_fg, selection_bg),                                    // SelectionBg
-                Style::fg(cursor_primary),                                                // CursorPrimary
-                Style::fg(cursor_secondary),                                              // CursorSecondary
-                Style::fg_bg(gutter_fg, gutter_bg),                                       // GutterBg
-                Style::fg_bg(gutter_fg, gutter_bg),                                       // GutterFg
-                Style::fg_bg(gutter_active_fg, gutter_bg).with_attrs(StyleAttrs::BOLD),   // GutterActiveFg
-                Style::fg_bg(editor_fg, active_line_bg),                                  // ActiveLineBg
-                Style::fg_bg(pane_divider, pane_divider),                                 // PaneDivider
-                Style::fg_bg(status_fg, status_bg),                                       // StatusBarBg
-                Style::fg_bg(status_fg, status_bg),                                       // StatusBarFg
-                Style::fg_bg(preedit_fg, preedit_bg),                                     // PreeditBg
-                Style::fg_bg(preedit_fg, preedit_bg).with_attrs(StyleAttrs::UNDERLINE),   // PreeditFg
-                Style::fg(preedit_underline),                                             // PreeditUnderline
-                Style::fg(tab_indicator).with_attrs(StyleAttrs::DIM),                     // TabIndicatorFg
-                Style::fg_bg(tab_inactive_fg, tab_bar_bg),                                // TabBarBg
-                Style::fg_bg(tab_active_fg, tab_active_bg),                               // TabActiveBg
-                Style::fg_bg(tab_active_fg, tab_active_bg),                               // TabActiveFg
-                Style::fg_bg(tab_inactive_fg, tab_bar_bg),                                // TabInactiveFg
-                Style::fg(tab_accent),                                                    // TabAccent
-                Style::fg_bg(sb_track, sb_track),                                         // ScrollbarTrack
-                Style::fg_bg(sb_thumb, sb_thumb),                                         // ScrollbarThumb
-                Style::fg_bg(sb_thumb_active, sb_thumb_active),                           // ScrollbarThumbActive
-                Style::fg_bg(editor_fg, search_match),                                    // SearchMatchBg
-                Style::fg_bg(editor_fg, search_cur_bg),                                   // SearchCurrentMatchBg
-                Style::fg(search_cur_border),                                             // SearchCurrentMatchBorder
-                Style::fg_bg(editor_fg, overlay_bg),                                      // OverlayBg
-                Style::fg(overlay_border),                                                // OverlayBorder
-                Style::fg_bg(editor_fg, overlay_input_bg),                                // OverlayInputBg
-                Style::fg_bg(tab_active_fg, overlay_item_sel),                            // OverlayItemSelectedBg
-                Style::fg(overlay_match_fg).with_attrs(StyleAttrs::BOLD),                 // OverlayMatchFg
-                Style::fg(error_fg),                                                      // ErrorFg
-                Style::fg(diag_error),                                                    // DiagnosticError
-                Style::fg(diag_warning),                                                  // DiagnosticWarning
-                Style::fg(diag_info),                                                     // DiagnosticInfo
-                Style::fg(diag_hint),                                                     // DiagnosticHint
-                Style::fg_bg(inlay_fg, inlay_bg).with_attrs(StyleAttrs::ITALIC),          // InlayHintFg
-                Style::fg_bg(inlay_fg, inlay_bg),                                         // InlayHintBg
-                Style::fg_bg(editor_fg, hover_code_bg),                                   // HoverCodeBg
-                Style::fg(sig_active_fg).with_attrs(StyleAttrs::BOLD),                    // SignatureActiveParamFg
-                Style::fg_bg(Rgba8::from_hex_rgb(0x94A3B8), Rgba8::rgba(0x28, 0x33, 0x47, 0xDD)), // FoldPlaceholderFg
-                Style::fg_bg(Rgba8::from_hex_rgb(0x94A3B8), Rgba8::rgba(0x28, 0x33, 0x47, 0xDD)), // FoldPlaceholderBg
-                Style::fg(Rgba8::from_hex_rgb(0x7C899E)),                                 // FoldIndicatorFg
-                Style::fg(Rgba8::from_hex_rgb(0x22C55E)),                                 // GitGutterAdded
-                Style::fg(Rgba8::from_hex_rgb(0x3B82F6)),                                 // GitGutterModified
-                Style::fg(Rgba8::from_hex_rgb(0xEF4444)),                                 // GitGutterDeleted
-                Style::fg(Rgba8::from_hex_rgb(0x64748B)).with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)), // GitInlineBlameFg
+                Style::fg_bg(editor_fg, editor_bg),    // EditorBg
+                Style::fg_bg(editor_fg, editor_bg),    // EditorFg
+                Style::fg_bg(editor_fg, selection_bg), // SelectionBg
+                Style::fg(cursor_primary),             // CursorPrimary
+                Style::fg(cursor_secondary),           // CursorSecondary
+                Style::fg_bg(gutter_fg, gutter_bg),    // GutterBg
+                Style::fg_bg(gutter_fg, gutter_bg),    // GutterFg
+                Style::fg_bg(gutter_active_fg, gutter_bg).with_attrs(StyleAttrs::BOLD), // GutterActiveFg
+                Style::fg_bg(editor_fg, active_line_bg), // ActiveLineBg
+                Style::fg_bg(pane_divider, pane_divider), // PaneDivider
+                Style::fg_bg(status_fg, status_bg),      // StatusBarBg
+                Style::fg_bg(status_fg, status_bg),      // StatusBarFg
+                Style::fg_bg(preedit_fg, preedit_bg),    // PreeditBg
+                Style::fg_bg(preedit_fg, preedit_bg).with_attrs(StyleAttrs::UNDERLINE), // PreeditFg
+                Style::fg(preedit_underline),            // PreeditUnderline
+                Style::fg(tab_indicator).with_attrs(StyleAttrs::DIM), // TabIndicatorFg
+                Style::fg_bg(tab_inactive_fg, tab_bar_bg), // TabBarBg
+                Style::fg_bg(tab_active_fg, tab_active_bg), // TabActiveBg
+                Style::fg_bg(tab_active_fg, tab_active_bg), // TabActiveFg
+                Style::fg_bg(tab_inactive_fg, tab_bar_bg), // TabInactiveFg
+                Style::fg(tab_accent),                   // TabAccent
+                Style::fg_bg(sb_track, sb_track),        // ScrollbarTrack
+                Style::fg_bg(sb_thumb, sb_thumb),        // ScrollbarThumb
+                Style::fg_bg(sb_thumb_active, sb_thumb_active), // ScrollbarThumbActive
+                Style::fg_bg(editor_fg, search_match),   // SearchMatchBg
+                Style::fg_bg(editor_fg, search_cur_bg),  // SearchCurrentMatchBg
+                Style::fg(search_cur_border),            // SearchCurrentMatchBorder
+                Style::fg_bg(editor_fg, overlay_bg),     // OverlayBg
+                Style::fg(overlay_border),               // OverlayBorder
+                Style::fg_bg(editor_fg, overlay_input_bg), // OverlayInputBg
+                Style::fg_bg(tab_active_fg, overlay_item_sel), // OverlayItemSelectedBg
+                Style::fg(overlay_match_fg).with_attrs(StyleAttrs::BOLD), // OverlayMatchFg
+                Style::fg(error_fg),                     // ErrorFg
+                Style::fg(diag_error),                   // DiagnosticError
+                Style::fg(diag_warning),                 // DiagnosticWarning
+                Style::fg(diag_info),                    // DiagnosticInfo
+                Style::fg(diag_hint),                    // DiagnosticHint
+                Style::fg_bg(inlay_fg, inlay_bg).with_attrs(StyleAttrs::ITALIC), // InlayHintFg
+                Style::fg_bg(inlay_fg, inlay_bg),        // InlayHintBg
+                Style::fg_bg(editor_fg, hover_code_bg),  // HoverCodeBg
+                Style::fg(sig_active_fg).with_attrs(StyleAttrs::BOLD), // SignatureActiveParamFg
+                Style::fg_bg(
+                    Rgba8::from_hex_rgb(0x94A3B8),
+                    Rgba8::rgba(0x28, 0x33, 0x47, 0xDD),
+                ), // FoldPlaceholderFg
+                Style::fg_bg(
+                    Rgba8::from_hex_rgb(0x94A3B8),
+                    Rgba8::rgba(0x28, 0x33, 0x47, 0xDD),
+                ), // FoldPlaceholderBg
+                Style::fg(Rgba8::from_hex_rgb(0x7C899E)), // FoldIndicatorFg
+                Style::fg(Rgba8::from_hex_rgb(0x22C55E)), // GitGutterAdded
+                Style::fg(Rgba8::from_hex_rgb(0x3B82F6)), // GitGutterModified
+                Style::fg(Rgba8::from_hex_rgb(0xEF4444)), // GitGutterDeleted
+                Style::fg(Rgba8::from_hex_rgb(0x64748B))
+                    .with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)), // GitInlineBlameFg
                 Style::fg_bg(Rgba8::from_hex_rgb(0xCBD5E1), Rgba8::from_hex_rgb(0x111318)), // SidebarBg
-                Style::fg(Rgba8::from_hex_rgb(0xCBD5E1)),                                 // SidebarFg
+                Style::fg(Rgba8::from_hex_rgb(0xCBD5E1)), // SidebarFg
                 Style::fg_bg(Rgba8::from_hex_rgb(0xF8FAFC), Rgba8::from_hex_rgb(0x243045)), // SidebarSelectedBg
                 Style::fg_bg(Rgba8::from_hex_rgb(0xE2E8F0), Rgba8::from_hex_rgb(0x1A1F2B)), // SidebarHoverBg
-                Style::fg(Rgba8::from_hex_rgb(0x5E6A7D)).with_attrs(StyleAttrs::DIM),     // SidebarIgnoredFg
-                Style::fg(Rgba8::from_hex_rgb(0x94A3B8)).with_attrs(StyleAttrs::BOLD),    // SidebarHeaderFg
-                Style::fg(Rgba8::from_hex_rgb(0x4ADE80)).with_attrs(StyleAttrs::BOLD),    // GitStatusAdded
-                Style::fg(Rgba8::from_hex_rgb(0x60A5FA)).with_attrs(StyleAttrs::BOLD),    // GitStatusModified
-                Style::fg(Rgba8::from_hex_rgb(0xF87171)).with_attrs(StyleAttrs::BOLD),    // GitStatusDeleted
-                Style::fg(Rgba8::from_hex_rgb(0x86EFAC)).with_attrs(StyleAttrs::BOLD),    // GitStatusUntracked
-                Style::fg(Rgba8::from_hex_rgb(0xFBBF24)).with_attrs(StyleAttrs::BOLD),    // GitStatusConflict
+                Style::fg(Rgba8::from_hex_rgb(0x5E6A7D)).with_attrs(StyleAttrs::DIM), // SidebarIgnoredFg
+                Style::fg(Rgba8::from_hex_rgb(0x94A3B8)).with_attrs(StyleAttrs::BOLD), // SidebarHeaderFg
+                Style::fg(Rgba8::from_hex_rgb(0x4ADE80)).with_attrs(StyleAttrs::BOLD), // GitStatusAdded
+                Style::fg(Rgba8::from_hex_rgb(0x60A5FA)).with_attrs(StyleAttrs::BOLD), // GitStatusModified
+                Style::fg(Rgba8::from_hex_rgb(0xF87171)).with_attrs(StyleAttrs::BOLD), // GitStatusDeleted
+                Style::fg(Rgba8::from_hex_rgb(0x86EFAC)).with_attrs(StyleAttrs::BOLD), // GitStatusUntracked
+                Style::fg(Rgba8::from_hex_rgb(0xFBBF24)).with_attrs(StyleAttrs::BOLD), // GitStatusConflict
             ],
             syntax_styles: [
-                Style::fg(editor_fg),                                                     // 0: Plain
-                Style::fg(syn_comment).with_attrs(StyleAttrs::ITALIC),                    // 1: Comment
-                Style::fg(syn_comment_doc).with_attrs(StyleAttrs::ITALIC),                // 2: CommentDoc
-                Style::fg(syn_keyword),                                                   // 3: Keyword
-                Style::fg(syn_string),                                                    // 4: String
-                Style::fg(syn_escape).with_attrs(StyleAttrs::BOLD),                       // 5: StringEscape
-                Style::fg(syn_number),                                                    // 6: Number
-                Style::fg(syn_boolean),                                                   // 7: Boolean
-                Style::fg(syn_constant),                                                  // 8: Constant
-                Style::fg(syn_const_builtin),                                             // 9: ConstantBuiltin
-                Style::fg(syn_type),                                                      // 10: Type
-                Style::fg(syn_type_builtin),                                              // 11: TypeBuiltin
-                Style::fg(syn_function),                                                  // 12: Function
-                Style::fg(syn_method),                                                    // 13: FunctionMethod
-                Style::fg(syn_macro),                                                     // 14: FunctionMacro
-                Style::fg(editor_fg),                                                     // 15: Variable
-                Style::fg(syn_var_builtin).with_attrs(StyleAttrs::ITALIC),                // 16: VariableBuiltin
-                Style::fg(syn_var_param),                                                 // 17: VariableParameter
-                Style::fg(syn_property),                                                  // 18: Property
-                Style::fg(syn_constructor),                                               // 19: Constructor
-                Style::fg(syn_operator),                                                  // 20: Operator
-                Style::fg(syn_bracket),                                                   // 21: PunctuationBracket
-                Style::fg(syn_delimiter),                                                 // 22: PunctuationDelimiter
-                Style::fg(syn_attribute),                                                 // 23: Attribute
-                Style::fg(syn_label).with_attrs(StyleAttrs::ITALIC),                      // 24: Label
-                Style::fg(syn_tag),                                                       // 25: Tag
+                Style::fg(editor_fg),                                      // 0: Plain
+                Style::fg(syn_comment).with_attrs(StyleAttrs::ITALIC),     // 1: Comment
+                Style::fg(syn_comment_doc).with_attrs(StyleAttrs::ITALIC), // 2: CommentDoc
+                Style::fg(syn_keyword),                                    // 3: Keyword
+                Style::fg(syn_string),                                     // 4: String
+                Style::fg(syn_escape).with_attrs(StyleAttrs::BOLD),        // 5: StringEscape
+                Style::fg(syn_number),                                     // 6: Number
+                Style::fg(syn_boolean),                                    // 7: Boolean
+                Style::fg(syn_constant),                                   // 8: Constant
+                Style::fg(syn_const_builtin),                              // 9: ConstantBuiltin
+                Style::fg(syn_type),                                       // 10: Type
+                Style::fg(syn_type_builtin),                               // 11: TypeBuiltin
+                Style::fg(syn_function),                                   // 12: Function
+                Style::fg(syn_method),                                     // 13: FunctionMethod
+                Style::fg(syn_macro),                                      // 14: FunctionMacro
+                Style::fg(editor_fg),                                      // 15: Variable
+                Style::fg(syn_var_builtin).with_attrs(StyleAttrs::ITALIC), // 16: VariableBuiltin
+                Style::fg(syn_var_param),                                  // 17: VariableParameter
+                Style::fg(syn_property),                                   // 18: Property
+                Style::fg(syn_constructor),                                // 19: Constructor
+                Style::fg(syn_operator),                                   // 20: Operator
+                Style::fg(syn_bracket),                                    // 21: PunctuationBracket
+                Style::fg(syn_delimiter), // 22: PunctuationDelimiter
+                Style::fg(syn_attribute), // 23: Attribute
+                Style::fg(syn_label).with_attrs(StyleAttrs::ITALIC), // 24: Label
+                Style::fg(syn_tag),       // 25: Tag
             ],
         }
     }
@@ -788,13 +797,20 @@ impl Theme {
                 Style::fg_bg(inlay_fg, inlay_bg),
                 Style::fg_bg(editor_fg, hover_code_bg),
                 Style::fg(sig_active_fg).with_attrs(StyleAttrs::BOLD),
-                Style::fg_bg(Rgba8::from_hex_rgb(0x475569), Rgba8::rgba(0xE2, 0xE8, 0xF0, 0xEE)),
-                Style::fg_bg(Rgba8::from_hex_rgb(0x475569), Rgba8::rgba(0xE2, 0xE8, 0xF0, 0xEE)),
+                Style::fg_bg(
+                    Rgba8::from_hex_rgb(0x475569),
+                    Rgba8::rgba(0xE2, 0xE8, 0xF0, 0xEE),
+                ),
+                Style::fg_bg(
+                    Rgba8::from_hex_rgb(0x475569),
+                    Rgba8::rgba(0xE2, 0xE8, 0xF0, 0xEE),
+                ),
                 Style::fg(Rgba8::from_hex_rgb(0x64748B)),
                 Style::fg(Rgba8::from_hex_rgb(0x16A34A)),
                 Style::fg(Rgba8::from_hex_rgb(0x2563EB)),
                 Style::fg(Rgba8::from_hex_rgb(0xDC2626)),
-                Style::fg(Rgba8::from_hex_rgb(0x64748B)).with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)),
+                Style::fg(Rgba8::from_hex_rgb(0x64748B))
+                    .with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)),
                 Style::fg_bg(Rgba8::from_hex_rgb(0x1E293B), Rgba8::from_hex_rgb(0xF1F5F9)),
                 Style::fg(Rgba8::from_hex_rgb(0x1E293B)),
                 Style::fg_bg(Rgba8::from_hex_rgb(0x0F172A), Rgba8::from_hex_rgb(0xDBEAFE)),
@@ -944,8 +960,14 @@ mod tests {
     #[test]
     fn theme_resolves_semantic_and_syntax_roles_with_overrides() {
         let mut theme = Theme::dark();
-        assert_eq!(theme.bg_or_fg(ThemeRole::EditorBg), Rgba8::from_hex_rgb(0x16181D));
-        assert_eq!(theme.style(ThemeRole::PreeditUnderline).fg, Rgba8::from_hex_rgb(0xF59E0B));
+        assert_eq!(
+            theme.bg_or_fg(ThemeRole::EditorBg),
+            Rgba8::from_hex_rgb(0x16181D)
+        );
+        assert_eq!(
+            theme.style(ThemeRole::PreeditUnderline).fg,
+            Rgba8::from_hex_rgb(0xF59E0B)
+        );
         assert_eq!(
             theme.style(ThemeRole::Syntax(syntax_role::KEYWORD)).fg,
             Rgba8::from_hex_rgb(0xC084FC)

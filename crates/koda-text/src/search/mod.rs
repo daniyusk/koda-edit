@@ -353,7 +353,12 @@ impl SearchQuery {
         options: SearchOptions,
         cancel: SearchCancel<'_>,
     ) -> Result<SearchOutcome, SearchError> {
-        self.search_range(buffer, ByteOffset::ZERO..ByteOffset(buffer.len()), options, cancel)
+        self.search_range(
+            buffer,
+            ByteOffset::ZERO..ByteOffset(buffer.len()),
+            options,
+            cancel,
+        )
     }
 
     /// Executa busca completa sobre um [`BufferSnapshot`] imutável (ideal para thread worker).
@@ -403,9 +408,7 @@ impl SearchQuery {
             CompiledQuery::LiteralAsciiFold(finder) => {
                 search_literal_range(buffer, finder, true, byte_range, options, cancel)
             }
-            CompiledQuery::Regex(re) => {
-                search_regex_range(buffer, re, byte_range, options, cancel)
-            }
+            CompiledQuery::Regex(re) => search_regex_range(buffer, re, byte_range, options, cancel),
         }
     }
 
@@ -427,7 +430,23 @@ fn escape_regex_literal(s: &str) -> String {
     for ch in s.chars() {
         if matches!(
             ch,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~'
+            '\\' | '.'
+                | '+'
+                | '*'
+                | '?'
+                | '('
+                | ')'
+                | '|'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '^'
+                | '$'
+                | '#'
+                | '&'
+                | '-'
+                | '~'
         ) {
             out.push('\\');
         }
@@ -605,7 +624,10 @@ fn canonical_piece_boundary(
     let probe_start = raw.saturating_sub(3);
     let probe_len = raw - probe_start + 1;
     let mut tmp = [0u8; 4];
-    reader.read_exact_at(piece.file_offset + probe_start as u64, &mut tmp[..probe_len])?;
+    reader.read_exact_at(
+        piece.file_offset + probe_start as u64,
+        &mut tmp[..probe_len],
+    )?;
     let mut pos = raw;
     while pos > probe_start && (tmp[pos - probe_start] & 0xC0) == 0x80 {
         pos -= 1;
@@ -725,9 +747,9 @@ fn search_literal_range(
                 (&b[local_start..local_end], end)
             }
             CursorSegment::FilePiece(piece) => {
-                let storage = buffer
-                    .storage()
-                    .ok_or_else(|| io::Error::other("Tier2Storage ausente durante busca literal"))?;
+                let storage = buffer.storage().ok_or_else(|| {
+                    io::Error::other("Tier2Storage ausente durante busca literal")
+                })?;
                 let ring_ref = ring.get_or_insert_with(Tier2SearchRing::new);
                 let end = seg_start + piece.len();
                 let local_start = pos - seg_start;
@@ -992,9 +1014,7 @@ impl<'a> KodaSearchCursor<'a> {
     fn has_aborted(&self) -> bool {
         self.local_cancelled
             || self.local_io_error.is_some()
-            || self
-                .sink
-                .is_some_and(|s| s.has_error() || s.is_cancelled())
+            || self.sink.is_some_and(|s| s.has_error() || s.is_cancelled())
     }
 
     fn load_subwindow_containing(&mut self, abs_probe: usize) -> io::Result<()> {
@@ -1019,9 +1039,10 @@ impl<'a> KodaSearchCursor<'a> {
                 Ok(())
             }
             CursorSegment::FilePiece(piece) => {
-                let storage = self.buffer.storage().ok_or_else(|| {
-                    io::Error::other("Tier2Storage ausente em KodaSearchCursor")
-                })?;
+                let storage = self
+                    .buffer
+                    .storage()
+                    .ok_or_else(|| io::Error::other("Tier2Storage ausente em KodaSearchCursor"))?;
                 let local_probe = abs_probe.saturating_sub(seg_start);
                 let mut sub_idx = if piece.len() <= SEARCH_RING_SLOT_BYTES {
                     0
@@ -1076,9 +1097,10 @@ impl<'a> KodaSearchCursor<'a> {
                 Ok(())
             }
             CursorSegment::FilePiece(piece) => {
-                let storage = self.buffer.storage().ok_or_else(|| {
-                    io::Error::other("Tier2Storage ausente em KodaSearchCursor")
-                })?;
+                let storage = self
+                    .buffer
+                    .storage()
+                    .ok_or_else(|| io::Error::other("Tier2Storage ausente em KodaSearchCursor"))?;
                 let reader = storage.get_reader(FileId(piece.file_id))?;
                 let s0 = canonical_piece_boundary(reader.as_ref(), piece, sub_idx)?;
                 let s1 = canonical_piece_boundary(reader.as_ref(), piece, sub_idx + 1)?;
@@ -1968,13 +1990,8 @@ fn stream_regex_replace_to_writer<W: io::Write>(
         }
 
         if m.start() > last_end {
-            let copied = write_range_bypass_lru(
-                buffer,
-                &mut aux_ring,
-                last_end..m.start(),
-                writer,
-                cancel,
-            )?;
+            let copied =
+                write_range_bypass_lru(buffer, &mut aux_ring, last_end..m.start(), writer, cancel)?;
             bytes_written = bytes_written.saturating_add(copied);
         }
 

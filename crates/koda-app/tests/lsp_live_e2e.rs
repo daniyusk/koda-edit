@@ -421,7 +421,11 @@ fn live_rust_analyzer_undercurls_typing_tracking_and_520mib_offline_gate() {
         },
         &measurer,
     );
-    assert!(!big_effs.iter().any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::LspOpen { .. }))));
+    assert!(
+        !big_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::LspOpen { .. })))
+    );
     let big_doc_id = editor.workspace().active_document_id().expect("big doc");
     assert_eq!(
         editor
@@ -445,10 +449,7 @@ fn live_rust_analyzer_undercurls_typing_tracking_and_520mib_offline_gate() {
 #[test]
 #[ignore = "requer rust-analyzer instalado no PATH"]
 fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
-    let ws_dir = std::env::temp_dir().join(format!(
-        "koda_phase43_ra_e2e_{}",
-        std::process::id()
-    ));
+    let ws_dir = std::env::temp_dir().join(format!("koda_phase43_ra_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&ws_dir);
     std::fs::create_dir_all(ws_dir.join("src")).expect("mkdir src");
 
@@ -503,8 +504,7 @@ fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
     while Instant::now() < deadline {
         let kinds = pump_worker_events(&pool, &mut editor, &measurer);
         if init_ms == 0.0
-            && (editor.lsp_encoding_for_language("rust")
-                == koda_core::LspPositionEncoding::Utf8
+            && (editor.lsp_encoding_for_language("rust") == koda_core::LspPositionEncoding::Utf8
                 || !kinds.is_empty())
         {
             init_ms = t_start.elapsed().as_secs_f64() * 1000.0;
@@ -571,8 +571,11 @@ fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
 
     // 2. Valida Hover em `compute_total`.
     let call_off = main_src.find("compute_total").expect("call_off") + 3;
-    editor.workspace_mut().view_mut(main_view_id).expect("v").selections =
-        SelectionSet::point(ByteOffset(call_off));
+    editor
+        .workspace_mut()
+        .view_mut(main_view_id)
+        .expect("v")
+        .selections = SelectionSet::point(ByteOffset(call_off));
     let mut t_hover = Instant::now();
     let effs = editor.dispatch(InputEvent::Action(Action::LspHover), &measurer);
     forward_core_effects(&pool, effs);
@@ -622,13 +625,21 @@ fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
     // Fecha a aba de `helper.rs` para garantir que ela volte a ficar FECHADA no teste de Rename multi-arquivo!
     let close_effs = editor.dispatch(InputEvent::Action(Action::CloseTab), &measurer);
     forward_core_effects(&pool, close_effs);
-    assert!(editor.workspace().find_document_by_path(&helper_path).is_none());
+    assert!(
+        editor
+            .workspace()
+            .find_document_by_path(&helper_path)
+            .is_none()
+    );
 
     // 4. Valida Autocomplete + filtragem fuzzy `frizbee` + `completionItem/resolve` (auto-import `HashMap`) + 1 Undo!
     let hashm_end = main_src.find("HashM").expect("HashM") + 5;
     let active_vid = editor.workspace().active_view_id().expect("vid");
-    editor.workspace_mut().view_mut(active_vid).expect("v").selections =
-        SelectionSet::point(ByteOffset(hashm_end));
+    editor
+        .workspace_mut()
+        .view_mut(active_vid)
+        .expect("v")
+        .selections = SelectionSet::point(ByteOffset(hashm_end));
     let t_comp = Instant::now();
     let effs = editor.dispatch(InputEvent::Action(Action::LspCompletion), &measurer);
     forward_core_effects(&pool, effs);
@@ -733,8 +744,11 @@ fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
 
     // 6. Valida Rename multi-arquivo transacional (`F2`).
     let active_vid = editor.workspace().active_view_id().expect("vid");
-    editor.workspace_mut().view_mut(active_vid).expect("v").selections =
-        SelectionSet::point(ByteOffset(call_off));
+    editor
+        .workspace_mut()
+        .view_mut(active_vid)
+        .expect("v")
+        .selections = SelectionSet::point(ByteOffset(call_off));
     let t_ren = Instant::now();
     let effs = editor.dispatch(InputEvent::Action(Action::LspRename), &measurer);
     forward_core_effects(&pool, effs);

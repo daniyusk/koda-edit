@@ -179,8 +179,8 @@ mod editing_and_fragmentation {
         bencher
             .with_inputs(|| (base.clone(), sel_base.clone()))
             .bench_local_values(|(mut buf, mut sel)| {
-                let tx = Transaction::replace_selection(&buf, &sel, "koda_")
-                    .expect("tx 100 cursors");
+                let tx =
+                    Transaction::replace_selection(&buf, &sel, "koda_").expect("tx 100 cursors");
                 let res = tx.apply(&mut buf, &mut sel, None).expect("apply");
                 black_box((buf.len(), res.events.len()))
             });
@@ -456,13 +456,8 @@ mod marks_search_and_bulk_replace {
     fn mark_tree_10k_insert_splice_and_query(bencher: Bencher) {
         let mut base = MarkTree::new();
         for i in 0..10_000usize {
-            base.insert(
-                i * 32..i * 32 + 16,
-                (i % 8) as u8,
-                Bias::Left,
-                Bias::Right,
-            )
-            .expect("insert");
+            base.insert(i * 32..i * 32 + 16, (i % 8) as u8, Bias::Left, Bias::Right)
+                .expect("insert");
         }
         let mut out = Vec::with_capacity(64);
         bencher

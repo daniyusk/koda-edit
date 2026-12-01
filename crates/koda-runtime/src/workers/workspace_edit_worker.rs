@@ -21,9 +21,7 @@ use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
-use koda_core::{
-    LspPositionEncoding, LspResourceOp, LspTextDocumentEdit, lsp_range_to_byte_range,
-};
+use koda_core::{LspPositionEncoding, LspResourceOp, LspTextDocumentEdit, lsp_range_to_byte_range};
 use koda_text::TextBuffer;
 
 use crate::CoalescedWaker;
@@ -150,7 +148,10 @@ fn prepare_transaction(
                 ignore_if_exists,
             } => {
                 if path.exists() && !overwrite && !ignore_if_exists {
-                    return Err(format!("CreateFile target already exists: {}", path.display()));
+                    return Err(format!(
+                        "CreateFile target already exists: {}",
+                        path.display()
+                    ));
                 }
             }
             LspResourceOp::RenameFile {
@@ -160,7 +161,10 @@ fn prepare_transaction(
                 ignore_if_exists,
             } => {
                 if !old_path.exists() {
-                    return Err(format!("RenameFile source not found: {}", old_path.display()));
+                    return Err(format!(
+                        "RenameFile source not found: {}",
+                        old_path.display()
+                    ));
                 }
                 if new_path.exists() && !overwrite && !ignore_if_exists {
                     return Err(format!(
@@ -188,10 +192,11 @@ fn prepare_transaction(
             tx.cleanup_temps();
             format!("failed to read {}: {err}", doc_edit.path.display())
         })?;
-        let patched = apply_edits_end_to_start(&original, &doc_edit.edits, encoding).map_err(|e| {
-            tx.cleanup_temps();
-            format!("{}: {e}", doc_edit.path.display())
-        })?;
+        let patched =
+            apply_edits_end_to_start(&original, &doc_edit.edits, encoding).map_err(|e| {
+                tx.cleanup_temps();
+                format!("{}: {e}", doc_edit.path.display())
+            })?;
 
         let tmp_path = sibling_temp_path(&doc_edit.path, pid, tx_id, idx);
         let write_res = (|| -> std::io::Result<()> {
@@ -382,16 +387,16 @@ mod tests {
 
     #[test]
     fn closed_file_two_stage_prepare_commit_rollback_and_resource_ops() {
-        let dir = std::env::temp_dir().join(format!(
-            "koda_wsedit_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("koda_wsedit_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
 
         let file_a = dir.join("closed.rs");
-        fs::write(&file_a, "let a = \"😀\";\nfn old_fn() {}\nfn call() { old_fn(); }\n")
-            .expect("write closed.rs");
+        fs::write(
+            &file_a,
+            "let a = \"😀\";\nfn old_fn() {}\nfn call() { old_fn(); }\n",
+        )
+        .expect("write closed.rs");
 
         // 1. Prepare + Commit: renomeia `old_fn` -> `new_fn` em 2 locais (ordem fim -> início) + CreateFile.
         let created = dir.join("extra.rs");
@@ -418,7 +423,11 @@ mod tests {
         let mut tx =
             prepare_transaction(1, LspPositionEncoding::Utf16, &edits, &ops).expect("prepare");
         // Antes do commit, o arquivo original NÃO mudou e `extra.rs` NÃO existe!
-        assert!(fs::read_to_string(&file_a).expect("read").contains("old_fn"));
+        assert!(
+            fs::read_to_string(&file_a)
+                .expect("read")
+                .contains("old_fn")
+        );
         assert!(!created.exists());
 
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));

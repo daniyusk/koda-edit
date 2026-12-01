@@ -32,9 +32,7 @@ use koda_process::{
     ResponseError, StderrRingBuffer, StdioTransport, TransportConfig, TransportEvent,
     WritePriority, error_codes,
 };
-use koda_text::{
-    Bias, BufferSnapshot, ByteOffset, MAX_MARKS_PER_PLUGIN_PER_DOC, PluginMarkSpec,
-};
+use koda_text::{Bias, BufferSnapshot, ByteOffset, MAX_MARKS_PER_PLUGIN_PER_DOC, PluginMarkSpec};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -42,7 +40,6 @@ use sha2::{Digest, Sha256};
 
 use crate::capability::{CapabilityError, CapabilityGuard, build_sanitized_env};
 use crate::manifest::{PluginCapabilities, is_forbidden_shell_or_batch};
-use crate::trust::WorkspaceTrustState;
 use crate::reader::{
     ERR_CAPABILITY_DENIED, ERR_EXEC_DENIED, ERR_GIT_DENIED, ERR_INVALID_ARG, ERR_INVALID_UTF8,
     ERR_IO, ERR_LIMIT_EXCEEDED, ERR_READ_BUDGET_EXCEEDED, ERR_UNTRUSTED_WORKSPACE,
@@ -50,6 +47,7 @@ use crate::reader::{
     MAX_READ_BUDGET_PER_CALL, MAX_RESPONSE_BYTES, MAX_SLICE_BYTES, PaginatedBufferReader,
     PaginatedReadError,
 };
+use crate::trust::WorkspaceTrustState;
 
 /// Versão do protocolo RPC de plugins persistentes `stdio`.
 pub const STDIO_PROTOCOL_VERSION: u32 = 1;
@@ -278,11 +276,7 @@ impl fmt::Display for StdioPluginError {
                 exit_code,
                 stderr_tail,
             } => {
-                let tail = stderr_tail
-                    .last()
-                    .map(String::as_str)
-                    .unwrap_or("")
-                    .trim();
+                let tail = stderr_tail.last().map(String::as_str).unwrap_or("").trim();
                 match (exit_code, tail.is_empty()) {
                     (Some(code), false) => {
                         write!(f, "stdio plugin exited unexpectedly (code {code}): {tail}")
@@ -722,7 +716,10 @@ impl StdioInvocationState {
         if end > snap.buffer().len() {
             return Err((
                 ERR_INVALID_ARG,
-                format!("edit end {end} exceeds document length {}", snap.buffer().len()),
+                format!(
+                    "edit end {end} exceeds document length {}",
+                    snap.buffer().len()
+                ),
             ));
         }
         match (
@@ -737,11 +734,15 @@ impl StdioInvocationState {
                 ));
             }
             _ => {
-                return Err((ERR_IO, "failed to validate edit boundary on Tier 2 buffer".to_owned()));
+                return Err((
+                    ERR_IO,
+                    "failed to validate edit boundary on Tier 2 buffer".to_owned(),
+                ));
             }
         }
         self.staged_edit_insert_bytes += text.len();
-        self.staged_edits.push((start..end, CompactString::new(text)));
+        self.staged_edits
+            .push((start..end, CompactString::new(text)));
         Ok(())
     }
 
@@ -774,7 +775,10 @@ impl StdioInvocationState {
         if mark.end > doc_len || u32::try_from(mark.end - mark.start).is_err() {
             return Err((
                 ERR_INVALID_ARG,
-                format!("mark range {}..{} out of document bounds", mark.start, mark.end),
+                format!(
+                    "mark range {}..{} out of document bounds",
+                    mark.start, mark.end
+                ),
             ));
         }
         let start_bias = if (mark.bias_flags & 1) != 0 {
@@ -974,11 +978,8 @@ impl StdioBackend {
         }
 
         // 2. Validação rigorosa do executável (anti-shell, anti-.bat/.cmd, anti-.git, SHA-256).
-        let canonical_program = validate_stdio_executable(
-            request.program,
-            request.args,
-            request.expected_sha256,
-        )?;
+        let canonical_program =
+            validate_stdio_executable(request.program, request.args, request.expected_sha256)?;
         let cwd = resolve_safe_cwd(request.workspace_root.as_deref(), &canonical_program)?;
 
         let pool_key = StdioPoolKey {
@@ -1037,12 +1038,7 @@ impl StdioBackend {
         );
         let mut state = StdioInvocationState::new(request.snapshot, request.selections, guard);
 
-        let invoke_res = self.run_invoke_exchange(
-            &mut proc,
-            request.command,
-            &mut state,
-            timeout,
-        );
+        let invoke_res = self.run_invoke_exchange(&mut proc, request.command, &mut state, timeout);
 
         match invoke_res {
             Ok(return_code) => {
@@ -1327,7 +1323,12 @@ impl StdioBackend {
             let shutdown_id = self.alloc_id();
             if proc
                 .transport
-                .send_request::<()>(shutdown_id.clone(), methods::SHUTDOWN, None, WritePriority::High)
+                .send_request::<()>(
+                    shutdown_id.clone(),
+                    methods::SHUTDOWN,
+                    None,
+                    WritePriority::High,
+                )
                 .is_ok()
             {
                 let shutdown_deadline = Instant::now() + self.shutdown_timeout;
@@ -1411,7 +1412,8 @@ fn handle_reverse_hostcall(
             let parsed = match params.decode::<ReadRangeParams>() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
+                    let _ =
+                        transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
                     return;
                 }
             };
@@ -1467,7 +1469,8 @@ fn handle_reverse_hostcall(
             let parsed = match params.decode::<WireEditInput>() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
+                    let _ =
+                        transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
                     return;
                 }
             };
@@ -1484,7 +1487,8 @@ fn handle_reverse_hostcall(
             let parsed = match params.decode::<WireMarkInput>() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
+                    let _ =
+                        transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
                     return;
                 }
             };
@@ -1501,7 +1505,8 @@ fn handle_reverse_hostcall(
             let parsed = match params.decode::<FsReadParams>() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
+                    let _ =
+                        transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
                     return;
                 }
             };
@@ -1549,7 +1554,8 @@ fn handle_reverse_hostcall(
             let parsed = match params.decode::<ExecCmdParams>() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
+                    let _ =
+                        transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
                     return;
                 }
             };
@@ -1588,7 +1594,8 @@ fn handle_reverse_hostcall(
             let parsed = match params.decode::<SetResponseParams>() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
+                    let _ =
+                        transport.send_response_err(id, error_codes::INVALID_PARAMS, e.to_string());
                     return;
                 }
             };
@@ -2068,7 +2075,10 @@ pub mod msgpack_wire {
             })
         }
 
-        pub(super) fn recv_deadline(&self, deadline: Instant) -> Result<IncomingRpc, RecvTimeoutError> {
+        pub(super) fn recv_deadline(
+            &self,
+            deadline: Instant,
+        ) -> Result<IncomingRpc, RecvTimeoutError> {
             self.rx.recv_deadline(deadline)
         }
 

@@ -500,7 +500,8 @@ impl DisplayMap {
         let first_logical_row: u32;
 
         if align_bottom {
-            let anchor_line = buf.try_local_line_range_at(clamped, COMPACT_LINE_THRESHOLD_BYTES * 2)?;
+            let anchor_line =
+                buf.try_local_line_range_at(clamped, COMPACT_LINE_THRESHOLD_BYTES * 2)?;
             let win_end = anchor_line.end;
             let raw_win_start = anchor_line.start.0.saturating_sub(LOCAL_WINDOW_BYTES);
             let win_start = buf.try_ceil_char_boundary(ByteOffset(raw_win_start))?;
@@ -550,9 +551,13 @@ impl DisplayMap {
             first_logical_row = anchor_est_row.saturating_sub(count_before_anchor);
             line_ranges = rev_ranges;
         } else {
-            let anchor_line = buf.try_local_line_range_at(clamped, COMPACT_LINE_THRESHOLD_BYTES * 2)?;
+            let anchor_line =
+                buf.try_local_line_range_at(clamped, COMPACT_LINE_THRESHOLD_BYTES * 2)?;
             let win_start = anchor_line.start;
-            let raw_win_end = win_start.0.saturating_add(LOCAL_WINDOW_BYTES).min(total_len);
+            let raw_win_end = win_start
+                .0
+                .saturating_add(LOCAL_WINDOW_BYTES)
+                .min(total_len);
             let win_end = buf.try_floor_char_boundary(ByteOffset(raw_win_end))?;
 
             self.scratch.clear();
@@ -579,7 +584,8 @@ impl DisplayMap {
                         break;
                     }
                 } else {
-                    let content_end = if bytes.len() > cursor_rel && bytes[bytes.len() - 1] == b'\r' {
+                    let content_end = if bytes.len() > cursor_rel && bytes[bytes.len() - 1] == b'\r'
+                    {
                         bytes.len() - 1
                     } else {
                         bytes.len()
@@ -938,13 +944,12 @@ impl DisplayMap {
                 WrapRegime::FastVirtualized => {
                     metrics.giant_rows_virtualized += 1;
                     let num_segments = line_len.div_ceil(FAST_WRAP_SEGMENT_BYTES);
-                    let (mut seg_idx, mut local_skip) =
-                        WrapMap::estimate_fast_segment_for_subrow(
-                            line_len,
-                            skip_subrows,
-                            wrap_width,
-                            measurer,
-                        );
+                    let (mut seg_idx, mut local_skip) = WrapMap::estimate_fast_segment_for_subrow(
+                        line_len,
+                        skip_subrows,
+                        wrap_width,
+                        measurer,
+                    );
                     let mut subrow_cursor = skip_subrows.saturating_sub(local_skip);
 
                     while seg_idx < num_segments && rows.len() < max_rows {
@@ -1440,10 +1445,11 @@ impl DisplayMap {
             }
         }
 
-        let fallback = rows.last().map_or(
-            DisplayPoint::new(fold_row, 0, 0.0),
-            |r| DisplayPoint::new(fold_row, r.wrap_subrow, r.x_end),
-        );
+        let fallback = rows
+            .last()
+            .map_or(DisplayPoint::new(fold_row, 0, 0.0), |r| {
+                DisplayPoint::new(fold_row, r.wrap_subrow, r.x_end)
+            });
         Ok(fallback)
     }
 
@@ -2001,7 +2007,10 @@ fn emit_folded_visible_segment<M: TextMeasurer>(
 
     let mut rel_pos = 0usize;
     for &(anchor, id, bias, ref label) in seg_inlays.iter() {
-        let mut rel_anchor = anchor.0.saturating_sub(seg_range.start.0).min(scratch.len());
+        let mut rel_anchor = anchor
+            .0
+            .saturating_sub(seg_range.start.0)
+            .min(scratch.len());
         while rel_anchor > 0 && !scratch.is_char_boundary(rel_anchor) {
             rel_anchor -= 1;
         }
@@ -2175,12 +2184,8 @@ fn project_giant_nowrap_row_into<M: TextMeasurer>(
         .saturating_add(est_col_bytes)
         .min(line_range.end.0);
 
-    let window_start = align_to_grapheme_floor(
-        buf,
-        ByteOffset(raw_start),
-        line_range.start,
-        line_range.end,
-    )?;
+    let window_start =
+        align_to_grapheme_floor(buf, ByteOffset(raw_start), line_range.start, line_range.end)?;
     let anchor_x = ((window_start.0 - line_range.start.0) as f32) * cell_w;
 
     if window_start >= line_range.end {

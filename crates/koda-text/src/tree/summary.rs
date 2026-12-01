@@ -55,7 +55,10 @@ pub struct Point {
 
 impl Point {
     /// Origem do documento (`row: 0, col_byte: 0`).
-    pub const ZERO: Self = Self { row: 0, col_byte: 0 };
+    pub const ZERO: Self = Self {
+        row: 0,
+        col_byte: 0,
+    };
 
     /// Cria um novo [`Point`] a partir de linha e coluna em bytes.
     #[inline]
@@ -184,8 +187,12 @@ impl PieceSummary {
         };
 
         let crossing_bytes = self.last_line_bytes.saturating_add(rhs.first_line_bytes);
-        let (longest_row, longest_row_bytes) =
-            better_longest_row(self.longest_row, self.longest_row_bytes, self.lines, crossing_bytes);
+        let (longest_row, longest_row_bytes) = better_longest_row(
+            self.longest_row,
+            self.longest_row_bytes,
+            self.lines,
+            crossing_bytes,
+        );
         let (longest_row, longest_row_bytes) = better_longest_row(
             longest_row,
             longest_row_bytes,
@@ -364,8 +371,12 @@ impl TextSummary {
         // 2. Linha que cruza a fronteira no índice `self.lines`;
         // 3. Maior linha em `rhs`, deslocada em `self.lines`.
         let crossing_bytes = self.last_line_bytes.saturating_add(rhs.first_line_bytes);
-        let (longest_row, longest_row_bytes) =
-            better_longest_row(self.longest_row, self.longest_row_bytes, self.lines, crossing_bytes);
+        let (longest_row, longest_row_bytes) = better_longest_row(
+            self.longest_row,
+            self.longest_row_bytes,
+            self.lines,
+            crossing_bytes,
+        );
         let (longest_row, longest_row_bytes) = better_longest_row(
             longest_row,
             longest_row_bytes,
@@ -505,7 +516,10 @@ mod tests {
         let left_tie = TextSummary::from_str_slice("abcd\nef");
         let right_tie = TextSummary::from_str_slice("gh\nijkl");
         let combined_tie = left_tie + right_tie;
-        assert_eq!(combined_tie, TextSummary::from_str_slice("abcd\nefgh\nijkl"));
+        assert_eq!(
+            combined_tie,
+            TextSummary::from_str_slice("abcd\nefgh\nijkl")
+        );
         assert_eq!(combined_tie.longest_row, 0);
         assert_eq!(combined_tie.longest_row_bytes, 4);
     }

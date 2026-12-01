@@ -181,7 +181,10 @@ fn pty_interactive_write_resize_and_shutdown_kills_without_deadlock_or_orphans()
         "shutdown took too long (possible ConPTY deadlock)"
     );
     assert!(
-        process.try_wait().expect("try_wait after shutdown").is_some(),
+        process
+            .try_wait()
+            .expect("try_wait after shutdown")
+            .is_some(),
         "child process must be reaped after shutdown"
     );
 

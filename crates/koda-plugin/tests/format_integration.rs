@@ -36,16 +36,107 @@ fn main() {
         return;
     }
 
-    test_stdin_formatter_preserves_cursor_and_marks();
-    test_file_formatter_uses_same_dir_temp_file_and_cleans_up_raii();
-    test_format_range_native_and_diff_clamping();
-    test_timeout_kills_hung_formatter_and_grandchild_zero_orphans();
-    test_cancellation_aborts_hung_formatter_zero_orphans();
-    test_stderr_flood_no_pipe_deadlock_and_64kib_cap();
-    test_stdout_overflow_aborts_cleanly();
-    test_lsp_lazy_and_multi_edit_refinement();
+    let tests: &[(&str, fn())] = &[
+        (
+            "stdin_formatter_preserves_cursor_and_marks",
+            test_stdin_formatter_preserves_cursor_and_marks,
+        ),
+        (
+            "file_formatter_uses_same_dir_temp_file_and_cleans_up_raii",
+            test_file_formatter_uses_same_dir_temp_file_and_cleans_up_raii,
+        ),
+        (
+            "format_range_native_and_diff_clamping",
+            test_format_range_native_and_diff_clamping,
+        ),
+        (
+            "timeout_kills_hung_formatter_and_grandchild_zero_orphans",
+            test_timeout_kills_hung_formatter_and_grandchild_zero_orphans,
+        ),
+        (
+            "cancellation_aborts_hung_formatter_zero_orphans",
+            test_cancellation_aborts_hung_formatter_zero_orphans,
+        ),
+        (
+            "stderr_flood_no_pipe_deadlock_and_64kib_cap",
+            test_stderr_flood_no_pipe_deadlock_and_64kib_cap,
+        ),
+        (
+            "stdout_overflow_aborts_cleanly",
+            test_stdout_overflow_aborts_cleanly,
+        ),
+        (
+            "lsp_lazy_and_multi_edit_refinement",
+            test_lsp_lazy_and_multi_edit_refinement,
+        ),
+    ];
 
-    println!("format_integration: all 8 tests passed");
+    run_libtest_harness("format_integration", &args[1..], tests);
+}
+
+fn run_libtest_harness(suite: &str, raw_args: &[String], tests: &[(&str, fn())]) {
+    let mut list = false;
+    let mut ignored_only = false;
+    let mut exact = false;
+    let mut filters = Vec::new();
+    let mut skips = Vec::new();
+    let mut iter = raw_args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--ignored" => ignored_only = true,
+            "--exact" => exact = true,
+            "--skip" => {
+                if let Some(v) = iter.next() {
+                    skips.push(v.as_str());
+                }
+            }
+            "--format" | "--color" | "--test-threads" | "--logfile" => {
+                let _ = iter.next();
+            }
+            "--" => {
+                filters.extend(iter.map(String::as_str));
+                break;
+            }
+            a if a.starts_with('-') => {}
+            _ => filters.push(arg.as_str()),
+        }
+    }
+
+    let matches = |name: &str, needle: &str| {
+        if exact {
+            name == needle
+        } else {
+            name.contains(needle)
+        }
+    };
+    let selected = |name: &str| {
+        !ignored_only
+            && (filters.is_empty() || filters.iter().any(|f| matches(name, f)))
+            && !skips.iter().any(|s| matches(name, s))
+    };
+
+    if list {
+        for &(name, _) in tests {
+            if selected(name) {
+                println!("{name}: test");
+            }
+        }
+        return;
+    }
+
+    let mut passed = 0usize;
+    for &(name, func) in tests {
+        if !selected(name) {
+            continue;
+        }
+        print!("test {suite}::{name} ... ");
+        let _ = io::stdout().flush();
+        func();
+        println!("ok");
+        passed += 1;
+    }
+    println!("test result: ok. {passed} passed; 0 failed");
 }
 
 // ============================================================================
@@ -208,11 +299,7 @@ fn has_koda_fmt_temp_file(dir: &Path) -> bool {
     fs::read_dir(dir)
         .expect("read_dir")
         .filter_map(Result::ok)
-        .any(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(".koda-fmt-")
-        })
+        .any(|e| e.file_name().to_string_lossy().starts_with(".koda-fmt-"))
 }
 
 // ============================================================================
@@ -252,10 +339,19 @@ fn test_stdin_formatter_preserves_cursor_and_marks() {
         )
         .expect("insert mark");
 
-    apply_bulk_changeset(&mut buf, &outcome.changeset, Some(&mut sel), None, Some(&mut marks))
-        .expect("apply");
+    apply_bulk_changeset(
+        &mut buf,
+        &outcome.changeset,
+        Some(&mut sel),
+        None,
+        Some(&mut marks),
+    )
+    .expect("apply");
     let after = buf.to_string();
-    assert_eq!(after, "fn demo() {\n    let alpha = 1;\n    let beta = 2;\n}\n");
+    assert_eq!(
+        after,
+        "fn demo() {\n    let alpha = 1;\n    let beta = 2;\n}\n"
+    );
 
     let new_cursor = sel.primary().head.0;
     assert_eq!(&after[new_cursor..new_cursor + 5], "alpha");
@@ -313,7 +409,10 @@ fn test_file_formatter_uses_same_dir_temp_file_and_cleans_up_raii() {
         &FormatRunOptions::default(),
     )
     .expect_err("expected non-zero exit");
-    assert!(matches!(err, FormatError::NonZeroExit { code: Some(1), .. }));
+    assert!(matches!(
+        err,
+        FormatError::NonZeroExit { code: Some(1), .. }
+    ));
     assert!(
         !has_koda_fmt_temp_file(&dir),
         "temp file leaked after failed format"
@@ -516,9 +615,7 @@ fn test_stdout_overflow_aborts_cleanly() {
     assert!(
         matches!(
             res,
-            Err(FormatError::OutputLimitExceeded {
-                limit_bytes: 32768
-            })
+            Err(FormatError::OutputLimitExceeded { limit_bytes: 32768 })
         ),
         "expected OutputLimitExceeded, got {res:?}"
     );
@@ -540,7 +637,10 @@ fn test_lsp_lazy_and_multi_edit_refinement() {
     apply_bulk_changeset(&mut buf, &cs, Some(&mut sel), None, None).expect("apply");
     let after = buf.to_string();
     assert_eq!(after, formatted);
-    assert_eq!(&after[sel.primary().head.0..sel.primary().head.0 + 3], "lhs");
+    assert_eq!(
+        &after[sel.primary().head.0..sel.primary().head.0 + 3],
+        "lhs"
+    );
 
     // 2. Resposta LSP já formatada (NoOp) retorna `Ok(None)`.
     let snap2 = BufferSnapshot::from_buffer(&buf, 2);

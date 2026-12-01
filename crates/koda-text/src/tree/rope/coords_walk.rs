@@ -84,7 +84,12 @@ pub(super) fn sum_piece_utf16_bypass_lru(
     if let Some(cached) = storage.lookup_cached_piece_summary(piece) {
         return Ok(cached.utf16_units);
     }
-    count_span_utf16_bypass_lru(storage, FileId(piece.file_id), piece.file_offset, piece.len())
+    count_span_utf16_bypass_lru(
+        storage,
+        FileId(piece.file_id),
+        piece.file_offset,
+        piece.len(),
+    )
 }
 
 fn sum_leaf_utf16_bypass_lru(leaf: &LeafNode, storage: &Tier2Storage) -> io::Result<usize> {
@@ -248,7 +253,8 @@ pub(super) fn walk_offset_metrics(
     }
 
     let require_storage = || {
-        storage.ok_or_else(|| io::Error::other("Tier2Storage ausente para folha LeafNode::FilePieces"))
+        storage
+            .ok_or_else(|| io::Error::other("Tier2Storage ausente para folha LeafNode::FilePieces"))
     };
 
     let mut remaining = offset.0;
@@ -359,7 +365,8 @@ pub(super) fn utf16_units_prefix_bypass_lru(
         return Ok(root.summary().utf16_units);
     }
     let require_storage = || {
-        storage.ok_or_else(|| io::Error::other("Tier2Storage ausente para folha LeafNode::FilePieces"))
+        storage
+            .ok_or_else(|| io::Error::other("Tier2Storage ausente para folha LeafNode::FilePieces"))
     };
 
     let mut acc = 0usize;
@@ -610,9 +617,9 @@ fn find_target_in_leaf(
                 Some(Some(exact)) => Ok(Some(exact)),
                 Some(None) => {
                     let text = leaf.as_inline_str().expect("variante Inline");
-                    Ok(Some(target.scan_in_str(
-                        text, *cur_bytes, *cur_row, *cur_col,
-                    )))
+                    Ok(Some(
+                        target.scan_in_str(text, *cur_bytes, *cur_row, *cur_col),
+                    ))
                 }
                 None => Ok(None),
             }

@@ -361,10 +361,8 @@ impl SelectionSet {
             } else {
                 dp.x
             };
-            let next_head = display_map.display_to_buffer(
-                DisplayPoint::new(target_row, 0, target_x),
-                measurer,
-            )?;
+            let next_head = display_map
+                .display_to_buffer(DisplayPoint::new(target_row, 0, target_x), measurer)?;
             let next_anchor = if extend { r.anchor } else { next_head };
             next_ranges.push(Range::new(next_anchor, next_head));
         }

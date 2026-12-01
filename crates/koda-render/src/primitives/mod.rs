@@ -336,8 +336,10 @@ mod tests {
         assert!((curl_1x.undercurl_phase_offset_px() - 3.5).abs() < 1e-4);
         assert_eq!(bytemuck::bytes_of(&curl_1x).len(), 32);
 
-        let del_tri =
-            QuadInstance::git_delete_triangle([40.0, 12.0, 6.0, 8.0], Rgba8::from_hex_rgb(0xEF4444));
+        let del_tri = QuadInstance::git_delete_triangle(
+            [40.0, 12.0, 6.0, 8.0],
+            Rgba8::from_hex_rgb(0xEF4444),
+        );
         assert!(del_tri.is_git_delete_triangle());
         assert!(!del_tri.is_undercurl());
         assert_eq!(del_tri.flags(), QUAD_FLAG_GIT_DELETE_TRIANGLE);

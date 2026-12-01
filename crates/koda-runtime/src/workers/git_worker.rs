@@ -232,7 +232,8 @@ pub(crate) fn run_git_worker(
                     blame_cache: BlameLruCache::default(),
                 });
 
-                let need_load = force_reload_base || entry.path != path || entry.base_blob.is_none();
+                let need_load =
+                    force_reload_base || entry.path != path || entry.base_blob.is_none();
                 if need_load {
                     entry.path = path.clone();
                     match backend.read_base_blob(&doc_repo, &rel_path, trust, max_bytes) {

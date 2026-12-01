@@ -314,7 +314,9 @@ fn apply_cached_summaries_to_internal(
         if Arc::strong_count(node_arc) == 1 {
             let node = Arc::make_mut(node_arc);
             let child_updated = match &mut node.children {
-                ChildArray::Leaf(leaves) => apply_cached_summaries_to_leaf(&mut leaves[idx], storage),
+                ChildArray::Leaf(leaves) => {
+                    apply_cached_summaries_to_leaf(&mut leaves[idx], storage)
+                }
                 ChildArray::Internal(nodes) => {
                     apply_cached_summaries_to_internal(&mut nodes[idx], storage)
                 }

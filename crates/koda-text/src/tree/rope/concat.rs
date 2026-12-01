@@ -429,7 +429,10 @@ fn join_internals(left: Arc<InternalNode>, right: Arc<InternalNode>) -> JoinOutc
                     all.push(b);
                     let (l_vec, r_vec) = split_overfull_arrayvec(all);
                     *left_node = InternalNode::from_internals(height, l_vec);
-                    JoinOutcome::Split(left_arc, Arc::new(InternalNode::from_internals(height, r_vec)))
+                    JoinOutcome::Split(
+                        left_arc,
+                        Arc::new(InternalNode::from_internals(height, r_vec)),
+                    )
                 }
             }
         }

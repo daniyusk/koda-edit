@@ -29,9 +29,9 @@ pub use loader::{
 };
 pub use reader::{FileId, MemoryReader, OsFileReader, PositionalReader};
 pub use spill::{
-    BackingStore, SPILL_FLAG_LZ4, SPILL_FLAG_RAW, SPILL_FRAME_HEADER_BYTES,
-    SPILL_FRAME_SIZE_BYTES, SpillFrameHeader, SpillFrameRef, SpillPieceTemplate,
-    SpillStreamReader, SpilledTextStream, open_secure_temp_file, write_str_chunks_to_spill,
+    BackingStore, SPILL_FLAG_LZ4, SPILL_FLAG_RAW, SPILL_FRAME_HEADER_BYTES, SPILL_FRAME_SIZE_BYTES,
+    SpillFrameHeader, SpillFrameRef, SpillPieceTemplate, SpillStreamReader, SpilledTextStream,
+    open_secure_temp_file, write_str_chunks_to_spill,
 };
 
 /// Fatia de texto UTF-8 válida produzida por leituras Dual-Tier (`try_chunks`,
@@ -71,13 +71,12 @@ impl<'a> TextChunk<'a> {
 
     /// Constrói um [`TextChunk`] a partir de uma subfatia já verificada dentro
     /// de uma página imutável `Arc<[u8]>` do LRU Page Cache.
-    pub(crate) fn from_cached_page(
-        page: Arc<[u8]>,
-        start: usize,
-        len: usize,
-    ) -> io::Result<Self> {
+    pub(crate) fn from_cached_page(page: Arc<[u8]>, start: usize, len: usize) -> io::Result<Self> {
         let end = start.checked_add(len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "overflow de intervalo em página")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "overflow de intervalo em página",
+            )
         })?;
         let slice = page.get(start..end).ok_or_else(|| {
             io::Error::new(
@@ -434,7 +433,10 @@ impl Tier2Storage {
             let entry = guard.get(src_file_id.0 as usize).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("FileId({}) não registrado no Tier2Storage de origem", src_file_id.0),
+                    format!(
+                        "FileId({}) não registrado no Tier2Storage de origem",
+                        src_file_id.0
+                    ),
                 )
             })?;
             (Arc::clone(&entry.reader), entry.index_state.clone())
@@ -541,8 +543,8 @@ impl Tier2Storage {
         // via `Arc::new_zeroed_slice`, eliminando a alocação intermediária em `Vec<u8>`
         // e a segunda cópia de 64 KiB por cache miss.
         let mut page = alloc_zeroed_arc_slice(PAGE_SIZE_BYTES);
-        let buf = Arc::get_mut(&mut page)
-            .expect("Arc recém-alocado possui contagem forte única (1)");
+        let buf =
+            Arc::get_mut(&mut page).expect("Arc recém-alocado possui contagem forte única (1)");
         let read = reader.read_at_all(block_offset, buf)?;
         if read < min_required_len {
             return Err(io::Error::new(
@@ -579,7 +581,10 @@ impl Tier2Storage {
         let start = piece.file_offset;
         let len = piece.byte_len as usize;
         let end = start.checked_add(len as u64).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "overflow de offset em FilePiece")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "overflow de offset em FilePiece",
+            )
         })?;
 
         let first_block = PageKey::aligned(file_id, start).block_offset;
@@ -707,7 +712,10 @@ impl Tier2Storage {
             .file_offset
             .checked_add(local_end as u64)
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "overflow de offset em FilePiece")
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "overflow de offset em FilePiece",
+                )
             })?;
         let page_start = PageKey::aligned(file_id, abs_end - 1).block_offset;
         let raw_local_start = page_start.saturating_sub(piece.file_offset) as usize;
@@ -783,7 +791,10 @@ impl Tier2Storage {
             .file_offset
             .checked_add(local_start as u64)
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "overflow de offset em FilePiece")
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "overflow de offset em FilePiece",
+                )
             })?;
         let rem = local_end - local_start;
         let block_offset = PageKey::aligned(file_id, abs_start).block_offset;
@@ -894,9 +905,14 @@ impl Tier2Storage {
         let mut buf = vec![0u8; buf_cap];
         let mut acc = PieceSummary::ZERO;
         let mut read_cursor = file_offset;
-        let end_offset = file_offset.checked_add(u64::from(byte_len)).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "overflow de offset em streaming summary")
-        })?;
+        let end_offset = file_offset
+            .checked_add(u64::from(byte_len))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "overflow de offset em streaming summary",
+                )
+            })?;
         let mut carry = 0usize;
 
         while read_cursor < end_offset {
@@ -982,12 +998,8 @@ impl Tier2Storage {
             return Ok(cached);
         }
 
-        let summary = self.compute_span_summary_streaming(
-            file_id,
-            piece.file_offset,
-            piece.byte_len,
-            false,
-        )?;
+        let summary =
+            self.compute_span_summary_streaming(file_id, piece.file_offset, piece.byte_len, false)?;
         if let Some(ref st) = state {
             st.set_by_span(piece.file_offset, piece.byte_len, summary);
         }
@@ -1045,11 +1057,7 @@ pub(crate) fn floor_complete_utf8_prefix(slice: &[u8]) -> usize {
         i -= 1;
     }
     let w = utf8_lead_width(slice[i]);
-    if w > 0 && i + w <= len {
-        len
-    } else {
-        i
-    }
+    if w > 0 && i + w <= len { len } else { i }
 }
 
 /// Aloca uma fatia zerada de `len` bytes em uma única alocação contígua
@@ -1075,7 +1083,8 @@ mod tests {
     fn tier2_storage_decodes_spill_stream_pieces_via_lru_cache() {
         let store = Arc::new(BackingStore::new().expect("BackingStore::new"));
         let raw_text = "bloco de texto Tier 2 cifrado em spill 🦀\n".repeat(4000);
-        let stream = write_str_chunks_to_spill(&store, [Ok(raw_text.as_str())]).expect("write spill");
+        let stream =
+            write_str_chunks_to_spill(&store, [Ok(raw_text.as_str())]).expect("write spill");
 
         let storage = Tier2Storage::default();
         let file_id = storage.register_reader(Arc::clone(&stream.reader) as _, None);
@@ -1083,7 +1092,8 @@ mod tests {
 
         let mut reconstructed = String::with_capacity(raw_text.len());
         for tpl in &stream.pieces {
-            let piece = FilePiece::indexed(file_id.0, tpl.virtual_offset, tpl.byte_len, tpl.summary);
+            let piece =
+                FilePiece::indexed(file_id.0, tpl.virtual_offset, tpl.byte_len, tpl.summary);
             let chunk = storage.read_piece_text(&piece).expect("read piece");
             reconstructed.push_str(chunk.as_str());
         }

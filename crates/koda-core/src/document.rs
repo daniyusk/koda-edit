@@ -250,7 +250,8 @@ impl Document {
                 .as_deref()
                 .and_then(|p| p.extension().and_then(|e| e.to_str())),
         };
-        self.folds.ensure_candidates(&self.buffer, self.revision, lang);
+        self.folds
+            .ensure_candidates(&self.buffer, self.revision, lang);
     }
 
     /// Indicador visual de dobra (`▾`/`▸`) para `row` na calha (gutter).
@@ -473,7 +474,8 @@ impl Document {
 
     /// Remove todos os diagnósticos publicados por `server_id` (ex.: ao encerrar servidor).
     pub fn clear_diagnostics_for_server(&mut self, server_id: &str) {
-        self.diagnostics.clear_for_server(&mut self.marks, server_id);
+        self.diagnostics
+            .clear_for_server(&mut self.marks, server_id);
     }
 
     /// Remove todos os diagnósticos de todos os servidores neste documento.
@@ -547,7 +549,8 @@ impl Document {
     /// Substitui atomicamente as marcas do plugin `batch.plugin_id` na sua camada
     /// isolada (`bits 8..=31`) da [`MarkTree`], sujeito ao teto de `10_000` marcas.
     pub fn apply_plugin_marks(&mut self, batch: &PluginMarkBatch) -> Result<usize, MarkError> {
-        self.marks.replace_plugin_marks(batch.plugin_id, &batch.marks)
+        self.marks
+            .replace_plugin_marks(batch.plugin_id, &batch.marks)
     }
 
     /// Remove cirurgicamente todas as marcas pertencentes a `plugin_id` neste documento.
@@ -712,9 +715,9 @@ impl Document {
         if !is_noop {
             self.inlays.invalidate_coverage();
             let inlay_map = self.ephemeral_inlay_map();
-            let _ = self
-                .folds
-                .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
+            let _ =
+                self.folds
+                    .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
             let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
             self.lsp_version = self.lsp_version.saturating_add(1);
@@ -733,7 +736,10 @@ impl Document {
 
     /// Desfaz a última revisão no [`History`], atualizando `selection`, [`MarkTree`],
     /// `revision`, `lsp_version` e `modified`.
-    pub fn undo(&mut self, selection: &mut SelectionSet) -> Result<Option<UndoRedoOutcome>, EditError> {
+    pub fn undo(
+        &mut self,
+        selection: &mut SelectionSet,
+    ) -> Result<Option<UndoRedoOutcome>, EditError> {
         let undone_rev_id = self.history.current_revision();
         let can_undo = self
             .history
@@ -742,9 +748,7 @@ impl Document {
         let before_snapshot =
             (can_undo && self.lsp_status == LspSyncStatus::Open).then(|| self.snapshot());
 
-        if can_undo
-            && let Some(rev) = self.history.revision(undone_rev_id)
-        {
+        if can_undo && let Some(rev) = self.history.revision(undone_rev_id) {
             self.folds
                 .auto_unfold_for_changeset(&mut self.marks, &rev.inverse);
         }
@@ -760,9 +764,11 @@ impl Document {
                 self.marks.apply_changeset(&rev.inverse);
                 self.marks.restore_saved_marks(&rev.mark_undo);
                 let inlay_map = self.ephemeral_inlay_map();
-                let _ = self
-                    .folds
-                    .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
+                let _ = self.folds.post_edit_prune_and_project(
+                    &self.buffer,
+                    &mut self.marks,
+                    &inlay_map,
+                );
                 if let Some(before) = before_snapshot {
                     self.lsp_revisions.push(LspRevisionEntry {
                         from_version: prev_lsp_ver,
@@ -779,14 +785,16 @@ impl Document {
 
     /// Refaz a revisão mais recente no [`History`], atualizando `selection`, [`MarkTree`],
     /// `revision`, `lsp_version` e `modified`.
-    pub fn redo(&mut self, selection: &mut SelectionSet) -> Result<Option<UndoRedoOutcome>, EditError> {
+    pub fn redo(
+        &mut self,
+        selection: &mut SelectionSet,
+    ) -> Result<Option<UndoRedoOutcome>, EditError> {
         let target_rev_id = self
             .history
             .revision(self.history.current_revision())
             .and_then(|r| r.last_child);
-        let before_snapshot =
-            (target_rev_id.is_some() && self.lsp_status == LspSyncStatus::Open)
-                .then(|| self.snapshot());
+        let before_snapshot = (target_rev_id.is_some() && self.lsp_status == LspSyncStatus::Open)
+            .then(|| self.snapshot());
 
         if let Some(rev) = target_rev_id.and_then(|id| self.history.revision(id)) {
             self.folds
@@ -803,9 +811,11 @@ impl Document {
             if let Some(rev) = self.history.revision(out.revision) {
                 self.marks.apply_changeset(&rev.changes);
                 let inlay_map = self.ephemeral_inlay_map();
-                let _ = self
-                    .folds
-                    .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
+                let _ = self.folds.post_edit_prune_and_project(
+                    &self.buffer,
+                    &mut self.marks,
+                    &inlay_map,
+                );
                 if let Some(before) = before_snapshot {
                     self.lsp_revisions.push(LspRevisionEntry {
                         from_version: prev_lsp_ver,
@@ -934,9 +944,8 @@ impl Document {
         changeset: &ChangeSet,
         selection: &mut SelectionSet,
     ) -> Result<BulkApplyResult, EditError> {
-        let before_snapshot =
-            (!changeset.is_identity() && self.lsp_status == LspSyncStatus::Open)
-                .then(|| self.snapshot());
+        let before_snapshot = (!changeset.is_identity() && self.lsp_status == LspSyncStatus::Open)
+            .then(|| self.snapshot());
         if !changeset.is_identity() {
             self.folds
                 .auto_unfold_for_changeset(&mut self.marks, changeset);
@@ -951,9 +960,9 @@ impl Document {
         if result.hunks_applied > 0 {
             self.inlays.invalidate_coverage();
             let inlay_map = self.ephemeral_inlay_map();
-            let _ = self
-                .folds
-                .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
+            let _ =
+                self.folds
+                    .post_edit_prune_and_project(&self.buffer, &mut self.marks, &inlay_map);
             let prev_lsp_ver = self.lsp_version;
             self.revision = self.revision.saturating_add(1);
             self.lsp_version = self.lsp_version.saturating_add(1);
@@ -1068,7 +1077,11 @@ impl Document {
 
     /// Conclui a promoção Tier 2 cifrada de `[untitled]`, reaplicando eventuais
     /// edições concorrentes ocorridas durante o trabalho em background.
-    pub fn apply_untitled_promoted(&mut self, promoted_rev: u64, mut promoted_buffer: TextBuffer) -> bool {
+    pub fn apply_untitled_promoted(
+        &mut self,
+        promoted_rev: u64,
+        mut promoted_buffer: TextBuffer,
+    ) -> bool {
         self.untitled_promotion_in_flight = None;
         let from_hrev = self
             .pending_untitled_promotions
@@ -1139,7 +1152,10 @@ impl Document {
     }
 
     /// Extrai lote de revisões frias elegíveis para transbordo assíncrono em disco.
-    pub fn take_pending_history_spill_jobs(&mut self, max_revs: usize) -> Vec<PendingSpillRevision> {
+    pub fn take_pending_history_spill_jobs(
+        &mut self,
+        max_revs: usize,
+    ) -> Vec<PendingSpillRevision> {
         self.history.next_pending_spill_batch(max_revs)
     }
 
@@ -1172,7 +1188,9 @@ fn detect_line_ending(buffer: &TextBuffer) -> LineEnding {
             break;
         };
         let bytes = chunk.as_bytes();
-        let limit = bytes.len().min(LINE_ENDING_PROBE_BYTES.saturating_sub(inspected));
+        let limit = bytes
+            .len()
+            .min(LINE_ENDING_PROBE_BYTES.saturating_sub(inspected));
         for &b in &bytes[..limit] {
             if b == b'\n' {
                 return if prev_cr {
@@ -1303,7 +1321,10 @@ mod tests {
         );
         assert!(doc.is_modified(), "edição concorrente deve manter dirty");
         assert!(doc.buffer().to_string().starts_with("H0_IN_FLIGHT_"));
-        assert!(weak_g0.upgrade().is_some(), "G0 permanece como 1 pré-save no History");
+        assert!(
+            weak_g0.upgrade().is_some(),
+            "G0 permanece como 1 pré-save no History"
+        );
 
         // Desfaz edição em voo e confirma retorno limpo ao ponto salvo S1 (`!is_modified`).
         doc.undo(&mut sel).unwrap();
@@ -1313,7 +1334,8 @@ mod tests {
         assert!(doc.is_modified());
 
         // Nova deleção > 64 KiB sobre G1 + segundo save (G1 -> G2) deve liberar G0.
-        let mut sel2 = SelectionSet::single(EditRange::new(ByteOffset::ZERO, ByteOffset(70 * 1024)));
+        let mut sel2 =
+            SelectionSet::single(EditRange::new(ByteOffset::ZERO, ByteOffset(70 * 1024)));
         let tx2 = Transaction::replace_selection(doc.buffer(), &sel2, "H2_").unwrap();
         doc.apply_transaction(tx2, &mut sel2).unwrap();
         let (snap_s2, rev_s2) = doc.begin_save();
@@ -1326,10 +1348,18 @@ mod tests {
         doc.apply_save_completed(rev_s2, Some(g2));
 
         assert!(!doc.is_modified());
-        assert!(weak_g1.upgrade().is_some(), "G1 é a geração pré-save mais recente");
-        assert!(weak_g0.upgrade().is_none(), "G0 deve ser liberada ao salvar G2");
         assert!(
-            doc.history().presave_storage_count(doc.buffer().storage_arc()) <= 1,
+            weak_g1.upgrade().is_some(),
+            "G1 é a geração pré-save mais recente"
+        );
+        assert!(
+            weak_g0.upgrade().is_none(),
+            "G0 deve ser liberada ao salvar G2"
+        );
+        assert!(
+            doc.history()
+                .presave_storage_count(doc.buffer().storage_arc())
+                <= 1,
             "teto rígido de 1 geração pré-save no History"
         );
 
@@ -1339,8 +1369,10 @@ mod tests {
 
     #[test]
     fn document_undo_redo_restores_collapsed_folds_bookmarks_and_resolves_unfold_by_id() {
+        use koda_text::{
+            Bias, MARK_BOOKMARK_LAYER_MASK, MARK_LAYER_BOOKMARKS, SelectionRange as EditRange,
+        };
         use std::collections::HashMap;
-        use koda_text::{Bias, MARK_BOOKMARK_LAYER_MASK, MARK_LAYER_BOOKMARKS, SelectionRange as EditRange};
 
         let mut arena: Arena<DocumentId, Document> = Arena::new();
         let doc_id = arena.insert_with(|id| {
@@ -1396,8 +1428,11 @@ mod tests {
         // 4. Ctrl+Z restaura texto e `bm_inside`, ignorando `bm_manual_rm` removido manualmente.
         doc.undo(&mut sel).unwrap().expect("undo");
         let mut bm_spans = Vec::new();
-        doc.marks()
-            .query_overlapping(0..doc.buffer().len(), MARK_BOOKMARK_LAYER_MASK, &mut bm_spans);
+        doc.marks().query_overlapping(
+            0..doc.buffer().len(),
+            MARK_BOOKMARK_LAYER_MASK,
+            &mut bm_spans,
+        );
         assert_eq!(bm_spans.len(), 1);
         assert_eq!(bm_spans[0].id, bm_inside);
         assert_eq!(bm_spans[0].byte_range(), 17..26);
@@ -1438,12 +1473,8 @@ mod tests {
                 Some(&mut doc.marks),
             )
             .unwrap();
-        let _ = koda_text::prune_collapsed_folds(
-            &mut doc.marks,
-            &mut HashMap::new(),
-            &doc.buffer,
-        )
-        .unwrap();
+        let _ = koda_text::prune_collapsed_folds(&mut doc.marks, &mut HashMap::new(), &doc.buffer)
+            .unwrap();
         let mut active_folds = Vec::new();
         doc.marks().query_overlapping(
             0..doc.buffer().len(),

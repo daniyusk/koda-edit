@@ -97,10 +97,9 @@ impl BracketedPasteState {
 
     /// Verifica expiração do timeout de `500 ms` e finaliza o bloco pendente se vencido.
     pub fn poll_timeout(&mut self, now: Instant) -> Option<InputEvent> {
-        let expired = self
-            .active
-            .as_ref()
-            .is_some_and(|p| now.saturating_duration_since(p.last_activity) >= PASTE_INACTIVITY_TIMEOUT);
+        let expired = self.active.as_ref().is_some_and(|p| {
+            now.saturating_duration_since(p.last_activity) >= PASTE_INACTIVITY_TIMEOUT
+        });
         if !expired {
             return None;
         }
@@ -299,7 +298,12 @@ mod tests {
         // Fragmenta `CSI 200 ~`, conteúdo com `\r\n`, `\r`, `CSI 106;5u`, e `CSI 201 ~` + tecla `'x'`.
         state.process_bytes(b"a\x1b[20", t0, &mut pastes, &mut non_paste);
         assert!(pastes.is_empty());
-        state.process_bytes(b"0~foo\r\nbar\rbaz\x1b[106;5u", t0, &mut pastes, &mut non_paste);
+        state.process_bytes(
+            b"0~foo\r\nbar\rbaz\x1b[106;5u",
+            t0,
+            &mut pastes,
+            &mut non_paste,
+        );
         assert!(state.is_active());
         state.process_bytes(b"qux\x1b[20", t0, &mut pastes, &mut non_paste);
         assert!(state.is_active());
@@ -308,10 +312,7 @@ mod tests {
         assert!(!state.is_active());
         assert_eq!(non_paste, b"ax");
         assert_eq!(pastes.len(), 1);
-        assert_eq!(
-            pastes[0],
-            InputEvent::Paste("foo\nbar\nbaz\nqux".into())
-        );
+        assert_eq!(pastes[0], InputEvent::Paste("foo\nbar\nbaz\nqux".into()));
     }
 
     #[test]
@@ -323,7 +324,11 @@ mod tests {
 
         state.process_bytes(b"\x1b[200~unterminated", t0, &mut pastes, &mut non_paste);
         assert!(state.is_active());
-        assert!(state.poll_timeout(t0 + Duration::from_millis(499)).is_none());
+        assert!(
+            state
+                .poll_timeout(t0 + Duration::from_millis(499))
+                .is_none()
+        );
 
         let flushed = state
             .poll_timeout(t0 + PASTE_INACTIVITY_TIMEOUT)

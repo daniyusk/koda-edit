@@ -35,7 +35,9 @@ pub(crate) const WIN32_PRIVACY_FORMATS: [Win32PrivacyFormat; 3] = [
 /// Retorna a lista de formatos de privacidade aplicável ao `payload`.
 #[inline]
 #[must_use]
-pub(crate) fn privacy_formats_for_payload(payload: &ClipboardPayload) -> &'static [Win32PrivacyFormat] {
+pub(crate) fn privacy_formats_for_payload(
+    payload: &ClipboardPayload,
+) -> &'static [Win32PrivacyFormat] {
     if should_mark_private(payload) {
         &WIN32_PRIVACY_FORMATS
     } else {
@@ -285,9 +287,9 @@ mod os {
                     unsafe { GetLastError() }
                 )));
             }
-            let seq_token = reply_rx
-                .recv()
-                .map_err(|_| ClipboardError::new("worker Win32 encerrado antes da confirmação"))??;
+            let seq_token = reply_rx.recv().map_err(|_| {
+                ClipboardError::new("worker Win32 encerrado antes da confirmação")
+            })??;
             Ok(ClipboardWriteOutcome {
                 seq_token,
                 notice: None,
@@ -553,7 +555,9 @@ mod os {
                     let _ = GlobalFree(hmem);
                 }
             }
-            return Err(ClipboardError::new(format!("EmptyClipboard falhou (err={err})")));
+            return Err(ClipboardError::new(format!(
+                "EmptyClipboard falhou (err={err})"
+            )));
         }
 
         let set_res = if let Some(hmem) = immediate_hmem {
@@ -708,7 +712,9 @@ mod os {
                 let _ = GlobalUnlock(hmem);
                 let _ = GlobalFree(hmem);
             }
-            return Err(ClipboardError::new("ponteiro GlobalLock desalinhado para u16"));
+            return Err(ClipboardError::new(
+                "ponteiro GlobalLock desalinhado para u16",
+            ));
         }
 
         // SAFETY: `GlobalAlloc` reservou `(exact_units + 1) * 2` bytes; `ptr` está alinhado para `u16`
@@ -826,9 +832,9 @@ mod os {
         match decoded {
             Ok(DecodedPaste::Text(s)) => reply.send_text(s),
             Ok(DecodedPaste::Buffer(buf)) => reply.send_buffer(buf),
-            Err(err) => reply.send_notice(CompactString::new(format!(
-                "Clipboard read failed: {err}"
-            ))),
+            Err(err) => {
+                reply.send_notice(CompactString::new(format!("Clipboard read failed: {err}")))
+            }
         }
     }
 

@@ -68,7 +68,8 @@ fn steady_state_tui_projection_and_diff_perform_zero_heap_allocations() {
         &measurer,
     );
 
-    let sample = "fn main() {\n    let x = \"🦀こんにちは世界\";\n    println!(\"{x}\");\n}\n".repeat(40);
+    let sample =
+        "fn main() {\n    let x = \"🦀こんにちは世界\";\n    println!(\"{x}\");\n}\n".repeat(40);
     editor.dispatch(InputEvent::Paste(sample.into()), &measurer);
 
     let mut frame = RenderFrame::default();

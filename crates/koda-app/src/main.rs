@@ -82,9 +82,14 @@ fn main() -> ExitCode {
     if let Some(first) = args.first().and_then(|a| a.to_str()) {
         match first {
             "-h" | "--help" => {
-                println!("koda {} — editor GPU nativo de alto desempenho", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "koda {} — editor GPU nativo de alto desempenho",
+                    env!("CARGO_PKG_VERSION")
+                );
                 println!("Uso:");
-                println!("  koda [--metrics] [--backend <auto|dx12|vulkan|software>] [ARQUIVO | DIRETORIO]");
+                println!(
+                    "  koda [--metrics] [--backend <auto|dx12|vulkan|software>] [ARQUIVO | DIRETORIO]"
+                );
                 println!("  koda --print-shell-integration <bash|zsh|pwsh>");
                 println!("  koda grammar verify [DIR...]");
                 println!("  koda grammar import <arquivo.tar.zst>");

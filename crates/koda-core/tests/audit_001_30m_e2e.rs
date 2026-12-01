@@ -159,9 +159,7 @@ fn audit_001_30m_scroll_typing_and_ctrl_a_ram_verification() {
         stats_after_open.curr_bytes as f64 / (1024.0 * 1024.0),
         stats_after_open.max_bytes as f64 / (1024.0 * 1024.0),
     );
-    println!(
-        "  scroll 1x/2x  : 5 rows x 4 deltas (838k..29.999.990) = 100% exact (< 1e-3 px)"
-    );
+    println!("  scroll 1x/2x  : 5 rows x 4 deltas (838k..29.999.990) = 100% exact (< 1e-3 px)");
     println!(
         "  type @29.99M  : {type_ms:.3} ms | live={:.2} MiB | peak={:.2} MiB",
         stats_after_type.curr_bytes as f64 / (1024.0 * 1024.0),

@@ -19,8 +19,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use koda_plugin::{
-    MAX_READ_BUDGET_PER_CALL, MAX_WASM_MEMORY_BYTES, PluginCapabilities, STORE_RECYCLE_MEMORY_BYTES,
-    WasmCommandRequest, WasmPluginError, WasmPluginRuntime, WorkspaceTrustState,
+    MAX_READ_BUDGET_PER_CALL, MAX_WASM_MEMORY_BYTES, PluginCapabilities,
+    STORE_RECYCLE_MEMORY_BYTES, WasmCommandRequest, WasmPluginError, WasmPluginRuntime,
+    WorkspaceTrustState,
 };
 use koda_text::{
     BufferSnapshot, ByteOffset, ChangeSet, MarkTree, OpenConfig, PluginId, PositionalReader,
@@ -143,7 +144,11 @@ fn real_wasm_paginated_read_edits_and_marktree_isolation() {
     assert_eq!(output.return_code, 0);
     assert_eq!(output.response.as_deref(), Some("paginated ok"));
     assert_eq!(output.edits.len(), 1);
-    assert_eq!(output.marks.len(), 2, "must find both TODO marks via paginated read");
+    assert_eq!(
+        output.marks.len(),
+        2,
+        "must find both TODO marks via paginated read"
+    );
     assert!(output.fuel_consumed > 0);
     assert!(!output.store_recycled);
     assert_eq!(runtime.cached_module_count(), 1);
@@ -179,7 +184,10 @@ fn real_wasm_paginated_read_edits_and_marktree_isolation() {
             "marks must stay aligned with 'TODO' after ChangeSet projection"
         );
         assert_eq!(marks.mark_meta(span.id).unwrap().owner, plugin_id);
-        assert_eq!(marks.mark_meta(span.id).unwrap().message.as_str(), "found TODO");
+        assert_eq!(
+            marks.mark_meta(span.id).unwrap().message.as_str(),
+            "found TODO"
+        );
     }
 }
 
@@ -207,7 +215,12 @@ fn hostile_wasm_infinite_loop_is_contained_by_out_of_fuel() {
         .unwrap_err();
 
     assert!(
-        matches!(err, WasmPluginError::OutOfFuel { fuel_limit: 100_000 }),
+        matches!(
+            err,
+            WasmPluginError::OutOfFuel {
+                fuel_limit: 100_000
+            }
+        ),
         "expected OutOfFuel, got {err:?}"
     );
     // Após trap, o Store não fica retido no pool.
@@ -362,11 +375,8 @@ fn hostile_wasm_git_config_and_shell_exec_are_contained_by_capability_guard() {
 #[test]
 fn store_recycles_when_linear_memory_exceeds_4mib_and_after_idle_timeout() {
     let wasm = compiled_test_wasm();
-    let mut runtime = WasmPluginRuntime::with_options(
-        8,
-        Duration::from_secs(10),
-        STORE_RECYCLE_MEMORY_BYTES,
-    );
+    let mut runtime =
+        WasmPluginRuntime::with_options(8, Duration::from_secs(10), STORE_RECYCLE_MEMORY_BYTES);
     let buf = TextBuffer::from_str("hello");
     let t0 = Instant::now();
 

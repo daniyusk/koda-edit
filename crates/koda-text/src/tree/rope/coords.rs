@@ -413,11 +413,7 @@ impl TextBuffer {
     ///   alinhando ao próximo múltiplo de 4) até o primeiro byte não-whitespace;
     /// - `is_blank`: `true` somente quando todos os bytes da linha (até o fim da
     ///   linha, sem atingir o teto `max_bytes` prematuramente) são espaços/tabs.
-    pub fn try_line_indent_bounded(
-        &self,
-        row: u32,
-        max_bytes: usize,
-    ) -> io::Result<(u32, bool)> {
+    pub fn try_line_indent_bounded(&self, row: u32, max_bytes: usize) -> io::Result<(u32, bool)> {
         let line_range = self.try_line_byte_range(row)?;
         let line_len = line_range.end.0.saturating_sub(line_range.start.0);
         if line_len == 0 {
@@ -428,8 +424,7 @@ impl TextBuffer {
         }
 
         let scan_len = line_len.min(max_bytes);
-        let scan_end =
-            self.try_floor_char_boundary(ByteOffset(line_range.start.0 + scan_len))?;
+        let scan_end = self.try_floor_char_boundary(ByteOffset(line_range.start.0 + scan_len))?;
         let mut indent_cols = 0u32;
 
         for chunk in self.try_chunks_in_range(line_range.start..scan_end)? {

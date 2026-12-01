@@ -145,13 +145,11 @@ impl TextBuffer {
             let mid = if range.start == 0 && range.end == snapshot.len() {
                 snap_root
             } else {
-                let (_, rest) =
-                    try_split_root_for_edit(snap_root, range.start, snap_storage).map_err(
-                        |(_, err)| {
-                            self.storage = prev_storage.clone();
-                            err
-                        },
-                    )?;
+                let (_, rest) = try_split_root_for_edit(snap_root, range.start, snap_storage)
+                    .map_err(|(_, err)| {
+                        self.storage = prev_storage.clone();
+                        err
+                    })?;
                 let (mid, _) = try_split_root_for_edit(rest, range.len(), snap_storage).map_err(
                     |(_, err)| {
                         self.storage = prev_storage.clone();
@@ -173,7 +171,9 @@ impl TextBuffer {
             // Fallback seguro para snapshots de um Tier2Storage diferente: faz
             // streaming dos chunks diretamente em folhas Inline sem String única.
             let mut writer = BulkLeafWriter::new(0, None);
-            for chunk in snapshot.try_chunks_in_range(ByteOffset(range.start)..ByteOffset(range.end))? {
+            for chunk in
+                snapshot.try_chunks_in_range(ByteOffset(range.start)..ByteOffset(range.end))?
+            {
                 let chunk = chunk?;
                 writer.push_inline(chunk.as_str())?;
             }

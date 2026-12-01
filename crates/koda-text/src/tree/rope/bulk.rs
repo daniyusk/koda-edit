@@ -206,7 +206,11 @@ fn step_partial_chunk(
     let (seg, c_start) = cur.current_segment();
     match seg {
         CursorSegment::Inline(_) => {
-            let c_str = cur.current_leaf().0.as_inline_str().expect("variante Inline");
+            let c_str = cur
+                .current_leaf()
+                .0
+                .as_inline_str()
+                .expect("variante Inline");
             let c_end = c_start + c_str.len();
             let local_start = *pos - c_start;
             let take = (*rem).min(c_end - *pos);
@@ -240,9 +244,9 @@ fn step_partial_chunk(
             }
         }
         CursorSegment::FilePiece(piece) => {
-            let storage = cur.storage().ok_or_else(|| {
-                io::Error::other("Tier2Storage ausente em step_partial_chunk")
-            })?;
+            let storage = cur
+                .storage()
+                .ok_or_else(|| io::Error::other("Tier2Storage ausente em step_partial_chunk"))?;
             let piece_len = piece.len();
             let c_end = c_start + piece_len;
             let local_start = *pos - c_start;
@@ -451,9 +455,8 @@ fn apply_bulk_single_pass(
                         }
                     }
                     if let Some(ref mut inv) = inv_builder {
-                        let snap = shared_inv_snapshot.get_or_insert_with(|| {
-                            Arc::new(BufferSnapshot::from_buffer(src, 0))
-                        });
+                        let snap = shared_inv_snapshot
+                            .get_or_insert_with(|| Arc::new(BufferSnapshot::from_buffer(src, 0)));
                         inv.insert_slice(Arc::clone(snap), del_start..del_end);
                     }
                     src_pos = del_end;

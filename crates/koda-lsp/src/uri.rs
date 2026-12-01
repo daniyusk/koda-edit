@@ -101,8 +101,8 @@ pub fn file_path_to_url(path: &Path) -> Result<Uri, LspError> {
         let raw = path
             .to_str()
             .ok_or_else(|| LspError::InvalidPathUri(path.to_path_buf()))?;
-        let encoded = encode_windows_path(raw)
-            .map_err(|()| LspError::InvalidPathUri(path.to_path_buf()))?;
+        let encoded =
+            encode_windows_path(raw).map_err(|()| LspError::InvalidPathUri(path.to_path_buf()))?;
         Ok(Uri(encoded))
     }
 
@@ -110,8 +110,8 @@ pub fn file_path_to_url(path: &Path) -> Result<Uri, LspError> {
     {
         use std::os::unix::ffi::OsStrExt;
         let bytes = path.as_os_str().as_bytes();
-        let encoded = encode_posix_path(bytes)
-            .map_err(|()| LspError::InvalidPathUri(path.to_path_buf()))?;
+        let encoded =
+            encode_posix_path(bytes).map_err(|()| LspError::InvalidPathUri(path.to_path_buf()))?;
         Ok(Uri(encoded))
     }
 }

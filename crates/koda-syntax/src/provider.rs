@@ -684,11 +684,8 @@ impl GrammarProvider for HybridGrammarProvider {
         // Se uma extensão registrou uma gramática nativa explícita (não `highlights_only`),
         // ela tem precedência; caso contrário tenta embutida -> diretórios dinâmicos.
         #[cfg(feature = "dynamic")]
-        let expected_sha256: Option<CompactString> = self
-            .dynamic_registry
-            .read()
-            .ok()
-            .and_then(|guard| {
+        let expected_sha256: Option<CompactString> =
+            self.dynamic_registry.read().ok().and_then(|guard| {
                 guard
                     .languages
                     .get(lang)
@@ -1333,19 +1330,27 @@ mod tests {
     fn detects_languages_from_paths_and_special_filenames() {
         let provider = HybridGrammarProvider::with_data_dir(PathBuf::from("nonexistent_dir"));
         assert_eq!(
-            provider.language_for_path(Path::new("src/main.rs")).as_deref(),
+            provider
+                .language_for_path(Path::new("src/main.rs"))
+                .as_deref(),
             Some("rust")
         );
         assert_eq!(
-            provider.language_for_path(Path::new("Cargo.toml")).as_deref(),
+            provider
+                .language_for_path(Path::new("Cargo.toml"))
+                .as_deref(),
             Some("toml")
         );
         assert_eq!(
-            provider.language_for_path(Path::new("Cargo.lock")).as_deref(),
+            provider
+                .language_for_path(Path::new("Cargo.lock"))
+                .as_deref(),
             Some("toml")
         );
         assert_eq!(
-            provider.language_for_path(Path::new("package.json")).as_deref(),
+            provider
+                .language_for_path(Path::new("package.json"))
+                .as_deref(),
             Some("json")
         );
         assert_eq!(provider.language_for_path(Path::new("README.txt")), None);
@@ -1413,17 +1418,13 @@ mod tests {
     fn dynamic_language_registration_supports_first_line_pattern_and_highlights_only() {
         use koda_text::TextBuffer;
 
-        let tmp = std::env::temp_dir().join(format!(
-            "koda_syntax_dyn_lang_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("koda_syntax_dyn_lang_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let qdir = tmp.join("ext/queries/rust");
         std::fs::create_dir_all(&qdir).expect("mkdir qdir");
         std::fs::write(qdir.join("highlights.scm"), "(line_comment) @comment\n")
             .expect("write custom highlights");
-        std::fs::write(qdir.join("locals.scm"), "(block) @local.scope\n")
-            .expect("write locals");
+        std::fs::write(qdir.join("locals.scm"), "(block) @local.scope\n").expect("write locals");
 
         let provider = HybridGrammarProvider::with_data_dir(tmp.clone());
 
@@ -1442,11 +1443,15 @@ mod tests {
             .expect("register python");
 
         assert_eq!(
-            provider.language_for_path(Path::new("script.pyw")).as_deref(),
+            provider
+                .language_for_path(Path::new("script.pyw"))
+                .as_deref(),
             Some("python")
         );
         assert_eq!(
-            provider.language_for_path(Path::new("SConstruct")).as_deref(),
+            provider
+                .language_for_path(Path::new("SConstruct"))
+                .as_deref(),
             Some("python")
         );
         assert_eq!(
@@ -1483,7 +1488,10 @@ mod tests {
 
         assert!(provider.is_highlights_only("rust"));
         assert_eq!(
-            provider.highlight_query("rust").expect("custom rust query").as_ref(),
+            provider
+                .highlight_query("rust")
+                .expect("custom rust query")
+                .as_ref(),
             "(line_comment) @comment\n"
         );
         assert_eq!(
@@ -1495,7 +1503,9 @@ mod tests {
         );
         #[cfg(feature = "lang-rust")]
         {
-            let lang = provider.load_grammar("rust").expect("static rust preserved");
+            let lang = provider
+                .load_grammar("rust")
+                .expect("static rust preserved");
             validate_language_abi("rust", &lang).expect("abi ok");
         }
 
@@ -1504,10 +1514,8 @@ mod tests {
 
     #[test]
     fn fold_query_resolves_inherits_with_cycle_guard_and_extracts_rust_folds() {
-        let tmp = std::env::temp_dir().join(format!(
-            "koda_syntax_folds_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("koda_syntax_folds_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let q_base = tmp.join("queries").join("base");
         let q_child = tmp.join("queries").join("child");
@@ -1553,8 +1561,8 @@ mod tests {
 
         #[cfg(feature = "lang-rust")]
         {
-            use std::sync::atomic::AtomicBool;
             use koda_text::{FoldOrigin, TextBuffer};
+            use std::sync::atomic::AtomicBool;
 
             let code = "fn alpha() {\n    let x = 1;\n    if x > 0 {\n        println!(\"{x}\");\n    }\n}\n";
             let buf = TextBuffer::from_str(code);
@@ -1567,7 +1575,10 @@ mod tests {
             session.update(&snap, &[], true, &cancel).expect("parse");
 
             let folds = session.extract_fold_ranges(&snap, &cancel);
-            assert!(folds.len() >= 2, "esperadas >= 2 dobras em Rust, obtidas {folds:?}");
+            assert!(
+                folds.len() >= 2,
+                "esperadas >= 2 dobras em Rust, obtidas {folds:?}"
+            );
             assert!(folds.iter().all(|f| f.origin == FoldOrigin::TreeSitter));
             assert_eq!(folds[0].start_row, 0);
             assert_eq!(folds[0].end_row, 5);
@@ -1583,10 +1594,8 @@ mod tests {
     #[cfg(feature = "dynamic")]
     #[test]
     fn dynamic_grammar_rejects_missing_or_mismatched_sha256_before_libloading() {
-        let tmp = std::env::temp_dir().join(format!(
-            "koda_syntax_sha256_guard_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("koda_syntax_sha256_guard_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("mkdir");
         let fake_lib = tmp.join(format!("tree_sitter_fake.{}", native_library_extension()));

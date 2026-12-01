@@ -75,12 +75,8 @@ impl UnicodeMeasureCache {
         self.misses = self.misses.saturating_add(1);
         let width = {
             let mut fonts = self.fonts.borrow_mut();
-            self.shaper.measure_cluster(
-                grapheme,
-                FontStyleKey::default(),
-                font_size_px,
-                &mut fonts,
-            )
+            self.shaper
+                .measure_cluster(grapheme, FontStyleKey::default(), font_size_px, &mut fonts)
         };
 
         if self.entries.len() >= self.capacity
@@ -207,7 +203,10 @@ impl core::fmt::Debug for FontTextMeasurer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FontTextMeasurer")
             .field("nominal_cell_width", &self.nominal_cell_width)
-            .field("is_uniform_monospace_ascii", &self.is_uniform_monospace_ascii)
+            .field(
+                "is_uniform_monospace_ascii",
+                &self.is_uniform_monospace_ascii,
+            )
             .field("tab_size", &self.tab_size)
             .field("font_size_px", &self.font_size_px)
             .field("metrics", &self.metrics)
@@ -501,7 +500,18 @@ fn may_contain_coding_ligature(bytes: &[u8]) -> bool {
     for &b in bytes {
         let is_op = matches!(
             b,
-            b'!' | b'=' | b'<' | b'>' | b'-' | b'+' | b'*' | b'/' | b'&' | b'|' | b':' | b'.' | b'~'
+            b'!' | b'='
+                | b'<'
+                | b'>'
+                | b'-'
+                | b'+'
+                | b'*'
+                | b'/'
+                | b'&'
+                | b'|'
+                | b':'
+                | b'.'
+                | b'~'
         );
         if is_op && prev_op {
             return true;

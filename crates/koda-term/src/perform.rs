@@ -143,8 +143,12 @@ impl Perform for TermGrid {
             ([], 'L') => self.insert_lines(param_or(params, 0, 1)),
             ([], 'M') => self.delete_lines(param_or(params, 0, 1)),
             ([], 'P') => self.delete_chars(param_or(params, 0, 1)),
-            ([], 'S') => self.scroll_up_region(self.scroll_top, self.scroll_bottom, param_or(params, 0, 1)),
-            ([], 'T') => self.scroll_down_region(self.scroll_top, self.scroll_bottom, param_or(params, 0, 1)),
+            ([], 'S') => {
+                self.scroll_up_region(self.scroll_top, self.scroll_bottom, param_or(params, 0, 1))
+            }
+            ([], 'T') => {
+                self.scroll_down_region(self.scroll_top, self.scroll_bottom, param_or(params, 0, 1))
+            }
             ([], 'X') => self.erase_chars(param_or(params, 0, 1)),
             ([], 'Z') => self.back_tab(param_or(params, 0, 1)),
             ([], '@') => self.insert_chars(param_or(params, 0, 1)),
@@ -268,7 +272,10 @@ impl TermGrid {
     fn move_cursor_right(&mut self, count: u16) {
         self.pending_wrap = false;
         self.last_written_cell = None;
-        self.cursor_col = self.cursor_col.saturating_add(count.max(1)).min(self.cols - 1);
+        self.cursor_col = self
+            .cursor_col
+            .saturating_add(count.max(1))
+            .min(self.cols - 1);
     }
 
     fn handle_tab_clear(&mut self, mode: u16) {
@@ -445,7 +452,10 @@ impl TermGrid {
                 2 => self.active_style.flags |= CellFlags::DIM,
                 3 => self.active_style.flags |= CellFlags::ITALIC,
                 4 => match sub.get(1).copied() {
-                    Some(0) => self.active_style.flags.remove(CellFlags::UNDERLINE | CellFlags::UNDERCURL),
+                    Some(0) => self
+                        .active_style
+                        .flags
+                        .remove(CellFlags::UNDERLINE | CellFlags::UNDERCURL),
                     Some(3) => {
                         self.active_style.flags.remove(CellFlags::UNDERLINE);
                         self.active_style.flags |= CellFlags::UNDERCURL;
@@ -457,9 +467,15 @@ impl TermGrid {
                 },
                 7 => self.active_style.flags |= CellFlags::REVERSE,
                 9 => self.active_style.flags |= CellFlags::STRIKE,
-                21 | 22 => self.active_style.flags.remove(CellFlags::BOLD | CellFlags::DIM),
+                21 | 22 => self
+                    .active_style
+                    .flags
+                    .remove(CellFlags::BOLD | CellFlags::DIM),
                 23 => self.active_style.flags.remove(CellFlags::ITALIC),
-                24 => self.active_style.flags.remove(CellFlags::UNDERLINE | CellFlags::UNDERCURL),
+                24 => self
+                    .active_style
+                    .flags
+                    .remove(CellFlags::UNDERLINE | CellFlags::UNDERCURL),
                 27 => self.active_style.flags.remove(CellFlags::REVERSE),
                 29 => self.active_style.flags.remove(CellFlags::STRIKE),
                 30..=37 => self.active_style.fg = ansi16_packed(code - 30),

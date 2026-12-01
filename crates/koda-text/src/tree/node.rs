@@ -499,7 +499,10 @@ impl LeafNode {
         let cur_len = self.len();
         let new_len = cur_len + text.len();
         debug_assert!(offset <= cur_len);
-        debug_assert!(self.as_inline_str().is_some_and(|s| s.is_char_boundary(offset)));
+        debug_assert!(
+            self.as_inline_str()
+                .is_some_and(|s| s.is_char_boundary(offset))
+        );
         debug_assert!(new_len <= MAX_INLINE_BYTES);
 
         match self {

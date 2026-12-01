@@ -109,11 +109,7 @@ fn normalize_frizbee_indices(folded: &str, raw_indices: &[u32]) -> Vec<u32> {
         // Quando há caracteres não-ASCII restantes, `frizbee` reporta índices de caractere
         // em modo unicode ou de byte em modo ASCII; limitamos ao total de chars.
         let max_c = folded.chars().count() as u32;
-        raw_indices
-            .iter()
-            .copied()
-            .filter(|&i| i < max_c)
-            .collect()
+        raw_indices.iter().copied().filter(|&i| i < max_c).collect()
     };
     chars_out.sort_unstable();
     chars_out.dedup();
@@ -177,14 +173,7 @@ pub fn run_picker_worker(
                 if let Some((generation, ref query, max_visible)) = last_quick_open
                     && active_gen.load(Ordering::Relaxed) == generation
                 {
-                    run_quick_open_filter(
-                        generation,
-                        query,
-                        max_visible,
-                        &index,
-                        &event_tx,
-                        &wake,
-                    );
+                    run_quick_open_filter(generation, query, max_visible, &index, &event_tx, &wake);
                 }
             }
             PickerJob::Filter {

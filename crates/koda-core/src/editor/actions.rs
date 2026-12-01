@@ -27,7 +27,9 @@ use crate::overlay::{PickerKind, RegisteredCommand};
 use crate::snippet::{DeclarativeSnippet, SnippetCatalog};
 use crate::syntax::SyntaxMode;
 use crate::theme::Theme;
-use crate::trust::{CommandBlockReason, CommandOrigin, TrustState, authorize_command, is_privileged_command_id};
+use crate::trust::{
+    CommandBlockReason, CommandOrigin, TrustState, authorize_command, is_privileged_command_id,
+};
 use crate::workspace::{PaneItem, SplitAxis, Workspace};
 
 use super::EditorCore;
@@ -496,28 +498,76 @@ impl EditorCore {
                 self.apply_undo_redo(false, measurer, effects);
             }
             Action::MoveLeft { extend_selection } => {
-                self.move_horiz_and_cancel_lsp(MoveHorizKind::GraphemeLeft, extend_selection, false, measurer, effects);
+                self.move_horiz_and_cancel_lsp(
+                    MoveHorizKind::GraphemeLeft,
+                    extend_selection,
+                    false,
+                    measurer,
+                    effects,
+                );
             }
             Action::MoveRight { extend_selection } => {
-                self.move_horiz_and_cancel_lsp(MoveHorizKind::GraphemeRight, extend_selection, false, measurer, effects);
+                self.move_horiz_and_cancel_lsp(
+                    MoveHorizKind::GraphemeRight,
+                    extend_selection,
+                    false,
+                    measurer,
+                    effects,
+                );
             }
             Action::WordLeft { extend_selection } => {
-                self.move_horiz_and_cancel_lsp(MoveHorizKind::WordLeft, extend_selection, false, measurer, effects);
+                self.move_horiz_and_cancel_lsp(
+                    MoveHorizKind::WordLeft,
+                    extend_selection,
+                    false,
+                    measurer,
+                    effects,
+                );
             }
             Action::WordRight { extend_selection } => {
-                self.move_horiz_and_cancel_lsp(MoveHorizKind::WordRight, extend_selection, false, measurer, effects);
+                self.move_horiz_and_cancel_lsp(
+                    MoveHorizKind::WordRight,
+                    extend_selection,
+                    false,
+                    measurer,
+                    effects,
+                );
             }
             Action::LineStart { extend_selection } => {
-                self.move_horiz_and_cancel_lsp(MoveHorizKind::LineStart, extend_selection, false, measurer, effects);
+                self.move_horiz_and_cancel_lsp(
+                    MoveHorizKind::LineStart,
+                    extend_selection,
+                    false,
+                    measurer,
+                    effects,
+                );
             }
             Action::LineEnd { extend_selection } => {
-                self.move_horiz_and_cancel_lsp(MoveHorizKind::LineEnd, extend_selection, false, measurer, effects);
+                self.move_horiz_and_cancel_lsp(
+                    MoveHorizKind::LineEnd,
+                    extend_selection,
+                    false,
+                    measurer,
+                    effects,
+                );
             }
             Action::DocStart { extend_selection } => {
-                self.move_horiz_and_cancel_lsp(MoveHorizKind::DocStart, extend_selection, true, measurer, effects);
+                self.move_horiz_and_cancel_lsp(
+                    MoveHorizKind::DocStart,
+                    extend_selection,
+                    true,
+                    measurer,
+                    effects,
+                );
             }
             Action::DocEnd { extend_selection } => {
-                self.move_horiz_and_cancel_lsp(MoveHorizKind::DocEnd, extend_selection, true, measurer, effects);
+                self.move_horiz_and_cancel_lsp(
+                    MoveHorizKind::DocEnd,
+                    extend_selection,
+                    true,
+                    measurer,
+                    effects,
+                );
             }
             Action::MoveUp { extend_selection } => {
                 self.dismiss_transient_lsp_popups(effects);
@@ -564,8 +614,7 @@ impl EditorCore {
                 if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
                     let total_lines = view.display_line_count();
                     let is_fully_indexed = doc.buffer().is_fully_indexed();
-                    let applied_dy =
-                        view.scroll_by_lines(delta, lh, total_lines, is_fully_indexed);
+                    let applied_dy = view.scroll_by_lines(delta, lh, total_lines, is_fully_indexed);
                     self.input.set_last_scroll_applied((0.0, applied_dy));
                 }
             }
@@ -575,8 +624,7 @@ impl EditorCore {
                 if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
                     let total_lines = view.display_line_count();
                     let is_fully_indexed = doc.buffer().is_fully_indexed();
-                    let applied =
-                        view.scroll_by_pixels(dx, dy, lh, total_lines, is_fully_indexed);
+                    let applied = view.scroll_by_pixels(dx, dy, lh, total_lines, is_fully_indexed);
                     self.input.set_last_scroll_applied(applied);
                 }
             }
@@ -637,8 +685,10 @@ impl EditorCore {
             }
             Action::MoveTabRight => {
                 if let Some(pane_id) = self.workspace.active_pane()
-                    && let Some((active, len)) =
-                        self.workspace.pane(pane_id).map(|p| (p.active_tab, p.tabs.len()))
+                    && let Some((active, len)) = self
+                        .workspace
+                        .pane(pane_id)
+                        .map(|p| (p.active_tab, p.tabs.len()))
                     && active + 1 < len
                 {
                     self.workspace.reorder_tab(pane_id, active, active + 1);
@@ -660,7 +710,8 @@ impl EditorCore {
                         .map(|s| ClipboardPayload::Inline(CompactString::from(s))),
                     _ => None,
                 };
-                if let Some(payload) = term_copied.or_else(|| self.capture_active_selection_payload())
+                if let Some(payload) =
+                    term_copied.or_else(|| self.capture_active_selection_payload())
                 {
                     self.session
                         .push_clipboard_effect(HostEffect::SetClipboard(payload).into(), effects);
@@ -708,9 +759,8 @@ impl EditorCore {
             }
             Action::SetNamedTheme(name) => {
                 if !self.session.select_theme(&name) {
-                    self.session.set_status_notice(CompactString::new(format!(
-                        "Theme '{name}' not found"
-                    )));
+                    self.session
+                        .set_status_notice(CompactString::new(format!("Theme '{name}' not found")));
                 }
             }
             Action::OpenConfig => effects.push(HostEffect::OpenConfigFile.into()),
@@ -719,13 +769,27 @@ impl EditorCore {
             Action::FormatDocument => self.trigger_format_active(false, false, effects),
             Action::FormatDocumentForce => self.trigger_format_active(true, false, effects),
             Action::FormatSelection => self.trigger_format_active(false, true, effects),
-            Action::LspHover => self.request_lsp_interactive(crate::lsp::LspRequestKind::Hover, effects),
-            Action::LspCompletion => self.request_lsp_interactive(crate::lsp::LspRequestKind::Completion, effects),
-            Action::LspSignatureHelp => self.request_lsp_interactive(crate::lsp::LspRequestKind::SignatureHelp, effects),
-            Action::LspGotoDefinition => self.request_lsp_interactive(crate::lsp::LspRequestKind::Definition, effects),
-            Action::LspReferences => self.request_lsp_interactive(crate::lsp::LspRequestKind::References, effects),
-            Action::LspCodeAction => self.request_lsp_interactive(crate::lsp::LspRequestKind::CodeAction, effects),
-            Action::LspRename => self.request_lsp_interactive(crate::lsp::LspRequestKind::PrepareRename, effects),
+            Action::LspHover => {
+                self.request_lsp_interactive(crate::lsp::LspRequestKind::Hover, effects)
+            }
+            Action::LspCompletion => {
+                self.request_lsp_interactive(crate::lsp::LspRequestKind::Completion, effects)
+            }
+            Action::LspSignatureHelp => {
+                self.request_lsp_interactive(crate::lsp::LspRequestKind::SignatureHelp, effects)
+            }
+            Action::LspGotoDefinition => {
+                self.request_lsp_interactive(crate::lsp::LspRequestKind::Definition, effects)
+            }
+            Action::LspReferences => {
+                self.request_lsp_interactive(crate::lsp::LspRequestKind::References, effects)
+            }
+            Action::LspCodeAction => {
+                self.request_lsp_interactive(crate::lsp::LspRequestKind::CodeAction, effects)
+            }
+            Action::LspRename => {
+                self.request_lsp_interactive(crate::lsp::LspRequestKind::PrepareRename, effects)
+            }
             Action::CompletionNext => self.move_completion_selection(1, effects),
             Action::CompletionPrev => self.move_completion_selection(-1, effects),
             Action::CompletionConfirm => self.confirm_completion(measurer, effects),
@@ -947,9 +1011,12 @@ impl EditorCore {
             .find(|c| c.id.as_str() == command_id)
             .is_some_and(|c| c.requires_trusted_workspace);
 
-        if let Err(reason) =
-            authorize_command(command_id, origin, requires_trusted, self.session.trust_state())
-        {
+        if let Err(reason) = authorize_command(
+            command_id,
+            origin,
+            requires_trusted,
+            self.session.trust_state(),
+        ) {
             self.session
                 .set_status_notice(CompactString::new(reason.to_string()));
             return Err(reason);
@@ -976,9 +1043,15 @@ impl EditorCore {
         let last_row = total_lines.saturating_sub(1);
 
         let anchor_head = if row_delta < 0 {
-            view.selections.ranges().first().map_or(ByteOffset::ZERO, |r| r.head)
+            view.selections
+                .ranges()
+                .first()
+                .map_or(ByteOffset::ZERO, |r| r.head)
         } else {
-            view.selections.ranges().last().map_or(ByteOffset::ZERO, |r| r.head)
+            view.selections
+                .ranges()
+                .last()
+                .map_or(ByteOffset::ZERO, |r| r.head)
         };
 
         let Ok(dp) = view.buffer_to_display(anchor_head, measurer) else {
@@ -1025,7 +1098,12 @@ impl EditorCore {
         } else if self.input.focus() == FocusTarget::Sidebar
             && self.dock.file_tree().is_filter_active()
         {
-            if self.dock.file_tree_mut().filter_input_mut().insert_str(text) {
+            if self
+                .dock
+                .file_tree_mut()
+                .filter_input_mut()
+                .insert_str(text)
+            {
                 self.dock.file_tree_mut().rebuild_filtered_rows();
             }
         } else if let FocusTarget::Terminal(term_id) = self.input.focus() {
@@ -1173,7 +1251,8 @@ impl EditorCore {
             let Some((doc, view)) = self.workspace.active_doc_and_view_mut() else {
                 return;
             };
-            let before_buf = (doc.lsp_status() == LspSyncStatus::Open).then(|| doc.buffer().clone());
+            let before_buf =
+                (doc.lsp_status() == LspSyncStatus::Open).then(|| doc.buffer().clone());
             let Ok(result) = doc.apply_bulk_changeset(&changeset, &mut view.selections) else {
                 return;
             };
@@ -1261,7 +1340,9 @@ impl EditorCore {
         let is_lsp_open = doc.lsp_status() == LspSyncStatus::Open;
         let before_buf = is_lsp_open.then(|| doc.buffer().clone());
         let changes_for_shared_or_wal = (shared_views || wal_enabled).then(|| tx.changes().clone());
-        let doc_path_for_wal = wal_enabled.then(|| doc.path().map(Path::to_path_buf)).flatten();
+        let doc_path_for_wal = wal_enabled
+            .then(|| doc.path().map(Path::to_path_buf))
+            .flatten();
 
         let Ok(result) = doc.apply_transaction(tx, &mut view.selections) else {
             return;
@@ -1485,7 +1566,12 @@ impl EditorCore {
         view.ensure_primary_cursor_visible(lh, measurer);
     }
 
-    fn move_vertical(&mut self, row_delta: i32, extend_selection: bool, measurer: &dyn TextMeasurer) {
+    fn move_vertical(
+        &mut self,
+        row_delta: i32,
+        extend_selection: bool,
+        measurer: &dyn TextMeasurer,
+    ) {
         let lh = self.session.config().line_height_px;
         let Some((doc, view)) = self.workspace.active_doc_and_view_mut() else {
             return;
@@ -1496,11 +1582,12 @@ impl EditorCore {
         let primary_idx = view.selections.primary_idx();
 
         if !buf.is_fully_indexed()
-            && view
-                .selections
-                .ranges()
-                .iter()
-                .any(|r| buf.try_byte_to_point_if_indexed(r.head).ok().flatten().is_none())
+            && view.selections.ranges().iter().any(|r| {
+                buf.try_byte_to_point_if_indexed(r.head)
+                    .ok()
+                    .flatten()
+                    .is_none()
+            })
         {
             let steps = row_delta.unsigned_abs().min(128);
             let mut next_ranges = Vec::with_capacity(view.selections.len());
@@ -1521,8 +1608,9 @@ impl EditorCore {
                         }
                         let mut prev_probe = line.start.0.saturating_sub(1);
                         if prev_probe > 0
-                            && let Ok(mut chunks) =
-                                buf.try_chunks_in_range(ByteOffset(prev_probe - 1)..ByteOffset(prev_probe))
+                            && let Ok(mut chunks) = buf.try_chunks_in_range(
+                                ByteOffset(prev_probe - 1)..ByteOffset(prev_probe),
+                            )
                             && let Some(Ok(ch)) = chunks.next()
                             && ch.as_bytes().last() == Some(&b'\r')
                         {
@@ -1797,7 +1885,10 @@ impl EditorCore {
     }
 
     fn snap_cursors_outside_closed_folds(&mut self, doc_id: DocumentId) {
-        let Some(fold_snap) = self.workspace.document(doc_id).map(crate::Document::fold_snapshot)
+        let Some(fold_snap) = self
+            .workspace
+            .document(doc_id)
+            .map(crate::Document::fold_snapshot)
         else {
             return;
         };
@@ -1828,9 +1919,7 @@ impl EditorCore {
                     }
                     next.push(SelectionRange::new(anchor, head));
                 }
-                if changed
-                    && let Ok(sel) = SelectionSet::new(next, view.selections.primary_idx())
-                {
+                if changed && let Ok(sel) = SelectionSet::new(next, view.selections.primary_idx()) {
                     view.selections = sel;
                 }
             }
@@ -1948,9 +2037,7 @@ impl EditorCore {
         };
 
         if exceeds_gate {
-            if !is_plain_large
-                && let Some(doc_mut) = self.workspace.document_mut(doc_id)
-            {
+            if !is_plain_large && let Some(doc_mut) = self.workspace.document_mut(doc_id) {
                 doc_mut.set_syntax_mode(SyntaxMode::PlainLargeFile);
             }
             if was_active {
@@ -1993,7 +2080,10 @@ impl EditorCore {
     }
 
     pub(crate) fn sync_focus_to_active_pane_item(&mut self) {
-        if matches!(self.input.focus(), FocusTarget::Sidebar | FocusTarget::Overlay) {
+        if matches!(
+            self.input.focus(),
+            FocusTarget::Sidebar | FocusTarget::Overlay
+        ) {
             return;
         }
         let next = match self.workspace.active_pane_item() {
@@ -2044,9 +2134,7 @@ impl EditorCore {
                 self.session.pending_save_after_format.remove(doc_id);
                 self.cancel_lsp_requests_for_doc(*doc_id, effects);
                 self.lsp.remove_pending_changes_for_doc(*doc_id, effects);
-                if *was_lsp_open
-                    && let Some(p) = path
-                {
+                if *was_lsp_open && let Some(p) = path {
                     effects.push(
                         RuntimeEffect::LspClose {
                             doc_id: *doc_id,
@@ -2057,7 +2145,8 @@ impl EditorCore {
                 }
                 effects.push(RuntimeEffect::CloseSyntax { doc_id: *doc_id }.into());
                 self.session.git_dirty_docs.remove(doc_id);
-                if self.session.git_dirty_docs.is_empty() && self.session.git_diff_debounce_scheduled
+                if self.session.git_dirty_docs.is_empty()
+                    && self.session.git_diff_debounce_scheduled
                 {
                     self.session.git_diff_debounce_scheduled = false;
                     effects.push(
@@ -2185,10 +2274,7 @@ impl EditorCore {
         ) {
             return;
         }
-        let row = doc
-            .buffer()
-            .try_byte_to_point(head)
-            .map_or(0, |pt| pt.row);
+        let row = doc.buffer().try_byte_to_point(head).map_or(0, |pt| pt.row);
         let key = (doc_id, doc.revision(), row);
         if self.session.last_blame_cursor == Some(key) {
             return;
@@ -2224,10 +2310,7 @@ impl EditorCore {
                     .set_status_notice(CompactString::const_new("No Git hunks in buffer"));
                 return;
             };
-            let current_row = doc
-                .buffer()
-                .try_byte_to_point(head)
-                .map_or(0, |pt| pt.row);
+            let current_row = doc.buffer().try_byte_to_point(head).map_or(0, |pt| pt.row);
             let hunk = if next {
                 index.next_hunk_after(current_row)
             } else {
@@ -2254,7 +2337,11 @@ impl EditorCore {
         let Some(doc_id) = self.workspace.view(view_id).map(|v| v.doc_id()) else {
             return;
         };
-        let Some(head) = self.workspace.view(view_id).map(|v| v.selections.primary().head) else {
+        let Some(head) = self
+            .workspace
+            .view(view_id)
+            .map(|v| v.selections.primary().head)
+        else {
             return;
         };
 
@@ -2267,10 +2354,7 @@ impl EditorCore {
                     .set_status_notice(CompactString::const_new("No Git hunk at cursor"));
                 return;
             };
-            let current_row = doc
-                .buffer()
-                .try_byte_to_point(head)
-                .map_or(0, |pt| pt.row);
+            let current_row = doc.buffer().try_byte_to_point(head).map_or(0, |pt| pt.row);
             let Some(hunk) = index.hunk_at_line(current_row) else {
                 self.session
                     .set_status_notice(CompactString::const_new("No Git hunk at cursor"));
@@ -2463,20 +2547,21 @@ impl EditorCore {
             self.session.format_in_flight.remove(&doc_id);
         }
 
-        let current_rev = self.workspace.document(doc_id).map(crate::Document::revision);
+        let current_rev = self
+            .workspace
+            .document(doc_id)
+            .map(crate::Document::revision);
         if current_rev == Some(expected_rev)
             && let Some(cs) = changeset
             && !cs.is_identity()
         {
-            let before_buf = self
-                .workspace
-                .document(doc_id)
-                .map(|d| d.buffer().clone());
+            let before_buf = self.workspace.document(doc_id).map(|d| d.buffer().clone());
 
-            let active_view_for_doc = self
-                .workspace
-                .active_view_id()
-                .filter(|&vid| self.workspace.view(vid).is_some_and(|v| v.doc_id() == doc_id));
+            let active_view_for_doc = self.workspace.active_view_id().filter(|&vid| {
+                self.workspace
+                    .view(vid)
+                    .is_some_and(|v| v.doc_id() == doc_id)
+            });
 
             if apply_bulk_changeset_to_doc_views(
                 &mut self.workspace,
@@ -2651,15 +2736,13 @@ impl EditorCore {
         }
 
         if let Some(cs) = changeset {
-            let before_buf = self
-                .workspace
-                .document(doc_id)
-                .map(|d| d.buffer().clone());
+            let before_buf = self.workspace.document(doc_id).map(|d| d.buffer().clone());
 
-            let active_view_for_doc = self
-                .workspace
-                .active_view_id()
-                .filter(|&vid| self.workspace.view(vid).is_some_and(|v| v.doc_id() == doc_id));
+            let active_view_for_doc = self.workspace.active_view_id().filter(|&vid| {
+                self.workspace
+                    .view(vid)
+                    .is_some_and(|v| v.doc_id() == doc_id)
+            });
 
             if apply_bulk_changeset_to_doc_views(
                 &mut self.workspace,

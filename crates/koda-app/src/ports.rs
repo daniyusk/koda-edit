@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use compact_str::CompactString;
+use koda_plugin::PluginRuntime;
 #[cfg(feature = "script-luau")]
 use koda_plugin::{LuauCommandRequest, LuauPluginRuntime};
-use koda_plugin::PluginRuntime;
 #[cfg(feature = "wasm-plugins")]
 use koda_plugin::{WasmCommandRequest, WasmPluginRuntime};
 use koda_runtime::{
@@ -111,7 +111,10 @@ impl ProgrammablePluginEngine for DesktopPluginEngine {
         let _ = plugin_id;
     }
 
-    fn invoke(&mut self, req: PluginEngineRequest<'_>) -> Result<PluginEngineOutput, CompactString> {
+    fn invoke(
+        &mut self,
+        req: PluginEngineRequest<'_>,
+    ) -> Result<PluginEngineOutput, CompactString> {
         match req.runtime {
             PluginRuntime::Wasm => invoke_wasm(
                 #[cfg(feature = "wasm-plugins")]

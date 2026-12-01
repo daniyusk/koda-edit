@@ -24,8 +24,8 @@ use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, TextSystem,
 };
 use koda_runtime::{
-    ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome,
-    CoalescedWaker, HostDirtyHint, SessionConfig, SessionDriver, UiHost, WorkerHub,
+    ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome, CoalescedWaker,
+    HostDirtyHint, SessionConfig, SessionDriver, UiHost, WorkerHub,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -291,8 +291,7 @@ impl UiHost for DesktopHost {
 
     #[inline]
     fn clipboard_sequence_token(&mut self) -> u64 {
-        self.ensure_clipboard()
-            .map_or(0, |cb| cb.sequence_token())
+        self.ensure_clipboard().map_or(0, |cb| cb.sequence_token())
     }
 
     #[inline]
@@ -387,7 +386,8 @@ impl KodaApp {
         let mut editor = EditorCore::new();
         editor.config_mut().line_height_px = text_system.metrics().line_height.max(12.0);
 
-        let workers = WorkerHub::start_with_ports(wake.clone(), crate::ports::desktop_runtime_ports());
+        let workers =
+            WorkerHub::start_with_ports(wake.clone(), crate::ports::desktop_runtime_ports());
 
         let workspace_root = opts
             .initial_file
@@ -493,8 +493,7 @@ impl KodaApp {
             host.dirty = DirtyFlags::empty();
         }
 
-        let cursor_vis =
-            !self.session.host().base_config.cursor_blink || self.blink.is_visible();
+        let cursor_vis = !self.session.host().base_config.cursor_blink || self.blink.is_visible();
         self.scene.set_cursor_visible(cursor_vis);
 
         let Some(ref mut backend) = self.backend else {
@@ -502,9 +501,10 @@ impl KodaApp {
         };
 
         let render_result = {
-            let (frame, host) = self
-                .session
-                .build_render_frame_and_host_mut((self.viewport_px.0 as f32, self.viewport_px.1 as f32));
+            let (frame, host) = self.session.build_render_frame_and_host_mut((
+                self.viewport_px.0 as f32,
+                self.viewport_px.1 as f32,
+            ));
             self.scene
                 .render_to_backend(frame, &mut host.text_system, backend)
         };
@@ -565,7 +565,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
 
         let attrs = WindowAttributes::default()
             .with_title("koda-edit")
-            .with_inner_size(LogicalSize::new(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT));
+            .with_inner_size(LogicalSize::new(
+                INITIAL_WINDOW_WIDTH,
+                INITIAL_WINDOW_HEIGHT,
+            ));
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -679,13 +682,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     let (host, editor) = self.session.host_and_editor_mut();
                     host.apply_scale_factor(editor, scale_factor as f32);
                 }
-                if let Some(size) = self
-                    .session
-                    .host()
-                    .window
-                    .as_ref()
-                    .map(|w| w.inner_size())
-                {
+                if let Some(size) = self.session.host().window.as_ref().map(|w| w.inner_size()) {
                     self.handle_resize(size.width, size.height);
                 }
             }
@@ -962,7 +959,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             .flatten();
         let shared_due = self.session.next_shared_deadline();
 
-        let next_due = [scroll_due, blink_due, shared_due].into_iter().flatten().min();
+        let next_due = [scroll_due, blink_due, shared_due]
+            .into_iter()
+            .flatten()
+            .min();
         match next_due {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),

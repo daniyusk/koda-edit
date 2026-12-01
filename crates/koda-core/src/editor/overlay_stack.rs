@@ -332,7 +332,10 @@ pub(crate) fn apply_mini_input_key(
             return (false, None);
         }
         CoreKey::Character('v') if ctrl && !alt => {
-            return (false, Some(CoreEffect::Host(HostEffect::RequestClipboardPaste)));
+            return (
+                false,
+                Some(CoreEffect::Host(HostEffect::RequestClipboardPaste)),
+            );
         }
         _ => {}
     }
@@ -574,11 +577,7 @@ impl EditorCore {
         }
     }
 
-    pub(crate) fn paste_into_active_overlay(
-        &mut self,
-        text: &str,
-        effects: &mut Vec<CoreEffect>,
-    ) {
+    pub(crate) fn paste_into_active_overlay(&mut self, text: &str, effects: &mut Vec<CoreEffect>) {
         match self.overlays.active_kind() {
             Some(ActiveOverlay::Picker) => {
                 let inserted = self

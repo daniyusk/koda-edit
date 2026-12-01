@@ -84,7 +84,10 @@ impl InputTranslator {
     /// Retorna `None` em repouso para bloquear com timeout infinito (0% CPU).
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        match (self.keyboard.next_esc_deadline(), self.paste.next_deadline()) {
+        match (
+            self.keyboard.next_esc_deadline(),
+            self.paste.next_deadline(),
+        ) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
@@ -112,7 +115,8 @@ impl InputTranslator {
         }
         let non_paste = core::mem::take(&mut self.non_paste_scratch);
         let mut decoded = Vec::new();
-        self.keyboard.decode_bytes(&non_paste, now, |ev| decoded.push(ev));
+        self.keyboard
+            .decode_bytes(&non_paste, now, |ev| decoded.push(ev));
         self.non_paste_scratch = non_paste;
 
         for ev in decoded {

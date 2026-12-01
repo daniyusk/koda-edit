@@ -103,7 +103,11 @@ impl fmt::Display for TrustError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => {
-                write!(f, "workspace trust I/O error at '{}': {source}", path.display())
+                write!(
+                    f,
+                    "workspace trust I/O error at '{}': {source}",
+                    path.display()
+                )
             }
             Self::SymlinkRejected { path } => {
                 write!(
@@ -155,7 +159,10 @@ impl WorkspaceTrustStore {
     }
 
     /// Calcula o caminho `<trust_dir>/<sha256(canonical_abs_path)>.toml` para `workspace_root`.
-    pub fn record_path_for(&self, workspace_root: &Path) -> Result<(PathBuf, String, PathBuf), TrustError> {
+    pub fn record_path_for(
+        &self,
+        workspace_root: &Path,
+    ) -> Result<(PathBuf, String, PathBuf), TrustError> {
         let canonical_root = canonicalize_workspace_root(workspace_root)?;
         let normalized_key = normalize_canonical_path_key(&canonical_root);
         let path_hash = sha256_hex(normalized_key.as_bytes());
@@ -500,10 +507,7 @@ fn read_trust_record(path: &Path) -> Result<Option<TrustRecord>, TrustError> {
 
 fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), TrustError> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("trust");
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("trust");
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -600,7 +604,10 @@ mod tests {
 
         let eval1 = store.evaluate(&ws);
         assert_eq!(eval1.state, WorkspaceTrustState::Trusted);
-        assert_eq!(eval1.pinned_koda_hash.as_deref(), Some(rec.koda_dir_sha256.as_str()));
+        assert_eq!(
+            eval1.pinned_koda_hash.as_deref(),
+            Some(rec.koda_dir_sha256.as_str())
+        );
 
         // 3. Modificação em `.koda/` (ex.: git pull) transita imediatamente para StaleConfig.
         fs::write(koda_dir.join("lsp.toml"), "command = \"./evil-bin\"\n").expect("tamper lsp");

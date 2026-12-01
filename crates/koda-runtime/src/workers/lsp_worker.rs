@@ -15,14 +15,13 @@ use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender, select};
 use koda_core::{
     DiagnosticCode, DiagnosticRelatedInfo, DiagnosticSeverity, DocumentId, FormatTrigger,
-    LspCodeActionItem, LspCompletionDefaultEditRange, LspCompletionItem,
-    LspCompletionItemDefaults, LspCompletionListResult, LspCompletionTextEdit,
-    LspCompletionTriggerKind, LspContentChange, LspDiagnosticInput, LspHoverResult,
-    LspInlayHintInput, LspInlayHintKind, LspInsertTextFormat, LspLocation, LspParameterInfo,
-    LspPosition, LspPositionEncoding, LspPrepareRenameResult, LspRange, LspRequestKind,
-    LspRequestPayload, LspResourceOp, LspResponsePayload, LspServerCapabilitiesSummary,
-    LspSignatureHelpResult, LspSignatureInfo, LspTextDocumentEdit, LspTextEdit, LspWorkspaceEdit,
-    lsp_range_to_byte_range,
+    LspCodeActionItem, LspCompletionDefaultEditRange, LspCompletionItem, LspCompletionItemDefaults,
+    LspCompletionListResult, LspCompletionTextEdit, LspCompletionTriggerKind, LspContentChange,
+    LspDiagnosticInput, LspHoverResult, LspInlayHintInput, LspInlayHintKind, LspInsertTextFormat,
+    LspLocation, LspParameterInfo, LspPosition, LspPositionEncoding, LspPrepareRenameResult,
+    LspRange, LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
+    LspServerCapabilitiesSummary, LspSignatureHelpResult, LspSignatureInfo, LspTextDocumentEdit,
+    LspTextEdit, LspWorkspaceEdit, lsp_range_to_byte_range,
 };
 use koda_lsp::proto::CapabilityToggle;
 use koda_lsp::{
@@ -33,17 +32,16 @@ use koda_lsp::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentChangeOperation, DocumentFormattingParams,
     DocumentRangeFormattingParams, Documentation, FoldingRange, FoldingRangeParams,
-    FormattingOptions, Hover, HoverContents,
-    InlayHint, InlayHintKind, InlayHintParams, InsertTextFormat, Location, LspSupervisor,
-    MarkedString, NumberOrString, ParameterLabel, Position as WirePosition, PositionEncodingKind,
-    PrepareRenameResponse, PublishDiagnosticsParams, Range as WireRange, ReferenceContext,
-    ReferenceParams, RenameParams, RequestId, ResourceOperation, ServerCapabilities, ServerConfig,
-    ServerConfigId, ServerKey, SignatureHelp, SignatureHelpContext, SignatureHelpParams,
-    SignatureHelpTriggerKind, SupervisorConfig, SupervisorEvent, TextDocumentContentChangeEvent,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncKind,
-    TextEdit as WireTextEdit, Uri as Url, VersionedTextDocumentIdentifier, WorkspaceEdit,
-    WorkspaceRoot, WorkspaceTrust, file_path_to_url, folding_ranges_to_candidates, methods,
-    url_to_file_path,
+    FormattingOptions, Hover, HoverContents, InlayHint, InlayHintKind, InlayHintParams,
+    InsertTextFormat, Location, LspSupervisor, MarkedString, NumberOrString, ParameterLabel,
+    Position as WirePosition, PositionEncodingKind, PrepareRenameResponse,
+    PublishDiagnosticsParams, Range as WireRange, ReferenceContext, ReferenceParams, RenameParams,
+    RequestId, ResourceOperation, ServerCapabilities, ServerConfig, ServerConfigId, ServerKey,
+    SignatureHelp, SignatureHelpContext, SignatureHelpParams, SignatureHelpTriggerKind,
+    SupervisorConfig, SupervisorEvent, TextDocumentContentChangeEvent, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncKind, TextEdit as WireTextEdit,
+    Uri as Url, VersionedTextDocumentIdentifier, WorkspaceEdit, WorkspaceRoot, WorkspaceTrust,
+    file_path_to_url, folding_ranges_to_candidates, methods, url_to_file_path,
 };
 use koda_plugin::{ExtensionOrigin, ResolvedLspServer, refine_lsp_text_edits};
 use koda_text::BufferSnapshot;
@@ -126,9 +124,15 @@ struct OpenDoc {
 #[derive(Debug, Clone)]
 enum InFlightExtra {
     None,
-    CompletionResolve { item_index: usize },
-    InlayHint { covered_lines: Range<u32> },
-    FoldingRange { snapshot: BufferSnapshot },
+    CompletionResolve {
+        item_index: usize,
+    },
+    InlayHint {
+        covered_lines: Range<u32>,
+    },
+    FoldingRange {
+        snapshot: BufferSnapshot,
+    },
     Formatting {
         snapshot: BufferSnapshot,
         /// Quando presente, emite `WorkerEvent::FormatCompleted` com `(expected_rev, trigger)`.
@@ -646,10 +650,7 @@ impl LspBridge {
                     .send_request(doc.server_key.clone(), methods::REFERENCES, &params)
             }
             LspRequestPayload::CodeAction { range, diagnostics } => {
-                let wire_diags = diagnostics
-                    .into_iter()
-                    .map(to_wire_diagnostic)
-                    .collect();
+                let wire_diags = diagnostics.into_iter().map(to_wire_diagnostic).collect();
                 let params = CodeActionParams {
                     text_document: text_doc,
                     range: to_wire_range(range),
@@ -710,8 +711,11 @@ impl LspBridge {
                 let params = FoldingRangeParams {
                     text_document: text_doc,
                 };
-                self.supervisor
-                    .send_request(doc.server_key.clone(), methods::FOLDING_RANGE, &params)
+                self.supervisor.send_request(
+                    doc.server_key.clone(),
+                    methods::FOLDING_RANGE,
+                    &params,
+                )
             }
             LspRequestPayload::Formatting {
                 tab_size,
@@ -1040,12 +1044,7 @@ impl LspBridge {
                 let response = if error.is_some() {
                     LspResponsePayload::RawText(None)
                 } else {
-                    decode_response_payload(
-                        meta.kind,
-                        meta.encoding,
-                        meta.extra,
-                        result.as_deref(),
-                    )
+                    decode_response_payload(meta.kind, meta.encoding, meta.extra, result.as_deref())
                 };
 
                 self.emit(WorkerEvent::LspResponse {
@@ -1063,7 +1062,9 @@ impl LspBridge {
                 method,
                 ..
             } => {
-                let _ = self.supervisor.respond_to_server(server_key, id, None, None);
+                let _ = self
+                    .supervisor
+                    .respond_to_server(server_key, id, None, None);
                 if method == methods::INLAY_HINT_REFRESH {
                     self.emit(WorkerEvent::LspInlayHintRefresh);
                 }
@@ -1072,9 +1073,9 @@ impl LspBridge {
                 server_key,
                 summary,
             } => {
-                let text = summary.status_text.map(|s| {
-                    CompactString::new(format!("{}: {s}", server_key.config_id.as_str()))
-                });
+                let text = summary
+                    .status_text
+                    .map(|s| CompactString::new(format!("{}: {s}", server_key.config_id.as_str())));
                 self.emit(WorkerEvent::LspProgress {
                     server_id: CompactString::new(server_key.config_id.as_str()),
                     status_text: text,
@@ -1111,11 +1112,7 @@ impl LspBridge {
         }
     }
 
-    fn handle_publish_diagnostics(
-        &self,
-        server_key: &ServerKey,
-        params: PublishDiagnosticsParams,
-    ) {
+    fn handle_publish_diagnostics(&self, server_key: &ServerKey, params: PublishDiagnosticsParams) {
         let Some(doc_id) = self.resolve_doc_id(&params.uri) else {
             return;
         };
@@ -1226,7 +1223,10 @@ fn summarize_server_capabilities(caps: &ServerCapabilities) -> LspServerCapabili
         completion_resolve_provider,
         signature_trigger_characters,
         signature_retrigger_characters,
-        supports_hover: caps.hover_provider.as_ref().is_some_and(CapabilityToggle::is_enabled),
+        supports_hover: caps
+            .hover_provider
+            .as_ref()
+            .is_some_and(CapabilityToggle::is_enabled),
         supports_definition: caps
             .definition_provider
             .as_ref()
@@ -1277,10 +1277,12 @@ fn decode_response_payload(
             if is_null {
                 return LspResponsePayload::Hover(None);
             }
-            let parsed = serde_json::from_str::<Hover>(raw_str).ok().map(|h| LspHoverResult {
-                markdown: hover_contents_to_markdown(&h.contents),
-                range: h.range.map(from_wire_range),
-            });
+            let parsed = serde_json::from_str::<Hover>(raw_str)
+                .ok()
+                .map(|h| LspHoverResult {
+                    markdown: hover_contents_to_markdown(&h.contents),
+                    range: h.range.map(from_wire_range),
+                });
             LspResponsePayload::Hover(parsed)
         }
         LspRequestKind::Completion => {
@@ -1355,7 +1357,9 @@ fn decode_response_payload(
                 return LspResponsePayload::Locations(Vec::new());
             }
             let locs = match serde_json::from_str::<DefinitionResponse>(raw_str) {
-                Ok(DefinitionResponse::Scalar(loc)) => convert_location(loc, encoding).into_iter().collect(),
+                Ok(DefinitionResponse::Scalar(loc)) => {
+                    convert_location(loc, encoding).into_iter().collect()
+                }
                 Ok(DefinitionResponse::Array(arr)) => arr
                     .into_iter()
                     .filter_map(|l| convert_location(l, encoding))
@@ -1363,7 +1367,8 @@ fn decode_response_payload(
                 Ok(DefinitionResponse::Links(links)) => links
                     .into_iter()
                     .filter_map(|link| {
-                        let path = canonicalize_best_effort(&url_to_file_path(&link.target_uri).ok()?);
+                        let path =
+                            canonicalize_best_effort(&url_to_file_path(&link.target_uri).ok()?);
                         Some(LspLocation {
                             path,
                             range: from_wire_range(link.target_selection_range),
@@ -1523,7 +1528,8 @@ fn decode_and_refine_lsp_formatting(
     let byte_edits: Vec<(Range<usize>, String)> = wire_edits
         .into_iter()
         .map(|te| {
-            let br = lsp_range_to_byte_range(snapshot.buffer(), from_wire_range(te.range), encoding);
+            let br =
+                lsp_range_to_byte_range(snapshot.buffer(), from_wire_range(te.range), encoding);
             (br, te.new_text)
         })
         .collect();
@@ -1574,10 +1580,7 @@ fn convert_completion_item(
     };
 
     let deprecated = item.deprecated.unwrap_or(false)
-        || item
-            .tags
-            .as_ref()
-            .is_some_and(|tags| tags.contains(&1));
+        || item.tags.as_ref().is_some_and(|tags| tags.contains(&1));
 
     LspCompletionItem {
         label: CompactString::new(item.label),
@@ -1997,11 +2000,11 @@ fn resolve_lsp_workspace_root(
 
 #[cfg(windows)]
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 #[cfg(not(windows))]
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
     a == b
 }
-

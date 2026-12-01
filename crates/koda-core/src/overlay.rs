@@ -111,10 +111,7 @@ impl MiniInput {
     /// Insere texto (removendo quebras de linha `\r`/`\n` por ser campo monolinha).
     /// Retorna `true` se o conteúdo mudou.
     pub fn insert_str(&mut self, raw: &str) -> bool {
-        let sanitized: String = raw
-            .chars()
-            .filter(|&c| c != '\n' && c != '\r')
-            .collect();
+        let sanitized: String = raw.chars().filter(|&c| c != '\n' && c != '\r').collect();
         if sanitized.is_empty() && self.selection_range().is_none() {
             return false;
         }
@@ -442,7 +439,11 @@ impl FindReplaceState {
             }
             return CompactString::const_new("No results");
         }
-        let suffix = if self.truncated || self.searching { "+" } else { "" };
+        let suffix = if self.truncated || self.searching {
+            "+"
+        } else {
+            ""
+        };
         match self.current_match_idx {
             Some(idx) => CompactString::new(format!(
                 "{}/{}{suffix}",
@@ -496,63 +497,291 @@ pub struct CommandSpec {
 
 /// Catálogo embutido de comandos disponíveis na Command Palette (`Ctrl+Shift+P`).
 pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
-    CommandSpec { id: "file.save", label: "File: Save", shortcut: "Ctrl+S" },
-    CommandSpec { id: "file.new_tab", label: "File: New Tab", shortcut: "Ctrl+T" },
-    CommandSpec { id: "file.close_tab", label: "File: Close Tab", shortcut: "Ctrl+W" },
-    CommandSpec { id: "file.quick_open", label: "File: Quick Open", shortcut: "Ctrl+P" },
-    CommandSpec { id: "file.open_config", label: "Preferences: Open Config (config.toml)", shortcut: "" },
-    CommandSpec { id: "edit.find", label: "Edit: Find", shortcut: "Ctrl+F" },
-    CommandSpec { id: "edit.replace", label: "Edit: Find and Replace", shortcut: "Ctrl+H" },
-    CommandSpec { id: "edit.undo", label: "Edit: Undo", shortcut: "Ctrl+Z" },
-    CommandSpec { id: "edit.redo", label: "Edit: Redo", shortcut: "Ctrl+Y" },
-    CommandSpec { id: "edit.select_all", label: "Edit: Select All", shortcut: "Ctrl+A" },
-    CommandSpec { id: "view.split_horizontal", label: "View: Split Horizontal", shortcut: "Ctrl+\\" },
-    CommandSpec { id: "view.split_vertical", label: "View: Split Vertical", shortcut: "Ctrl+K Ctrl+V" },
-    CommandSpec { id: "view.next_tab", label: "View: Next Tab", shortcut: "Ctrl+Tab" },
-    CommandSpec { id: "view.prev_tab", label: "View: Previous Tab", shortcut: "Ctrl+Shift+Tab" },
-    CommandSpec { id: "view.focus_next_pane", label: "View: Focus Next Pane", shortcut: "" },
-    CommandSpec { id: "view.focus_prev_pane", label: "View: Focus Previous Pane", shortcut: "" },
-    CommandSpec { id: "view.toggle_word_wrap", label: "View: Toggle Word Wrap", shortcut: "Alt+Z" },
-    CommandSpec { id: "theme.dark", label: "Theme: Switch to Dark", shortcut: "" },
-    CommandSpec { id: "theme.light", label: "Theme: Switch to Light", shortcut: "" },
-    CommandSpec { id: "lsp.hover", label: "LSP: Show Hover", shortcut: "Ctrl+K Ctrl+I" },
-    CommandSpec { id: "lsp.completion", label: "LSP: Trigger Autocomplete", shortcut: "Ctrl+Space" },
-    CommandSpec { id: "lsp.signature_help", label: "LSP: Signature Help", shortcut: "Ctrl+Shift+Space" },
-    CommandSpec { id: "lsp.definition", label: "LSP: Go to Definition", shortcut: "F12" },
-    CommandSpec { id: "lsp.references", label: "LSP: Find References", shortcut: "Shift+F12" },
-    CommandSpec { id: "lsp.code_action", label: "LSP: Code Actions / Quick Fix", shortcut: "Ctrl+." },
-    CommandSpec { id: "lsp.rename", label: "LSP: Rename Symbol", shortcut: "F2" },
-    CommandSpec { id: "workspace.trust", label: "Workspace: Trust (:workspace-trust)", shortcut: "" },
-    CommandSpec { id: "workspace.untrust", label: "Workspace: Untrust (:workspace-untrust)", shortcut: "" },
-    CommandSpec { id: "editor.format", label: "Format: Document (:format)", shortcut: "Shift+Alt+F" },
-    CommandSpec { id: "editor.format_force", label: "Format: Document Force (:format-force)", shortcut: "" },
-    CommandSpec { id: "editor.format_selection", label: "Format: Selection (:format-range)", shortcut: "" },
-    CommandSpec { id: "editor.fold.toggle", label: "Fold: Toggle Fold", shortcut: "Ctrl+Shift+[" },
-    CommandSpec { id: "editor.fold.all", label: "Fold: Fold All", shortcut: "Ctrl+K Ctrl+0" },
-    CommandSpec { id: "editor.fold.unfold_all", label: "Fold: Unfold All", shortcut: "Ctrl+K Ctrl+J" },
-    CommandSpec { id: "editor.fold.level1", label: "Fold: Fold Level 1", shortcut: "Ctrl+K Ctrl+1" },
-    CommandSpec { id: "editor.fold.level2", label: "Fold: Fold Level 2", shortcut: "Ctrl+K Ctrl+2" },
-    CommandSpec { id: "editor.fold.level3", label: "Fold: Fold Level 3", shortcut: "Ctrl+K Ctrl+3" },
-    CommandSpec { id: "lsp.diagnostic.next", label: "LSP: Next Diagnostic", shortcut: "F8" },
-    CommandSpec { id: "lsp.diagnostic.prev", label: "LSP: Previous Diagnostic", shortcut: "Shift+F8" },
-    CommandSpec { id: "git.next_hunk", label: "Git: Next Hunk", shortcut: "Alt+F5" },
-    CommandSpec { id: "git.prev_hunk", label: "Git: Previous Hunk", shortcut: "Shift+Alt+F5" },
-    CommandSpec { id: "git.revert_hunk", label: "Git: Revert Hunk", shortcut: "Ctrl+K Ctrl+R" },
-    CommandSpec { id: "git.toggle_inline_blame", label: "Git: Toggle Inline Blame", shortcut: "Ctrl+K Ctrl+B" },
-    CommandSpec { id: "view.toggle_sidebar", label: "View: Toggle File Explorer", shortcut: "Ctrl+B" },
-    CommandSpec { id: "view.focus_sidebar", label: "View: Focus File Explorer", shortcut: "Ctrl+0" },
-    CommandSpec { id: "explorer.new_file", label: "Explorer: New File", shortcut: "A (Sidebar)" },
-    CommandSpec { id: "explorer.new_folder", label: "Explorer: New Folder", shortcut: "Shift+A (Sidebar)" },
-    CommandSpec { id: "explorer.rename", label: "Explorer: Rename", shortcut: "F2 (Sidebar)" },
-    CommandSpec { id: "explorer.delete_trash", label: "Explorer: Move to Trash", shortcut: "Del (Sidebar)" },
-    CommandSpec { id: "explorer.delete_permanent", label: "Explorer: Delete Permanently", shortcut: "Shift+Del (Sidebar)" },
-    CommandSpec { id: "explorer.toggle_auto_fold_dirs", label: "Explorer: Toggle Compact Folders", shortcut: "" },
-    CommandSpec { id: "terminal.toggle", label: "Terminal: Toggle Integrated Terminal", shortcut: "Ctrl+`" },
-    CommandSpec { id: "terminal.in_split", label: "Terminal: Open Terminal in Split", shortcut: "" },
-    CommandSpec { id: "terminal.copy_mode", label: "Terminal: Enter Copy Mode", shortcut: "Ctrl+Shift+Space" },
-    CommandSpec { id: "terminal.prev_prompt", label: "Terminal: Previous Prompt", shortcut: "Ctrl+Shift+Up" },
-    CommandSpec { id: "terminal.next_prompt", label: "Terminal: Next Prompt", shortcut: "Ctrl+Shift+Down" },
-    CommandSpec { id: "terminal.copy_last_command_output", label: "Terminal: Copy Last Command Output", shortcut: "" },
+    CommandSpec {
+        id: "file.save",
+        label: "File: Save",
+        shortcut: "Ctrl+S",
+    },
+    CommandSpec {
+        id: "file.new_tab",
+        label: "File: New Tab",
+        shortcut: "Ctrl+T",
+    },
+    CommandSpec {
+        id: "file.close_tab",
+        label: "File: Close Tab",
+        shortcut: "Ctrl+W",
+    },
+    CommandSpec {
+        id: "file.quick_open",
+        label: "File: Quick Open",
+        shortcut: "Ctrl+P",
+    },
+    CommandSpec {
+        id: "file.open_config",
+        label: "Preferences: Open Config (config.toml)",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "edit.find",
+        label: "Edit: Find",
+        shortcut: "Ctrl+F",
+    },
+    CommandSpec {
+        id: "edit.replace",
+        label: "Edit: Find and Replace",
+        shortcut: "Ctrl+H",
+    },
+    CommandSpec {
+        id: "edit.undo",
+        label: "Edit: Undo",
+        shortcut: "Ctrl+Z",
+    },
+    CommandSpec {
+        id: "edit.redo",
+        label: "Edit: Redo",
+        shortcut: "Ctrl+Y",
+    },
+    CommandSpec {
+        id: "edit.select_all",
+        label: "Edit: Select All",
+        shortcut: "Ctrl+A",
+    },
+    CommandSpec {
+        id: "view.split_horizontal",
+        label: "View: Split Horizontal",
+        shortcut: "Ctrl+\\",
+    },
+    CommandSpec {
+        id: "view.split_vertical",
+        label: "View: Split Vertical",
+        shortcut: "Ctrl+K Ctrl+V",
+    },
+    CommandSpec {
+        id: "view.next_tab",
+        label: "View: Next Tab",
+        shortcut: "Ctrl+Tab",
+    },
+    CommandSpec {
+        id: "view.prev_tab",
+        label: "View: Previous Tab",
+        shortcut: "Ctrl+Shift+Tab",
+    },
+    CommandSpec {
+        id: "view.focus_next_pane",
+        label: "View: Focus Next Pane",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "view.focus_prev_pane",
+        label: "View: Focus Previous Pane",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "view.toggle_word_wrap",
+        label: "View: Toggle Word Wrap",
+        shortcut: "Alt+Z",
+    },
+    CommandSpec {
+        id: "theme.dark",
+        label: "Theme: Switch to Dark",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "theme.light",
+        label: "Theme: Switch to Light",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "lsp.hover",
+        label: "LSP: Show Hover",
+        shortcut: "Ctrl+K Ctrl+I",
+    },
+    CommandSpec {
+        id: "lsp.completion",
+        label: "LSP: Trigger Autocomplete",
+        shortcut: "Ctrl+Space",
+    },
+    CommandSpec {
+        id: "lsp.signature_help",
+        label: "LSP: Signature Help",
+        shortcut: "Ctrl+Shift+Space",
+    },
+    CommandSpec {
+        id: "lsp.definition",
+        label: "LSP: Go to Definition",
+        shortcut: "F12",
+    },
+    CommandSpec {
+        id: "lsp.references",
+        label: "LSP: Find References",
+        shortcut: "Shift+F12",
+    },
+    CommandSpec {
+        id: "lsp.code_action",
+        label: "LSP: Code Actions / Quick Fix",
+        shortcut: "Ctrl+.",
+    },
+    CommandSpec {
+        id: "lsp.rename",
+        label: "LSP: Rename Symbol",
+        shortcut: "F2",
+    },
+    CommandSpec {
+        id: "workspace.trust",
+        label: "Workspace: Trust (:workspace-trust)",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "workspace.untrust",
+        label: "Workspace: Untrust (:workspace-untrust)",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.format",
+        label: "Format: Document (:format)",
+        shortcut: "Shift+Alt+F",
+    },
+    CommandSpec {
+        id: "editor.format_force",
+        label: "Format: Document Force (:format-force)",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.format_selection",
+        label: "Format: Selection (:format-range)",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.fold.toggle",
+        label: "Fold: Toggle Fold",
+        shortcut: "Ctrl+Shift+[",
+    },
+    CommandSpec {
+        id: "editor.fold.all",
+        label: "Fold: Fold All",
+        shortcut: "Ctrl+K Ctrl+0",
+    },
+    CommandSpec {
+        id: "editor.fold.unfold_all",
+        label: "Fold: Unfold All",
+        shortcut: "Ctrl+K Ctrl+J",
+    },
+    CommandSpec {
+        id: "editor.fold.level1",
+        label: "Fold: Fold Level 1",
+        shortcut: "Ctrl+K Ctrl+1",
+    },
+    CommandSpec {
+        id: "editor.fold.level2",
+        label: "Fold: Fold Level 2",
+        shortcut: "Ctrl+K Ctrl+2",
+    },
+    CommandSpec {
+        id: "editor.fold.level3",
+        label: "Fold: Fold Level 3",
+        shortcut: "Ctrl+K Ctrl+3",
+    },
+    CommandSpec {
+        id: "lsp.diagnostic.next",
+        label: "LSP: Next Diagnostic",
+        shortcut: "F8",
+    },
+    CommandSpec {
+        id: "lsp.diagnostic.prev",
+        label: "LSP: Previous Diagnostic",
+        shortcut: "Shift+F8",
+    },
+    CommandSpec {
+        id: "git.next_hunk",
+        label: "Git: Next Hunk",
+        shortcut: "Alt+F5",
+    },
+    CommandSpec {
+        id: "git.prev_hunk",
+        label: "Git: Previous Hunk",
+        shortcut: "Shift+Alt+F5",
+    },
+    CommandSpec {
+        id: "git.revert_hunk",
+        label: "Git: Revert Hunk",
+        shortcut: "Ctrl+K Ctrl+R",
+    },
+    CommandSpec {
+        id: "git.toggle_inline_blame",
+        label: "Git: Toggle Inline Blame",
+        shortcut: "Ctrl+K Ctrl+B",
+    },
+    CommandSpec {
+        id: "view.toggle_sidebar",
+        label: "View: Toggle File Explorer",
+        shortcut: "Ctrl+B",
+    },
+    CommandSpec {
+        id: "view.focus_sidebar",
+        label: "View: Focus File Explorer",
+        shortcut: "Ctrl+0",
+    },
+    CommandSpec {
+        id: "explorer.new_file",
+        label: "Explorer: New File",
+        shortcut: "A (Sidebar)",
+    },
+    CommandSpec {
+        id: "explorer.new_folder",
+        label: "Explorer: New Folder",
+        shortcut: "Shift+A (Sidebar)",
+    },
+    CommandSpec {
+        id: "explorer.rename",
+        label: "Explorer: Rename",
+        shortcut: "F2 (Sidebar)",
+    },
+    CommandSpec {
+        id: "explorer.delete_trash",
+        label: "Explorer: Move to Trash",
+        shortcut: "Del (Sidebar)",
+    },
+    CommandSpec {
+        id: "explorer.delete_permanent",
+        label: "Explorer: Delete Permanently",
+        shortcut: "Shift+Del (Sidebar)",
+    },
+    CommandSpec {
+        id: "explorer.toggle_auto_fold_dirs",
+        label: "Explorer: Toggle Compact Folders",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "terminal.toggle",
+        label: "Terminal: Toggle Integrated Terminal",
+        shortcut: "Ctrl+`",
+    },
+    CommandSpec {
+        id: "terminal.in_split",
+        label: "Terminal: Open Terminal in Split",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "terminal.copy_mode",
+        label: "Terminal: Enter Copy Mode",
+        shortcut: "Ctrl+Shift+Space",
+    },
+    CommandSpec {
+        id: "terminal.prev_prompt",
+        label: "Terminal: Previous Prompt",
+        shortcut: "Ctrl+Shift+Up",
+    },
+    CommandSpec {
+        id: "terminal.next_prompt",
+        label: "Terminal: Next Prompt",
+        shortcut: "Ctrl+Shift+Down",
+    },
+    CommandSpec {
+        id: "terminal.copy_last_command_output",
+        label: "Terminal: Copy Last Command Output",
+        shortcut: "",
+    },
 ];
 
 /// Especificação dinâmica de um comando registrado declarativamente por uma extensão.

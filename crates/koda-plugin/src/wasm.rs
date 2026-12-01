@@ -21,9 +21,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
-use koda_text::{
-    Bias, BufferSnapshot, ByteOffset, MAX_MARKS_PER_PLUGIN_PER_DOC, PluginMarkSpec,
-};
+use koda_text::{Bias, BufferSnapshot, ByteOffset, MAX_MARKS_PER_PLUGIN_PER_DOC, PluginMarkSpec};
 use sha2::{Digest, Sha256};
 use wasmi::{
     Caller, Config, Engine, Instance, Linker, Memory, Module, ResourceLimiter, Store, StoreLimits,
@@ -404,7 +402,10 @@ impl WasmPluginRuntime {
     /// Compila (ou recupera do cache LRU por SHA-256) um módulo `.wasm` e executa
     /// `request.command` sob `set_fuel`, `StoreLimits` (<= 16 MiB), [`PaginatedBufferReader`]
     /// e [`CapabilityGuard`].
-    pub fn invoke(&mut self, request: WasmCommandRequest<'_>) -> Result<WasmCommandOutput, WasmPluginError> {
+    pub fn invoke(
+        &mut self,
+        request: WasmCommandRequest<'_>,
+    ) -> Result<WasmCommandOutput, WasmPluginError> {
         self.invoke_at(request, Instant::now())
     }
 
@@ -428,7 +429,9 @@ impl WasmPluginRuntime {
 
         let module = self.get_or_compile_module(sha256_bytes, request.wasm_bytes)?;
         let limits_cfg = request.capabilities.limits;
-        let max_mem = limits_cfg.max_memory_bytes.clamp(64 * 1024, MAX_WASM_MEMORY_BYTES);
+        let max_mem = limits_cfg
+            .max_memory_bytes
+            .clamp(64 * 1024, MAX_WASM_MEMORY_BYTES);
         let fuel_limit = limits_cfg.max_fuel.max(1);
 
         let pool_key = StorePoolKey {
@@ -475,12 +478,8 @@ impl WasmPluginRuntime {
             .ok_or_else(|| WasmPluginError::MissingExport("memory".to_owned()))?;
 
         // Invoca ponto de entrada: primeiro função nomeada `() -> i32`, depois `koda_run(ptr, len) -> i32`.
-        let call_result = invoke_guest_entry(
-            &mut pooled.store,
-            &pooled.instance,
-            memory,
-            request.command,
-        );
+        let call_result =
+            invoke_guest_entry(&mut pooled.store, &pooled.instance, memory, request.command);
 
         let fuel_remaining = pooled.store.get_fuel().unwrap_or(0);
         let fuel_consumed = fuel_limit.saturating_sub(fuel_remaining);
@@ -488,27 +487,34 @@ impl WasmPluginRuntime {
         let memory_limit_hit = pooled.store.data().limiter.memory_limit_hit;
         let ctx = pooled.store.data_mut().ctx.take();
 
-        let (read_budget_exceeded, read_limit_bytes, last_cap_err, edits, marks, marks_touched, response) =
-            match ctx {
-                Some(c) => (
-                    c.read_budget_exceeded,
-                    c.reader.max_budget_bytes(),
-                    c.last_capability_error,
-                    c.staged_edits,
-                    c.staged_marks,
-                    c.marks_touched,
-                    c.response,
-                ),
-                None => (
-                    false,
-                    MAX_READ_BUDGET_PER_CALL,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    false,
-                    None,
-                ),
-            };
+        let (
+            read_budget_exceeded,
+            read_limit_bytes,
+            last_cap_err,
+            edits,
+            marks,
+            marks_touched,
+            response,
+        ) = match ctx {
+            Some(c) => (
+                c.read_budget_exceeded,
+                c.reader.max_budget_bytes(),
+                c.last_capability_error,
+                c.staged_edits,
+                c.staged_marks,
+                c.marks_touched,
+                c.response,
+            ),
+            None => (
+                false,
+                MAX_READ_BUDGET_PER_CALL,
+                None,
+                Vec::new(),
+                Vec::new(),
+                false,
+                None,
+            ),
+        };
 
         match call_result {
             Ok(rc) => {
@@ -529,12 +535,8 @@ impl WasmPluginRuntime {
                     && let Some(cap_msg) = last_cap_err
                 {
                     // Devolve o Store ao pool se saudável (erro de capability não corrompe memória).
-                    let recycled = self.maybe_return_store(
-                        pool_key,
-                        pooled,
-                        final_memory_bytes,
-                        now,
-                    );
+                    let recycled =
+                        self.maybe_return_store(pool_key, pooled, final_memory_bytes, now);
                     let _ = recycled;
                     return Err(WasmPluginError::CapabilityDenied(cap_msg));
                 }
@@ -852,7 +854,13 @@ fn register_koda_env_hostcalls(linker: &mut Linker<HostState>) {
             if start_byte < 0 || end_byte < start_byte || text_len < 0 {
                 return ERR_INVALID_ARG;
             }
-            let text = match read_guest_utf8(&caller, memory, text_ptr, text_len, MAX_INSERT_BYTES_PER_INVOCATION) {
+            let text = match read_guest_utf8(
+                &caller,
+                memory,
+                text_ptr,
+                text_len,
+                MAX_INSERT_BYTES_PER_INVOCATION,
+            ) {
                 Ok(s) => s,
                 Err(code) => return code,
             };
@@ -866,7 +874,9 @@ fn register_koda_env_hostcalls(linker: &mut Linker<HostState>) {
             if ctx.staged_edits.len() >= MAX_EDITS_PER_INVOCATION {
                 return ERR_LIMIT_EXCEEDED;
             }
-            if ctx.staged_edit_insert_bytes.saturating_add(text.len()) > MAX_INSERT_BYTES_PER_INVOCATION {
+            if ctx.staged_edit_insert_bytes.saturating_add(text.len())
+                > MAX_INSERT_BYTES_PER_INVOCATION
+            {
                 return ERR_LIMIT_EXCEEDED;
             }
 
@@ -886,7 +896,8 @@ fn register_koda_env_hostcalls(linker: &mut Linker<HostState>) {
             }
 
             ctx.staged_edit_insert_bytes += text.len();
-            ctx.staged_edits.push((start..end, CompactString::new(text)));
+            ctx.staged_edits
+                .push((start..end, CompactString::new(text)));
             0
         },
     );
@@ -1071,7 +1082,8 @@ fn register_koda_env_hostcalls(linker: &mut Linker<HostState>) {
                 let Some(ref mut ctx) = caller.data_mut().ctx else {
                     return ERR_INVALID_ARG;
                 };
-                let timeout = Duration::from_millis(ctx.guard.capabilities().limits.timeout_ms.max(1));
+                let timeout =
+                    Duration::from_millis(ctx.guard.capabilities().limits.timeout_ms.max(1));
                 let max_out = (out_cap as usize).min(MAX_SLICE_BYTES);
                 match ctx
                     .guard

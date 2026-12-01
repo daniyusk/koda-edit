@@ -111,7 +111,11 @@ impl SidebarDock {
     #[must_use]
     pub fn width_physical_px(&self, scale_factor: f32) -> f32 {
         let sf = sanitize_scale(scale_factor);
-        (self.width_logical_px.clamp(self.min_width_px, self.max_width_px) * sf).round()
+        (self
+            .width_logical_px
+            .clamp(self.min_width_px, self.max_width_px)
+            * sf)
+            .round()
     }
 
     /// Divide `bounds` em `(sidebar_rect, divider_rect, bsp_rect)` preservando ortogonalidade.
@@ -119,7 +123,11 @@ impl SidebarDock {
     /// Quando `visible == false` ou quando `bounds` não comporta a largura mínima da área BSP,
     /// retorna `(None, None, bounds)`.
     #[must_use]
-    pub fn split_rect(&self, bounds: Rect, scale_factor: f32) -> (Option<Rect>, Option<Rect>, Rect) {
+    pub fn split_rect(
+        &self,
+        bounds: Rect,
+        scale_factor: f32,
+    ) -> (Option<Rect>, Option<Rect>, Rect) {
         if !self.visible || bounds.is_empty() {
             return (None, None, bounds);
         }
@@ -148,7 +156,12 @@ impl SidebarDock {
     /// Converte a coordenada horizontal física `pointer_x` de um arraste do divisor em
     /// nova largura lógica (clamped em `[min_width_px, max_width_px]`) e a aplica.
     #[inline]
-    pub fn resize_from_pointer_x(&mut self, pointer_x: f32, bounds_x: f32, scale_factor: f32) -> f32 {
+    pub fn resize_from_pointer_x(
+        &mut self,
+        pointer_x: f32,
+        bounds_x: f32,
+        scale_factor: f32,
+    ) -> f32 {
         let sf = sanitize_scale(scale_factor);
         let logical = (pointer_x - bounds_x) / sf;
         self.set_width_logical(logical)
@@ -226,7 +239,8 @@ impl BottomDock {
     #[inline]
     pub fn set_height_logical(&mut self, height_logical_px: f32) -> f32 {
         if height_logical_px.is_finite() {
-            self.height_logical_px = height_logical_px.clamp(self.min_height_px, self.max_height_px);
+            self.height_logical_px =
+                height_logical_px.clamp(self.min_height_px, self.max_height_px);
         }
         self.height_logical_px
     }
@@ -236,12 +250,20 @@ impl BottomDock {
     #[must_use]
     pub fn height_physical_px(&self, scale_factor: f32) -> f32 {
         let sf = sanitize_scale(scale_factor);
-        (self.height_logical_px.clamp(self.min_height_px, self.max_height_px) * sf).round()
+        (self
+            .height_logical_px
+            .clamp(self.min_height_px, self.max_height_px)
+            * sf)
+            .round()
     }
 
     /// Divide `bounds` em `(bottom_dock_rect, divider_rect, top_bsp_rect)` preservando ortogonalidade.
     #[must_use]
-    pub fn split_rect(&self, bounds: Rect, scale_factor: f32) -> (Option<Rect>, Option<Rect>, Rect) {
+    pub fn split_rect(
+        &self,
+        bounds: Rect,
+        scale_factor: f32,
+    ) -> (Option<Rect>, Option<Rect>, Rect) {
         if !self.visible || self.tabs.is_empty() || bounds.is_empty() {
             return (None, None, bounds);
         }
@@ -272,7 +294,12 @@ impl BottomDock {
 
     /// Converte a coordenada vertical física `pointer_y` durante arraste do divisor em nova altura lógica.
     #[inline]
-    pub fn resize_from_pointer_y(&mut self, pointer_y: f32, bounds_bottom: f32, scale_factor: f32) -> f32 {
+    pub fn resize_from_pointer_y(
+        &mut self,
+        pointer_y: f32,
+        bounds_bottom: f32,
+        scale_factor: f32,
+    ) -> f32 {
         let sf = sanitize_scale(scale_factor);
         let logical = (bounds_bottom - pointer_y) / sf;
         self.set_height_logical(logical)
@@ -361,18 +388,23 @@ impl LayoutRoot {
     ) -> ResolvedLayout {
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
-        let (sidebar_rect, sidebar_divider_rect, bottom_dock_rect, bottom_dock_divider_rect, bsp_rect) =
-            resolve_layout_parts_into(
-                self.left_sidebar.as_ref(),
-                self.bottom_dock.as_ref(),
-                Some(self.bsp),
-                bounds,
-                workspace,
-                bsp_divider_px,
-                scale_factor,
-                &mut panes,
-                &mut dividers,
-            );
+        let (
+            sidebar_rect,
+            sidebar_divider_rect,
+            bottom_dock_rect,
+            bottom_dock_divider_rect,
+            bsp_rect,
+        ) = resolve_layout_parts_into(
+            self.left_sidebar.as_ref(),
+            self.bottom_dock.as_ref(),
+            Some(self.bsp),
+            bounds,
+            workspace,
+            bsp_divider_px,
+            scale_factor,
+            &mut panes,
+            &mut dividers,
+        );
 
         ResolvedLayout {
             sidebar_rect,

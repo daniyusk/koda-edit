@@ -138,7 +138,10 @@ impl PartialEq for SnapshotSlice {
         let mut b_pos = 0usize;
 
         loop {
-            if a_chunk.as_ref().is_none_or(|c: &crate::storage::TextChunk<'_>| a_pos >= c.len()) {
+            if a_chunk
+                .as_ref()
+                .is_none_or(|c: &crate::storage::TextChunk<'_>| a_pos >= c.len())
+            {
                 match left.next() {
                     Some(Ok(chunk)) => {
                         a_chunk = Some(chunk);
@@ -146,12 +149,17 @@ impl PartialEq for SnapshotSlice {
                     }
                     Some(Err(_)) => return false,
                     None => {
-                        let b_done = b_chunk.as_ref().is_none_or(|c: &crate::storage::TextChunk<'_>| b_pos >= c.len());
+                        let b_done = b_chunk
+                            .as_ref()
+                            .is_none_or(|c: &crate::storage::TextChunk<'_>| b_pos >= c.len());
                         return b_done && right.next().is_none();
                     }
                 }
             }
-            if b_chunk.as_ref().is_none_or(|c: &crate::storage::TextChunk<'_>| b_pos >= c.len()) {
+            if b_chunk
+                .as_ref()
+                .is_none_or(|c: &crate::storage::TextChunk<'_>| b_pos >= c.len())
+            {
                 match right.next() {
                     Some(Ok(chunk)) => {
                         b_chunk = Some(chunk);
@@ -398,7 +406,11 @@ impl ChangeSetBuilder {
     /// Insere uma fatia imutável CoW `snapshot[range]` sem materializar texto em
     /// `String`, fundindo fatias contíguas provenientes do mesmo snapshot.
     #[inline]
-    pub fn insert_slice(&mut self, snapshot: Arc<BufferSnapshot>, range: ByteRange<usize>) -> &mut Self {
+    pub fn insert_slice(
+        &mut self,
+        snapshot: Arc<BufferSnapshot>,
+        range: ByteRange<usize>,
+    ) -> &mut Self {
         if range.start >= range.end {
             return self;
         }
@@ -529,9 +541,7 @@ impl ChangeSet {
     /// Retorna `true` se este [`ChangeSet`] não realiza nenhuma inserção nem deleção.
     #[inline]
     pub fn is_identity(&self) -> bool {
-        self.ops
-            .iter()
-            .all(|op| matches!(op, Operation::Retain(_)))
+        self.ops.iter().all(|op| matches!(op, Operation::Retain(_)))
     }
 
     /// Retorna `true` se o [`ChangeSet`] contém apenas inserções (além de `Retain`).
@@ -938,8 +948,9 @@ impl ChangeSet {
                                 offset: ByteOffset(del_end),
                             });
                         }
-                        let snap = shared_snapshot
-                            .get_or_insert_with(|| Arc::new(BufferSnapshot::from_buffer(before, 0)));
+                        let snap = shared_snapshot.get_or_insert_with(|| {
+                            Arc::new(BufferSnapshot::from_buffer(before, 0))
+                        });
                         builder.insert_slice(Arc::clone(snap), del_start..del_end);
                     } else {
                         // Seek direto O(log N) em streaming paginado (<= 64 KiB) no intervalo deletado.
@@ -1200,14 +1211,7 @@ pub fn apply_bulk_changeset(
     history: Option<&mut History>,
     marks: Option<&mut MarkTree>,
 ) -> Result<BulkApplyResult, EditError> {
-    apply_bulk_changeset_at(
-        buffer,
-        changeset,
-        selection,
-        history,
-        marks,
-        Instant::now(),
-    )
+    apply_bulk_changeset_at(buffer, changeset, selection, history, marks, Instant::now())
 }
 
 /// Variante de [`apply_bulk_changeset`] com `timestamp` monotônico explícito
@@ -1261,9 +1265,9 @@ pub fn apply_bulk_changeset_at(
         .map(|s| s.transform(changeset, Assoc::After));
 
     let rollback = buffer.clone();
-    let inline_limit = history
-        .as_ref()
-        .map_or(MAX_UNDO_INLINE_DELETE_BYTES, |h| h.max_inline_delete_bytes());
+    let inline_limit = history.as_ref().map_or(MAX_UNDO_INLINE_DELETE_BYTES, |h| {
+        h.max_inline_delete_bytes()
+    });
     let inverse = buffer.try_apply_changeset_bulk(changeset, history.is_some(), inline_limit)?;
 
     if let Some(ref next_sel) = next_selection
@@ -1595,12 +1599,17 @@ fn make_bulk_hunk_event(
         (start_point, start_utf16)
     } else if del_len <= 4096 {
         let mut del_sum = crate::tree::TextSummary::ZERO;
-        for chunk in old_buf.try_chunks_in_range(ByteOffset(old_pos)..ByteOffset(old_pos + del_len))? {
+        for chunk in
+            old_buf.try_chunks_in_range(ByteOffset(old_pos)..ByteOffset(old_pos + del_len))?
+        {
             let chunk = chunk?;
             del_sum += crate::tree::TextSummary::from_str_slice(chunk.as_str());
         }
         let pt = if del_sum.lines == 0 {
-            Point::new(start_point.row, start_point.col_byte + del_sum.last_line_bytes)
+            Point::new(
+                start_point.row,
+                start_point.col_byte + del_sum.last_line_bytes,
+            )
         } else {
             Point::new(start_point.row + del_sum.lines, del_sum.last_line_bytes)
         };
@@ -1930,8 +1939,9 @@ mod tests {
     fn compose_with_snapshot_slices_preserves_algebraic_equivalence() {
         let raw = "alpha_0123456789_🦀_beta_0123456789_gamma\r\ndelta_0123456789_epsilon";
         let doc0 = TextBuffer::from_str(raw);
-        let cs_del = ChangeSet::from_edits(doc0.len(), [(ByteOffset(0)..ByteOffset(doc0.len()), "")])
-            .expect("cs_del");
+        let cs_del =
+            ChangeSet::from_edits(doc0.len(), [(ByteOffset(0)..ByteOffset(doc0.len()), "")])
+                .expect("cs_del");
         // Inverso com SnapshotSlice cobrindo todo o documento.
         let inv_slice = cs_del
             .invert_with_inline_limit(&doc0, 4)
@@ -1941,8 +1951,7 @@ mod tests {
         // Segunda edição sobre o documento restaurado: deleta um trecho no meio da fatia e insere "ZZZ".
         let cut_s = doc0.try_floor_char_boundary(ByteOffset(10)).expect("s");
         let cut_e = doc0.try_floor_char_boundary(ByteOffset(35)).expect("e");
-        let cs_edit =
-            ChangeSet::from_edits(doc0.len(), [(cut_s..cut_e, "ZZZ")]).expect("cs_edit");
+        let cs_edit = ChangeSet::from_edits(doc0.len(), [(cut_s..cut_e, "ZZZ")]).expect("cs_edit");
 
         let composed = inv_slice.compose(&cs_edit).expect("compose");
 
@@ -1972,10 +1981,7 @@ mod tests {
             buf.len(),
             [
                 (ByteOffset(0)..ByteOffset(part_a.len()), "X"),
-                (
-                    ByteOffset(part_a.len() + 4)..ByteOffset(raw.len()),
-                    "Y",
-                ),
+                (ByteOffset(part_a.len() + 4)..ByteOffset(raw.len()), "Y"),
             ],
         )
         .expect("cs");
@@ -2046,7 +2052,9 @@ mod tests {
         let bulk_events = cs.apply(&mut bulk_buf).expect("bulk apply");
 
         let mut oracle_buf = TextBuffer::from_str(&raw);
-        let oracle_events = cs.apply_validated_inner(&mut oracle_buf).expect("oracle apply");
+        let oracle_events = cs
+            .apply_validated_inner(&mut oracle_buf)
+            .expect("oracle apply");
 
         assert_eq!(bulk_buf, oracle_buf);
         assert_eq!(bulk_events, oracle_events);

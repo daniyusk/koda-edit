@@ -155,11 +155,12 @@ impl TextBuffer {
             .unwrap_or("koda");
 
         let total_bytes = self.len();
-        let should_build_tier2 =
-            total_bytes > 0 && (self.storage.is_some() || total_bytes > config.tier2_threshold_bytes);
+        let should_build_tier2 = total_bytes > 0
+            && (self.storage.is_some() || total_bytes > config.tier2_threshold_bytes);
         let target_piece_bytes = config.resolved_piece_size(total_bytes as u64);
-        let mut piece_builder = should_build_tier2
-            .then(|| StreamingPieceBuilder::new(config.sync_prefix_bytes as u64, target_piece_bytes));
+        let mut piece_builder = should_build_tier2.then(|| {
+            StreamingPieceBuilder::new(config.sync_prefix_bytes as u64, target_piece_bytes)
+        });
 
         let (temp_file, temp_path) = create_unique_temp_file(parent_dir, file_stem)?;
         let mut guard = TempFileGuard::new(temp_path.clone());
@@ -289,8 +290,7 @@ impl StreamingPieceBuilder {
             rest = &rest[take..];
 
             while self.pending.len() >= step_cap + 4 {
-                let remaining_in_piece =
-                    (self.current_piece_limit() - self.cur_piece_len) as usize;
+                let remaining_in_piece = (self.current_piece_limit() - self.cur_piece_len) as usize;
                 let max_cut = step_cap.min(remaining_in_piece);
                 if max_cut < 4 && self.cur_piece_len > 0 {
                     self.flush_current_piece();

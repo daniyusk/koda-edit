@@ -246,8 +246,7 @@ impl GlyphRasterizer {
                 .offset(offset)
                 .inspect(|fmt, w, h| {
                     if w <= MAX_RASTER_DIM && h <= MAX_RASTER_DIM {
-                        self.subpixel_rgba_scratch
-                            .resize(fmt.buffer_size(w, h), 0);
+                        self.subpixel_rgba_scratch.resize(fmt.buffer_size(w, h), 0);
                     }
                 })
                 .render_into(&mut self.subpixel_rgba_scratch, None);
@@ -633,7 +632,10 @@ impl<'a, 's> ColrSoftwarePainter<'a, 's> {
             transform,
         };
         if outline
-            .draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen)
+            .draw(
+                DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                &mut pen,
+            )
             .is_err()
             || self.path_scratch.is_empty()
         {
@@ -845,7 +847,8 @@ impl ColorPainter for ColrSoftwarePainter<'_, '_> {
                 }
                 let src = [rgba[0] * a, rgba[1] * a, rgba[2] * a, a];
                 if let Some(layer) = self.layer_stack.last_mut() {
-                    layer.pixels[idx] = composite_pixel(src, layer.pixels[idx], CompositeMode::SrcOver);
+                    layer.pixels[idx] =
+                        composite_pixel(src, layer.pixels[idx], CompositeMode::SrcOver);
                 }
             }
         }

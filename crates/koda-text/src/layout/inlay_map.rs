@@ -249,7 +249,10 @@ impl InlayMap {
         let line_start = buffer.try_line_byte_range(point.row)?.start;
         let base_col = offset.0.saturating_sub(line_start.0);
         let (Some(marks), Some(labels)) = (self.marks.as_ref(), self.labels.as_ref()) else {
-            return Ok((offset.0, InlayPoint::new(point.row, base_col.min(u32::MAX as usize) as u32)));
+            return Ok((
+                offset.0,
+                InlayPoint::new(point.row, base_col.min(u32::MAX as usize) as u32),
+            ));
         };
 
         let mut spans = self.query_scratch.borrow_mut();
@@ -276,7 +279,10 @@ impl InlayMap {
             }
         }
         let col = base_col.saturating_add(extra_line).min(u32::MAX as usize) as u32;
-        Ok((offset.0.saturating_add(extra_total), InlayPoint::new(point.row, col)))
+        Ok((
+            offset.0.saturating_add(extra_total),
+            InlayPoint::new(point.row, col),
+        ))
     }
 
     /// Converte um [`InlayPoint`] de volta para o [`ByteOffset`] canônico no buffer.
@@ -311,7 +317,9 @@ impl InlayMap {
             MARK_INLAY_LAYER_MASK,
             &mut spans,
         );
-        spans.retain(|s| s.start >= line_range.start.0 && labels.get(&s.id).is_some_and(|t| !t.is_empty()));
+        spans.retain(|s| {
+            s.start >= line_range.start.0 && labels.get(&s.id).is_some_and(|t| !t.is_empty())
+        });
         spans.sort_unstable_by(|a, b| {
             a.start.cmp(&b.start).then_with(|| {
                 let oa = usize::from(a.start_bias != Bias::Left);
@@ -334,7 +342,8 @@ impl InlayMap {
             cur_buf_col = anchor_col;
             let label_len = labels.get(&s.id).map_or(0, CompactString::len);
             if target < cur_inlay_col + label_len {
-                return buffer.try_floor_char_boundary(ByteOffset(line_range.start.0 + cur_buf_col));
+                return buffer
+                    .try_floor_char_boundary(ByteOffset(line_range.start.0 + cur_buf_col));
             }
             cur_inlay_col += label_len;
         }
@@ -448,7 +457,10 @@ impl InlayMap {
         for inlay in &self.resolved_scratch {
             let rel_anchor = floor_boundary(
                 line_text,
-                inlay.start.saturating_sub(line_start.0).min(line_text.len()),
+                inlay
+                    .start
+                    .saturating_sub(line_start.0)
+                    .min(line_text.len()),
             );
 
             if rel_anchor > byte_pos && cur_x < clip_end_x {
@@ -612,7 +624,10 @@ impl InlayMap {
         for inlay in &self.resolved_scratch {
             let rel_anchor = floor_boundary(
                 line_text,
-                inlay.start.saturating_sub(line_start.0).min(line_text.len()),
+                inlay
+                    .start
+                    .saturating_sub(line_start.0)
+                    .min(line_text.len()),
             );
 
             if rel_anchor > byte_pos {
@@ -724,7 +739,10 @@ impl InlayMap {
     ) -> f32 {
         let target_rel = floor_boundary(
             line_text,
-            target_offset.0.saturating_sub(line_start.0).min(line_text.len()),
+            target_offset
+                .0
+                .saturating_sub(line_start.0)
+                .min(line_text.len()),
         );
         let Some(labels) = self.labels.as_ref() else {
             let (w, _) = tab_map.measure_bounded_width(&line_text[..target_rel], 0.0, measurer);
@@ -737,14 +755,20 @@ impl InlayMap {
         for inlay in &self.resolved_scratch {
             let rel_anchor = floor_boundary(
                 line_text,
-                inlay.start.saturating_sub(line_start.0).min(line_text.len()),
+                inlay
+                    .start
+                    .saturating_sub(line_start.0)
+                    .min(line_text.len()),
             );
             if rel_anchor > target_rel {
                 break;
             }
             if rel_anchor > byte_pos {
-                let (w, _) =
-                    tab_map.measure_bounded_width(&line_text[byte_pos..rel_anchor], cur_x, measurer);
+                let (w, _) = tab_map.measure_bounded_width(
+                    &line_text[byte_pos..rel_anchor],
+                    cur_x,
+                    measurer,
+                );
                 cur_x += w;
                 byte_pos = rel_anchor;
             }
@@ -794,7 +818,10 @@ impl InlayMap {
         for inlay in &self.resolved_scratch {
             let rel_anchor = floor_boundary(
                 line_text,
-                inlay.start.saturating_sub(line_start.0).min(line_text.len()),
+                inlay
+                    .start
+                    .saturating_sub(line_start.0)
+                    .min(line_text.len()),
             );
             if rel_anchor > byte_pos {
                 let seg = &line_text[byte_pos..rel_anchor];
@@ -879,9 +906,16 @@ impl InlayMap {
                         {
                             let rel = target_offset.0 - span.byte_range.start.0;
                             let safe = floor_boundary(&span.text, rel);
-                            let (_, w) =
-                                measurer.fit_prefix(&span.text[..safe], span.x_start, f32::INFINITY);
-                            return DisplayPoint::new(logical_row, row.wrap_subrow, span.x_start + w);
+                            let (_, w) = measurer.fit_prefix(
+                                &span.text[..safe],
+                                span.x_start,
+                                f32::INFINITY,
+                            );
+                            return DisplayPoint::new(
+                                logical_row,
+                                row.wrap_subrow,
+                                span.x_start + w,
+                            );
                         }
                     }
                     VisualSpanKind::FoldPlaceholder { .. } => {
@@ -897,10 +931,10 @@ impl InlayMap {
             return DisplayPoint::new(logical_row, row.wrap_subrow, row.x_end);
         }
 
-        rows.last().map_or(
-            DisplayPoint::new(logical_row, 0, 0.0),
-            |r| DisplayPoint::new(logical_row, r.wrap_subrow, r.x_end),
-        )
+        rows.last()
+            .map_or(DisplayPoint::new(logical_row, 0, 0.0), |r| {
+                DisplayPoint::new(logical_row, r.wrap_subrow, r.x_end)
+            })
     }
 
     /// Converte [`DisplayPoint`] de volta para [`ByteOffset`] em uma linha com inlays sob soft-wrap.
@@ -1023,7 +1057,8 @@ fn emit_clipped_real_segment<M: TextMeasurer>(
                     if vis_len < rem.len()
                         && let Some(extra_g) = rem[vis_len..].graphemes(true).next()
                     {
-                        let (_, w_before) = measurer.fit_prefix(&rem[..vis_len], *cur_x, f32::INFINITY);
+                        let (_, w_before) =
+                            measurer.fit_prefix(&rem[..vis_len], *cur_x, f32::INFINITY);
                         if *cur_x + w_before < clip_end_x - 1e-5 {
                             vis_len += extra_g.len();
                         }
@@ -1308,7 +1343,10 @@ mod tests {
         let spans = &vp.rows[0].spans;
         // "let x" (5) + ": i32" (5) + " = add(" (7) + "a: " (3) + "1, " (3) + "b: " (3) + "2);" (3)
         let texts: Vec<&str> = spans.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(texts, vec!["let x", ": i32", " = add(", "a: ", "1, ", "b: ", "2);"]);
+        assert_eq!(
+            texts,
+            vec!["let x", ": i32", " = add(", "a: ", "1, ", "b: ", "2);"]
+        );
         assert!(matches!(
             spans[1].kind,
             VisualSpanKind::Inlay { id, bias: Bias::Left } if id == type_id
@@ -1322,11 +1360,19 @@ mod tests {
 
         // Cursor em `offset = 5` (após `x`) fica ANTES de `: i32` (x = 50.0).
         let dp_type = dm.buffer_to_display(ByteOffset(5), &measurer).expect("dp");
-        assert!((dp_type.x - 50.0).abs() < 1e-4, "expected 50.0, got {}", dp_type.x);
+        assert!(
+            (dp_type.x - 50.0).abs() < 1e-4,
+            "expected 50.0, got {}",
+            dp_type.x
+        );
 
         // Cursor em `offset = 12` (antes de `1`) fica APÓS `a: ` (x = (5+5+7+3)*10 = 200.0).
         let dp_param = dm.buffer_to_display(ByteOffset(12), &measurer).expect("dp");
-        assert!((dp_param.x - 200.0).abs() < 1e-4, "expected 200.0, got {}", dp_param.x);
+        assert!(
+            (dp_param.x - 200.0).abs() < 1e-4,
+            "expected 200.0, got {}",
+            dp_param.x
+        );
 
         // Clique em qualquer pixel sobre `: i32` ([50, 100]) retorna ByteOffset(5).
         for click_x in [55.0, 75.0, 99.0] {
@@ -1363,8 +1409,8 @@ mod tests {
         let labels = Arc::new(labels);
 
         // Insere "// " no início -> âncora desloca de 5 para 8 em O(log M).
-        let cs = ChangeSet::from_edits(buf.len(), [(ByteOffset(0)..ByteOffset(0), "// ")])
-            .expect("cs");
+        let cs =
+            ChangeSet::from_edits(buf.len(), [(ByteOffset(0)..ByteOffset(0), "// ")]).expect("cs");
         let events = cs.apply(&mut buf).expect("apply");
         marks.apply_changeset(&cs);
 

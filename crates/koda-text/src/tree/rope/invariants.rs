@@ -96,7 +96,10 @@ fn assert_leaf_invariants(leaf: &LeafNode, is_root: bool, storage: Option<&Tier2
             indexed_mask,
             pieces,
         } => {
-            assert!(!pieces.is_empty(), "LeafNode::FilePieces nunca pode ser vazia");
+            assert!(
+                !pieces.is_empty(),
+                "LeafNode::FilePieces nunca pode ser vazia"
+            );
             assert_eq!(
                 *indexed_mask & !full_mask(pieces.len()),
                 0,
@@ -312,7 +315,10 @@ mod tests {
         oracle.push_str("\nfim");
         buf.assert_invariants();
 
-        assert!(buf.summary().same_text_metrics(&TextSummary::from_str_slice(&oracle)));
+        assert!(
+            buf.summary()
+                .same_text_metrics(&TextSummary::from_str_slice(&oracle))
+        );
         let mut streamed = String::with_capacity(buf.len());
         for chunk in buf.try_chunks() {
             streamed.push_str(chunk.unwrap().as_str());

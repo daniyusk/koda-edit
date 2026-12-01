@@ -47,7 +47,9 @@ pub fn compute_gutter_diff(
     let before_source = BaseLineSource(base.as_str());
     let after_source = SnapshotLineSource(snapshot);
     let mut input = InternedInput::default();
-    input.before.reserve(before_source.estimate_tokens() as usize);
+    input
+        .before
+        .reserve(before_source.estimate_tokens() as usize);
     input.after.reserve(after_source.estimate_tokens() as usize);
     input.update_before(before_source.tokenize());
     input.update_after(after_source.tokenize());

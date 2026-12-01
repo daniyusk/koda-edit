@@ -201,7 +201,15 @@ impl CellGrid {
     }
 
     /// Preenche um retângulo sólido com espaço `' '` e cor `bg`, limpando metades órfãs nas bordas.
-    pub fn fill_rect(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, fg: PackedColor, bg: PackedColor) {
+    pub fn fill_rect(
+        &mut self,
+        x0: u16,
+        y0: u16,
+        x1: u16,
+        y1: u16,
+        fg: PackedColor,
+        bg: PackedColor,
+    ) {
         let rx0 = x0.min(self.cols);
         let rx1 = x1.min(self.cols);
         let ry0 = y0.min(self.rows);
@@ -214,7 +222,15 @@ impl CellGrid {
     }
 
     /// Aplica uma cor `bg` sobre o fundo atual de um retângulo (mantendo o texto e wide chars).
-    pub fn tint_bg_rect(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, overlay: Rgba8, fallback_bg: Rgba8) {
+    pub fn tint_bg_rect(
+        &mut self,
+        x0: u16,
+        y0: u16,
+        x1: u16,
+        y1: u16,
+        overlay: Rgba8,
+        fallback_bg: Rgba8,
+    ) {
         let rx0 = x0.min(self.cols);
         let rx1 = x1.min(self.cols);
         let ry0 = y0.min(self.rows);
@@ -235,7 +251,14 @@ impl CellGrid {
     }
 
     /// Aplica flags SGR e cor de sublinhado (ex.: undercurl) em uma faixa horizontal.
-    pub fn apply_underline_span(&mut self, x0: u16, x1: u16, row: u16, ul: PackedColor, flags: CellFlags) {
+    pub fn apply_underline_span(
+        &mut self,
+        x0: u16,
+        x1: u16,
+        row: u16,
+        ul: PackedColor,
+        flags: CellFlags,
+    ) {
         if row >= self.rows {
             return;
         }
@@ -269,8 +292,16 @@ impl CellGrid {
         if dst_col >= limit || dst_row >= self.rows {
             return;
         }
-        let fg = if src.fg.is_default() { default_fg } else { src.fg };
-        let bg = if src.bg.is_default() { default_bg } else { src.bg };
+        let fg = if src.fg.is_default() {
+            default_fg
+        } else {
+            src.fg
+        };
+        let bg = if src.bg.is_default() {
+            default_bg
+        } else {
+            src.bg
+        };
         let (eff_fg, eff_bg) = if src.flags.contains(CellFlags::REVERSE) {
             (bg, fg)
         } else {
@@ -429,7 +460,10 @@ impl CellGrid {
             }
             let bg = match override_bg {
                 Some(b) => b,
-                None => self.cell(col, row).map(|c| c.bg).unwrap_or(PackedColor::DEFAULT),
+                None => self
+                    .cell(col, row)
+                    .map(|c| c.bg)
+                    .unwrap_or(PackedColor::DEFAULT),
             };
             let advance = self.set_grapheme(
                 col,

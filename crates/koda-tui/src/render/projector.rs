@@ -138,7 +138,11 @@ impl FrameProjector {
         self.box_grid.fuse_adjacent_junctions();
 
         let fg = PackedColor::from_rgba_on(frame.divider_color, frame.clear_color);
-        let bg = PackedColor::rgb(frame.clear_color.r, frame.clear_color.g, frame.clear_color.b);
+        let bg = PackedColor::rgb(
+            frame.clear_color.r,
+            frame.clear_color.g,
+            frame.clear_color.b,
+        );
         let mut glyph_buf = [0u8; 4];
         let masks = self.box_grid.as_slice();
         for (idx, &mask) in masks.iter().enumerate() {
@@ -149,7 +153,16 @@ impl FrameProjector {
                 let col = (idx % usize::from(cols)) as u16;
                 let row = (idx / usize::from(cols)) as u16;
                 let s = ch.encode_utf8(&mut glyph_buf);
-                grid.write_text_clipped(col, row, col + 1, s, fg, Some(bg), PackedColor::DEFAULT, CellFlags::empty());
+                grid.write_text_clipped(
+                    col,
+                    row,
+                    col + 1,
+                    s,
+                    fg,
+                    Some(bg),
+                    PackedColor::DEFAULT,
+                    CellFlags::empty(),
+                );
             }
         }
     }
@@ -574,11 +587,7 @@ impl FrameProjector {
                     if matches!(span.kind, VisualSpanKind::Tab) {
                         leading_end_col = coord_round(span.x + span.width, cols).min(tx1);
                     } else if matches!(span.kind, VisualSpanKind::Text) {
-                        let ws_bytes = span
-                            .text
-                            .bytes()
-                            .take_while(|b| *b == b' ')
-                            .count();
+                        let ws_bytes = span.text.bytes().take_while(|b| *b == b' ').count();
                         leading_end_col = span_start.saturating_add(ws_bytes as u16).min(tx1);
                         if ws_bytes < span.text.len() {
                             hit_code = true;
@@ -659,7 +668,9 @@ impl FrameProjector {
             if ry >= ty0 && ry < ty1 && tx0 < tx1 {
                 let bx = blame.x.round() as i32;
                 let fg = PackedColor::from_rgba_on(blame.style.fg, pane.background);
-                let flags = CellFlags::from_style_attrs(blame.style.attrs) | CellFlags::DIM | CellFlags::ITALIC;
+                let flags = CellFlags::from_style_attrs(blame.style.attrs)
+                    | CellFlags::DIM
+                    | CellFlags::ITALIC;
                 write_pan_clipped_str(
                     grid,
                     bx,
@@ -967,7 +978,8 @@ impl FrameProjector {
             let rx0 = (tx0 + c0).min(tx1);
             let rx1 = (tx0 + c1).min(tx1);
             if rx0 < rx1 {
-                let link_fg = PackedColor::rgb(term.link_color.r, term.link_color.g, term.link_color.b);
+                let link_fg =
+                    PackedColor::rgb(term.link_color.r, term.link_color.g, term.link_color.b);
                 grid.apply_underline_span(rx0, rx1, ty0 + row, link_fg, CellFlags::UNDERLINE);
             }
         }
@@ -1527,17 +1539,89 @@ fn draw_panel_box(
     if x1 - x0 >= 2 && y1 - y0 >= 2 {
         let xr = x1 - 1;
         let yb = y1 - 1;
-        grid.write_text_clipped(x0, y0, x1, "┌", border, None, PackedColor::DEFAULT, CellFlags::empty());
-        grid.write_text_clipped(xr, y0, x1, "┐", border, None, PackedColor::DEFAULT, CellFlags::empty());
-        grid.write_text_clipped(x0, yb, x1, "└", border, None, PackedColor::DEFAULT, CellFlags::empty());
-        grid.write_text_clipped(xr, yb, x1, "┘", border, None, PackedColor::DEFAULT, CellFlags::empty());
+        grid.write_text_clipped(
+            x0,
+            y0,
+            x1,
+            "┌",
+            border,
+            None,
+            PackedColor::DEFAULT,
+            CellFlags::empty(),
+        );
+        grid.write_text_clipped(
+            xr,
+            y0,
+            x1,
+            "┐",
+            border,
+            None,
+            PackedColor::DEFAULT,
+            CellFlags::empty(),
+        );
+        grid.write_text_clipped(
+            x0,
+            yb,
+            x1,
+            "└",
+            border,
+            None,
+            PackedColor::DEFAULT,
+            CellFlags::empty(),
+        );
+        grid.write_text_clipped(
+            xr,
+            yb,
+            x1,
+            "┘",
+            border,
+            None,
+            PackedColor::DEFAULT,
+            CellFlags::empty(),
+        );
         for c in (x0 + 1)..xr {
-            grid.write_text_clipped(c, y0, x1, "─", border, None, PackedColor::DEFAULT, CellFlags::empty());
-            grid.write_text_clipped(c, yb, x1, "─", border, None, PackedColor::DEFAULT, CellFlags::empty());
+            grid.write_text_clipped(
+                c,
+                y0,
+                x1,
+                "─",
+                border,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+            grid.write_text_clipped(
+                c,
+                yb,
+                x1,
+                "─",
+                border,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
         }
         for r in (y0 + 1)..yb {
-            grid.write_text_clipped(x0, r, x1, "│", border, None, PackedColor::DEFAULT, CellFlags::empty());
-            grid.write_text_clipped(xr, r, x1, "│", border, None, PackedColor::DEFAULT, CellFlags::empty());
+            grid.write_text_clipped(
+                x0,
+                r,
+                x1,
+                "│",
+                border,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+            grid.write_text_clipped(
+                xr,
+                r,
+                x1,
+                "│",
+                border,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
         }
     }
 
@@ -1779,7 +1863,12 @@ mod tests {
         assert_eq!(out.primary_cursor, Some((3, 1)));
         assert_eq!(grid.cell_str(grid.cell(2, 1).unwrap()), " ");
         assert_eq!(grid.cell_str(grid.cell(3, 1).unwrap()), "界");
-        assert!(grid.cell(4, 1).unwrap().flags.contains(CellFlags::CONTINUATION));
+        assert!(
+            grid.cell(4, 1)
+                .unwrap()
+                .flags
+                .contains(CellFlags::CONTINUATION)
+        );
         assert_eq!(grid.cell_str(grid.cell(5, 1).unwrap()), emoji);
         assert_eq!(grid.cell_str(grid.cell(7, 1).unwrap()), " ");
     }

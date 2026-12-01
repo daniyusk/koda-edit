@@ -14,13 +14,13 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "syntax")]
 use std::process::Command;
 
+#[cfg(not(feature = "syntax"))]
+use koda_plugin::default_extensions_dir;
 #[cfg(feature = "syntax")]
 use koda_plugin::{
     ManifestDiagnosticLevel, PluginManifest, default_extensions_dir, layered_extension_dirs,
     parse_language_config_toml, parse_plugin_manifest,
 };
-#[cfg(not(feature = "syntax"))]
-use koda_plugin::default_extensions_dir;
 #[cfg(feature = "syntax")]
 use koda_syntax::{compute_file_sha256_hex, current_target_triple, verify_grammar_file_sha256};
 

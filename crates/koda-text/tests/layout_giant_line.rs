@@ -152,7 +152,10 @@ fn giant_20mib_single_line_nowrap_scroll_to_10m_reads_only_viewport_window_tier1
     let row = &vp.rows[0];
     let expected_start = TARGET_SCROLL_COL - 32;
     let expected_end = TARGET_SCROLL_COL + 120 + 32;
-    assert_eq!(row.byte_range, ByteOffset(expected_start)..ByteOffset(expected_end));
+    assert_eq!(
+        row.byte_range,
+        ByteOffset(expected_start)..ByteOffset(expected_end)
+    );
 
     let rendered: String = row.spans.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(rendered, &raw[expected_start..expected_end]);
@@ -271,7 +274,10 @@ fn giant_20mib_single_line_fast_wrap_partitions_into_4kib_segments_without_block
         let len = visual_row.byte_range.end.0 - visual_row.byte_range.start.0;
         assert!(len > 0 && len <= 80);
         let text: String = visual_row.spans.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(text, &raw[visual_row.byte_range.start.0..visual_row.byte_range.end.0]);
+        assert_eq!(
+            text,
+            &raw[visual_row.byte_range.start.0..visual_row.byte_range.end.0]
+        );
     }
 }
 

@@ -199,13 +199,20 @@ impl ScreenCell {
     /// Cria uma célula de continuação (segunda coluna de um wide char).
     #[inline]
     #[must_use]
-    pub const fn continuation(fg: PackedColor, bg: PackedColor, ul: PackedColor, sgr: CellFlags) -> Self {
+    pub const fn continuation(
+        fg: PackedColor,
+        bg: PackedColor,
+        ul: PackedColor,
+        sgr: CellFlags,
+    ) -> Self {
         Self {
             fg,
             bg,
             ul,
             inline_utf8: [0; 8],
-            flags: CellFlags::from_bits_retain(sgr.sgr_mask().bits() | CellFlags::CONTINUATION.bits()),
+            flags: CellFlags::from_bits_retain(
+                sgr.sgr_mask().bits() | CellFlags::CONTINUATION.bits(),
+            ),
             inline_len: 0,
             display_width: 0,
         }

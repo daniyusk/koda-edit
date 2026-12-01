@@ -161,7 +161,8 @@ impl SoftwareCanvas {
                     let a = (1.0 - smoothstep(-0.5, 0.5, dist)) * (f32::from(fill.3) / 255.0);
                     if a > 0.001 {
                         let cov = (a * 255.0 + 0.5) as u8;
-                        row[px as usize] = blend_rgb_over_bgra(row[px as usize], fill.0, fill.1, fill.2, cov);
+                        row[px as usize] =
+                            blend_rgb_over_bgra(row[px as usize], fill.0, fill.1, fill.2, cov);
                     }
                 }
             }
@@ -186,13 +187,15 @@ impl SoftwareCanvas {
                     let theta = k * (lx + phase);
                     let y_wave = amplitude * theta.sin();
                     let dy_dx = amplitude * k * theta.cos();
-                    let dist = ((ly - y_center) - y_wave).abs() / (1.0 + dy_dx * dy_dx).sqrt() - half_t;
+                    let dist =
+                        ((ly - y_center) - y_wave).abs() / (1.0 + dy_dx * dy_dx).sqrt() - half_t;
                     let edge_x = lx.min(qw - lx);
                     let edge_alpha = smoothstep(0.0, 0.75, edge_x);
                     let a = (1.0 - smoothstep(-0.5, 0.5, dist)) * edge_alpha * fill_a;
                     if a > 0.001 {
                         let cov = (a * 255.0 + 0.5) as u8;
-                        row[px as usize] = blend_rgb_over_bgra(row[px as usize], fill.0, fill.1, fill.2, cov);
+                        row[px as usize] =
+                            blend_rgb_over_bgra(row[px as usize], fill.0, fill.1, fill.2, cov);
                     }
                 }
             }
@@ -238,7 +241,8 @@ impl SoftwareCanvas {
                     );
                 } else {
                     let cov = (outer_a * fill_a * 255.0 + 0.5) as u8;
-                    row[px as usize] = blend_rgb_over_bgra(row[px as usize], fill.0, fill.1, fill.2, cov);
+                    row[px as usize] =
+                        blend_rgb_over_bgra(row[px as usize], fill.0, fill.1, fill.2, cov);
                 }
             }
         }
@@ -262,7 +266,8 @@ impl SoftwareCanvas {
             for py in y0..y1 {
                 let start = (py as usize) * stride;
                 for px in x0u..x1u {
-                    self.pixels[start + px] = blend_rgb_over_bgra(self.pixels[start + px], r, g, b, a);
+                    self.pixels[start + px] =
+                        blend_rgb_over_bgra(self.pixels[start + px], r, g, b, a);
                 }
             }
         }
@@ -317,7 +322,8 @@ impl SoftwareCanvas {
                     let dst_row = &mut self.pixels[(py as usize) * stride..];
                     for px in x0..x1 {
                         let sx = if exact_1x {
-                            (px as i32 - base_x).clamp(0, uv_w as i32 - 1) as usize + usize::from(u0)
+                            (px as i32 - base_x).clamp(0, uv_w as i32 - 1) as usize
+                                + usize::from(u0)
                         } else {
                             let t = ((px as f32 + 0.5 - gx) / gw).clamp(0.0, 0.9999);
                             (t * uv_w as f32) as usize + usize::from(u0)
@@ -360,7 +366,8 @@ impl SoftwareCanvas {
                     let dst_row = &mut self.pixels[(py as usize) * stride..];
                     for px in x0..x1 {
                         let sx = if exact_1x {
-                            (px as i32 - base_x).clamp(0, uv_w as i32 - 1) as usize + usize::from(u0)
+                            (px as i32 - base_x).clamp(0, uv_w as i32 - 1) as usize
+                                + usize::from(u0)
                         } else {
                             let t = ((px as f32 + 0.5 - gx) / gw).clamp(0.0, 0.9999);
                             (t * uv_w as f32) as usize + usize::from(u0)
@@ -391,7 +398,8 @@ impl SurfaceBackend for SoftwareCanvas {
         if self.width != w || self.height != h {
             self.width = w;
             self.height = h;
-            self.pixels.resize((w as usize).saturating_mul(h as usize), 0);
+            self.pixels
+                .resize((w as usize).saturating_mul(h as usize), 0);
         }
         Ok(())
     }
@@ -419,11 +427,13 @@ impl SurfaceBackend for SoftwareCanvas {
         match patch.target {
             AtlasTarget::Mono => {
                 self.mono_atlas.ensure_size(patch.atlas_size);
-                self.mono_atlas.write_patch(patch.origin, patch.size, patch.data);
+                self.mono_atlas
+                    .write_patch(patch.origin, patch.size, patch.data);
             }
             AtlasTarget::Color => {
                 self.color_atlas.ensure_size(patch.atlas_size);
-                self.color_atlas.write_patch(patch.origin, patch.size, patch.data);
+                self.color_atlas
+                    .write_patch(patch.origin, patch.size, patch.data);
             }
         }
         Ok(())
@@ -526,16 +536,7 @@ fn rounded_box_sdf(px: f32, py: f32, half_w: f32, half_h: f32, radius: f32) -> f
     reason = "coordenadas explícitas dos 3 vértices sem alocação de struct auxiliar no inner loop"
 )]
 #[inline]
-fn sd_triangle_2d(
-    px: f32,
-    py: f32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-) -> f32 {
+fn sd_triangle_2d(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     let (e0x, e0y) = (x1 - x0, y1 - y0);
     let (e1x, e1y) = (x2 - x1, y2 - y1);
     let (e2x, e2y) = (x0 - x2, y0 - y2);

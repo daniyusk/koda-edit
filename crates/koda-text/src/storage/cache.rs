@@ -380,7 +380,9 @@ mod tests {
     fn lru_decodes_encrypted_spill_frame_on_miss_and_serves_hit_from_ram() {
         let store = BackingStore::new().expect("BackingStore::new");
         let payload = b"conteudo decifrado sob demanda no LRU Page Cache\n".repeat(2000);
-        let frame = store.append_frame(&payload[..PAGE_SIZE_BYTES]).expect("append");
+        let frame = store
+            .append_frame(&payload[..PAGE_SIZE_BYTES])
+            .expect("append");
 
         let cache = LruPageCache::new(DEFAULT_CACHE_BUDGET_BYTES);
         let key = PageKey::aligned(FileId(7), 0);

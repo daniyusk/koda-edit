@@ -132,12 +132,16 @@ fn hot_cache_viewport_and_coordinate_conversions_perform_zero_heap_allocations()
     assert!(vp.metrics.exact_wrap_cache_hits > 0);
     assert_eq!(vp.metrics.exact_wrap_cache_misses, 0);
 
-    assert_zero_heap_allocs("Tier1 Viewport2D WrapMode::Width exact (hot cache)", 200, || {
-        dm_wrap
-            .viewport_into(black_box(spec_wrap), &measurer, &mut vp)
-            .expect("viewport_into exact wrap");
-        black_box(vp.rows.len());
-    });
+    assert_zero_heap_allocs(
+        "Tier1 Viewport2D WrapMode::Width exact (hot cache)",
+        200,
+        || {
+            dm_wrap
+                .viewport_into(black_box(spec_wrap), &measurer, &mut vp)
+                .expect("viewport_into exact wrap");
+            black_box(vp.rows.len());
+        },
+    );
 
     // ========================================================================
     // 2. Linha única gigante (4 MiB sem `\n`): scroll horizontal e fast-wrap
@@ -167,12 +171,16 @@ fn hot_cache_viewport_and_coordinate_conversions_perform_zero_heap_allocations()
         .expect("warmup giant scroll 2");
     assert_eq!(vp.metrics.giant_rows_virtualized, 1);
 
-    assert_zero_heap_allocs("GiantLine Viewport2D horizontal scroll (hot cache)", 200, || {
-        dm_giant
-            .viewport_into(black_box(spec_giant_scroll), &measurer, &mut vp)
-            .expect("viewport_into giant scroll");
-        black_box(vp.rows[0].x_end);
-    });
+    assert_zero_heap_allocs(
+        "GiantLine Viewport2D horizontal scroll (hot cache)",
+        200,
+        || {
+            dm_giant
+                .viewport_into(black_box(spec_giant_scroll), &measurer, &mut vp)
+                .expect("viewport_into giant scroll");
+            black_box(vp.rows[0].x_end);
+        },
+    );
 
     dm_giant.set_wrap_mode(WrapMode::Width(80.0));
     let spec_giant_wrap = ViewportSpec {

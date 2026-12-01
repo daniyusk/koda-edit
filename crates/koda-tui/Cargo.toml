@@ -19,12 +19,16 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = []
+default = ["lsp", "git", "syntax", "term"]
+lsp = ["koda-runtime/lsp"]
+git = ["koda-runtime/git"]
+syntax = ["koda-runtime/syntax"]
+term = ["koda-runtime/term"]
 
 [dependencies]
 compact_str = { workspace = true }
 koda-core = { path = "../koda-core" }
-koda-runtime = { path = "../koda-runtime", default-features = false, features = ["lsp", "git", "syntax", "term"] }
+koda-runtime = { path = "../koda-runtime", default-features = false }
 koda-text = { path = "../koda-text" }
 termina = { workspace = true }
 

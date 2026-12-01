@@ -208,7 +208,9 @@ fn find_safe_uax29_right_anchor(
     if offset >= total_len {
         return Ok(total_len);
     }
-    let max_allowed = offset.saturating_add(MAX_CROSS_CHUNK_SCAN_BYTES).min(total_len);
+    let max_allowed = offset
+        .saturating_add(MAX_CROSS_CHUNK_SCAN_BYTES)
+        .min(total_len);
     let mut pos = offset;
     let mut prev_byte: Option<u8> = None;
     let mut advanced_past_offset = false;
@@ -427,7 +429,10 @@ mod tests {
 
         let buf = TextBuffer::from_str(&text);
         buf.assert_invariants();
-        assert!(buf.chunks().count() >= 4, "teste deve cruzar múltiplas folhas");
+        assert!(
+            buf.chunks().count() >= 4,
+            "teste deve cruzar múltiplas folhas"
+        );
 
         let expected = expected_grapheme_boundaries(&text);
         assert_eq!(walk_forward(&buf), expected);
@@ -461,7 +466,11 @@ mod tests {
     fn prepend_followed_by_lf_crossing_leaf_boundary() {
         // Garante GB4/GB5 (`Prepend ÷ LF`) mesmo quando `\u{0600}` termina uma folha
         // e `\n` inicia a folha seguinte.
-        let text = format!("{}😀\u{0600}\n🏳\u{fe0f}\u{200d}🌈{}", "a".repeat(753), "b".repeat(750));
+        let text = format!(
+            "{}😀\u{0600}\n🏳\u{fe0f}\u{200d}🌈{}",
+            "a".repeat(753),
+            "b".repeat(750)
+        );
         let buf = TextBuffer::from_str(&text);
         buf.assert_invariants();
         assert_eq!(buf.chunks().count(), 2);
@@ -498,7 +507,9 @@ mod tests {
         // Também valida limite de PreContext em `try_next_grapheme_boundary` com 25.000 bandeiras.
         let flags = "🇧🇷".repeat(12_500);
         let flags_buf = TextBuffer::from_str(&flags);
-        let mid = flags_buf.try_floor_char_boundary(ByteOffset(flags.len() - 16)).unwrap();
+        let mid = flags_buf
+            .try_floor_char_boundary(ByteOffset(flags.len() - 16))
+            .unwrap();
         let next = try_next_grapheme_boundary(&flags_buf, mid)
             .expect("sem erro de IO")
             .expect("deve avançar");

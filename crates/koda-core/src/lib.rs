@@ -43,9 +43,7 @@ pub mod workspace;
 
 pub use action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey, PhysicalCode};
 pub use arena::{Arena, ArenaKey, BspNodeId, DocumentId, PaneId, TermId, ViewId};
-pub use cell::{
-    CellFlags, CellStyle, OVERFLOW_LEN_SENTINEL, PackedColor, ScreenCell, blend_over,
-};
+pub use cell::{CellFlags, CellStyle, OVERFLOW_LEN_SENTINEL, PackedColor, ScreenCell, blend_over};
 pub use chrome_layout::ChromeMetrics;
 pub use completion::{
     CompletionApplyPlan, CompletionSession, FilteredCompletion, MAX_COMPLETION_VISIBLE_ROWS,
@@ -112,8 +110,8 @@ pub use lsp::{
 };
 pub use overlay::{
     ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FileOpKind, FileOpPromptState, FindField,
-    FindReplaceState, HoverCardState, MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem,
-    PickerKind, PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
+    FindReplaceState, HoverCardState, MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem, PickerKind,
+    PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
     filter_picker_items_local,
 };
 pub use render_frame::{
@@ -121,7 +119,7 @@ pub use render_frame::{
     DiagnosticUndercurlRect, FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind,
     GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual,
     MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
-    PickerOverlayFrame, Rect, RenderFrame, RenderRow, RenderSpan, RenameOverlayFrame,
+    PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, RenderRow, RenderSpan,
     ScrollbarVisual, SearchHighlightRect, SelectionRect, SidebarFrame, SidebarRowVisual,
     SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TabItemVisual, TermPaneRenderFrame,
 };
@@ -144,6 +142,4 @@ pub use trust::{
     is_privileged_command_id,
 };
 pub use view::{ImePreedit, VerticalScroll, View};
-pub use workspace::{
-    DividerLayout, Pane, PaneItem, PaneLayout, PaneNode, SplitAxis, Workspace,
-};
+pub use workspace::{DividerLayout, Pane, PaneItem, PaneLayout, PaneNode, SplitAxis, Workspace};

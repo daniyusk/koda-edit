@@ -7,16 +7,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use compact_str::CompactString;
+#[cfg(feature = "syntax")]
+use koda_core::SyntaxMode;
 use koda_core::{
     ConfigDiagnostic, DirEntryData, DocumentId, EditorConfig, FormatTrigger, GitBlameInfo,
     GitHeadInfo, GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding,
     LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
-    LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch, RecoveryMode, TermId,
-    TermViewportSnapshot, TrustState,
+    LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch,
+    RecoveryMode, TermId, TermViewportSnapshot, TrustState,
 };
 use koda_plugin::{DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState};
-#[cfg(feature = "syntax")]
-use koda_core::SyntaxMode;
 #[cfg(feature = "syntax")]
 use koda_syntax::{LanguageRegistration, ParsedTree};
 use koda_text::{

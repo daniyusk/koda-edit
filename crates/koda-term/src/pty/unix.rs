@@ -28,7 +28,7 @@ pub(crate) struct PlatformReader {
 impl Read for PlatformReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            match rustix::io::read(self.master.as_fd(), buf) {
+            match rustix::io::read(self.master.as_fd(), &mut *buf) {
                 Ok(n) => return Ok(n),
                 Err(Errno::INTR) => continue,
                 // Linux e diversos Unix retornam EIO quando o lado slave fecha.
@@ -169,10 +169,7 @@ pub(crate) fn spawn_pty(
     )
     .map_err(io::Error::from)?;
 
-    let program = config
-        .program
-        .clone()
-        .unwrap_or_else(resolve_default_shell);
+    let program = config.program.clone().unwrap_or_else(resolve_default_shell);
 
     let mut cmd = Command::new(&program);
     cmd.args(&config.args);

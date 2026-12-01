@@ -15,8 +15,8 @@ pub use projector::{FrameProjector, ProjectionOutput};
 #[cfg(test)]
 mod tests {
     use koda_core::{
-        EditorCore, OverlayFrame, PickerKind, PickerOverlayFrame, PickerItemVisual,
-        MiniInputVisual, Rect, Rgba8, RenderFrame, Style, StyleAttrs,
+        EditorCore, MiniInputVisual, OverlayFrame, PickerItemVisual, PickerKind,
+        PickerOverlayFrame, Rect, RenderFrame, Rgba8, Style, StyleAttrs,
     };
     use koda_text::MonospaceMeasurer;
 
@@ -60,8 +60,18 @@ mod tests {
         let adv = grid.set_grapheme(2, 0, "漢", 2, 10, style);
         assert_eq!(adv, 2);
         assert!(grid.cell(2, 0).unwrap().flags.contains(CellFlags::WIDE));
-        assert!(grid.cell(2, 0).unwrap().flags.contains(CellFlags::COMPLEX_GRAPHEME));
-        assert!(grid.cell(3, 0).unwrap().flags.contains(CellFlags::CONTINUATION));
+        assert!(
+            grid.cell(2, 0)
+                .unwrap()
+                .flags
+                .contains(CellFlags::COMPLEX_GRAPHEME)
+        );
+        assert!(
+            grid.cell(3, 0)
+                .unwrap()
+                .flags
+                .contains(CellFlags::CONTINUATION)
+        );
         assert_eq!(grid.cell_str(grid.cell(2, 0).unwrap()), "漢");
 
         // Sobrescrever apenas a coluna CONTINUATION (3, 0) limpa a metade esquerda (2, 0).
@@ -74,7 +84,13 @@ mod tests {
         grid.set_grapheme(2, 0, "漢", 2, 10, style);
         grid.set_grapheme(2, 0, "y", 1, 10, style);
         assert_eq!(grid.cell_str(grid.cell(2, 0).unwrap()), "y");
-        assert!(!grid.cell(3, 0).unwrap().flags.contains(CellFlags::CONTINUATION));
+        assert!(
+            !grid
+                .cell(3, 0)
+                .unwrap()
+                .flags
+                .contains(CellFlags::CONTINUATION)
+        );
         assert_eq!(grid.cell_str(grid.cell(3, 0).unwrap()), " ");
 
         // Wide char na borda direita do clip rect [0, 5) em col=4 não cabe (precisa 4 e 5).
@@ -161,7 +177,15 @@ mod tests {
 
         let mut renderer = CellDiffRenderer::new();
         let caps = test_caps(true, ResolvedColorMode::Truecolor);
-        let out = std::str::from_utf8(renderer.build_diff_bytes(&mut front, &back, &caps, Some((3, 0)), true, true)).unwrap();
+        let out = std::str::from_utf8(renderer.build_diff_bytes(
+            &mut front,
+            &back,
+            &caps,
+            Some((3, 0)),
+            true,
+            true,
+        ))
+        .unwrap();
 
         assert!(out.starts_with("\x1b[?2026h"));
         assert!(out.ends_with("\x1b[?2026l"));
@@ -173,7 +197,15 @@ mod tests {
         // Fallback sem undercurl nativo emite CSI 4 m sem 4:3 / 58:2
         let mut front_fb = CellGrid::new(12, 2);
         let caps_fb = test_caps(false, ResolvedColorMode::Color256);
-        let out_fb = std::str::from_utf8(renderer.build_diff_bytes(&mut front_fb, &back, &caps_fb, None, false, false)).unwrap();
+        let out_fb = std::str::from_utf8(renderer.build_diff_bytes(
+            &mut front_fb,
+            &back,
+            &caps_fb,
+            None,
+            false,
+            false,
+        ))
+        .unwrap();
         assert!(!out_fb.contains("4:3"));
         assert!(!out_fb.contains("58:2::"));
         assert!(out_fb.contains("38;5;"));

@@ -240,13 +240,7 @@ impl GpuAtlasTexture {
         true
     }
 
-    fn write_patch(
-        &self,
-        queue: &wgpu::Queue,
-        origin: (u32, u32),
-        size: (u32, u32),
-        data: &[u8],
-    ) {
+    fn write_patch(&self, queue: &wgpu::Queue, origin: (u32, u32), size: (u32, u32), data: &[u8]) {
         if size.0 == 0 || size.1 == 0 || data.is_empty() {
             return;
         }
@@ -643,16 +637,10 @@ impl WgpuBackend {
                 )
             });
 
-        let quad_buffer = DynamicInstanceBuffer::new(
-            &device,
-            "koda-quad-instances",
-            INITIAL_QUAD_CAPACITY,
-        );
-        let glyph_buffer = DynamicInstanceBuffer::new(
-            &device,
-            "koda-glyph-instances",
-            INITIAL_GLYPH_CAPACITY,
-        );
+        let quad_buffer =
+            DynamicInstanceBuffer::new(&device, "koda-quad-instances", INITIAL_QUAD_CAPACITY);
+        let glyph_buffer =
+            DynamicInstanceBuffer::new(&device, "koda-glyph-instances", INITIAL_GLYPH_CAPACITY);
 
         Ok(Self {
             surface,

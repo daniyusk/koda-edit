@@ -97,7 +97,11 @@ command = \"runner.bat\"
         .filter(|d| d.level == ManifestDiagnosticLevel::Error)
         .collect();
     assert!(errors.len() >= 6, "expected >= 6 errors, got: {errors:?}");
-    assert!(errors.iter().any(|d| d.line == 2 && d.byte_start < d.byte_end));
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.line == 2 && d.byte_start < d.byte_end)
+    );
     assert!(errors.iter().any(|d| d.line == 3));
     assert!(errors.iter().any(|d| d.line == 6));
     assert!(errors.iter().any(|d| d.line == 9));
@@ -142,7 +146,10 @@ requires_trusted_workspace = true
     assert!(!e0.record_path.starts_with(&ws));
     let e1 = store.evaluate(&ws);
     assert_eq!(e1.state, WorkspaceTrustState::Trusted);
-    assert_eq!(e1.pinned_koda_hash.as_deref(), Some(rec.koda_dir_sha256.as_str()));
+    assert_eq!(
+        e1.pinned_koda_hash.as_deref(),
+        Some(rec.koda_dir_sha256.as_str())
+    );
     let cat1 = DeclarativeCatalog::load(&global_ext, Some(&ws), e1.state);
     assert_eq!(cat1.extensions.len(), 1);
     assert_eq!(cat1.extensions[0].origin, ExtensionOrigin::WorkspaceLocal);
@@ -256,7 +263,10 @@ command = "override-fmt"
         Some("pyright")
     );
     assert_eq!(
-        catalog.formatters.for_language("python").map(|f| f.id.as_str()),
+        catalog
+            .formatters
+            .for_language("python")
+            .map(|f| f.id.as_str()),
         Some("ruff")
     );
 

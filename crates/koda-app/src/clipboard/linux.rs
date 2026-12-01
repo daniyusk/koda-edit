@@ -15,9 +15,7 @@ use std::time::Instant;
 
 use koda_core::ClipboardPayload;
 
-use super::{
-    IMMEDIATE_CLIPBOARD_THRESHOLD_BYTES, STREAMING_CHUNK_BYTES, should_mark_private,
-};
+use super::{IMMEDIATE_CLIPBOARD_THRESHOLD_BYTES, STREAMING_CHUNK_BYTES, should_mark_private};
 
 /// MIME hint reconhecido pelo KDE Klipper / Plasma para marcar conteúdo sensível/transiente.
 pub(crate) const KDE_PASSWORD_MANAGER_HINT_MIME: &str = "x-kde-passwordMangagerHint";
@@ -129,7 +127,11 @@ impl LinuxSeqTracker {
     /// Registra posse de uma nova seleção, retornando o token associado.
     #[inline]
     pub(crate) fn claim_ownership(&self) -> u64 {
-        let next = self.current.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
+        let next = self
+            .current
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+            .max(1);
         self.owned.store(next, Ordering::Release);
         next
     }
@@ -276,7 +278,8 @@ impl IncrTransferState {
                     if want < 4 && !out.is_empty() {
                         break;
                     }
-                    let s = snapshot.read_range_bypass_lru(self.byte_pos, &mut self.scratch[..want])?;
+                    let s =
+                        snapshot.read_range_bypass_lru(self.byte_pos, &mut self.scratch[..want])?;
                     if s.is_empty() {
                         if !out.is_empty() {
                             break;
@@ -321,13 +324,18 @@ mod os {
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, mpsc::{self, Receiver, Sender}};
+    use std::sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    };
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
     use compact_str::CompactString;
     use koda_core::ClipboardPayload;
-    use koda_runtime::{ClipboardPasteSender, ClipboardWriteOutcome, promote_pasted_bytes_to_temp_buffer};
+    use koda_runtime::{
+        ClipboardPasteSender, ClipboardWriteOutcome, promote_pasted_bytes_to_temp_buffer,
+    };
     use koda_text::TIER2_THRESHOLD_BYTES;
     use wayland_client::protocol::{
         wl_data_device::WlDataDevice,
@@ -420,7 +428,10 @@ mod os {
             }
         }
 
-        pub(crate) fn request_paste(&mut self, reply: ClipboardPasteSender) -> Result<(), ClipboardError> {
+        pub(crate) fn request_paste(
+            &mut self,
+            reply: ClipboardPasteSender,
+        ) -> Result<(), ClipboardError> {
             match self {
                 Self::Wayland(w) => w.request_paste(reply),
                 Self::X11(x) => x.request_paste(reply),
@@ -497,7 +508,8 @@ mod os {
             {
                 match interface.as_str() {
                     "wl_seat" if state.seat.is_none() => {
-                        state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
+                        state.seat =
+                            Some(registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
                     }
                     "ext_data_control_manager_v1" if state.ext_mgr.is_none() => {
                         state.ext_mgr = Some(registry.bind::<ExtDataControlManagerV1, _, _>(
@@ -728,10 +740,11 @@ mod os {
         mime: String,
         fd: std::os::fd::OwnedFd,
     ) {
-        let payload_opt = active
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().filter(|a| a.token == token).map(|a| a.payload.clone()));
+        let payload_opt = active.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|a| a.token == token)
+                .map(|a| a.payload.clone())
+        });
         let Some(payload) = payload_opt else {
             return;
         };
@@ -828,7 +841,9 @@ mod os {
                 state.wlr_mgr.is_some(),
                 state.wl_mgr.is_some(),
             )
-            .ok_or_else(|| ClipboardError::new("nenhum protocolo data-control/data-device disponível"))?;
+            .ok_or_else(|| {
+                ClipboardError::new("nenhum protocolo data-control/data-device disponível")
+            })?;
 
             match kind {
                 WaylandProtocolKind::ExtDataControl => {
@@ -870,7 +885,9 @@ mod os {
                 .name("koda-clipboard-wl".to_owned())
                 .spawn(move || {
                     while !shared_bg.stop.load(Ordering::Acquire) {
-                        if let Some(reply) = shared_bg.paste_req.lock().ok().and_then(|mut g| g.take()) {
+                        if let Some(reply) =
+                            shared_bg.paste_req.lock().ok().and_then(|mut g| g.take())
+                        {
                             fulfill_wayland_paste(&shared_bg.conn, &mut state, reply);
                         }
                         if queue.blocking_dispatch(&mut state).is_err() {
@@ -887,7 +904,10 @@ mod os {
             })
         }
 
-        fn set_payload(&mut self, payload: &ClipboardPayload) -> Result<ClipboardWriteOutcome, ClipboardError> {
+        fn set_payload(
+            &mut self,
+            payload: &ClipboardPayload,
+        ) -> Result<ClipboardWriteOutcome, ClipboardError> {
             let token = self.seq.claim_ownership();
             if let Ok(mut g) = self.shared.active_payload.lock() {
                 *g = Some(ActiveSourcePayload {
@@ -1037,8 +1057,8 @@ mod os {
 
     impl X11Backend {
         fn spawn() -> Result<Self, ClipboardError> {
-            let (conn, screen_num) =
-                RustConnection::connect(None).map_err(|e| ClipboardError::new(format!("x11: {e}")))?;
+            let (conn, screen_num) = RustConnection::connect(None)
+                .map_err(|e| ClipboardError::new(format!("x11: {e}")))?;
             let conn = Arc::new(conn);
             let screen = &conn.setup().roots[screen_num];
             let win = conn
@@ -1103,7 +1123,10 @@ mod os {
             })
         }
 
-        fn set_payload(&mut self, payload: &ClipboardPayload) -> Result<ClipboardWriteOutcome, ClipboardError> {
+        fn set_payload(
+            &mut self,
+            payload: &ClipboardPayload,
+        ) -> Result<ClipboardWriteOutcome, ClipboardError> {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             self.tx
                 .send(X11Cmd::Set {
@@ -1164,7 +1187,8 @@ mod os {
                                 let _ = reply.send(Ok(tok));
                             }
                             Err(err) => {
-                                let _ = reply.send(Err(ClipboardError::new(format!("x11 set: {err}"))));
+                                let _ =
+                                    reply.send(Err(ClipboardError::new(format!("x11 set: {err}"))));
                             }
                         }
                     }
@@ -1232,7 +1256,14 @@ mod os {
                         && ev.atom == atoms.koda_prop
                         && ev.state == Property::NEW_VALUE
                         && let Some((_, true, ref mut acc)) = pending_paste
-                        && let Ok(reply) = conn.get_property(true, win, atoms.koda_prop, AtomEnum::ANY, 0, u32::MAX / 4)
+                        && let Ok(reply) = conn.get_property(
+                            true,
+                            win,
+                            atoms.koda_prop,
+                            AtomEnum::ANY,
+                            0,
+                            u32::MAX / 4,
+                        )
                         && let Ok(prop) = reply.reply()
                     {
                         if prop.value.is_empty() {
@@ -1243,7 +1274,8 @@ mod os {
                             acc.extend_from_slice(&prop.value);
                         }
                     }
-                    incr_transfers.retain(|_, v| v.started_at().elapsed() < Duration::from_secs(30));
+                    incr_transfers
+                        .retain(|_, v| v.started_at().elapsed() < Duration::from_secs(30));
                 }
                 X11Event::SelectionNotify(ev) if ev.requestor == win => {
                     if ev.property == x11rb::NONE {
@@ -1291,10 +1323,22 @@ mod os {
                     atoms.text,
                     atoms.string,
                 ];
-                let _ = conn.change_property32(PropMode::REPLACE, ev.requestor, prop, AtomEnum::ATOM, &list);
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    ev.requestor,
+                    prop,
+                    AtomEnum::ATOM,
+                    &list,
+                );
                 granted = true;
             } else if ev.target == atoms.timestamp {
-                let _ = conn.change_property32(PropMode::REPLACE, ev.requestor, prop, AtomEnum::INTEGER, &[0]);
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    ev.requestor,
+                    prop,
+                    AtomEnum::INTEGER,
+                    &[0],
+                );
                 granted = true;
             } else if ev.target == atoms.utf8_string
                 || ev.target == atoms.text_plain_utf8

@@ -271,10 +271,9 @@ impl KeyTrie {
         }
 
         // Procura nó intermediário compatível já existente para estender o chord.
-        if let Some(pos) = children
-            .iter()
-            .rposition(|e| e.stroke == first && e.when == when && matches!(e.trie, Self::Node { .. }))
-        {
+        if let Some(pos) = children.iter().rposition(|e| {
+            e.stroke == first && e.when == when && matches!(e.trie, Self::Node { .. })
+        }) {
             children[pos].trie.insert_sequence(rest, when, target);
             return;
         }
@@ -314,10 +313,9 @@ impl KeyTrie {
             return;
         };
 
-        if let Some(pos) = children
-            .iter()
-            .rposition(|e| e.stroke == first && e.when == when && matches!(e.trie, Self::Node { .. }))
-        {
+        if let Some(pos) = children.iter().rposition(|e| {
+            e.stroke == first && e.when == when && matches!(e.trie, Self::Node { .. })
+        }) {
             children[pos]
                 .trie
                 .configure_node(rest, when, label, is_sticky);
@@ -415,7 +413,10 @@ impl KeyResolver {
         let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
 
         // Edição básica
-        r.bind(KeyStroke::named(NamedKey::Backspace, none), Action::Backspace);
+        r.bind(
+            KeyStroke::named(NamedKey::Backspace, none),
+            Action::Backspace,
+        );
         r.bind(KeyStroke::named(NamedKey::Delete, none), Action::Delete);
         r.bind(KeyStroke::named(NamedKey::Enter, none), Action::Newline);
         r.bind(KeyStroke::char('j', ctrl), Action::Newline);
@@ -432,87 +433,127 @@ impl KeyResolver {
         // Movimentação simples e com extensão de seleção
         r.bind(
             KeyStroke::named(NamedKey::ArrowLeft, none),
-            Action::MoveLeft { extend_selection: false },
+            Action::MoveLeft {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowLeft, shift),
-            Action::MoveLeft { extend_selection: true },
+            Action::MoveLeft {
+                extend_selection: true,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowRight, none),
-            Action::MoveRight { extend_selection: false },
+            Action::MoveRight {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowRight, shift),
-            Action::MoveRight { extend_selection: true },
+            Action::MoveRight {
+                extend_selection: true,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowUp, none),
-            Action::MoveUp { extend_selection: false },
+            Action::MoveUp {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowUp, shift),
-            Action::MoveUp { extend_selection: true },
+            Action::MoveUp {
+                extend_selection: true,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowDown, none),
-            Action::MoveDown { extend_selection: false },
+            Action::MoveDown {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowDown, shift),
-            Action::MoveDown { extend_selection: true },
+            Action::MoveDown {
+                extend_selection: true,
+            },
         );
 
         // Palavras
         r.bind(
             KeyStroke::named(NamedKey::ArrowLeft, ctrl),
-            Action::WordLeft { extend_selection: false },
+            Action::WordLeft {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowLeft, ctrl_shift),
-            Action::WordLeft { extend_selection: true },
+            Action::WordLeft {
+                extend_selection: true,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowRight, ctrl),
-            Action::WordRight { extend_selection: false },
+            Action::WordRight {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::ArrowRight, ctrl_shift),
-            Action::WordRight { extend_selection: true },
+            Action::WordRight {
+                extend_selection: true,
+            },
         );
 
         // Início / fim de linha e documento
         r.bind(
             KeyStroke::named(NamedKey::Home, none),
-            Action::LineStart { extend_selection: false },
+            Action::LineStart {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::Home, shift),
-            Action::LineStart { extend_selection: true },
+            Action::LineStart {
+                extend_selection: true,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::End, none),
-            Action::LineEnd { extend_selection: false },
+            Action::LineEnd {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::End, shift),
-            Action::LineEnd { extend_selection: true },
+            Action::LineEnd {
+                extend_selection: true,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::Home, ctrl),
-            Action::DocStart { extend_selection: false },
+            Action::DocStart {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::Home, ctrl_shift),
-            Action::DocStart { extend_selection: true },
+            Action::DocStart {
+                extend_selection: true,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::End, ctrl),
-            Action::DocEnd { extend_selection: false },
+            Action::DocEnd {
+                extend_selection: false,
+            },
         );
         r.bind(
             KeyStroke::named(NamedKey::End, ctrl_shift),
-            Action::DocEnd { extend_selection: true },
+            Action::DocEnd {
+                extend_selection: true,
+            },
         );
 
         // Workspace, seleção global, multi-cursor e clipboard
@@ -567,7 +608,10 @@ impl KeyResolver {
         r.bind(KeyStroke::named(NamedKey::F(3), shift), Action::FindPrev);
         r.bind(KeyStroke::char('p', ctrl), Action::OpenQuickOpen);
         r.bind(KeyStroke::char('p', ctrl_shift), Action::OpenCommandPalette);
-        r.bind(KeyStroke::named(NamedKey::F(1), none), Action::OpenCommandPalette);
+        r.bind(
+            KeyStroke::named(NamedKey::F(1), none),
+            Action::OpenCommandPalette,
+        );
         r.bind(KeyStroke::char('z', Modifiers::ALT), Action::ToggleWordWrap);
         r.bind(KeyStroke::char('`', ctrl), Action::ToggleTerminal);
         r.bind_with_context(
@@ -591,13 +635,22 @@ impl KeyResolver {
         );
 
         // Inteligência LSP (Fase 4)
-        r.bind(KeyStroke::named(NamedKey::Space, ctrl), Action::LspCompletion);
+        r.bind(
+            KeyStroke::named(NamedKey::Space, ctrl),
+            Action::LspCompletion,
+        );
         r.bind(
             KeyStroke::named(NamedKey::Space, ctrl_shift),
             Action::LspSignatureHelp,
         );
-        r.bind(KeyStroke::named(NamedKey::F(12), none), Action::LspGotoDefinition);
-        r.bind(KeyStroke::named(NamedKey::F(12), shift), Action::LspReferences);
+        r.bind(
+            KeyStroke::named(NamedKey::F(12), none),
+            Action::LspGotoDefinition,
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(12), shift),
+            Action::LspReferences,
+        );
         r.bind(KeyStroke::named(NamedKey::F(2), none), Action::LspRename);
         r.bind(KeyStroke::char('.', ctrl), Action::LspCodeAction);
         r.bind(
@@ -638,7 +691,10 @@ impl KeyResolver {
         );
 
         // Integração Git (Etapa 6A.2)
-        r.bind(KeyStroke::named(NamedKey::F(5), Modifiers::ALT), Action::NextHunk);
+        r.bind(
+            KeyStroke::named(NamedKey::F(5), Modifiers::ALT),
+            Action::NextHunk,
+        );
         r.bind(
             KeyStroke::named(NamedKey::F(5), Modifiers::SHIFT | Modifiers::ALT),
             Action::PrevHunk,
@@ -1233,7 +1289,11 @@ mod tests {
             KeyResolution::Action(Action::ScrollLines(1.0))
         );
         assert_eq!(
-            resolver.resolve(KeyStroke::named(NamedKey::Escape, Modifiers::empty()), None, ctx),
+            resolver.resolve(
+                KeyStroke::named(NamedKey::Escape, Modifiers::empty()),
+                None,
+                ctx
+            ),
             KeyResolution::ChordCancelled
         );
         assert!(!resolver.has_pending_chord());
@@ -1245,7 +1305,11 @@ mod tests {
             Action::Dynamic(CompactString::const_new("clear_selection")),
         );
         assert_eq!(
-            resolver.resolve(KeyStroke::named(NamedKey::Escape, Modifiers::empty()), None, ctx),
+            resolver.resolve(
+                KeyStroke::named(NamedKey::Escape, Modifiers::empty()),
+                None,
+                ctx
+            ),
             KeyResolution::Ignored
         );
         let sel_ctx = KeyContext {

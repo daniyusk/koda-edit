@@ -525,7 +525,10 @@ fn parse_file_line_col_token(token: &str) -> Option<(&str, u32, Option<u32>)> {
 
     if let Some(head) = parts.next() {
         // Caso `path:line:col` OU `C:\path:line` (Windows drive letter).
-        if head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic() && mid.starts_with(['\\', '/']) {
+        if head.len() == 1
+            && head.as_bytes()[0].is_ascii_alphabetic()
+            && mid.starts_with(['\\', '/'])
+        {
             // `C:\foo:42` -> rsplitn dividiu `42`, `\foo`, `C`.
             let prefix_len = head.len() + 1 + mid.len();
             let path = &token[..prefix_len];

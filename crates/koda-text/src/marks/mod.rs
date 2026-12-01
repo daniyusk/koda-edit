@@ -105,8 +105,7 @@ pub const MARK_BOOKMARK_LAYER_MASK: u32 = 1 << MARK_LAYER_BOOKMARKS;
 
 /// Máscara de bits combinada das camadas persistentes básicas que participam
 /// automaticamente do Undo/Redo (`6` Fold + `7` Bookmark).
-pub const MARK_PERSISTENT_BASE_LAYERS_MASK: u32 =
-    MARK_FOLD_LAYER_MASK | MARK_BOOKMARK_LAYER_MASK;
+pub const MARK_PERSISTENT_BASE_LAYERS_MASK: u32 = MARK_FOLD_LAYER_MASK | MARK_BOOKMARK_LAYER_MASK;
 
 /// Máscara das camadas derivadas (`0..=5`: diagnósticos LSP, inlays, snippet tab-stops)
 /// que **jamais** são gravadas no `History`.
@@ -187,8 +186,7 @@ struct SlotTable {
 impl SlotTable {
     #[inline]
     fn remaining_capacity(&self) -> usize {
-        self.free_slots.len()
-            + ((MARK_MAX_ID as usize) + 1).saturating_sub(self.generations.len())
+        self.free_slots.len() + ((MARK_MAX_ID as usize) + 1).saturating_sub(self.generations.len())
     }
 
     fn allocate(&mut self) -> Result<MarkId, MarkError> {
@@ -456,7 +454,10 @@ impl fmt::Display for MarkError {
                 write!(f, "espaço de identificadores MarkId (24 bits) esgotado")
             }
             Self::InvalidPluginId => {
-                write!(f, "PluginId(0) é reservado ao núcleo/LSP; esperado 1..=65535")
+                write!(
+                    f,
+                    "PluginId(0) é reservado ao núcleo/LSP; esperado 1..=65535"
+                )
             }
             Self::PluginMarkLimitExceeded {
                 plugin_id,
@@ -1231,7 +1232,8 @@ impl MarkTree {
             });
         }
         let span_len = range.end - range.start;
-        let len_u32 = u32::try_from(span_len).map_err(|_| MarkError::SpanTooLong { len: span_len })?;
+        let len_u32 =
+            u32::try_from(span_len).map_err(|_| MarkError::SpanTooLong { len: span_len })?;
 
         let id = Arc::make_mut(&mut self.slots).allocate()?;
         let entry = SpanEntry::new(0, len_u32, id, start_bias, end_bias, layer_id, true);
@@ -1256,8 +1258,7 @@ impl MarkTree {
                 }
             }
             MarkRoot::Internal(root_arc) => {
-                if let Some(right_sibling) =
-                    insert_into_internal(root_arc, abs_start, entry, true)
+                if let Some(right_sibling) = insert_into_internal(root_arc, abs_start, entry, true)
                 {
                     let left = Arc::clone(root_arc);
                     let new_height = left.height + 1;
@@ -1275,16 +1276,14 @@ impl MarkTree {
         if self.len == 0 || !self.slots.is_alive(id) {
             return false;
         }
-        self.remove_by_index_internal(id.index, None, true).is_some()
+        self.remove_by_index_internal(id.index, None, true)
+            .is_some()
     }
 
     /// Remove a marca identificada por `id` sabendo que ela pertence a `layer_id`,
     /// validando geração em $O(1)$ e podando subárvores quando possível.
     pub fn remove_in_layer(&mut self, id: MarkId, layer_id: u8) -> bool {
-        if self.len == 0
-            || (layer_id as usize) >= MARK_LAYER_COUNT
-            || !self.slots.is_alive(id)
-        {
+        if self.len == 0 || (layer_id as usize) >= MARK_LAYER_COUNT || !self.slots.is_alive(id) {
             return false;
         }
         self.remove_by_index_internal(id.index, Some(layer_id), true)
@@ -1303,8 +1302,7 @@ impl MarkTree {
         let removed_entry = match &mut self.root {
             MarkRoot::Leaf(leaf_arc) => {
                 let pos = leaf_arc.entries.iter().position(|e| {
-                    e.slot_index() == slot_index
-                        && layer_filter.is_none_or(|l| e.layer_id() == l)
+                    e.slot_index() == slot_index && layer_filter.is_none_or(|l| e.layer_id() == l)
                 })?;
                 let leaf = Arc::make_mut(leaf_arc);
                 let entry = leaf.entries.remove(pos);
@@ -1403,9 +1401,8 @@ impl MarkTree {
         self.len -= removed;
         self.inactive_count = self.inactive_count.saturating_sub(removed_inactive);
         if layer_id >= MARK_PLUGIN_LAYER_START {
-            self.plugin_inactive_count = self
-                .plugin_inactive_count
-                .saturating_sub(removed_inactive);
+            self.plugin_inactive_count =
+                self.plugin_inactive_count.saturating_sub(removed_inactive);
         }
         if self.len == 0 {
             self.root = MarkRoot::Leaf(Arc::new(MarkLeafNode::empty()));
@@ -1491,9 +1488,7 @@ impl MarkTree {
 
         self.len -= removed;
         self.inactive_count = self.inactive_count.saturating_sub(removed_inactive);
-        self.plugin_inactive_count = self
-            .plugin_inactive_count
-            .saturating_sub(removed_inactive);
+        self.plugin_inactive_count = self.plugin_inactive_count.saturating_sub(removed_inactive);
         if self.len == 0 {
             self.root = MarkRoot::Leaf(Arc::new(MarkLeafNode::empty()));
         }
@@ -1622,7 +1617,11 @@ impl MarkTree {
         let slot_index = id.index;
         let changed = match &mut self.root {
             MarkRoot::Leaf(leaf_arc) => {
-                if !leaf_arc.entries.iter().any(|e| e.slot_index() == slot_index) {
+                if !leaf_arc
+                    .entries
+                    .iter()
+                    .any(|e| e.slot_index() == slot_index)
+                {
                     return false;
                 }
                 let leaf = Arc::make_mut(leaf_arc);
@@ -1917,7 +1916,8 @@ impl MarkTree {
                     }
                     h_idx += 1;
                 }
-                if touched_by_delete && let Some(id) = self.slots.resolve_index(entry.slot_index()) {
+                if touched_by_delete && let Some(id) = self.slots.resolve_index(entry.slot_index())
+                {
                     delta.push_dedup(SavedMarkSpan {
                         id,
                         start: old_start,
@@ -1930,25 +1930,18 @@ impl MarkTree {
                 }
             }
 
-            let new_start = project_endpoint_against_hunks(
-                old_start,
-                entry.start_bias(),
-                &hunks,
-                start_cursor,
-            );
-            let new_end = project_endpoint_against_hunks(
-                old_end,
-                entry.end_bias(),
-                &hunks,
-                start_cursor,
-            )
-            .max(new_start);
+            let new_start =
+                project_endpoint_against_hunks(old_start, entry.start_bias(), &hunks, start_cursor);
+            let new_end =
+                project_endpoint_against_hunks(old_end, entry.end_bias(), &hunks, start_cursor)
+                    .max(new_start);
 
             *abs_start = new_start;
             entry.len = (new_end - new_start).min(u32::MAX as usize) as u32;
         }
 
-        all_marks.sort_unstable_by_key(|&(abs_start, e)| (abs_start, e.start_bias(), e.slot_index()));
+        all_marks
+            .sort_unstable_by_key(|&(abs_start, e)| (abs_start, e.start_bias(), e.slot_index()));
         self.root = build_mark_root_bottom_up(all_marks);
         delta
     }
@@ -2053,7 +2046,8 @@ impl MarkTree {
         self.inactive_count = inactive;
         self.plugin_inactive_count = plugin_inactive;
 
-        all_marks.sort_unstable_by_key(|&(abs_start, e)| (abs_start, e.start_bias(), e.slot_index()));
+        all_marks
+            .sort_unstable_by_key(|&(abs_start, e)| (abs_start, e.start_bias(), e.slot_index()));
         self.root = build_mark_root_bottom_up(all_marks);
         restored
     }
@@ -2352,7 +2346,9 @@ fn remove_layer_in_internal(
 
     while idx < node_arc.child_count() {
         let has_active = (node_arc.child_layer_mask[idx] & bit) != 0;
-        if !has_active && (!has_inactive || !subtree_contains_layer(&node_arc.children, idx, layer_id, bit)) {
+        if !has_active
+            && (!has_inactive || !subtree_contains_layer(&node_arc.children, idx, layer_id, bit))
+        {
             idx += 1;
             continue;
         }
@@ -2438,7 +2434,9 @@ fn remove_plugin_in_internal(
     while idx < node_arc.child_count() {
         // Poda em O(1): subárvore cujo bit da camada do plugin é 0 jamais é visitada.
         let has_active = (node_arc.child_layer_mask[idx] & bit) != 0;
-        if !has_active && (!has_inactive || !subtree_contains_layer(&node_arc.children, idx, layer_id, bit)) {
+        if !has_active
+            && (!has_inactive || !subtree_contains_layer(&node_arc.children, idx, layer_id, bit))
+        {
             idx += 1;
             continue;
         }
@@ -3294,8 +3292,13 @@ mod tests {
         let mut tree = MarkTree::new();
         // Diagnósticos core (camada 0) não podem ser afetados por plugins.
         for i in 0..80usize {
-            tree.insert(i * 10..i * 10 + 4, MARK_LAYER_DIAG_ERROR, Bias::Right, Bias::Left)
-                .unwrap();
+            tree.insert(
+                i * 10..i * 10 + 4,
+                MARK_LAYER_DIAG_ERROR,
+                Bias::Right,
+                Bias::Left,
+            )
+            .unwrap();
         }
 
         let p1 = PluginId(1);
@@ -3547,7 +3550,11 @@ mod tests {
         assert!(delta.iter().any(|s| s.id == p_opt_in_mark_id));
         // Nenhuma camada derivada (0..=5) nem plugin sem opt-in pode estar no delta.
         assert!(!delta.iter().any(|s| s.layer_id < MARK_LAYER_FOLDS));
-        assert!(!delta.iter().any(|s| s.id == diag_id || s.id == inlay_id || s.id == snippet_id));
+        assert!(
+            !delta
+                .iter()
+                .any(|s| s.id == diag_id || s.id == inlay_id || s.id == snippet_id)
+        );
 
         // Remove manualmente `bookmark_manual_rm` antes do Ctrl+Z (e reusa seu slot!).
         assert!(tree.remove(bookmark_manual_rm));
@@ -3565,7 +3572,11 @@ mod tests {
 
         let mut out = Vec::new();
         tree.query_overlapping(0..200, MARK_ALL_LAYERS, &mut out);
-        let find_range = |id: MarkId| out.iter().find(|s| s.id == id).map(ResolvedSpan::byte_range);
+        let find_range = |id: MarkId| {
+            out.iter()
+                .find(|s| s.id == id)
+                .map(ResolvedSpan::byte_range)
+        };
         assert_eq!(find_range(fold_id), Some(10..50));
         assert_eq!(find_range(bookmark_id), Some(20..30));
         assert_eq!(find_range(p_opt_in_mark_id), Some(15..35));
@@ -3584,7 +3595,12 @@ mod tests {
         for i in 0..40usize {
             let start = i * 20 + 2;
             let id = tree
-                .insert(start..start + 6, MARK_LAYER_BOOKMARKS, Bias::Right, Bias::Left)
+                .insert(
+                    start..start + 6,
+                    MARK_LAYER_BOOKMARKS,
+                    Bias::Right,
+                    Bias::Left,
+                )
                 .unwrap();
             bookmark_ids.push((id, start..start + 6));
         }
@@ -3620,7 +3636,10 @@ mod tests {
         let mut out = Vec::new();
         tree.query_layer(MARK_LAYER_BOOKMARKS, &mut out);
         for (id, expected) in bookmark_ids {
-            let got = out.iter().find(|s| s.id == id).map(ResolvedSpan::byte_range);
+            let got = out
+                .iter()
+                .find(|s| s.id == id)
+                .map(ResolvedSpan::byte_range);
             assert_eq!(got, Some(expected));
         }
     }

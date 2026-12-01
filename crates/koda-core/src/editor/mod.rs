@@ -193,11 +193,8 @@ impl EditorCore {
     /// Aplica atomicamente uma nova `Arc<EditorConfig>`, sincronizando tema,
     /// `tab_size` e `word_wrap` em todas as views abertas.
     pub fn apply_config(&mut self, config: Arc<EditorConfig>) {
-        let (tab_size, word_wrap, auto_fold_dirs) = (
-            config.tab_size,
-            config.word_wrap,
-            config.auto_fold_dirs,
-        );
+        let (tab_size, word_wrap, auto_fold_dirs) =
+            (config.tab_size, config.word_wrap, config.auto_fold_dirs);
         self.session.apply_config_meta(config);
         self.dock.file_tree_mut().set_auto_fold_dirs(auto_fold_dirs);
         self.workspace.apply_view_preferences(tab_size, word_wrap);
@@ -521,7 +518,12 @@ impl EditorCore {
             InputEvent::Scroll { dx, dy, in_pixels } => {
                 self.dispatch_scroll_event(dx, dy, in_pixels, measurer, &mut effects);
             }
-            InputEvent::PointerDown { x, y, mods, timestamp_ms } => {
+            InputEvent::PointerDown {
+                x,
+                y,
+                mods,
+                timestamp_ms,
+            } => {
                 self.input.set_last_pointer_px((x, y));
                 self.input.set_active_mods(mods);
                 self.handle_pointer_down(x, y, mods, timestamp_ms, measurer, &mut effects);
@@ -559,7 +561,8 @@ impl EditorCore {
                 self.handle_terminal_hover_at(px, py);
             }
             InputEvent::Resize { width, height } => {
-                self.input.set_viewport_px((width.max(0.0), height.max(0.0)));
+                self.input
+                    .set_viewport_px((width.max(0.0), height.max(0.0)));
                 let (tab_size, word_wrap) = {
                     let cfg = self.session.config();
                     (cfg.tab_size, cfg.word_wrap)
@@ -641,7 +644,13 @@ impl EditorCore {
         if self.overlays.active_kind() == Some(ActiveOverlay::Picker)
             && let Some(picker) = self.overlays.picker_mut()
         {
-            let step = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
+            let step = if dy > 0.0 {
+                1
+            } else if dy < 0.0 {
+                -1
+            } else {
+                0
+            };
             if step != 0 {
                 picker.move_selection(step);
             }
@@ -756,9 +765,10 @@ impl EditorCore {
                     self.workspace.reset_views_for_document(doc_id);
                     self.emit_update_syntax(doc_id, Vec::new(), true, effects);
                     self.on_document_full_replaced_lsp(doc_id, effects);
-                    self.find.mark_replace_all_completed(CompactString::new(format!(
-                        "Replaced {replacement_count} (Tier 2)"
-                    )));
+                    self.find
+                        .mark_replace_all_completed(CompactString::new(format!(
+                            "Replaced {replacement_count} (Tier 2)"
+                        )));
                 }
             }
             InputEvent::HistoryRevisionSpilled {
@@ -769,12 +779,8 @@ impl EditorCore {
                 inverse,
             } => {
                 if let Some(doc) = self.workspace.document_mut(doc_id) {
-                    let _ = doc.apply_spilled_history_revision(
-                        rev_id,
-                        spill_epoch,
-                        changes,
-                        inverse,
-                    );
+                    let _ =
+                        doc.apply_spilled_history_revision(rev_id, spill_epoch, changes, inverse);
                 }
             }
             InputEvent::UntitledPromoted {
@@ -927,7 +933,8 @@ impl EditorCore {
                         doc.clear_diagnostics_for_server(&server_id);
                         doc.clear_all_inlays();
                     }
-                    self.workspace.sync_inlays_for_document(doc_id, max_b, max_l);
+                    self.workspace
+                        .sync_inlays_for_document(doc_id, max_b, max_l);
                 }
             }
             InputEvent::LspResponse {
@@ -965,12 +972,12 @@ impl EditorCore {
                 self.handle_workspace_edit_prepared(tx_id, result, measurer, effects);
             }
             InputEvent::WorkspaceEditCommitted { result, .. } => match result {
-                Ok(n) => self.session.set_status_notice(format!(
-                    "WorkspaceEdit committed ({n} file op(s))"
-                )),
-                Err(err) => self.session.set_status_notice(format!(
-                    "WorkspaceEdit commit error: {err}"
-                )),
+                Ok(n) => self
+                    .session
+                    .set_status_notice(format!("WorkspaceEdit committed ({n} file op(s))")),
+                Err(err) => self
+                    .session
+                    .set_status_notice(format!("WorkspaceEdit commit error: {err}")),
             },
             InputEvent::WorkspaceTrustChanged { state } => {
                 self.handle_workspace_trust_changed(state, effects);
@@ -1129,9 +1136,8 @@ impl EditorCore {
             }
             InputEvent::WalRecoveryRejected { path, reason } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-                self.session.set_status_notice(format!(
-                    "WAL recovery skipped for '{name}': {reason}"
-                ));
+                self.session
+                    .set_status_notice(format!("WAL recovery skipped for '{name}': {reason}"));
             }
             _ => {}
         }
@@ -1187,8 +1193,7 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        let (doc_id, view_id, _pane_id) =
-            self.workspace.open_buffer(buffer, Some(path.clone()));
+        let (doc_id, view_id, _pane_id) = self.workspace.open_buffer(buffer, Some(path.clone()));
         let (tab_size, word_wrap, lh, recovery_enabled) = {
             let cfg = self.session.config();
             (
@@ -1215,19 +1220,22 @@ impl EditorCore {
         if let Some((target_path, line, col)) = self.dock.take_pending_open_at() {
             if target_path == path {
                 let row = line.saturating_sub(1);
-                let offset = self.workspace.document(doc_id).map_or(ByteOffset::ZERO, |doc| {
-                    let max_row = doc.buffer().line_count().saturating_sub(1);
-                    let clamped_row = row.min(max_row);
-                    let line_start = doc
-                        .buffer()
-                        .try_line_byte_range(clamped_row)
-                        .map_or(ByteOffset::ZERO, |r| r.start);
-                    let col_offset = col.unwrap_or(1).saturating_sub(1) as usize;
-                    let candidate = ByteOffset(line_start.0.saturating_add(col_offset));
-                    doc.buffer()
-                        .try_floor_char_boundary(candidate.min(ByteOffset(doc.buffer().len())))
-                        .unwrap_or(line_start)
-                });
+                let offset = self
+                    .workspace
+                    .document(doc_id)
+                    .map_or(ByteOffset::ZERO, |doc| {
+                        let max_row = doc.buffer().line_count().saturating_sub(1);
+                        let clamped_row = row.min(max_row);
+                        let line_start = doc
+                            .buffer()
+                            .try_line_byte_range(clamped_row)
+                            .map_or(ByteOffset::ZERO, |r| r.start);
+                        let col_offset = col.unwrap_or(1).saturating_sub(1) as usize;
+                        let candidate = ByteOffset(line_start.0.saturating_add(col_offset));
+                        doc.buffer()
+                            .try_floor_char_boundary(candidate.min(ByteOffset(doc.buffer().len())))
+                            .unwrap_or(line_start)
+                    });
                 self.reveal_offset_in_document(doc_id, offset);
                 if let Some(view) = self.workspace.view_mut(view_id) {
                     view.selections = SelectionSet::point(offset);
@@ -1269,10 +1277,7 @@ impl EditorCore {
         {
             return;
         }
-        let before_buf = self
-            .workspace
-            .document(doc_id)
-            .map(|d| d.buffer().clone());
+        let before_buf = self.workspace.document(doc_id).map(|d| d.buffer().clone());
         let active_vid = self.workspace.active_view_id();
         let applied = actions::apply_bulk_changeset_to_doc_views(
             &mut self.workspace,
@@ -1287,9 +1292,10 @@ impl EditorCore {
             if let Some(before) = before_buf {
                 self.on_document_edited_lsp(doc_id, &before, &changeset, None, effects);
             }
-            self.find.mark_replace_all_completed(CompactString::new(format!(
-                "Replaced {replacement_count}"
-            )));
+            self.find
+                .mark_replace_all_completed(CompactString::new(format!(
+                    "Replaced {replacement_count}"
+                )));
             if self.session.config().recovery.mode.is_enabled() {
                 let path = self
                     .workspace
@@ -1307,11 +1313,7 @@ impl EditorCore {
         }
     }
 
-    fn handle_config_reloaded(
-        &mut self,
-        config: Arc<EditorConfig>,
-        effects: &mut Vec<CoreEffect>,
-    ) {
+    fn handle_config_reloaded(&mut self, config: Arc<EditorConfig>, effects: &mut Vec<CoreEffect>) {
         let cur = self.session.config();
         let syntax_limits_changed = cur.max_syntax_bytes != config.max_syntax_bytes
             || cur.max_syntax_line_bytes != config.max_syntax_line_bytes;
@@ -1337,18 +1339,14 @@ impl EditorCore {
         }
     }
 
-    fn handle_workspace_trust_changed(
-        &mut self,
-        state: TrustState,
-        effects: &mut Vec<CoreEffect>,
-    ) {
+    fn handle_workspace_trust_changed(&mut self, state: TrustState, effects: &mut Vec<CoreEffect>) {
         self.session.set_trust_state(state);
         match state {
             TrustState::Trusted => self.session.set_status_notice("Workspace trusted"),
             TrustState::Restricted => self.session.clear_status_notice(),
-            TrustState::StaleConfig => self.session.set_status_notice(
-                ".koda/ changed on disk — run :workspace-trust to re-approve",
-            ),
+            TrustState::StaleConfig => self
+                .session
+                .set_status_notice(".koda/ changed on disk — run :workspace-trust to re-approve"),
         }
         if state.is_trusted() {
             effects.push(RuntimeEffect::GitRefreshWorkspaceStatus.into());
@@ -1458,11 +1456,7 @@ mod paste_tests {
             &measurer,
         );
         let doc_id = core.workspace().active_document_id().expect("doc_id");
-        let rev_before_paste = core
-            .workspace()
-            .document(doc_id)
-            .expect("doc")
-            .revision();
+        let rev_before_paste = core.workspace().document(doc_id).expect("doc").revision();
 
         let pasted = CompactString::const_new("1;\nlet y = 2;\n:q");
         core.dispatch(InputEvent::Paste(pasted), &measurer);

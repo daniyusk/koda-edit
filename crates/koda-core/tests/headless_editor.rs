@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use compact_str::CompactString;
 use koda_core::{
-    Action, CoreEffect, EditorCore, HostEffect, RuntimeEffect, ImeEvent, InputEvent, KeyStroke, LineEnding, Modifiers,
-    NamedKey, PaneNode, SplitAxis, ThemeRole,
+    Action, CoreEffect, EditorCore, HostEffect, ImeEvent, InputEvent, KeyStroke, LineEnding,
+    Modifiers, NamedKey, PaneNode, RuntimeEffect, SplitAxis, ThemeRole,
 };
 use koda_text::{ByteOffset, MonospaceMeasurer, TextBuffer};
 
@@ -78,7 +78,12 @@ fn full_headless_editor_workflow_typing_chords_undo_redo_bsp_save_and_render_fra
             .to_string(),
         "olá\nkoda-edit"
     );
-    assert!(core.workspace().document(doc_id).expect("doc").is_modified());
+    assert!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .is_modified()
+    );
 
     // 3. Executa chord Ctrl+K Ctrl+C e valida rótulo pendente no RenderFrame intermediário.
     core.dispatch(
@@ -252,7 +257,13 @@ fn full_headless_editor_workflow_typing_chords_undo_redo_bsp_save_and_render_fra
         },
         &measurer,
     );
-    assert!(!core.workspace().document(doc_id).expect("doc").is_modified());
+    assert!(
+        !core
+            .workspace()
+            .document(doc_id)
+            .expect("doc")
+            .is_modified()
+    );
 
     // 7. Fecha o painel focado (CloseView) e confirma colapso de volta a 1 painel.
     core.dispatch(InputEvent::Action(Action::CloseView), &measurer);
@@ -297,7 +308,10 @@ fn ime_preedit_commit_and_file_loaded_watch_parent_dir_effects() {
 
     let doc_id = core.workspace().active_document_id().expect("doc");
     assert_eq!(
-        core.workspace().document(doc_id).expect("doc").line_ending(),
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .line_ending(),
         LineEnding::CrLf
     );
 
@@ -474,7 +488,14 @@ fn multi_cursor_add_select_all_drag_collapse_and_external_reload() {
     core.dispatch(InputEvent::Action(Action::AddCursorBelow), &measurer);
     core.dispatch(InputEvent::Action(Action::AddCursorBelow), &measurer);
     let view_id = core.workspace().active_view_id().expect("view");
-    assert_eq!(core.workspace().view(view_id).expect("view").selections.len(), 3);
+    assert_eq!(
+        core.workspace()
+            .view(view_id)
+            .expect("view")
+            .selections
+            .len(),
+        3
+    );
 
     core.dispatch(
         InputEvent::Action(Action::InsertText(CompactString::const_new(">"))),
@@ -482,7 +503,11 @@ fn multi_cursor_add_select_all_drag_collapse_and_external_reload() {
     );
     let doc_id = core.workspace().active_document_id().expect("doc");
     assert_eq!(
-        core.workspace().document(doc_id).expect("doc").buffer().to_string(),
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .buffer()
+            .to_string(),
         ">aaa\n>bbb\n>ccc"
     );
 
@@ -494,7 +519,14 @@ fn multi_cursor_add_select_all_drag_collapse_and_external_reload() {
         },
         &measurer,
     );
-    assert_eq!(core.workspace().view(view_id).expect("view").selections.len(), 1);
+    assert_eq!(
+        core.workspace()
+            .view(view_id)
+            .expect("view")
+            .selections
+            .len(),
+        1
+    );
 
     // ExternalFileReloaded NÃO sobrescreve documento com edições não salvas.
     core.dispatch(
@@ -505,7 +537,11 @@ fn multi_cursor_add_select_all_drag_collapse_and_external_reload() {
         &measurer,
     );
     assert_eq!(
-        core.workspace().document(doc_id).expect("doc").buffer().to_string(),
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .buffer()
+            .to_string(),
         ">aaa\n>bbb\n>ccc"
     );
 
@@ -527,14 +563,23 @@ fn multi_cursor_add_select_all_drag_collapse_and_external_reload() {
         &measurer,
     );
     assert_eq!(
-        core.workspace().document(doc_id).expect("doc").buffer().to_string(),
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .buffer()
+            .to_string(),
         "external"
     );
 
     // SelectAll + active_cursor_ime_rect público.
     core.dispatch(InputEvent::Action(Action::SelectAll), &measurer);
     assert_eq!(
-        core.workspace().view(view_id).expect("view").selections.primary().len(),
+        core.workspace()
+            .view(view_id)
+            .expect("view")
+            .selections
+            .primary()
+            .len(),
         "external".len()
     );
     assert!(core.active_cursor_ime_rect(&measurer).is_some());
@@ -574,7 +619,12 @@ fn mouse_multi_click_giant_line_drag_granularity_and_auto_scroll() {
     );
     let view_id = core.workspace().active_view_id().expect("view");
     assert_eq!(
-        core.workspace().view(view_id).expect("view").selections.primary().head,
+        core.workspace()
+            .view(view_id)
+            .expect("view")
+            .selections
+            .primary()
+            .head,
         ByteOffset(3)
     );
 
@@ -588,7 +638,12 @@ fn mouse_multi_click_giant_line_drag_granularity_and_auto_scroll() {
         },
         &measurer,
     );
-    let sel2 = core.workspace().view(view_id).expect("view").selections.primary();
+    let sel2 = core
+        .workspace()
+        .view(view_id)
+        .expect("view")
+        .selections
+        .primary();
     assert_eq!(sel2.from(), ByteOffset(0));
     assert_eq!(sel2.to(), ByteOffset(5));
 
@@ -600,7 +655,12 @@ fn mouse_multi_click_giant_line_drag_granularity_and_auto_scroll() {
         },
         &measurer,
     );
-    let sel_word_drag = core.workspace().view(view_id).expect("view").selections.primary();
+    let sel_word_drag = core
+        .workspace()
+        .view(view_id)
+        .expect("view")
+        .selections
+        .primary();
     assert_eq!(sel_word_drag.from(), ByteOffset(0));
     assert_eq!(sel_word_drag.to(), ByteOffset(10));
 
@@ -614,7 +674,12 @@ fn mouse_multi_click_giant_line_drag_granularity_and_auto_scroll() {
         },
         &measurer,
     );
-    let sel3 = core.workspace().view(view_id).expect("view").selections.primary();
+    let sel3 = core
+        .workspace()
+        .view(view_id)
+        .expect("view")
+        .selections
+        .primary();
     let line0_end = "alpha beta ".len() + giant_word.len() + 1;
     assert_eq!(sel3.from(), ByteOffset(0));
     assert_eq!(sel3.to(), ByteOffset(line0_end));
@@ -627,7 +692,12 @@ fn mouse_multi_click_giant_line_drag_granularity_and_auto_scroll() {
         },
         &measurer,
     );
-    let sel_line_drag = core.workspace().view(view_id).expect("view").selections.primary();
+    let sel_line_drag = core
+        .workspace()
+        .view(view_id)
+        .expect("view")
+        .selections
+        .primary();
     assert_eq!(sel_line_drag.from(), ByteOffset(0));
     assert_eq!(
         sel_line_drag.to(),
@@ -678,7 +748,12 @@ fn mouse_multi_click_giant_line_drag_granularity_and_auto_scroll() {
         },
         &measurer,
     );
-    let giant_sel = core.workspace().view(view_id).expect("view").selections.primary();
+    let giant_sel = core
+        .workspace()
+        .view(view_id)
+        .expect("view")
+        .selections
+        .primary();
     assert!(
         giant_sel.len() <= koda_text::MAX_LOCAL_QUERY_BYTES,
         "duplo clique em palavra gigante excedeu teto de 512 B: {}",
@@ -730,7 +805,11 @@ fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
         },
         &measurer,
     );
-    assert!(open_eff.iter().any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::CancelSearch { .. }))));
+    assert!(
+        open_eff
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::CancelSearch { .. })))
+    );
 
     for ch in "foo".chars() {
         let mut s = CompactString::default();
@@ -742,7 +821,10 @@ fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
             },
             &measurer,
         );
-        assert!(eff.iter().any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::StartSearch { .. }))));
+        assert!(
+            eff.iter()
+                .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::StartSearch { .. })))
+        );
     }
 
     let find_frame = core.build_render_frame((900.0, 500.0), &measurer);
@@ -784,7 +866,8 @@ fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
     )));
 
     // 4. Hot-reload de EditorConfig preserva config anterior em caso de erro.
-    let valid_outcome = koda_core::parse_editor_config_toml("[editor]\ntheme = \"light\"\ntab_size = 2\n");
+    let valid_outcome =
+        koda_core::parse_editor_config_toml("[editor]\ntheme = \"light\"\ntab_size = 2\n");
     let new_cfg = valid_outcome.config.expect("valid toml");
     core.dispatch(InputEvent::ConfigReloaded { config: new_cfg }, &measurer);
     assert_eq!(core.config().tab_size, 2);
@@ -811,7 +894,6 @@ fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
         "status bar deve exibir linha exata do erro em config.toml"
     );
 }
-
 
 #[test]
 fn syntax_highlighting_splits_spans_and_shifts_optimistically_on_fast_typing() {
@@ -858,9 +940,13 @@ fn syntax_highlighting_splits_spans_and_shifts_optimistically_on_fast_typing() {
         &measurer,
     );
     assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::UpdateSyntax { full_reparse: true, .. }))),
+        effects.iter().any(|e| matches!(
+            e,
+            CoreEffect::Runtime(RuntimeEffect::UpdateSyntax {
+                full_reparse: true,
+                ..
+            })
+        )),
         "FileLoaded must emit CoreEffect::UpdateSyntax"
     );
 
@@ -877,10 +963,10 @@ fn syntax_highlighting_splits_spans_and_shifts_optimistically_on_fast_typing() {
     let mut mock = MockHighlighter {
         ready_rev: 0,
         spans: vec![
-            HighlightSpan::new(0, 2, syntax_role::KEYWORD),     // "fn"
-            HighlightSpan::new(3, 7, syntax_role::FUNCTION),    // "main"
-            HighlightSpan::new(12, 15, syntax_role::KEYWORD),   // "let"
-            HighlightSpan::new(20, 26, syntax_role::STRING),    // "\"olá\"" (UTF-8 2-byte 'á')
+            HighlightSpan::new(0, 2, syntax_role::KEYWORD), // "fn"
+            HighlightSpan::new(3, 7, syntax_role::FUNCTION), // "main"
+            HighlightSpan::new(12, 15, syntax_role::KEYWORD), // "let"
+            HighlightSpan::new(20, 26, syntax_role::STRING), // "\"olá\"" (UTF-8 2-byte 'á')
         ],
     };
 
@@ -889,10 +975,24 @@ fn syntax_highlighting_splits_spans_and_shifts_optimistically_on_fast_typing() {
     assert_eq!(status.syntax_label, "Rust");
 
     let row0_spans = &frame0.panes[0].rows[0].spans;
-    let kw_fg = core.theme().style(ThemeRole::Syntax(syntax_role::KEYWORD)).fg;
-    let str_fg = core.theme().style(ThemeRole::Syntax(syntax_role::STRING)).fg;
-    assert!(row0_spans.iter().any(|s| s.text == "fn" && s.style.fg == kw_fg));
-    assert!(row0_spans.iter().any(|s| s.text == "\"olá\"" && s.style.fg == str_fg));
+    let kw_fg = core
+        .theme()
+        .style(ThemeRole::Syntax(syntax_role::KEYWORD))
+        .fg;
+    let str_fg = core
+        .theme()
+        .style(ThemeRole::Syntax(syntax_role::STRING))
+        .fg;
+    assert!(
+        row0_spans
+            .iter()
+            .any(|s| s.text == "fn" && s.style.fg == kw_fg)
+    );
+    assert!(
+        row0_spans
+            .iter()
+            .any(|s| s.text == "\"olá\"" && s.style.fg == str_fg)
+    );
 
     // Digitação rápida: insere "// " no início (rev 1) enquanto worker ainda está em rev 0.
     // Camada 5 deve deslocar os spans otimisticamente sem perder as cores!
@@ -900,20 +1000,27 @@ fn syntax_highlighting_splits_spans_and_shifts_optimistically_on_fast_typing() {
         InputEvent::Action(Action::InsertText(CompactString::const_new("  "))),
         &measurer,
     );
-    assert!(
-        edit_effects
-            .iter()
-            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::UpdateSyntax { full_reparse: false, rev: 1, .. })))
-    );
+    assert!(edit_effects.iter().any(|e| matches!(
+        e,
+        CoreEffect::Runtime(RuntimeEffect::UpdateSyntax {
+            full_reparse: false,
+            rev: 1,
+            ..
+        })
+    )));
 
     let frame1 = core.build_render_frame_with_syntax((800.0, 400.0), &measurer, Some(&mut mock));
     let row1_spans = &frame1.panes[0].rows[0].spans;
     assert!(
-        row1_spans.iter().any(|s| s.text == "fn" && s.style.fg == kw_fg),
+        row1_spans
+            .iter()
+            .any(|s| s.text == "fn" && s.style.fg == kw_fg),
         "Layer 5 optimistic shift must preserve keyword color while worker parses: {row1_spans:?}"
     );
     assert!(
-        row1_spans.iter().any(|s| s.text == "\"olá\"" && s.style.fg == str_fg),
+        row1_spans
+            .iter()
+            .any(|s| s.text == "\"olá\"" && s.style.fg == str_fg),
         "Layer 5 optimistic shift must preserve UTF-8 string color while worker parses: {row1_spans:?}"
     );
 }
@@ -946,7 +1053,13 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
             ..
         }) if *id == doc_id && language_id == "rust"
     )));
-    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 1);
+    assert_eq!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .lsp_version(),
+        1
+    );
     assert_eq!(
         core.workspace().document(doc_id).expect("doc").lsp_status(),
         LspSyncStatus::Open
@@ -957,17 +1070,40 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
         InputEvent::Action(Action::InsertText(CompactString::const_new("// "))),
         &measurer,
     );
-    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 2);
+    assert_eq!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .lsp_version(),
+        2
+    );
 
     let _ = core.dispatch(InputEvent::Action(Action::Undo), &measurer);
-    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 3);
+    assert_eq!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .lsp_version(),
+        3
+    );
 
     let _ = core.dispatch(InputEvent::Action(Action::Redo), &measurer);
-    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 4);
+    assert_eq!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .lsp_version(),
+        4
+    );
 
     // Replace All atômico também incrementa `lsp_version` para 5.
     let doc_rev = core.workspace().document(doc_id).expect("doc").revision();
-    let doc_len = core.workspace().document(doc_id).expect("doc").buffer().len();
+    let doc_len = core
+        .workspace()
+        .document(doc_id)
+        .expect("doc")
+        .buffer()
+        .len();
     let cs = ChangeSet::from_edits(doc_len, [(ByteOffset(0)..ByteOffset(2), "/*")]).expect("cs");
     let _ = core.dispatch(
         InputEvent::ReplaceAllReady {
@@ -979,7 +1115,13 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
         },
         &measurer,
     );
-    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 5);
+    assert_eq!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .lsp_version(),
+        5
+    );
     assert!(core.has_pending_lsp_changes(doc_id));
 
     // 3. Barreira causal (*flush-before-request*): disparar Hover antes do `LspFlushTick`
@@ -1070,7 +1212,9 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
         },
         &measurer,
     );
-    let accepted = core.last_lsp_response().expect("matching response accepted");
+    let accepted = core
+        .last_lsp_response()
+        .expect("matching response accepted");
     assert_eq!(accepted.generation, def_gen);
     assert_eq!(accepted.kind, LspRequestKind::Definition);
 
@@ -1147,7 +1291,13 @@ fn lsp_diagnostics_marktree_four_layers_revision_projection_and_undercurl_frame(
         InputEvent::Action(Action::InsertText(CompactString::const_new("// hdr\n"))),
         &measurer,
     );
-    assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 2);
+    assert_eq!(
+        core.workspace()
+            .document(doc_id)
+            .expect("doc")
+            .lsp_version(),
+        2
+    );
 
     // Diagnósticos chegam referenciando a versão anterior (`Some(1)`) em UTF-16!
     core.dispatch(
@@ -1239,7 +1389,15 @@ fn lsp_diagnostics_marktree_four_layers_revision_projection_and_undercurl_frame(
     assert_eq!(curls.len(), 4);
     assert_eq!(curls[0].severity, DiagnosticSeverity::Hint);
     assert_eq!(curls[3].severity, DiagnosticSeverity::Error);
-    assert_eq!(frame.status_bar.as_ref().expect("sb").diagnostic_counts.errors, 1);
+    assert_eq!(
+        frame
+            .status_bar
+            .as_ref()
+            .expect("sb")
+            .diagnostic_counts
+            .errors,
+        1
+    );
 
     // Nova digitação antes do erro desloca o span em O(log M) sem flicker.
     let prev_err_y = curls[3].rect.y;
@@ -1359,7 +1517,13 @@ fn phase4_inlay_hints_inline_projection_and_mouse_click_anchor_hit_test() {
         &measurer,
     );
     let view_id = core.workspace().active_view_id().expect("view");
-    let cursor = core.workspace().view(view_id).expect("view").selections.primary().head;
+    let cursor = core
+        .workspace()
+        .view(view_id)
+        .expect("view")
+        .selections
+        .primary()
+        .head;
     assert_eq!(
         cursor,
         ByteOffset(9),
@@ -1474,7 +1638,11 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
         },
         &measurer,
     );
-    assert!(core.key_context().flags.contains(ContextFlags::COMPLETION_ACTIVE));
+    assert!(
+        core.key_context()
+            .flags
+            .contains(ContextFlags::COMPLETION_ACTIVE)
+    );
     let res_gen = resolve_effs
         .iter()
         .find_map(|e| match e {
@@ -1516,10 +1684,24 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
         },
         &measurer,
     );
-    assert!(core.key_context().flags.contains(ContextFlags::SNIPPET_ACTIVE));
+    assert!(
+        core.key_context()
+            .flags
+            .contains(ContextFlags::SNIPPET_ACTIVE)
+    );
     let view_a = core.workspace().active_view_id().expect("view_a");
-    let sel1 = core.workspace().view(view_a).expect("v").selections.primary();
-    let txt = core.workspace().document(doc_a).expect("d").buffer().to_string();
+    let sel1 = core
+        .workspace()
+        .view(view_a)
+        .expect("v")
+        .selections
+        .primary();
+    let txt = core
+        .workspace()
+        .document(doc_a)
+        .expect("d")
+        .buffer()
+        .to_string();
     assert_eq!(&txt[sel1.from().0..sel1.to().0], "8");
     assert!(txt.contains("// auto-import\n"));
 
@@ -1531,13 +1713,22 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
         },
         &measurer,
     );
-    let sel2 = core.workspace().view(view_a).expect("v").selections.primary();
+    let sel2 = core
+        .workspace()
+        .view(view_a)
+        .expect("v")
+        .selections
+        .primary();
     assert_eq!(&txt[sel2.from().0..sel2.to().0], "0");
 
     // 1 único Ctrl+Z reverte textEdit + additionalTextEdits de uma só vez!
     core.dispatch(InputEvent::Action(Action::Undo), &measurer);
     assert_eq!(
-        core.workspace().document(doc_a).expect("d").buffer().to_string(),
+        core.workspace()
+            .document(doc_a)
+            .expect("d")
+            .buffer()
+            .to_string(),
         "fn main() {\n    let x = vec;\n}\n"
     );
 
@@ -1611,7 +1802,12 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
         &measurer,
     );
     let frame = core.build_render_frame((900.0, 500.0), &measurer);
-    assert!(frame.overlays.iter().any(|o| matches!(o, OverlayFrame::Hover(_))));
+    assert!(
+        frame
+            .overlays
+            .iter()
+            .any(|o| matches!(o, OverlayFrame::Hover(_)))
+    );
     assert!(frame.overlays.iter().any(|o| matches!(
         o,
         OverlayFrame::SignatureHelp(s) if s.active_param_byte_range == Some((15, 21))
@@ -1678,7 +1874,11 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
     );
     assert!(bad_effs.is_empty());
     assert_eq!(
-        core.workspace().document(doc_a).expect("d").buffer().to_string(),
+        core.workspace()
+            .document(doc_a)
+            .expect("d")
+            .buffer()
+            .to_string(),
         "fn main() {\n    let x = vec;\n}\n",
         "version mismatch must abort cleanly with 0 mutations"
     );
@@ -1831,9 +2031,11 @@ fn workspace_trust_status_badges_privileged_command_isolation_and_declarative_re
     let trust_effs = core
         .dispatch_command_from_origin(":workspace-trust", CommandOrigin::UserDirect, &measurer)
         .expect("direct user trust allowed");
-    assert!(trust_effs
-        .iter()
-        .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::TrustWorkspace))));
+    assert!(
+        trust_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::TrustWorkspace)))
+    );
 
     // 4. Transições `Restricted -> Trusted -> StaleConfig` refletidas no StatusBarFrame.
     core.dispatch(
@@ -1868,10 +2070,7 @@ fn workspace_trust_status_badges_privileged_command_isolation_and_declarative_re
     // 5. Registro declarativo de tema, keymap, snippet e comando com requires_trusted_workspace.
     let custom_theme = Theme::from_declarative(
         false,
-        &[
-            ("editor_bg", "#101218"),
-            ("syntax.keyword", "#ff79c6"),
-        ],
+        &[("editor_bg", "#101218"), ("syntax.keyword", "#ff79c6")],
     );
     core.register_theme("dracula-mini", custom_theme);
     assert!(core.select_theme("dracula-mini"));
@@ -1880,7 +2079,9 @@ fn workspace_trust_status_badges_privileged_command_isolation_and_declarative_re
         Rgba8::from_hex_rgb(0x101218)
     );
     assert_eq!(
-        core.theme().style(ThemeRole::Syntax(syntax_role::KEYWORD)).fg,
+        core.theme()
+            .style(ThemeRole::Syntax(syntax_role::KEYWORD))
+            .fg,
         Rgba8::from_hex_rgb(0xFF79C6)
     );
 
@@ -1911,18 +2112,8 @@ fn workspace_trust_status_badges_privileged_command_isolation_and_declarative_re
     assert_eq!(core.last_dynamic_action(), Some("ext.build"));
 
     // Keymap declarativo e snippet declarativo.
-    assert!(core.register_declarative_keymap(
-        "Ctrl+Alt+B",
-        "ext.build",
-        Some("editor"),
-        false
-    ));
-    assert!(!core.register_declarative_keymap(
-        "Ctrl+Alt+T",
-        ":workspace-trust",
-        None,
-        false
-    ));
+    assert!(core.register_declarative_keymap("Ctrl+Alt+B", "ext.build", Some("editor"), false));
+    assert!(!core.register_declarative_keymap("Ctrl+Alt+T", ":workspace-trust", None, false));
     core.register_snippet(DeclarativeSnippet {
         language: CompactString::const_new("rust"),
         prefix: CompactString::const_new("fnm"),
@@ -1954,7 +2145,9 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     // 1. `:format` deve ser recusado em O(1) sem emitir `CoreEffect::FormatBuffer`.
     let effs = core.dispatch(InputEvent::Action(Action::FormatDocument), &measurer);
     assert!(
-        !effs.iter().any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::FormatBuffer { .. }))),
+        !effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::FormatBuffer { .. }))),
         "O(1) gate must block :format when longest_row_bytes exceeds max_format_line_bytes"
     );
     assert!(
@@ -1996,11 +2189,9 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
         .expect("doc")
         .buffer()
         .to_string();
-    let stale_cs = koda_text::ChangeSet::from_edits(
-        long_line.len(),
-        [(ByteOffset(0)..ByteOffset(2), "XX")],
-    )
-    .expect("stale cs");
+    let stale_cs =
+        koda_text::ChangeSet::from_edits(long_line.len(), [(ByteOffset(0)..ByteOffset(2), "XX")])
+            .expect("stale cs");
     core.dispatch(
         InputEvent::FormatCompleted {
             doc_id,
@@ -2054,8 +2245,9 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
         .expect("doc")
         .buffer()
         .len();
-    let fmt_cs = koda_text::ChangeSet::from_edits(cur_len, [(ByteOffset(0)..ByteOffset(3), "//! ")])
-        .expect("fmt cs");
+    let fmt_cs =
+        koda_text::ChangeSet::from_edits(cur_len, [(ByteOffset(0)..ByteOffset(3), "//! ")])
+            .expect("fmt cs");
     let after_fmt_effs = core.dispatch(
         InputEvent::FormatCompleted {
             doc_id,
@@ -2070,9 +2262,11 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     let saved_rev = after_fmt_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::Runtime(RuntimeEffect::SaveSnapshot {
-                doc_id: d, rev, ..
-            }) if *d == doc_id => Some(*rev),
+            CoreEffect::Runtime(RuntimeEffect::SaveSnapshot { doc_id: d, rev, .. })
+                if *d == doc_id =>
+            {
+                Some(*rev)
+            }
             _ => None,
         })
         .expect("FormatCompleted(OnSave) must emit SaveSnapshot");
@@ -2091,7 +2285,9 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     let fmt_rev2 = save_effs2
         .iter()
         .find_map(|e| match e {
-            CoreEffect::Runtime(RuntimeEffect::FormatBuffer { expected_rev, .. }) => Some(*expected_rev),
+            CoreEffect::Runtime(RuntimeEffect::FormatBuffer { expected_rev, .. }) => {
+                Some(*expected_rev)
+            }
             _ => None,
         })
         .expect("FormatBuffer");
@@ -2102,7 +2298,9 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
             trigger: koda_core::FormatTrigger::OnSave,
             changeset: None,
             status_message: None,
-            error: Some(CompactString::const_new("formatter timed out after 1000 ms")),
+            error: Some(CompactString::const_new(
+                "formatter timed out after 1000 ms",
+            )),
         },
         &measurer,
     );
@@ -2190,11 +2388,19 @@ fn plugin_command_invocation_validates_rev_utf8_crlf_and_commits_marks_atomicall
         &measurer,
     );
     assert_eq!(
-        core.workspace().document(doc_id).unwrap().buffer().to_string(),
+        core.workspace()
+            .document(doc_id)
+            .unwrap()
+            .buffer()
+            .to_string(),
         initial
     );
     assert!(
-        core.workspace().document(doc_id).unwrap().marks().is_empty(),
+        core.workspace()
+            .document(doc_id)
+            .unwrap()
+            .marks()
+            .is_empty(),
         "rejected UTF-8 edit must not commit marks either"
     );
 
@@ -2213,7 +2419,11 @@ fn plugin_command_invocation_validates_rev_utf8_crlf_and_commits_marks_atomicall
         &measurer,
     );
     assert_eq!(
-        core.workspace().document(doc_id).unwrap().buffer().to_string(),
+        core.workspace()
+            .document(doc_id)
+            .unwrap()
+            .buffer()
+            .to_string(),
         initial
     );
 
@@ -2232,7 +2442,11 @@ fn plugin_command_invocation_validates_rev_utf8_crlf_and_commits_marks_atomicall
         &measurer,
     );
     assert_eq!(
-        core.workspace().document(doc_id).unwrap().buffer().to_string(),
+        core.workspace()
+            .document(doc_id)
+            .unwrap()
+            .buffer()
+            .to_string(),
         initial
     );
 
@@ -2285,7 +2499,9 @@ fn plugin_command_invocation_validates_rev_utf8_crlf_and_commits_marks_atomicall
 
 #[test]
 fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_delete() {
-    use koda_core::{DirEntryData, FocusTarget, GIT_STATUS_MODIFIED, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX};
+    use koda_core::{
+        DirEntryData, FocusTarget, GIT_STATUS_MODIFIED, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX,
+    };
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -2293,7 +2509,10 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
     let mut core = EditorCore::new();
 
     // Cria split BSP com ratio 0.35 para provar ortogonalidade absoluta do SidebarDock.
-    core.dispatch(InputEvent::Action(Action::SplitPane(SplitAxis::Horizontal)), &measurer);
+    core.dispatch(
+        InputEvent::Action(Action::SplitPane(SplitAxis::Horizontal)),
+        &measurer,
+    );
     let root_bsp = core.workspace().root_node().expect("bsp split");
     core.workspace_mut().set_split_ratio(root_bsp, 0.35);
     let original_bsp = *core.workspace().bsp_node(root_bsp).expect("bsp");
@@ -2367,7 +2586,10 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
     core.dispatch(InputEvent::PointerUp { x: 40.0, y: 200.0 }, &measurer);
 
     // Proporção da árvore BSP permanece absolutamente intacta!
-    assert_eq!(*core.workspace().bsp_node(root_bsp).expect("bsp"), original_bsp);
+    assert_eq!(
+        *core.workspace().bsp_node(root_bsp).expect("bsp"),
+        original_bsp
+    );
 
     // 3. Ctrl+B alterna visibilidade; Ctrl+0 revela e foca a sidebar.
     core.dispatch(
@@ -2421,7 +2643,10 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
 
     // 5. Dupla confirmação explícita para exclusão permanente (`Shift+Delete` na sidebar).
     core.dispatch(InputEvent::Action(Action::FocusSidebar), &measurer);
-    core.dispatch(InputEvent::Action(Action::SidebarPromptDeletePermanent), &measurer);
+    core.dispatch(
+        InputEvent::Action(Action::SidebarPromptDeletePermanent),
+        &measurer,
+    );
     assert_eq!(core.focus(), FocusTarget::Overlay);
 
     // Passo 1: 1º Enter apenas avança para o Passo 2 (NÃO emite FileTreeDelete!).
@@ -2473,11 +2698,13 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
         },
         &measurer,
     );
-    assert!(
-        step2_effs
-            .iter()
-            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::FileTreeDelete { permanent: true, .. })))
-    );
+    assert!(step2_effs.iter().any(|e| matches!(
+        e,
+        CoreEffect::Runtime(RuntimeEffect::FileTreeDelete {
+            permanent: true,
+            ..
+        })
+    )));
     assert_eq!(core.focus(), FocusTarget::Sidebar);
 }
 
@@ -2578,7 +2805,12 @@ fn ctrl_end_on_unindexed_tier2_is_nonblocking_and_poll_preserves_caches() {
 
     let doc_id = core.workspace().active_document_id().unwrap();
     assert!(
-        !core.workspace().document(doc_id).unwrap().buffer().is_fully_indexed(),
+        !core
+            .workspace()
+            .document(doc_id)
+            .unwrap()
+            .buffer()
+            .is_fully_indexed(),
         "Ctrl+End não pode forçar indexação síncrona do arquivo de 915 MiB"
     );
     assert!(
@@ -2631,7 +2863,11 @@ fn etapa4_syntax_gate_blocks_update_syntax_in_core_and_regex_replace_caps_select
     );
     let doc_id = core.workspace().active_document_id().expect("doc");
     assert_eq!(
-        *core.workspace().document(doc_id).expect("doc").syntax_mode(),
+        *core
+            .workspace()
+            .document(doc_id)
+            .expect("doc")
+            .syntax_mode(),
         SyntaxMode::PlainLargeFile
     );
 
@@ -2718,8 +2954,8 @@ fn etapa4_syntax_gate_blocks_update_syntax_in_core_and_regex_replace_caps_select
 #[test]
 fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     use koda_core::{
-        FocusTarget, PaneItem, PackedColor, ScreenCell, TermViewportSnapshot,
-        TerminalMouseMode, TerminalPromptMark, TerminalPromptMarkKind, TerminalVisibleLink,
+        FocusTarget, PackedColor, PaneItem, ScreenCell, TermViewportSnapshot, TerminalMouseMode,
+        TerminalPromptMark, TerminalPromptMarkKind, TerminalVisibleLink,
     };
 
     let measurer = MonospaceMeasurer::new(8.0, 4);
@@ -2756,9 +2992,15 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     // 3. Ctrl+C, Esc, Ctrl+D e Tab são SEMPRE encaminhados ao PTY em FocusTarget::Terminal.
     for (stroke, expected) in [
         (KeyStroke::char('c', Modifiers::CTRL), b"\x03".as_slice()),
-        (KeyStroke::named(NamedKey::Escape, Modifiers::empty()), b"\x1b".as_slice()),
+        (
+            KeyStroke::named(NamedKey::Escape, Modifiers::empty()),
+            b"\x1b".as_slice(),
+        ),
         (KeyStroke::char('d', Modifiers::CTRL), b"\x04".as_slice()),
-        (KeyStroke::named(NamedKey::Tab, Modifiers::empty()), b"\t".as_slice()),
+        (
+            KeyStroke::named(NamedKey::Tab, Modifiers::empty()),
+            b"\t".as_slice(),
+        ),
     ] {
         let effs = core.dispatch(InputEvent::Key { stroke, text: None }, &measurer);
         assert!(
@@ -2836,7 +3078,10 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
         }],
         exited: None,
     };
-    let snap_effs = core.dispatch(InputEvent::TermSnapshotUpdated { snapshot: snap }, &measurer);
+    let snap_effs = core.dispatch(
+        InputEvent::TermSnapshotUpdated { snapshot: snap },
+        &measurer,
+    );
     assert!(
         snap_effs
             .iter()
@@ -2865,10 +3110,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     );
 
     // 6. CopyLastCommandOutput copia a linha entre ExecutionStart (5+1=6) e CommandFinished (7).
-    let cmd_out_effs = core.dispatch(
-        InputEvent::Action(Action::CopyLastCommandOutput),
-        &measurer,
-    );
+    let cmd_out_effs = core.dispatch(InputEvent::Action(Action::CopyLastCommandOutput), &measurer);
     assert!(
         cmd_out_effs.iter().any(
             |e| matches!(e, CoreEffect::Host(HostEffect::SetClipboard(p)) if p.as_inline_str() == Some("hello link"))
@@ -2880,10 +3122,19 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     core.dispatch(InputEvent::ModifiersChanged(Modifiers::CTRL), &measurer);
     let osc8_x = term_rect.x + 7.0 * 8.0 + 2.0;
     let osc8_y = term_rect.y + 1.0 * 18.0 + 4.0;
-    core.dispatch(InputEvent::PointerMove { x: osc8_x, y: osc8_y }, &measurer);
+    core.dispatch(
+        InputEvent::PointerMove {
+            x: osc8_x,
+            y: osc8_y,
+        },
+        &measurer,
+    );
     let hover_frame = core.build_render_frame((1000.0, 600.0), &measurer);
     assert_eq!(
-        hover_frame.status_bar.as_ref().and_then(|s| s.link_preview.as_deref()),
+        hover_frame
+            .status_bar
+            .as_ref()
+            .and_then(|s| s.link_preview.as_deref()),
         Some("https://example.com")
     );
     let click_osc8 = core.dispatch(
@@ -3047,10 +3298,8 @@ fn build_pane_frame_filters_5000_cursors_and_preserves_ctrl_a_across_viewport() 
         ));
     }
     let vid = core.workspace().active_view_id().expect("view");
-    core.workspace_mut()
-        .view_mut(vid)
-        .expect("view")
-        .selections = koda_text::SelectionSet::new(ranges, 2500).expect("5000 selections");
+    core.workspace_mut().view_mut(vid).expect("view").selections =
+        koda_text::SelectionSet::new(ranges, 2500).expect("5000 selections");
 
     let frame = core.build_render_frame((800.0, 400.0), &measurer);
     let pane = &frame.panes[0];
@@ -3070,11 +3319,14 @@ fn build_pane_frame_filters_5000_cursors_and_preserves_ctrl_a_across_viewport() 
 
     // Seleciona tudo (`Ctrl+A`, 0..len) e rola para o meio: toda linha visível deve ter retângulo de seleção!
     core.dispatch(InputEvent::Action(Action::SelectAll), &measurer);
-    core.dispatch(InputEvent::Scroll {
-        dx: 0.0,
-        dy: -5000.0,
-        in_pixels: false,
-    }, &measurer);
+    core.dispatch(
+        InputEvent::Scroll {
+            dx: 0.0,
+            dy: -5000.0,
+            in_pixels: false,
+        },
+        &measurer,
+    );
     let ctrl_a_frame = core.build_render_frame((800.0, 400.0), &measurer);
     let ctrl_a_pane = &ctrl_a_frame.panes[0];
     assert_eq!(
@@ -3087,10 +3339,10 @@ fn build_pane_frame_filters_5000_cursors_and_preserves_ctrl_a_across_viewport() 
 
 #[test]
 fn snapshot_slice_clipboard_over_64mib_tier2_copy_cut_and_cow_paste() {
-    use std::io;
-    use std::sync::Arc;
     use koda_core::ClipboardPayload;
     use koda_text::{OpenConfig, PositionalReader, TIER2_THRESHOLD_BYTES};
+    use std::io;
+    use std::sync::Arc;
 
     #[derive(Debug)]
     struct BigClipboardReader {
@@ -3192,7 +3444,12 @@ fn snapshot_slice_clipboard_over_64mib_tier2_copy_cut_and_cow_paste() {
             .len(),
         total_bytes as usize
     );
-    core.dispatch(InputEvent::Action(Action::DocStart { extend_selection: false }), &measurer);
+    core.dispatch(
+        InputEvent::Action(Action::DocStart {
+            extend_selection: false,
+        }),
+        &measurer,
+    );
     core.dispatch(InputEvent::ClipboardPasteInternal, &measurer);
 
     let after_buf = core.workspace().document(doc_id).expect("doc").buffer();

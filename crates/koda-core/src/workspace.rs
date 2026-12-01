@@ -615,7 +615,8 @@ impl Workspace {
         term_id: TermId,
     ) -> Option<PaneId> {
         let active_pane = self.active_pane?;
-        let new_pane = self.split_pane_with_item(active_pane, axis, ratio, PaneItem::Terminal(term_id))?;
+        let new_pane =
+            self.split_pane_with_item(active_pane, axis, ratio, PaneItem::Terminal(term_id))?;
         self.active_pane = Some(new_pane);
         Some(new_pane)
     }
@@ -1002,11 +1003,13 @@ impl Workspace {
         max_bytes: usize,
         max_line_bytes: usize,
     ) {
-        let Some((marks_clone, labels_clone, fold_snap)) = self
-            .documents
-            .get(doc_id)
-            .map(|d| (d.marks().clone(), d.inlays().shared_labels(), d.fold_snapshot()))
-        else {
+        let Some((marks_clone, labels_clone, fold_snap)) = self.documents.get(doc_id).map(|d| {
+            (
+                d.marks().clone(),
+                d.inlays().shared_labels(),
+                d.fold_snapshot(),
+            )
+        }) else {
             return;
         };
         for (_, view) in self.views.iter_mut() {
@@ -1274,7 +1277,10 @@ mod tests {
             .split_active_pane(SplitAxis::Vertical, 0.5)
             .expect("v-split");
 
-        assert_eq!(ws.leaf_panes(), vec![root_leaf, right_pane, bottom_right_pane]);
+        assert_eq!(
+            ws.leaf_panes(),
+            vec![root_leaf, right_pane, bottom_right_pane]
+        );
 
         let (layouts, dividers) = ws.layout_panes(Rect::new(0.0, 0.0, 1002.0, 602.0), 2.0);
         assert_eq!(layouts.len(), 3);
@@ -1310,7 +1316,11 @@ mod tests {
         let (_, v3, _) = ws.open_buffer(TextBuffer::from_str("three"), Some(PathBuf::from("c.rs")));
         assert_eq!(
             ws.pane(pane_id).expect("pane").tabs,
-            vec![PaneItem::Editor(v1), PaneItem::Editor(v2), PaneItem::Editor(v3)]
+            vec![
+                PaneItem::Editor(v1),
+                PaneItem::Editor(v2),
+                PaneItem::Editor(v3)
+            ]
         );
         assert_eq!(ws.active_view_id(), Some(v3));
 
@@ -1322,7 +1332,11 @@ mod tests {
         assert!(ws.reorder_tab(pane_id, 2, 0));
         assert_eq!(
             ws.pane(pane_id).expect("pane").tabs,
-            vec![PaneItem::Editor(v3), PaneItem::Editor(v1), PaneItem::Editor(v2)]
+            vec![
+                PaneItem::Editor(v3),
+                PaneItem::Editor(v1),
+                PaneItem::Editor(v2)
+            ]
         );
         assert_eq!(ws.active_view_id(), Some(v3));
 

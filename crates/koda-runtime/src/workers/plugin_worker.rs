@@ -83,7 +83,14 @@ pub(super) fn run_plugin_worker(
     wake: CoalescedWaker,
     engine_factory: Arc<dyn PluginEngineFactory>,
 ) {
-    run_plugin_worker_with_interval(rx, event_tx, wake, engine_factory, IDLE_SWEEP_INTERVAL, None);
+    run_plugin_worker_with_interval(
+        rx,
+        event_tx,
+        wake,
+        engine_factory,
+        IDLE_SWEEP_INTERVAL,
+        None,
+    );
 }
 
 fn run_plugin_worker_with_interval(
@@ -102,8 +109,8 @@ fn run_plugin_worker_with_interval(
         // Quando não há nenhuma instância programável ou processo `stdio` quente ativo
         // (ou nenhum plugin registrado), bloqueia indefinidamente em `rx.recv()` para
         // garantir 0% CPU e 0 wakeups/min em repouso real.
-        let has_active_pools =
-            !plugins.is_empty() && (engine.warm_count() > 0 || stdio_backend.warm_process_count() > 0);
+        let has_active_pools = !plugins.is_empty()
+            && (engine.warm_count() > 0 || stdio_backend.warm_process_count() > 0);
 
         let msg = if has_active_pools {
             rx.recv_timeout(idle_sweep_interval)

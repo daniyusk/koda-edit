@@ -24,9 +24,7 @@ use crate::tree::node::{
     MAX_TWO_LEAF_SPLIT_BYTES, TIER2_THRESHOLD_BYTES, adaptive_piece_bytes, balanced_valid_split,
     floor_valid_boundary, full_mask,
 };
-use crate::tree::rope::{
-    Root, TextBuffer, build_root_from_leaves, replace_leaf_at_byte_offset,
-};
+use crate::tree::rope::{Root, TextBuffer, build_root_from_leaves, replace_leaf_at_byte_offset};
 use crate::tree::summary::{PieceSummary, TextSummary};
 
 use super::cache::DEFAULT_CACHE_BUDGET_BYTES;
@@ -492,16 +490,17 @@ pub fn open_reader_with_notifier(
 
     for (idx, &(file_offset, byte_len)) in piece_specs.iter().enumerate() {
         if sync_bytes_accum < config.sync_prefix_bytes {
-            let summary = storage.compute_span_summary_streaming(
-                file_id,
-                file_offset,
-                byte_len,
-                false,
-            )?;
+            let summary =
+                storage.compute_span_summary_streaming(file_id, file_offset, byte_len, false)?;
             if let Some(ref st) = index_state {
                 st.set_by_index(idx, summary);
             }
-            all_pieces.push(FilePiece::indexed(file_id.0, file_offset, byte_len, summary));
+            all_pieces.push(FilePiece::indexed(
+                file_id.0,
+                file_offset,
+                byte_len,
+                summary,
+            ));
             sync_indexed_count += 1;
             sync_bytes_accum += byte_len as usize;
         } else {
@@ -646,9 +645,8 @@ fn load_tier1_streaming(reader: &dyn PositionalReader, file_len: u64) -> io::Res
                 if tail.len() <= MAX_INLINE_BYTES {
                     leaves.push(Arc::new(LeafNode::from_str(tail)));
                 } else {
-                    let split = balanced_valid_split(tail).expect(
-                        "tail <= MAX_TWO_LEAF_SPLIT_BYTES sempre admite corte em 2 folhas",
-                    );
+                    let split = balanced_valid_split(tail)
+                        .expect("tail <= MAX_TWO_LEAF_SPLIT_BYTES sempre admite corte em 2 folhas");
                     leaves.push(Arc::new(LeafNode::from_str(&tail[..split])));
                     leaves.push(Arc::new(LeafNode::from_str(&tail[split..])));
                 }
@@ -864,10 +862,7 @@ fn run_background_indexer(
     drop(storage_keepalive);
 
     {
-        let mut done = shared
-            .done_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut done = shared.done_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = result {
             done.error = Some(err);
         }
@@ -909,9 +904,9 @@ fn background_index_loop(
     let remaining_bytes = piece_specs
         .last()
         .and_then(|&(last_off, last_len)| {
-            piece_specs.get(sync_indexed_count).map(|&(first_off, _)| {
-                (last_off + u64::from(last_len)).saturating_sub(first_off)
-            })
+            piece_specs
+                .get(sync_indexed_count)
+                .map(|&(first_off, _)| (last_off + u64::from(last_len)).saturating_sub(first_off))
         })
         .unwrap_or(0) as usize;
     let initial_cap = remaining_bytes.min(batch_budget);
@@ -991,7 +986,12 @@ fn background_index_loop(
                 let summary = index_state
                     .get_by_index(p_idx)
                     .expect("todas as peças da folha já foram indexadas");
-                updated_pieces.push(FilePiece::indexed(file_id.0, file_offset, byte_len, summary));
+                updated_pieces.push(FilePiece::indexed(
+                    file_id.0,
+                    file_offset,
+                    byte_len,
+                    summary,
+                ));
             }
             let new_leaf = Arc::new(LeafNode::from_file_pieces(
                 updated_pieces,
@@ -1013,10 +1013,7 @@ fn background_index_loop(
 
         if leaves_updated {
             version += 1;
-            let mut pub_guard = shared
-                .published
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut pub_guard = shared.published.write().unwrap_or_else(|e| e.into_inner());
             pub_guard.summary = working_root.summary();
             pub_guard.root = Some(working_root.clone());
             pub_guard.version = version;
@@ -1024,9 +1021,7 @@ fn background_index_loop(
         shared
             .indexed_bytes
             .store(indexed_bytes_so_far, Ordering::Release);
-        shared
-            .indexed_pieces
-            .store(piece_cursor, Ordering::Release);
+        shared.indexed_pieces.store(piece_cursor, Ordering::Release);
         if !shared.cancelled.load(Ordering::Acquire)
             && let Some(notify) = notifier
         {

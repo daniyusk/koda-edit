@@ -160,7 +160,9 @@ impl PaginatedBufferReader {
             });
         }
 
-        let slice_len = requested_max.min(self.max_slice_bytes).min(remaining_budget);
+        let slice_len = requested_max
+            .min(self.max_slice_bytes)
+            .min(remaining_budget);
         if self.scratch.len() < slice_len {
             self.scratch.resize(slice_len, 0);
         }

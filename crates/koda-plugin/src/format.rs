@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
-use koda_lsp::IsolatedChild;
+use koda_process::{IsolatedChild, spawn_stderr_drainer};
 use koda_text::{
     BufferSnapshot, ByteOffset, ChangeSet, EditError, apply_bulk_changeset,
 };
@@ -418,10 +418,9 @@ pub fn run_cli_formatter(
     // Thread 3: drenagem paralela de `stderr` com teto de retenção (`64 KiB`), prevenindo deadlock.
     let max_err = options.max_stderr_bytes;
     let err_stop_clone = Arc::clone(&stop_flag);
-    let stderr_handle = thread::Builder::new()
-        .name("koda-fmt-stderr".to_owned())
-        .spawn(move || drain_stderr_bounded(stderr, max_err, &err_stop_clone))
-        .map_err(FormatError::Io)?;
+    let stderr_handle =
+        spawn_stderr_drainer("koda-fmt-stderr", stderr, max_err, Some(err_stop_clone))
+            .map_err(FormatError::Io)?;
 
     // Coordenador com timeout rígido e cancelamento cooperativo.
     let effective_timeout = options
@@ -608,31 +607,6 @@ fn read_pipe_bounded<R: Read>(
     }
 
     out
-}
-
-fn drain_stderr_bounded<R: Read>(mut reader: R, max_bytes: usize, stop: &AtomicBool) -> Vec<u8> {
-    let mut retained = Vec::new();
-    let mut chunk = [0u8; PIPE_READ_CHUNK_BYTES];
-
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if retained.len() < max_bytes {
-                    let take = (max_bytes - retained.len()).min(n);
-                    retained.extend_from_slice(&chunk[..take]);
-                }
-                // Continua drenando mesmo após `max_bytes` para evitar deadlock no pipe `stderr`.
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-
-    retained
 }
 
 fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FormatError> {

@@ -1408,6 +1408,7 @@ name = "koda-git"
 version = "0.1.0"
 dependencies = [
  "imara-diff",
+ "koda-process",
  "koda-text",
 ]
 
@@ -1416,6 +1417,7 @@ name = "koda-lsp"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "koda-process",
  "koda-text",
  "serde",
  "serde_json",
@@ -1428,7 +1430,7 @@ dependencies = [
  "compact_str",
  "crossbeam-channel",
  "imara-diff",
- "koda-lsp",
+ "koda-process",
  "koda-text",
  "memchr",
  "mlua",
@@ -1439,6 +1441,17 @@ dependencies = [
  "sha2",
  "toml-spanner",
  "wasmi",
+]
+
+[[package]]
+name = "koda-process"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

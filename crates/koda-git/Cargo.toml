@@ -12,4 +12,5 @@ workspace = true
 
 [dependencies]
 imara-diff = { workspace = true }
+koda-process = { path = "../koda-process" }
 koda-text = { path = "../koda-text" }

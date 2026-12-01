@@ -1,0 +1,39 @@
+[package]
+name = "koda-process"
+description = "Headless child process isolation (Unix PGID / Windows Job Object), bounded stderr draining and optional stdio JSON-RPC framing for koda-edit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+jsonrpc = ["dep:crossbeam-channel", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+crossbeam-channel = { workspace = true, optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", features = ["raw_value"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[[test]]
+name = "child_and_stderr"
+harness = false
+
+[[test]]
+name = "jsonrpc_framing"
+required-features = ["jsonrpc"]

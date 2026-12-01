@@ -20,7 +20,7 @@ script-luau = ["dep:mlua"]
 compact_str = "0.8"
 crossbeam-channel = { workspace = true }
 imara-diff = { workspace = true }
-koda-lsp = { path = "../koda-lsp" }
+koda-process = { path = "../koda-process", features = ["jsonrpc"] }
 koda-text = { path = "../koda-text" }
 memchr = "2.8"
 mlua = { version = "0.12", default-features = false, features = ["luau"], optional = true }

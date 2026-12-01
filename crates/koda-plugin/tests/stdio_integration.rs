@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use koda_lsp::{
+use koda_process::{
     DEFAULT_MAX_PAYLOAD_BYTES, IncomingMessage, OutgoingMessage, RequestId, ResponseError,
     read_message, write_message,
 };
@@ -1084,7 +1084,7 @@ fn test_stderr_flood_no_pipe_deadlock() {
         .expect("stderr flood must not deadlock");
 
     assert_eq!(out.response.as_deref(), Some("stderr flood drained"));
-    assert!(out.stderr_tail.len() <= koda_lsp::DEFAULT_STDERR_RING_LINES);
+    assert!(out.stderr_tail.len() <= koda_process::DEFAULT_STDERR_RING_LINES);
     backend.shutdown_all();
 }
 

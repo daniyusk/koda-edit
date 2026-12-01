@@ -19,7 +19,7 @@ use serde_json::value::RawValue;
 use crate::uri::Uri as Url;
 
 use crate::LspError;
-use crate::process::IsolatedChild;
+use koda_process::IsolatedChild;
 use crate::proto::{
     CancelParams, InitializeParams, InitializeResult, InitializedParams, PositionEncodingKind,
     ProgressParams, ProgressToken, ServerCapabilities, ServerInfo, WorkDoneProgressCreateParams,
@@ -27,8 +27,8 @@ use crate::proto::{
 };
 use crate::transport::{
     DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_STDERR_RING_LINES, IncomingMessage, OutgoingMessage,
-    RequestId, ResponseError, StderrRingBuffer, StdioTransport, TransportConfig, TransportEvent,
-    WritePriority,
+    OutgoingMessageLspExt, RequestId, ResponseError, StderrRingBuffer, StdioTransport,
+    TransportConfig, TransportEvent, WritePriority,
 };
 
 /// Intervalo de sondagem de `try_wait()` durante a janela curta de saída voluntária.
@@ -1300,11 +1300,12 @@ impl Coordinator {
             max_payload_bytes: self.config.max_payload_bytes,
             stderr_ring_lines: self.config.stderr_ring_lines,
         };
-        let transport = match StdioTransport::spawn_with_sink(
+        let transport = match StdioTransport::spawn_with_sink_named(
             stdin,
             stdout,
             stderr,
             transport_cfg,
+            "koda-lsp",
             move |event| {
                 transport_tx
                     .send(ServerTransportEvent {

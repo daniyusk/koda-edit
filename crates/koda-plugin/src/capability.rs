@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use koda_lsp::IsolatedChild;
+use koda_process::{IsolatedChild, spawn_stderr_drainer};
 
 use crate::manifest::{PluginCapabilities, is_forbidden_shell_or_batch};
 use crate::trust::WorkspaceTrustState;
@@ -830,9 +830,12 @@ fn execute_prepared_command(
         .spawn(move || read_bounded_pipe(stdout, max_stdout_bytes, &out_flag, &out_stop))?;
 
     let err_stop = Arc::clone(&stop);
-    let stderr_handle = thread::Builder::new()
-        .name("koda-plugin-exec-err".to_owned())
-        .spawn(move || drain_bounded_stderr(stderr, MAX_EXEC_STDERR_BYTES, &err_stop))?;
+    let stderr_handle = spawn_stderr_drainer(
+        "koda-plugin-exec-err",
+        stderr,
+        MAX_EXEC_STDERR_BYTES,
+        Some(err_stop),
+    )?;
 
     let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
     let mut sleep_dur = Duration::from_millis(2);
@@ -908,28 +911,6 @@ fn read_bounded_pipe<R: Read>(
                     break;
                 }
                 out.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    out
-}
-
-fn drain_bounded_stderr<R: Read>(mut reader: R, max_bytes: usize, stop: &AtomicBool) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; EXEC_PIPE_CHUNK_BYTES];
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() < max_bytes {
-                    let take = (max_bytes - out.len()).min(n);
-                    out.extend_from_slice(&buf[..take]);
-                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,

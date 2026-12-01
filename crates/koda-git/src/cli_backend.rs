@@ -21,17 +21,20 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout};
+use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use koda_process::{
+    IsolatedChild, SpawnOptions, StderrRingBuffer, spawn_stderr_drainer as proc_spawn_stderr_drainer,
+    spawn_stderr_ring_drainer,
+};
 use koda_text::BufferSnapshot;
 
 use crate::backend::VcsBackend;
 use crate::passive::{discover_git_root, read_head_passive};
-use crate::process::IsolatedGitChild;
 use crate::types::{
     BINARY_PROBE_BYTES, BaseBlob, GIT_STATUS_ADDED, GIT_STATUS_CONFLICT, GIT_STATUS_DELETED,
     GIT_STATUS_MODIFIED, GIT_STATUS_RENAMED, GIT_STATUS_UNTRACKED, GitBlameInfo, GitError,
@@ -103,49 +106,54 @@ struct SingleFlightState {
 /// Processo persistente `git cat-file --batch-command -Z` mantido sob demanda por repositório.
 #[derive(Debug)]
 struct PersistentCatFile {
-    child: IsolatedGitChild,
+    child: IsolatedChild,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
-    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    stderr_ring: StderrRingBuffer,
     stderr_thread: Option<JoinHandle<()>>,
+}
+
+fn spawn_isolated_git(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    stdin_piped: bool,
+) -> io::Result<(IsolatedChild, Option<ChildStdin>, ChildStdout, ChildStderr)> {
+    IsolatedChild::spawn_with_options(
+        program,
+        args,
+        cwd,
+        SpawnOptions {
+            clear_env: false,
+            env_remove: &["GIT_EXTERNAL_DIFF", "GIT_PAGER", "PAGER"],
+            env_set: &[("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")],
+            env_pairs: &[],
+            stdin_piped,
+        },
+    )
 }
 
 impl PersistentCatFile {
     fn spawn(git_bin: &Path, worktree_root: &Path) -> Result<Self, GitError> {
         // IMPORTANTE: jamais passar `--filters` ao `git cat-file` (Invariante 1 da Fase 6A).
         let args = build_hardened_git_args(&["cat-file", "--batch-command", "-Z"]);
-        let (child, stdin_opt, stdout, mut stderr) =
-            IsolatedGitChild::spawn(git_bin, &args, worktree_root, true)
+        let (child, stdin_opt, stdout, stderr) =
+            spawn_isolated_git(git_bin, &args, worktree_root, true)
                 .map_err(GitError::ProcessSpawn)?;
         let stdin = stdin_opt.ok_or_else(|| {
             GitError::Io(io::Error::other("cat-file stdin pipe unavailable"))
         })?;
 
-        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-        let stderr_clone = Arc::clone(&stderr_buf);
-        let stderr_thread = thread::Builder::new()
-            .name("koda-git-catfile-stderr".to_owned())
-            .spawn(move || {
-                let mut tmp = [0u8; 1024];
-                while let Ok(n) = stderr.read(&mut tmp) {
-                    if n == 0 {
-                        break;
-                    }
-                    if let Ok(mut guard) = stderr_clone.lock()
-                        && guard.len() < MAX_STDERR_BYTES
-                    {
-                        let avail = MAX_STDERR_BYTES - guard.len();
-                        guard.extend_from_slice(&tmp[..n.min(avail)]);
-                    }
-                }
-            })
-            .ok();
+        let stderr_ring = StderrRingBuffer::new(64);
+        let stderr_thread =
+            spawn_stderr_ring_drainer("koda-git-catfile-stderr", stderr, stderr_ring.clone())
+                .ok();
 
         Ok(Self {
             child,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
-            stderr_buf,
+            stderr_ring,
             stderr_thread,
         })
     }
@@ -235,10 +243,7 @@ impl PersistentCatFile {
     }
 
     fn stderr_string(&self) -> String {
-        self.stderr_buf
-            .lock()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default()
+        self.stderr_ring.snapshot().join("\n")
     }
 
     fn shutdown(mut self) {
@@ -384,7 +389,7 @@ impl HardenedGitCliBackend {
         let spec = format!(":0:{git_rel_path}");
         let args = build_hardened_git_args(&["show", "--no-ext-diff", "--no-textconv", &spec]);
         let (mut child, _stdin, mut stdout, stderr) =
-            IsolatedGitChild::spawn(&self.git_bin, &args, &repo.worktree_root, false)
+            spawn_isolated_git(&self.git_bin, &args, &repo.worktree_root, false)
                 .map_err(GitError::ProcessSpawn)?;
 
         let stderr_handle = spawn_stderr_drainer(stderr);
@@ -489,7 +494,7 @@ impl HardenedGitCliBackend {
             "-unormal",
         ]);
         let (mut child, _stdin, mut stdout, stderr) =
-            IsolatedGitChild::spawn(&self.git_bin, &args, &repo.worktree_root, false)
+            spawn_isolated_git(&self.git_bin, &args, &repo.worktree_root, false)
                 .map_err(GitError::ProcessSpawn)?;
 
         let stderr_handle = spawn_stderr_drainer(stderr);
@@ -522,6 +527,7 @@ impl HardenedGitCliBackend {
         let status = child.wait_with_timeout(remaining)?;
         let stderr_text = stderr_handle
             .and_then(|h| h.join().ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default();
 
         let Some(exit) = status else {
@@ -680,7 +686,7 @@ impl VcsBackend for HardenedGitCliBackend {
         ]);
 
         let (mut child, stdin_opt, mut stdout, stderr) =
-            IsolatedGitChild::spawn(&self.git_bin, &args, &repo.worktree_root, true)
+            spawn_isolated_git(&self.git_bin, &args, &repo.worktree_root, true)
                 .map_err(GitError::ProcessSpawn)?;
         let Some(mut stdin) = stdin_opt else {
             child.kill_and_reap();
@@ -883,24 +889,8 @@ fn is_unsupported_batch_command_stderr(stderr: &str) -> bool {
         || lower.contains("unknown switch")
 }
 
-fn spawn_stderr_drainer(mut stderr: std::process::ChildStderr) -> Option<JoinHandle<String>> {
-    thread::Builder::new()
-        .name("koda-git-stderr".to_owned())
-        .spawn(move || {
-            let mut captured = Vec::new();
-            let mut buf = [0u8; 1024];
-            while let Ok(n) = stderr.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                if captured.len() < MAX_STDERR_BYTES {
-                    let take = n.min(MAX_STDERR_BYTES - captured.len());
-                    captured.extend_from_slice(&buf[..take]);
-                }
-            }
-            String::from_utf8_lossy(&captured).into_owned()
-        })
-        .ok()
+fn spawn_stderr_drainer(stderr: ChildStderr) -> Option<JoinHandle<Vec<u8>>> {
+    proc_spawn_stderr_drainer("koda-git-stderr", stderr, MAX_STDERR_BYTES, None).ok()
 }
 
 /// Parseia a saída de `git status --porcelain=v2 -z --branch -unormal` e propaga

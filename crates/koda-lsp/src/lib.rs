@@ -10,7 +10,8 @@
 //! Consulte `AGENTS.md`, `docs/architecture/ADR-004-lsp-client-and-intelligence.md` e
 //! `docs/architecture/ADR-007-lean-uri-and-dependency-hygiene.md` para os invariantes obrigatórios.
 
-pub mod process;
+#![forbid(unsafe_code)]
+
 pub mod proto;
 pub mod supervisor;
 pub mod transport;
@@ -20,7 +21,7 @@ use core::fmt;
 use std::io;
 use std::path::PathBuf;
 
-pub use process::IsolatedChild;
+pub use koda_process::IsolatedChild;
 pub use proto::{
     CancelParams, ClientCapabilities, ClientInfo, CodeAction, CodeActionContext,
     CodeActionOrCommand, CodeActionParams, Command, CompletionContext, CompletionItem,
@@ -55,9 +56,9 @@ pub use supervisor::{
 };
 pub use transport::{
     DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_STDERR_RING_LINES, IncomingMessage, JSONRPC_VERSION,
-    OutgoingMessage, RawEnvelope, RequestId, ResponseError, StderrRingBuffer, StdioTransport,
-    TransportConfig, TransportError, TransportEvent, WritePriority, error_codes, read_message,
-    write_message,
+    LspWritePriority, OutgoingMessage, OutgoingMessageLspExt, RawEnvelope, RequestId,
+    ResponseError, StderrRingBuffer, StdioTransport, TransportConfig, TransportError,
+    TransportEvent, WritePriority, error_codes, read_message, write_message,
 };
 
 /// Erro estruturado e recuperável da API pública do `koda-lsp` (zero `panic`).

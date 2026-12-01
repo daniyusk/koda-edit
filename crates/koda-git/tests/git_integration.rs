@@ -22,7 +22,7 @@ use koda_git::{
     BaseBlob, BlameLruCache, GIT_STATUS_ADDED, GIT_STATUS_DELETED, GIT_STATUS_MODIFIED,
     GIT_STATUS_RENAMED, GIT_STATUS_UNTRACKED, GitBlameInfo, GitError, GitHeadInfo, GitHunk,
     GitHunkKind, GitLimits, GitTrust, HARDENED_GLOBAL_FLAGS, HardenedGitCliBackend,
-    IsolatedGitChild, VcsBackend, build_hardened_git_args, compute_gutter_diff, parse_head_content,
+    IsolatedChild, VcsBackend, build_hardened_git_args, compute_gutter_diff, parse_head_content,
     parse_porcelain_v2_z,
 };
 use koda_text::{BufferSnapshot, TextBuffer};
@@ -516,7 +516,7 @@ fn blame_lru_cache_evicts_after_128_entries_and_invalidates_on_revision_change()
 fn isolated_child_reaps_cleanly_with_no_zombie_processes() {
     let args = build_hardened_git_args(&["--version"]);
     let (mut child, _stdin, _stdout, _stderr) =
-        IsolatedGitChild::spawn(Path::new("git"), &args, Path::new("."), false)
+        IsolatedChild::spawn_with_stdio(Path::new("git"), &args, &[], Path::new("."), false)
             .expect("spawn git --version");
     let status = child
         .wait_with_timeout(Duration::from_secs(5))

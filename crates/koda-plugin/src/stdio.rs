@@ -1,7 +1,7 @@
 //! Backend de plugins *out-of-process* persistentes sobre `stdio` (Invariantes 1, 2, 4 e 5
 //! da Fase 5 — `AGENTS.md` / `ADR-005`).
 //!
-//! Reutiliza diretamente as primitivas da Fase 4 em [`koda_lsp`]:
+//! Reutiliza diretamente as primitivas compartilhadas em [`koda_process`]:
 //! - [`IsolatedChild::spawn_sanitized_stdio`]: `Command::env_clear()` com ambiente sanitizado
 //!   ([`build_sanitized_env`]) e isolamento em grupo de processos (`process_group(0)` no Unix /
 //!   Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use koda_lsp::{
-    IncomingMessage, IsolatedChild, OutgoingMessage, RequestId, ResponseError, StderrRingBuffer,
-    StdioTransport, TransportConfig, TransportEvent, WritePriority, error_codes,
+use koda_process::{
+    DEFAULT_STDERR_RING_LINES, IncomingMessage, IsolatedChild, OutgoingMessage, RequestId,
+    ResponseError, StderrRingBuffer, StdioTransport, TransportConfig, TransportEvent,
+    WritePriority, error_codes,
 };
 use koda_text::{
     Bias, BufferSnapshot, ByteOffset, MAX_MARKS_PER_PLUGIN_PER_DOC, PluginMarkSpec,
@@ -433,7 +434,7 @@ struct InvokeResultWire {
 }
 
 // ============================================================================
-// Camada de transporte unificada (JSON-RPC 2.0 via koda-lsp + MessagePack opt-in)
+// Camada de transporte unificada (JSON-RPC 2.0 via koda-process + MessagePack opt-in)
 // ============================================================================
 
 enum WirePayload {
@@ -1105,9 +1106,10 @@ impl StdioBackend {
             StdioProtocol::JsonRpc => {
                 let cfg = TransportConfig {
                     max_payload_bytes: self.max_payload_bytes,
-                    stderr_ring_lines: koda_lsp::DEFAULT_STDERR_RING_LINES,
+                    stderr_ring_lines: DEFAULT_STDERR_RING_LINES,
                 };
-                let (t, events) = StdioTransport::spawn(stdin, stdout, stderr, cfg)?;
+                let (t, events) =
+                    StdioTransport::spawn_named(stdin, stdout, stderr, cfg, "koda-plugin-stdio")?;
                 PersistentTransport::JsonRpc {
                     transport: t,
                     events,
@@ -1120,7 +1122,7 @@ impl StdioBackend {
                     stdout,
                     stderr,
                     self.max_payload_bytes,
-                    koda_lsp::DEFAULT_STDERR_RING_LINES,
+                    DEFAULT_STDERR_RING_LINES,
                 )?;
                 PersistentTransport::MsgPack(mp)
             }
@@ -1785,13 +1787,12 @@ pub mod msgpack_wire {
     use std::time::Instant;
 
     use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
-    use koda_lsp::{RequestId, StderrRingBuffer};
+    use koda_process::{RequestId, StderrRingBuffer, spawn_stderr_ring_drainer};
     use serde::{Deserialize, Serialize};
 
     use super::{IncomingRpc, StdioPluginError, WirePayload};
 
     const IO_BUF_CAPACITY: usize = 64 * 1024;
-    const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 
     /// Envelope binário MessagePack com discriminação explícita de papel RPC.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1994,9 +1995,8 @@ pub mod msgpack_wire {
                 })?;
 
             let ring_clone = stderr_ring.clone();
-            let stderr_thread = thread::Builder::new()
-                .name("koda-plugin-mp-stderr".to_owned())
-                .spawn(move || drain_stderr_into_ring(stderr, ring_clone))?;
+            let stderr_thread =
+                spawn_stderr_ring_drainer("koda-plugin-mp-stderr", stderr, ring_clone)?;
 
             Ok(Self {
                 tx: Some(tx),
@@ -2094,47 +2094,5 @@ pub mod msgpack_wire {
                 let _ = h.join();
             }
         }
-    }
-
-    fn drain_stderr_into_ring(mut stderr: ChildStderr, ring: StderrRingBuffer) {
-        let mut chunk = [0u8; 4096];
-        let mut line = Vec::with_capacity(256);
-        let mut truncated = false;
-        loop {
-            match stderr.read(&mut chunk) {
-                Ok(0) => {
-                    if !line.is_empty() {
-                        flush_stderr_line(&ring, &mut line, truncated);
-                    }
-                    break;
-                }
-                Ok(n) => {
-                    for &b in &chunk[..n] {
-                        if b == b'\n' {
-                            flush_stderr_line(&ring, &mut line, truncated);
-                            truncated = false;
-                        } else if line.len() < MAX_STDERR_LINE_BYTES {
-                            line.push(b);
-                        } else {
-                            truncated = true;
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-    }
-
-    fn flush_stderr_line(ring: &StderrRingBuffer, buf: &mut Vec<u8>, truncated: bool) {
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-        let mut s = String::from_utf8_lossy(buf).into_owned();
-        if truncated {
-            s.push_str("...[truncated]");
-        }
-        buf.clear();
-        ring.push(s);
     }
 }

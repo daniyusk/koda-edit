@@ -17,12 +17,13 @@
 //! Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`,
 //! `koda-app`, `libgit2`/`git2`, `gix` ou runtimes async (`tokio`/`smol`) neste crate.
 
+#![forbid(unsafe_code)]
+
 pub mod backend;
 pub mod blame_cache;
 pub mod cli_backend;
 pub mod diff_gutter;
 pub mod passive;
-pub mod process;
 pub mod types;
 
 pub use backend::VcsBackend;
@@ -32,8 +33,8 @@ pub use cli_backend::{
     parse_porcelain_v2_z,
 };
 pub use diff_gutter::compute_gutter_diff;
+pub use koda_process::IsolatedChild;
 pub use passive::{discover_git_root, parse_head_content, read_head_passive};
-pub use process::IsolatedGitChild;
 pub use types::{
     BINARY_PROBE_BYTES, BaseBlob, DEFAULT_MAX_GIT_DIFF_BYTES, DEFAULT_MAX_GIT_DIFF_LINE_BYTES,
     GIT_STATUS_ADDED, GIT_STATUS_CONFLICT, GIT_STATUS_DELETED, GIT_STATUS_MODIFIED,

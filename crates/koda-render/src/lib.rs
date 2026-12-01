@@ -19,8 +19,8 @@ pub mod term_scene;
 pub mod text;
 
 pub use backend::{
-    AtlasPatch, AtlasTarget, NullBackend, RecordedAtlasPatch, RenderError, SurfaceBackend,
-    WgpuBackend,
+    AtlasPatch, AtlasTarget, GpuAllocatorSummary, GpuBackendPreference, NullBackend,
+    RecordedAtlasPatch, RenderError, SoftwareCanvas, SurfaceBackend, WgpuBackend,
 };
 pub use primitives::{
     GlyphAtlasKind, GlyphInstance, QUAD_FLAG_GIT_DELETE_TRIANGLE, QUAD_FLAG_UNDERCURL, QuadInstance,

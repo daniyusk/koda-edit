@@ -22,7 +22,6 @@ use koda_core::{
 };
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, TextSystem,
-    WgpuBackend,
 };
 use koda_runtime::{
     ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome,
@@ -39,6 +38,7 @@ use crate::dirty::{CursorBlinkState, DirtyFlags, WakeUp};
 use crate::input::{
     SmoothScroller, translate_ime_event, translate_keyboard_event, translate_modifiers,
 };
+use crate::present_sw::{ActiveSurfaceBackend, RenderBackendChoice};
 
 /// Largura inicial da janela em pixels lógicos.
 const INITIAL_WINDOW_WIDTH: f64 = 1280.0;
@@ -74,6 +74,8 @@ pub struct LaunchOptions {
     pub initial_file: Option<PathBuf>,
     /// Imprime métricas locais de cold-start no stdout (exclusivamente local, zero telemetria).
     pub print_metrics: bool,
+    /// Preferência de backend de renderização (`auto`, `dx12`, `vulkan`, `software`).
+    pub(crate) backend_choice: RenderBackendChoice,
     /// Instante de entrada em `main()` para medição exata de cold-start até o 1º frame.
     pub process_start: Instant,
 }
@@ -117,7 +119,7 @@ impl StartupMetrics {
         let _ = std::io::stdout().flush();
     }
 
-    fn on_frame_presented(&mut self, backend: &WgpuBackend, editor: &EditorCore) {
+    fn on_frame_presented(&mut self, backend: &ActiveSurfaceBackend, editor: &EditorCore) {
         if !self.enabled {
             return;
         }
@@ -125,11 +127,23 @@ impl StartupMetrics {
 
         if !self.first_frame_reported {
             self.first_frame_reported = true;
-            println!(
-                "koda_metric first_frame_ms={elapsed_ms:.3} backend={:?} format={:?}",
-                backend.active_backend(),
-                backend.surface_format()
-            );
+            if let Some(alloc) = backend.allocator_report() {
+                println!(
+                    "koda_metric first_frame_ms={elapsed_ms:.3} backend={} format={} gpu_alloc_kib={} gpu_reserved_kib={} gpu_blocks={} gpu_allocs={}",
+                    backend.backend_label(),
+                    backend.surface_format_label(),
+                    alloc.allocated_bytes / 1024,
+                    alloc.reserved_bytes / 1024,
+                    alloc.block_count,
+                    alloc.allocation_count,
+                );
+            } else {
+                println!(
+                    "koda_metric first_frame_ms={elapsed_ms:.3} backend={} format={}",
+                    backend.backend_label(),
+                    backend.surface_format_label()
+                );
+            }
             let _ = std::io::stdout().flush();
         }
 
@@ -334,7 +348,8 @@ impl UiHost for DesktopHost {
 pub struct KodaApp {
     session: SessionDriver<DesktopHost>,
     scene: SceneBuilder,
-    backend: Option<WgpuBackend>,
+    backend: Option<ActiveSurfaceBackend>,
+    backend_choice: RenderBackendChoice,
 
     app_start: Instant,
     blink: CursorBlinkState,
@@ -424,6 +439,7 @@ impl KodaApp {
             session,
             scene: SceneBuilder::new(),
             backend: None,
+            backend_choice: opts.backend_choice,
             app_start: opts.process_start,
             blink: CursorBlinkState::new(now),
             scroller: SmoothScroller::default(),
@@ -579,7 +595,8 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             host.apply_scale_factor(editor, scale);
         }
 
-        match WgpuBackend::new(
+        match ActiveSurfaceBackend::new(
+            self.backend_choice,
             Arc::clone(&window),
             size.width,
             size.height,
@@ -589,7 +606,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 self.backend = Some(backend);
             }
             Err(err) => {
-                eprintln!("koda: falha ao inicializar backend GPU wgpu: {err}");
+                eprintln!(
+                    "koda: falha ao inicializar backend gráfico ({:?}): {err}",
+                    self.backend_choice
+                );
                 event_loop.exit();
                 return;
             }

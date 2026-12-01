@@ -15,6 +15,7 @@ mod clipboard;
 mod dirty;
 mod input;
 mod ports;
+mod present_sw;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -29,22 +30,47 @@ use winit::event_loop::{ControlFlow, EventLoop};
 
 use app::{KodaApp, LaunchOptions};
 use dirty::{WakeUp, winit_waker};
+use present_sw::RenderBackendChoice;
 
 fn parse_launch_options(args: &[OsString], process_start: Instant) -> LaunchOptions {
     let mut initial_file: Option<PathBuf> = None;
     let mut print_metrics = false;
+    let mut backend_choice: Option<RenderBackendChoice> = None;
 
-    for arg in args {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
         if arg == "--metrics" {
             print_metrics = true;
+        } else if arg == "--backend" {
+            if let Some(val) = args.get(idx + 1).and_then(|s| s.to_str()) {
+                if let Some(parsed) = RenderBackendChoice::parse(val) {
+                    backend_choice = Some(parsed);
+                } else {
+                    eprintln!(
+                        "koda: backend desconhecido '{val}' (use auto|dx12|vulkan|software); usando padrão"
+                    );
+                }
+                idx += 1;
+            }
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--backend=")) {
+            if let Some(parsed) = RenderBackendChoice::parse(val) {
+                backend_choice = Some(parsed);
+            } else {
+                eprintln!(
+                    "koda: backend desconhecido '{val}' (use auto|dx12|vulkan|software); usando padrão"
+                );
+            }
         } else if initial_file.is_none() {
             initial_file = Some(PathBuf::from(arg));
         }
+        idx += 1;
     }
 
     LaunchOptions {
         initial_file,
         print_metrics,
+        backend_choice: backend_choice.unwrap_or_else(RenderBackendChoice::from_env),
         process_start,
     }
 }
@@ -58,7 +84,7 @@ fn main() -> ExitCode {
             "-h" | "--help" => {
                 println!("koda {} — editor GPU nativo de alto desempenho", env!("CARGO_PKG_VERSION"));
                 println!("Uso:");
-                println!("  koda [--metrics] [ARQUIVO | DIRETORIO]");
+                println!("  koda [--metrics] [--backend <auto|dx12|vulkan|software>] [ARQUIVO | DIRETORIO]");
                 println!("  koda --print-shell-integration <bash|zsh|pwsh>");
                 println!("  koda grammar verify [DIR...]");
                 println!("  koda grammar import <arquivo.tar.zst>");

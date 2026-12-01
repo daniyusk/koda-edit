@@ -3,20 +3,30 @@
 //! - `grammar verify` (validação SHA-256 pré-`libloading` e integridade dos pacotes `.toml`/`.scm`)
 //! - `grammar import <arquivo.tar.zst>` (importação 100% air-gapped, sem chamadas de rede)
 
+#[cfg(feature = "syntax")]
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "syntax")]
+use std::path::Component;
+use std::path::{Path, PathBuf};
+#[cfg(feature = "syntax")]
 use std::process::Command;
 
+#[cfg(feature = "syntax")]
 use koda_plugin::{
     ManifestDiagnosticLevel, PluginManifest, default_extensions_dir, layered_extension_dirs,
     parse_language_config_toml, parse_plugin_manifest,
 };
+#[cfg(not(feature = "syntax"))]
+use koda_plugin::default_extensions_dir;
+#[cfg(feature = "syntax")]
 use koda_syntax::{compute_file_sha256_hex, current_target_triple, verify_grammar_file_sha256};
 
+#[cfg(feature = "syntax")]
 const MAX_TAR_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(feature = "syntax")]
 const MAX_TAR_FILES: usize = 512;
 
 /// Tenta processar subcomandos utilitários compartilhados (`--print-shell-integration`,
@@ -132,6 +142,7 @@ pub fn shell_integration_script(shell: &str) -> Result<String, String> {
 /// Verifica todos os pacotes de linguagem nas camadas padrão (ou nos diretórios passados)
 /// conferindo manifestos `plugin.toml`, `config.toml`, queries `.scm` e o digest SHA-256
 /// `[grammar.sha256]` de bibliotecas nativas **antes** de qualquer `libloading`.
+#[cfg(feature = "syntax")]
 pub fn run_grammar_verify(extra_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
     let target = current_target_triple();
     let roots: Vec<PathBuf> = if extra_dirs.is_empty() {
@@ -191,6 +202,7 @@ pub fn run_grammar_verify(extra_dirs: &[PathBuf]) -> Result<Vec<String>, String>
     Ok(verified_lines)
 }
 
+#[cfg(feature = "syntax")]
 fn verify_single_extension_dir(
     ext_dir: &Path,
     target: &str,
@@ -224,6 +236,7 @@ fn verify_single_extension_dir(
     verify_manifest_assets(ext_dir, &manifest, target, verified_lines, errors);
 }
 
+#[cfg(feature = "syntax")]
 fn verify_manifest_assets(
     ext_dir: &Path,
     manifest: &PluginManifest,
@@ -339,6 +352,7 @@ fn verify_manifest_assets(
     }
 }
 
+#[cfg(feature = "syntax")]
 fn is_native_shared_lib(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -349,6 +363,7 @@ fn is_native_shared_lib(path: &Path) -> bool {
         })
 }
 
+#[cfg(feature = "syntax")]
 fn resolve_native_candidate(ext_dir: &Path, rel: &Path) -> PathBuf {
     let direct = ext_dir.join(rel);
     if direct.extension().is_some() {
@@ -361,6 +376,7 @@ fn resolve_native_candidate(ext_dir: &Path, rel: &Path) -> PathBuf {
 /// Importa um pacote `.tar.zst` (ou `.tar`) 100% offline/air-gapped para `dest_extensions_dir`,
 /// validando contra traversal/symlinks, analisando `plugin.toml` e conferindo `[grammar.sha256]`
 /// **antes** da instalação atômica.
+#[cfg(feature = "syntax")]
 pub fn run_grammar_import(
     archive_path: &Path,
     dest_extensions_dir: &Path,
@@ -392,6 +408,26 @@ pub fn run_grammar_import(
     result
 }
 
+/// Fallback quando `koda-runtime` é compilado sem a feature `syntax`.
+#[cfg(not(feature = "syntax"))]
+pub fn run_grammar_verify(_extra_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
+    Err(String::from(
+        "grammar verify requires building koda-runtime with feature 'syntax'",
+    ))
+}
+
+/// Fallback quando `koda-runtime` é compilado sem a feature `syntax`.
+#[cfg(not(feature = "syntax"))]
+pub fn run_grammar_import(
+    _archive_path: &Path,
+    _dest_extensions_dir: &Path,
+) -> Result<String, String> {
+    Err(String::from(
+        "grammar import requires building koda-runtime with feature 'syntax'",
+    ))
+}
+
+#[cfg(feature = "syntax")]
 fn import_from_staging(
     tar_bytes: &[u8],
     staging: &Path,
@@ -451,6 +487,7 @@ fn import_from_staging(
     ))
 }
 
+#[cfg(feature = "syntax")]
 fn sanitize_install_dir_name(plugin_id: &str) -> Result<String, String> {
     let trimmed = plugin_id.trim();
     if trimmed.is_empty()
@@ -463,6 +500,7 @@ fn sanitize_install_dir_name(plugin_id: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+#[cfg(feature = "syntax")]
 fn locate_staged_extension_root(staging: &Path) -> Result<PathBuf, String> {
     if staging.join("plugin.toml").is_file() {
         return Ok(staging.to_path_buf());
@@ -481,6 +519,7 @@ fn locate_staged_extension_root(staging: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+#[cfg(feature = "syntax")]
 fn decompress_tar_archive(archive_path: &Path) -> Result<Vec<u8>, String> {
     let raw = fs::read(archive_path)
         .map_err(|err| format!("falha ao ler {}: {err}", archive_path.display()))?;
@@ -527,6 +566,7 @@ fn decompress_tar_archive(archive_path: &Path) -> Result<Vec<u8>, String> {
 
 /// Decodifica um frame Zstandard contendo exclusivamente blocos `Raw` (tipo 0) e `RLE` (tipo 1).
 /// Retorna `Ok(None)` caso encontre um bloco `Compressed` (tipo 2) que exija decodificador completo.
+#[cfg(feature = "syntax")]
 fn try_decode_uncompressed_zstd_frame(input: &[u8]) -> Result<Option<Vec<u8>>, String> {
     if input.len() < 7 || input[..4] != [0x28, 0xB5, 0x2F, 0xFD] {
         return Err(String::from("cabeçalho Zstd inválido"));
@@ -612,6 +652,7 @@ fn try_decode_uncompressed_zstd_frame(input: &[u8]) -> Result<Option<Vec<u8>>, S
     Ok(Some(out))
 }
 
+#[cfg(feature = "syntax")]
 fn extract_safe_ustar(tar: &[u8], dest: &Path) -> Result<(), String> {
     let mut offset = 0usize;
     let mut file_count = 0usize;
@@ -691,6 +732,7 @@ fn extract_safe_ustar(tar: &[u8], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "syntax")]
 fn verify_tar_checksum(header: &[u8]) -> Result<(), String> {
     let expected = parse_tar_octal(&header[148..156])?;
     let mut sum: u64 = 0;
@@ -709,11 +751,13 @@ fn verify_tar_checksum(header: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "syntax")]
 fn parse_tar_cstr(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+#[cfg(feature = "syntax")]
 fn parse_tar_octal(bytes: &[u8]) -> Result<u64, String> {
     let s = std::str::from_utf8(bytes)
         .map_err(|_| String::from("campo octal tar não-UTF8"))?
@@ -724,6 +768,7 @@ fn parse_tar_octal(bytes: &[u8]) -> Result<u64, String> {
     u64::from_str_radix(s, 8).map_err(|err| format!("campo octal tar inválido '{s}': {err}"))
 }
 
+#[cfg(feature = "syntax")]
 fn sanitize_tar_rel_path(raw: &str) -> Result<PathBuf, String> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
@@ -941,6 +986,7 @@ mod tests {
         assert!(shell_integration_script("fish").is_err());
     }
 
+    #[cfg(feature = "syntax")]
     #[test]
     fn grammar_import_rejects_path_traversal_and_bad_sha256_before_install() {
         let tmp = std::env::temp_dir().join(format!("koda_cli_import_test_{}", std::process::id()));
@@ -1019,6 +1065,7 @@ queries_dir = "queries"
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "syntax")]
     #[test]
     fn extract_safe_ustar_blocks_parent_dir_traversal() {
         let mut tar = Vec::new();

@@ -140,6 +140,7 @@ pub fn install_crash_reporter(config: CrashReporterConfig) {
             if let Some(teardown) = PTY_TEARDOWN_FN.get() {
                 teardown();
             }
+            #[cfg(feature = "term")]
             crate::term_hub::emergency_kill_active_ptys();
             if let Some(lock) = STATE.get()
                 && let Ok(guard) = lock.lock()
@@ -662,6 +663,7 @@ mod platform {
         if let Some(teardown) = PTY_TEARDOWN_FN.get() {
             teardown();
         }
+        #[cfg(feature = "term")]
         crate::term_hub::emergency_kill_active_ptys();
 
         let (exc_code, exc_addr) = if !info.is_null() {

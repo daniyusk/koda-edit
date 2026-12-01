@@ -14,6 +14,7 @@ mod app;
 mod clipboard;
 mod dirty;
 mod input;
+mod ports;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

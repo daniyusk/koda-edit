@@ -12,6 +12,8 @@
 #[allow(unsafe_code)]
 pub mod crash;
 pub mod cli_tools;
+pub mod ports;
+#[cfg(feature = "term")]
 pub mod term_hub;
 pub mod ui_bridge;
 pub mod workers;
@@ -24,8 +26,15 @@ pub use crash::{
     session_lock_path_from, take_unseen_crash_notice,
 };
 pub use koda_plugin::{FormatterRegistry, WorkspaceTrustState, default_koda_data_dir};
+pub use ports::{
+    NoopPluginEngineFactory, PluginEngineFactory, PluginEngineOutput, PluginEngineRequest,
+    ProgrammablePluginEngine, RuntimePorts, TrashAdapter, UnsupportedTrashAdapter,
+};
+#[cfg(feature = "term")]
 pub use term_hub::TermHub;
-pub use ui_bridge::{SyntaxUiCache, apply_trust_and_catalog, open_external_url, resolve_config_path};
+#[cfg(feature = "syntax")]
+pub use ui_bridge::SyntaxUiCache;
+pub use ui_bridge::{apply_trust_and_catalog, open_external_url, resolve_config_path};
 pub use workers::{
     FileIntegrityAnchor, OsWalKeyStore, RegisteredPlugin, WalEngine, WalKeyStore,
     WalRecoveryOutcome, WorkerEvent, WorkerHub, WorkerJob, default_wal_dir, recover_wal_from_file,

@@ -11,12 +11,15 @@
 
 mod file_tree_worker;
 mod format_worker;
+#[cfg(feature = "git")]
 mod git_worker;
+#[cfg(feature = "lsp")]
 mod lsp_worker;
 mod picker;
 mod plugin_worker;
 mod search_worker;
 mod spill_worker;
+#[cfg(feature = "syntax")]
 mod syntax_worker;
 mod wal;
 mod workspace_edit_worker;
@@ -42,13 +45,17 @@ use koda_core::{
     GitHeadInfo, GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding,
     LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
     LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch,
-    RecoveryMode, SyntaxMode, TermId, TermViewportSnapshot, TrustState, parse_editor_config_toml,
+    RecoveryMode, TermId, TermViewportSnapshot, TrustState, parse_editor_config_toml,
 };
+#[cfg(feature = "syntax")]
+use koda_core::SyntaxMode;
+#[cfg(feature = "git")]
 use koda_git::GitTrust;
 use koda_plugin::{
     DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState,
     WorkspaceTrustStore,
 };
+#[cfg(feature = "syntax")]
 use koda_syntax::{LanguageRegistration, ParsedTree};
 use koda_text::{
     BufferSnapshot, ChangeSet, MatchSpan, OpenConfig, PluginId, TextBuffer, TextEditEvent,
@@ -56,15 +63,20 @@ use koda_text::{
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::CoalescedWaker;
+use crate::ports::{PluginEngineFactory, RuntimePorts, TrashAdapter};
+#[cfg(feature = "term")]
 use crate::term_hub::{TermJob, run_term_coordinator};
 use file_tree_worker::{FileTreeJob, run_file_tree_worker};
 use format_worker::{FormatJob, FormatRunTask, run_format_worker};
+#[cfg(feature = "git")]
 use git_worker::{GitJob, run_git_worker};
+#[cfg(feature = "lsp")]
 use lsp_worker::{LspJob, run_lsp_bridge};
 use picker::{PickerJob, run_picker_worker};
 use plugin_worker::{PluginInvokeTask, PluginJob, run_plugin_worker};
 use search_worker::{SearchJob, run_search_worker};
 use spill_worker::{SpillJob, run_spill_worker};
+#[cfg(feature = "syntax")]
 use syntax_worker::{SyntaxJob, run_syntax_worker};
 use wal::{WalJob, run_wal_worker};
 use workspace_edit_worker::{WorkspaceEditJob, run_workspace_edit_worker};
@@ -221,6 +233,7 @@ pub enum WorkerJob {
         doc_id: DocumentId,
     },
     /// **Camada 6:** envia uma [`ParsedTree`] substituída pela UI para `drop` na thread worker.
+    #[cfg(feature = "syntax")]
     DropSyntaxTree(ParsedTree),
     /// Abre (iniciando o servidor sob demanda) um documento no supervisor LSP.
     LspOpen {
@@ -315,6 +328,7 @@ pub enum WorkerJob {
         workspace_root: PathBuf,
     },
     /// Registra dinamicamente pacotes de linguagem no `koda-syntax-worker`.
+    #[cfg(feature = "syntax")]
     RegisterSyntaxLanguages {
         /// Pacotes resolvidos a registrar no `HybridGrammarProvider`.
         languages: Vec<LanguageRegistration>,
@@ -409,10 +423,10 @@ pub enum WorkerJob {
         /// Seleções ativas da view focada como pares `(anchor, head)`.
         selections: Vec<(usize, usize)>,
     },
-    /// Atualiza a política de confiança do `koda-git-worker` (`Restricted` / `Trusted`).
+    /// Atualiza a política de confiança do `koda-git-worker` (`false` = Restricted / `true` = Trusted).
     GitSetTrust {
-        /// Política de confiança mapeada do `TrustState` do `koda-core`.
-        trust: GitTrust,
+        /// `true` apenas quando `TrustState::Trusted`.
+        trusted: bool,
     },
     /// Calcula/atualiza o [`GitHunkIndex`] de `doc_id` fora da thread principal.
     GitRefreshDocument {
@@ -716,6 +730,7 @@ pub enum WorkerEvent {
         diagnostics: Vec<ConfigDiagnostic>,
     },
     /// Análise sintática incremental pronta no worker `koda-syntax`.
+    #[cfg(feature = "syntax")]
     SyntaxReady {
         /// Documento analisado.
         doc_id: DocumentId,
@@ -1079,6 +1094,7 @@ impl<J> LazyWorkerSlot<J> {
     }
 }
 
+#[cfg(feature = "syntax")]
 #[derive(Debug, Default)]
 struct SyntaxLazyState {
     slot: LazyWorkerSlot<SyntaxJob>,
@@ -1092,6 +1108,7 @@ struct PickerLazyState {
     pending_extra_commands: Option<Vec<PickerItem>>,
 }
 
+#[cfg(feature = "lsp")]
 #[derive(Debug, Default)]
 struct LspLazyState {
     slot: LazyWorkerSlot<LspJob>,
@@ -1106,6 +1123,7 @@ struct PluginLazyState {
     pending_plugins: Option<Vec<RegisteredPlugin>>,
 }
 
+#[cfg(feature = "git")]
 #[derive(Debug)]
 struct GitLazyState {
     slot: LazyWorkerSlot<GitJob>,
@@ -1113,6 +1131,7 @@ struct GitLazyState {
     pending_trust: GitTrust,
 }
 
+#[cfg(feature = "git")]
 impl Default for GitLazyState {
     fn default() -> Self {
         Self {
@@ -1159,29 +1178,36 @@ impl Default for WalLazyState {
 /// Inicia apenas os workers essenciais (`2× io` + `1× watcher` = 3 threads OS) e
 /// realiza *lazy-spawn* no primeiro uso para os workers sob demanda (`search`, `syntax`,
 /// `picker`, `lsp`, `ws-edit`, `format`, `plugin`, `git` e `file-tree`).
-#[derive(Debug)]
 pub struct WorkerHub {
     io_tx: Option<Sender<WorkerJob>>,
     watch_tx: Option<Sender<WatcherCmd>>,
     event_tx: Sender<WorkerEvent>,
     wake: CoalescedWaker,
     shutting_down: AtomicBool,
+    trash_adapter: Arc<dyn TrashAdapter>,
+    plugin_engine_factory: Arc<dyn PluginEngineFactory>,
     search_slot: Mutex<LazyWorkerSlot<SearchJob>>,
     picker_slot: Mutex<PickerLazyState>,
+    #[cfg(feature = "syntax")]
     syntax_slot: Mutex<SyntaxLazyState>,
+    #[cfg(feature = "lsp")]
     lsp_slot: Mutex<LspLazyState>,
     ws_edit_slot: Mutex<LazyWorkerSlot<WorkspaceEditJob>>,
     format_slot: Mutex<LazyWorkerSlot<FormatJob>>,
     plugin_slot: Mutex<PluginLazyState>,
+    #[cfg(feature = "git")]
     git_slot: Mutex<GitLazyState>,
     file_tree_slot: Mutex<LazyWorkerSlot<FileTreeJob>>,
+    #[cfg(feature = "term")]
     term_slot: Mutex<LazyWorkerSlot<TermJob>>,
     spill_slot: Mutex<LazyWorkerSlot<SpillJob>>,
     wal_slot: Mutex<WalLazyState>,
     watch_ft_tx: SharedLazyTx<FileTreeJob>,
+    #[cfg(feature = "git")]
     watch_git_tx: SharedLazyTx<GitJob>,
     active_search_gen: Arc<AtomicU64>,
     active_picker_gen: Arc<AtomicU64>,
+    #[cfg(feature = "syntax")]
     syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
     format_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
     event_rx: Receiver<WorkerEvent>,
@@ -1191,12 +1217,19 @@ pub struct WorkerHub {
 }
 
 impl WorkerHub {
-    /// Inicia o pool enxuto de workers OS conectado ao [`CoalescedWaker`] da UI.
+    /// Inicia o pool enxuto de workers OS conectado ao [`CoalescedWaker`] da UI
+    /// com portas padrão *fail-closed* ([`RuntimePorts::default`]).
     ///
     /// Spawna apenas `2× koda-io-worker` e `1× koda-fs-watcher` (`<= 4` threads iniciais);
     /// todos os demais workers (`lsp`, `ws-edit`, `format`, `plugin`, `git`, `search`,
     /// `syntax`, `picker`, `file-tree`) são iniciados sob demanda no primeiro uso.
     pub fn start(wake: CoalescedWaker) -> Self {
+        Self::start_with_ports(wake, RuntimePorts::default())
+    }
+
+    /// Inicia o pool enxuto de workers OS injetando adaptadores de plataforma explícitos
+    /// (`TrashAdapter` e `PluginEngineFactory`) fornecidos pelo frontend.
+    pub fn start_with_ports(wake: CoalescedWaker, ports: RuntimePorts) -> Self {
         let (io_tx, io_rx) = unbounded::<WorkerJob>();
         let (watch_tx, watch_rx) = unbounded::<WatcherCmd>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
@@ -1204,6 +1237,7 @@ impl WorkerHub {
         let active_search_gen = Arc::new(AtomicU64::new(0));
         let active_picker_gen = Arc::new(AtomicU64::new(0));
         let watch_ft_tx: SharedLazyTx<FileTreeJob> = Arc::new(Mutex::new(None));
+        #[cfg(feature = "git")]
         let watch_git_tx: SharedLazyTx<GitJob> = Arc::new(Mutex::new(None));
 
         let mut io_threads = Vec::with_capacity(IO_WORKER_COUNT);
@@ -1224,6 +1258,7 @@ impl WorkerHub {
         let watch_wake = wake.clone();
         let watch_saves = Arc::clone(&self_saves);
         let watcher_ft_tx = Arc::clone(&watch_ft_tx);
+        #[cfg(feature = "git")]
         let watcher_git_tx = Arc::clone(&watch_git_tx);
         let watcher_thread = thread::Builder::new()
             .name("koda-fs-watcher".to_owned())
@@ -1234,6 +1269,7 @@ impl WorkerHub {
                     watch_wake,
                     watch_saves,
                     watcher_ft_tx,
+                    #[cfg(feature = "git")]
                     watcher_git_tx,
                 )
             })
@@ -1245,22 +1281,30 @@ impl WorkerHub {
             event_tx,
             wake,
             shutting_down: AtomicBool::new(false),
+            trash_adapter: ports.trash,
+            plugin_engine_factory: ports.plugin_engines,
             search_slot: Mutex::new(LazyWorkerSlot::default()),
             picker_slot: Mutex::new(PickerLazyState::default()),
+            #[cfg(feature = "syntax")]
             syntax_slot: Mutex::new(SyntaxLazyState::default()),
+            #[cfg(feature = "lsp")]
             lsp_slot: Mutex::new(LspLazyState::default()),
             ws_edit_slot: Mutex::new(LazyWorkerSlot::default()),
             format_slot: Mutex::new(LazyWorkerSlot::default()),
             plugin_slot: Mutex::new(PluginLazyState::default()),
+            #[cfg(feature = "git")]
             git_slot: Mutex::new(GitLazyState::default()),
             file_tree_slot: Mutex::new(LazyWorkerSlot::default()),
+            #[cfg(feature = "term")]
             term_slot: Mutex::new(LazyWorkerSlot::default()),
             spill_slot: Mutex::new(LazyWorkerSlot::default()),
             wal_slot: Mutex::new(WalLazyState::default()),
             watch_ft_tx,
+            #[cfg(feature = "git")]
             watch_git_tx,
             active_search_gen,
             active_picker_gen,
+            #[cfg(feature = "syntax")]
             syntax_cancels: Mutex::new(HashMap::new()),
             format_cancels: Mutex::new(HashMap::new()),
             event_rx,
@@ -1281,9 +1325,11 @@ impl WorkerHub {
         if self.picker_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
             count += 1;
         }
+        #[cfg(feature = "syntax")]
         if self.syntax_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
             count += 1;
         }
+        #[cfg(feature = "lsp")]
         if self.lsp_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
             count += 1;
         }
@@ -1296,12 +1342,14 @@ impl WorkerHub {
         if self.plugin_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
             count += 1;
         }
+        #[cfg(feature = "git")]
         if self.git_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
             count += 1;
         }
         if self.file_tree_slot.lock().is_ok_and(|g| g.is_spawned()) {
             count += 1;
         }
+        #[cfg(feature = "term")]
         if self.term_slot.lock().is_ok_and(|g| g.is_spawned()) {
             count += 1;
         }
@@ -1400,6 +1448,7 @@ impl WorkerHub {
         }
     }
 
+    #[cfg(feature = "term")]
     fn send_term(&self, job: TermJob, spawn_if_needed: bool) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
@@ -1450,6 +1499,7 @@ impl WorkerHub {
         }
     }
 
+    #[cfg(feature = "syntax")]
     fn send_syntax(&self, job: SyntaxJob, spawn_if_needed: bool) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
@@ -1526,6 +1576,7 @@ impl WorkerHub {
         }
     }
 
+    #[cfg(feature = "lsp")]
     fn send_lsp(&self, job: LspJob, spawn_if_needed: bool) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
@@ -1651,11 +1702,12 @@ impl WorkerHub {
         } else {
             None
         };
+        let engine_factory = Arc::clone(&self.plugin_engine_factory);
         if let Some(tx) = state.slot.ensure_spawned(|| {
             let (tx, rx) = unbounded::<PluginJob>();
             let handle = thread::Builder::new()
                 .name("koda-plugin-worker".to_owned())
-                .spawn(move || run_plugin_worker(rx, event_tx, wake))
+                .spawn(move || run_plugin_worker(rx, event_tx, wake, engine_factory))
                 .ok();
             (tx, handle)
         }) {
@@ -1666,6 +1718,7 @@ impl WorkerHub {
         }
     }
 
+    #[cfg(feature = "git")]
     fn send_git(&self, job: GitJob, spawn_if_needed: bool) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
@@ -1722,6 +1775,7 @@ impl WorkerHub {
         };
         let event_tx = self.event_tx.clone();
         let wake = self.wake.clone();
+        let trash = Arc::clone(&self.trash_adapter);
         if let Some(tx) = slot.ensure_spawned(|| {
             let (tx, rx) = unbounded::<FileTreeJob>();
             if let Ok(mut wtx) = self.watch_ft_tx.lock() {
@@ -1729,7 +1783,7 @@ impl WorkerHub {
             }
             let handle = thread::Builder::new()
                 .name("koda-filetree-worker".to_owned())
-                .spawn(move || run_file_tree_worker(rx, event_tx, wake))
+                .spawn(move || run_file_tree_worker(rx, event_tx, wake, trash))
                 .ok();
             (tx, handle)
         }) {
@@ -1812,6 +1866,7 @@ impl WorkerHub {
                 });
             }
             WorkerJob::SetWorkspaceRoot { root } => {
+                #[cfg(feature = "lsp")]
                 if let Ok(mut lsp) = self.lsp_slot.lock() {
                     if let Some(ref tx) = lsp.slot.tx {
                         let _ = tx.send(LspJob::SetWorkspaceRoot(root.clone()));
@@ -1824,6 +1879,7 @@ impl WorkerHub {
                         workspace_root: root.clone(),
                     });
                 }
+                #[cfg(feature = "git")]
                 let git_already_spawned = if let Ok(mut git) = self.git_slot.lock() {
                     if let Some(ref tx) = git.slot.tx {
                         let _ = tx.send(GitJob::SetWorkspaceRoot { root: root.clone() });
@@ -1835,6 +1891,8 @@ impl WorkerHub {
                 } else {
                     false
                 };
+                #[cfg(not(feature = "git"))]
+                let git_already_spawned = false;
                 if !git_already_spawned {
                     // Em modo Restricted (ou antes do primeiro uso Git), lê `.git/HEAD`
                     // passivamente no pool de I/O já ativo sem spawnar `koda-git-worker`.
@@ -1874,36 +1932,47 @@ impl WorkerHub {
                 max_bytes,
                 max_line_bytes,
             } => {
-                let cancel = Arc::new(AtomicBool::new(false));
-                if let Ok(mut guard) = self.syntax_cancels.lock()
-                    && let Some(prev) = guard.insert(doc_id, Arc::clone(&cancel))
+                #[cfg(feature = "syntax")]
                 {
-                    // Camada 2: cancela imediatamente o parse obsoleto em andamento.
-                    prev.store(true, Ordering::Relaxed);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    if let Ok(mut guard) = self.syntax_cancels.lock()
+                        && let Some(prev) = guard.insert(doc_id, Arc::clone(&cancel))
+                    {
+                        // Camada 2: cancela imediatamente o parse obsoleto em andamento.
+                        prev.store(true, Ordering::Relaxed);
+                    }
+                    self.send_syntax(
+                        SyntaxJob::Parse {
+                            doc_id,
+                            path,
+                            rev,
+                            snapshot,
+                            edits,
+                            full_reparse,
+                            max_bytes,
+                            max_line_bytes,
+                            cancel,
+                        },
+                        true,
+                    );
                 }
-                self.send_syntax(
-                    SyntaxJob::Parse {
-                        doc_id,
-                        path,
-                        rev,
-                        snapshot,
-                        edits,
-                        full_reparse,
-                        max_bytes,
-                        max_line_bytes,
-                        cancel,
-                    },
-                    true,
-                );
+                #[cfg(not(feature = "syntax"))]
+                let _ = (doc_id, path, rev, snapshot, edits, full_reparse, max_bytes, max_line_bytes);
             }
             WorkerJob::CloseSyntax { doc_id } => {
-                if let Ok(mut guard) = self.syntax_cancels.lock()
-                    && let Some(prev) = guard.remove(&doc_id)
+                #[cfg(feature = "syntax")]
                 {
-                    prev.store(true, Ordering::Relaxed);
+                    if let Ok(mut guard) = self.syntax_cancels.lock()
+                        && let Some(prev) = guard.remove(&doc_id)
+                    {
+                        prev.store(true, Ordering::Relaxed);
+                    }
+                    self.send_syntax(SyntaxJob::CloseDoc { doc_id }, false);
                 }
-                self.send_syntax(SyntaxJob::CloseDoc { doc_id }, false);
+                #[cfg(not(feature = "syntax"))]
+                let _ = doc_id;
             }
+            #[cfg(feature = "syntax")]
             WorkerJob::DropSyntaxTree(tree) => {
                 self.send_syntax(SyntaxJob::DropTree(tree), false);
             }
@@ -1914,6 +1983,7 @@ impl WorkerHub {
                 lsp_version,
                 snapshot,
             } => {
+                #[cfg(feature = "lsp")]
                 self.send_lsp(
                     LspJob::Open {
                         doc_id,
@@ -1924,6 +1994,8 @@ impl WorkerHub {
                     },
                     true,
                 );
+                #[cfg(not(feature = "lsp"))]
+                let _ = (doc_id, path, language_id, lsp_version, snapshot);
             }
             WorkerJob::LspDidChange {
                 doc_id,
@@ -1931,6 +2003,7 @@ impl WorkerHub {
                 changes,
                 snapshot,
             } => {
+                #[cfg(feature = "lsp")]
                 self.send_lsp(
                     LspJob::DidChange {
                         doc_id,
@@ -1940,12 +2013,20 @@ impl WorkerHub {
                     },
                     false,
                 );
+                #[cfg(not(feature = "lsp"))]
+                let _ = (doc_id, lsp_version, changes, snapshot);
             }
             WorkerJob::LspDidSave { doc_id } => {
+                #[cfg(feature = "lsp")]
                 self.send_lsp(LspJob::DidSave { doc_id }, false);
+                #[cfg(not(feature = "lsp"))]
+                let _ = doc_id;
             }
             WorkerJob::LspClose { doc_id } => {
+                #[cfg(feature = "lsp")]
                 self.send_lsp(LspJob::Close { doc_id }, false);
+                #[cfg(not(feature = "lsp"))]
+                let _ = doc_id;
             }
             WorkerJob::LspRequest {
                 doc_id,
@@ -1954,6 +2035,7 @@ impl WorkerHub {
                 kind,
                 payload,
             } => {
+                #[cfg(feature = "lsp")]
                 self.send_lsp(
                     LspJob::Request {
                         doc_id,
@@ -1964,12 +2046,15 @@ impl WorkerHub {
                     },
                     true,
                 );
+                #[cfg(not(feature = "lsp"))]
+                let _ = (doc_id, lsp_version, generation, kind, payload);
             }
             WorkerJob::LspCancel {
                 doc_id,
                 kind,
                 generation,
             } => {
+                #[cfg(feature = "lsp")]
                 self.send_lsp(
                     LspJob::Cancel {
                         doc_id,
@@ -1978,6 +2063,8 @@ impl WorkerHub {
                     },
                     false,
                 );
+                #[cfg(not(feature = "lsp"))]
+                let _ = (doc_id, kind, generation);
             }
             WorkerJob::PrepareWorkspaceEdit {
                 tx_id,
@@ -2001,6 +2088,7 @@ impl WorkerHub {
             WorkerJob::AbortWorkspaceEdit { tx_id } => {
                 self.send_ws_edit(WorkspaceEditJob::Abort { tx_id }, false);
             }
+            #[cfg(feature = "syntax")]
             WorkerJob::RegisterSyntaxLanguages { languages } => {
                 if let Ok(mut syn) = self.syntax_slot.lock() {
                     if let Some(ref tx) = syn.slot.tx {
@@ -2011,6 +2099,7 @@ impl WorkerHub {
                 }
             }
             WorkerJob::RegisterLspServers { servers } => {
+                #[cfg(feature = "lsp")]
                 if let Ok(mut lsp) = self.lsp_slot.lock() {
                     if let Some(ref tx) = lsp.slot.tx {
                         let _ = tx.send(LspJob::RegisterServers(servers));
@@ -2018,11 +2107,14 @@ impl WorkerHub {
                         lsp.pending_servers = Some(servers);
                     }
                 }
+                #[cfg(not(feature = "lsp"))]
+                let _ = servers;
             }
             WorkerJob::SetLspWorkspaceTrust {
                 workspace_root,
                 trusted,
             } => {
+                #[cfg(feature = "lsp")]
                 if let Ok(mut lsp) = self.lsp_slot.lock() {
                     if let Some(ref tx) = lsp.slot.tx {
                         let _ = tx.send(LspJob::SetWorkspaceTrust {
@@ -2033,6 +2125,8 @@ impl WorkerHub {
                         lsp.pending_trust = Some((workspace_root, trusted));
                     }
                 }
+                #[cfg(not(feature = "lsp"))]
+                let _ = (workspace_root, trusted);
             }
             WorkerJob::SetExtraPaletteCommands { commands } => {
                 if let Ok(mut picker) = self.picker_slot.lock() {
@@ -2097,6 +2191,7 @@ impl WorkerHub {
                 tab_size,
                 insert_spaces,
             } => {
+                #[cfg(feature = "lsp")]
                 self.send_lsp(
                     LspJob::FormatFallback {
                         doc_id,
@@ -2108,6 +2203,8 @@ impl WorkerHub {
                     },
                     true,
                 );
+                #[cfg(not(feature = "lsp"))]
+                let _ = (doc_id, expected_rev, range, trigger, tab_size, insert_spaces);
             }
             WorkerJob::RegisterPlugins { plugins } => {
                 if let Ok(mut plug) = self.plugin_slot.lock() {
@@ -2144,16 +2241,26 @@ impl WorkerHub {
                     true,
                 );
             }
-            WorkerJob::GitSetTrust { trust } => {
-                let should_spawn = if let Ok(mut git) = self.git_slot.lock() {
-                    git.pending_trust = trust;
-                    git.slot.tx.is_some() || trust.is_trusted()
-                } else {
-                    false
-                };
-                if should_spawn {
-                    self.send_git(GitJob::SetTrust { trust }, true);
+            WorkerJob::GitSetTrust { trusted } => {
+                #[cfg(feature = "git")]
+                {
+                    let trust = if trusted {
+                        GitTrust::Trusted
+                    } else {
+                        GitTrust::Restricted
+                    };
+                    let should_spawn = if let Ok(mut git) = self.git_slot.lock() {
+                        git.pending_trust = trust;
+                        git.slot.tx.is_some() || trust.is_trusted()
+                    } else {
+                        false
+                    };
+                    if should_spawn {
+                        self.send_git(GitJob::SetTrust { trust }, true);
+                    }
                 }
+                #[cfg(not(feature = "git"))]
+                let _ = trusted;
             }
             WorkerJob::GitRefreshDocument {
                 doc_id,
@@ -2164,6 +2271,7 @@ impl WorkerHub {
                 max_line_bytes,
                 force_reload_base,
             } => {
+                #[cfg(feature = "git")]
                 self.send_git(
                     GitJob::RefreshDocument {
                         doc_id,
@@ -2176,9 +2284,14 @@ impl WorkerHub {
                     },
                     true,
                 );
+                #[cfg(not(feature = "git"))]
+                let _ = (doc_id, path, rev, snapshot, max_bytes, max_line_bytes, force_reload_base);
             }
             WorkerJob::GitCloseDocument { doc_id } => {
+                #[cfg(feature = "git")]
                 self.send_git(GitJob::CloseDocument { doc_id }, false);
+                #[cfg(not(feature = "git"))]
+                let _ = doc_id;
             }
             WorkerJob::GitRequestBlame {
                 doc_id,
@@ -2187,6 +2300,7 @@ impl WorkerHub {
                 snapshot,
                 line_0based,
             } => {
+                #[cfg(feature = "git")]
                 self.send_git(
                     GitJob::RequestBlame {
                         doc_id,
@@ -2197,8 +2311,11 @@ impl WorkerHub {
                     },
                     true,
                 );
+                #[cfg(not(feature = "git"))]
+                let _ = (doc_id, path, rev, snapshot, line_0based);
             }
             WorkerJob::GitRefreshStatus => {
+                #[cfg(feature = "git")]
                 self.send_git(GitJob::RefreshStatus, true);
             }
             WorkerJob::FileTreeSetRoot { root, open_sidebar } => {
@@ -2250,6 +2367,7 @@ impl WorkerHub {
                 shell,
                 max_scrollback_bytes,
             } => {
+                #[cfg(feature = "term")]
                 self.send_term(
                     TermJob::Spawn {
                         term_id,
@@ -2261,15 +2379,28 @@ impl WorkerHub {
                     },
                     true,
                 );
+                #[cfg(not(feature = "term"))]
+                {
+                    let _ = (cols, rows, cwd, shell, max_scrollback_bytes);
+                    let _ = self.event_tx.send(WorkerEvent::TermExited {
+                        term_id,
+                        exit_code: None,
+                    });
+                    self.wake.wake();
+                }
             }
             WorkerJob::TermInput { term_id, bytes } => {
+                #[cfg(feature = "term")]
                 self.send_term(TermJob::Input { term_id, bytes }, false);
+                #[cfg(not(feature = "term"))]
+                let _ = (term_id, bytes);
             }
             WorkerJob::TermResize {
                 term_id,
                 cols,
                 rows,
             } => {
+                #[cfg(feature = "term")]
                 self.send_term(
                     TermJob::Resize {
                         term_id,
@@ -2278,11 +2409,14 @@ impl WorkerHub {
                     },
                     false,
                 );
+                #[cfg(not(feature = "term"))]
+                let _ = (term_id, cols, rows);
             }
             WorkerJob::TermScroll {
                 term_id,
                 scrollback_offset,
             } => {
+                #[cfg(feature = "term")]
                 self.send_term(
                     TermJob::Scroll {
                         term_id,
@@ -2290,9 +2424,14 @@ impl WorkerHub {
                     },
                     false,
                 );
+                #[cfg(not(feature = "term"))]
+                let _ = (term_id, scrollback_offset);
             }
             WorkerJob::TermClose { term_id } => {
+                #[cfg(feature = "term")]
                 self.send_term(TermJob::Close { term_id }, false);
+                #[cfg(not(feature = "term"))]
+                let _ = term_id;
             }
             WorkerJob::SpillHistoryRevision {
                 doc_id,
@@ -2385,6 +2524,7 @@ impl WorkerHub {
         self.shutting_down.store(true, Ordering::Release);
         self.active_search_gen.fetch_add(1, Ordering::Relaxed);
         self.active_picker_gen.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "syntax")]
         if let Ok(mut guard) = self.syntax_cancels.lock() {
             for flag in guard.values() {
                 flag.store(true, Ordering::Relaxed);
@@ -2400,6 +2540,7 @@ impl WorkerHub {
         if let Ok(mut wtx) = self.watch_ft_tx.lock() {
             *wtx = None;
         }
+        #[cfg(feature = "git")]
         if let Ok(mut wtx) = self.watch_git_tx.lock() {
             *wtx = None;
         }
@@ -2412,24 +2553,30 @@ impl WorkerHub {
             s.tx.take();
             s.handle.take()
         });
+        #[cfg(feature = "syntax")]
         let syntax_handle = self.syntax_slot.lock().ok().and_then(|mut s| {
             if let Some(tx) = s.slot.tx.take() {
                 let _ = tx.send(SyntaxJob::Shutdown);
             }
             s.slot.handle.take()
         });
+        #[cfg(not(feature = "syntax"))]
+        let syntax_handle: Option<JoinHandle<()>> = None;
         let picker_handle = self.picker_slot.lock().ok().and_then(|mut s| {
             if let Some(tx) = s.slot.tx.take() {
                 let _ = tx.send(PickerJob::Shutdown);
             }
             s.slot.handle.take()
         });
+        #[cfg(feature = "lsp")]
         let lsp_handle = self.lsp_slot.lock().ok().and_then(|mut s| {
             if let Some(tx) = s.slot.tx.take() {
                 let _ = tx.send(LspJob::Shutdown);
             }
             s.slot.handle.take()
         });
+        #[cfg(not(feature = "lsp"))]
+        let lsp_handle: Option<JoinHandle<()>> = None;
         let ws_edit_handle = self.ws_edit_slot.lock().ok().and_then(|mut s| {
             if let Some(tx) = s.tx.take() {
                 let _ = tx.send(WorkspaceEditJob::Shutdown);
@@ -2448,24 +2595,30 @@ impl WorkerHub {
             }
             s.slot.handle.take()
         });
+        #[cfg(feature = "git")]
         let git_handle = self.git_slot.lock().ok().and_then(|mut s| {
             if let Some(tx) = s.slot.tx.take() {
                 let _ = tx.send(GitJob::Shutdown);
             }
             s.slot.handle.take()
         });
+        #[cfg(not(feature = "git"))]
+        let git_handle: Option<JoinHandle<()>> = None;
         let file_tree_handle = self.file_tree_slot.lock().ok().and_then(|mut s| {
             if let Some(tx) = s.tx.take() {
                 let _ = tx.send(FileTreeJob::Shutdown);
             }
             s.handle.take()
         });
+        #[cfg(feature = "term")]
         let term_handle = self.term_slot.lock().ok().and_then(|mut s| {
             if let Some(tx) = s.tx.take() {
                 let _ = tx.send(TermJob::Shutdown);
             }
             s.handle.take()
         });
+        #[cfg(not(feature = "term"))]
+        let term_handle: Option<JoinHandle<()>> = None;
         let spill_handle = self.spill_slot.lock().ok().and_then(|mut s| {
             if let Some(tx) = s.tx.take() {
                 let _ = tx.send(SpillJob::Shutdown);
@@ -2513,6 +2666,14 @@ impl WorkerHub {
 impl Drop for WorkerHub {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+impl core::fmt::Debug for WorkerHub {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WorkerHub")
+            .field("shutting_down", &self.shutting_down.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
     }
 }
 
@@ -2597,6 +2758,7 @@ fn run_io_worker(
     }
 }
 
+#[cfg(feature = "git")]
 fn read_passive_git_head(root: &Path) -> Option<GitHeadInfo> {
     let repo = koda_git::discover_git_root(root).ok().flatten()?;
     let head = koda_git::read_head_passive(&repo).ok()?;
@@ -2606,6 +2768,11 @@ fn read_passive_git_head(root: &Path) -> Option<GitHeadInfo> {
             GitHeadInfo::Detached(CompactString::new(short_oid))
         }
     })
+}
+
+#[cfg(not(feature = "git"))]
+fn read_passive_git_head(_root: &Path) -> Option<GitHeadInfo> {
+    None
 }
 
 fn map_trust_state(state: WorkspaceTrustState) -> TrustState {
@@ -2750,7 +2917,7 @@ fn run_watcher_thread(
     wake: CoalescedWaker,
     self_saves: SelfSaveMap,
     file_tree_tx: SharedLazyTx<FileTreeJob>,
-    git_tx: SharedLazyTx<GitJob>,
+    #[cfg(feature = "git")] git_tx: SharedLazyTx<GitJob>,
 ) {
     let (raw_tx, raw_rx) = unbounded::<notify::Result<Event>>();
     let mut watcher: Option<RecommendedWatcher> =
@@ -3053,6 +3220,7 @@ fn run_watcher_thread(
             && now >= due
         {
             pending_git_status_refresh = None;
+            #[cfg(feature = "git")]
             let sent_to_worker = if let Ok(guard) = git_tx.lock()
                 && let Some(ref tx) = *guard
             {
@@ -3061,6 +3229,8 @@ fn run_watcher_thread(
             } else {
                 false
             };
+            #[cfg(not(feature = "git"))]
+            let sent_to_worker = false;
             if !sent_to_worker
                 && let Some(ref root) = tree_root
             {
@@ -3484,11 +3654,11 @@ mod tests {
     /// Suíte empírica `--release` da Fase 6A: mede RSS antes e depois de expandir múltiplas
     /// pastas da sidebar em um repositório grande, ativar gutter diffs + inline blame e dobrar
     /// blocos aninhados (`FoldMap`), validando ausência de vazamento de watches e processos `git`.
+    #[cfg(feature = "git")]
     #[test]
     #[ignore = "benchmark empírico --release executado sob demanda para docs/benchmarks/baseline-phase6a-v0.6.md"]
     fn phase6a_empirical_release_baseline() {
         use koda_core::{Action, CoreEffect, EditorCore, InputEvent, TrustState};
-        use koda_git::GitTrust;
         use koda_text::MonospaceMeasurer;
 
         fn sample_rss_kib() -> (u64, u64) {
@@ -3570,9 +3740,7 @@ mod tests {
         pool.submit(WorkerJob::SetWorkspaceRoot {
             root: repo_root.clone(),
         });
-        pool.submit(WorkerJob::GitSetTrust {
-            trust: GitTrust::Trusted,
-        });
+        pool.submit(WorkerJob::GitSetTrust { trusted: true });
         pool.submit(WorkerJob::FileTreeSetRoot {
             root: repo_root.clone(),
             open_sidebar: true,
@@ -3968,13 +4136,16 @@ mod tests {
         assert_eq!(found.len(), 1);
 
         // Compartilhamento zero-copy `Arc<str>` entre `koda_git::BaseBlob` e `koda_core::BaseBlob`.
-        let git_blob = koda_git::BaseBlob::new("linha 1\nlinha 2\n".to_owned());
-        let core_blob = koda_core::BaseBlob::from_shared_parts(
-            git_blob.text_arc(),
-            git_blob.line_starts_arc(),
-        );
-        assert!(Arc::ptr_eq(&git_blob.text_arc(), &core_blob.text_arc()));
-        assert_eq!(git_blob.as_str(), core_blob.as_str());
+        #[cfg(feature = "git")]
+        {
+            let git_blob = koda_git::BaseBlob::new("linha 1\nlinha 2\n".to_owned());
+            let core_blob = koda_core::BaseBlob::from_shared_parts(
+                git_blob.text_arc(),
+                git_blob.line_starts_arc(),
+            );
+            assert!(Arc::ptr_eq(&git_blob.text_arc(), &core_blob.text_arc()));
+            assert_eq!(git_blob.as_str(), core_blob.as_str());
+        }
 
         pool.shutdown();
     }

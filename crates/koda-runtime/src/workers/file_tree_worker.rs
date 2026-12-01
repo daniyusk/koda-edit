@@ -12,6 +12,7 @@
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
@@ -19,6 +20,7 @@ use ignore::{IncrementalIgnore, WalkBuilder};
 use koda_core::{DirEntryData, path_touches_git_dir};
 
 use crate::CoalescedWaker;
+use crate::ports::TrashAdapter;
 use crate::workers::WorkerEvent;
 
 /// Comandos submetidos pela thread principal ou watcher para `koda-filetree-worker`.
@@ -52,6 +54,7 @@ pub(crate) fn run_file_tree_worker(
     rx: Receiver<FileTreeJob>,
     event_tx: Sender<WorkerEvent>,
     wake: CoalescedWaker,
+    trash: Arc<dyn TrashAdapter>,
 ) {
     let mut workspace_root: Option<PathBuf> = None;
     let mut canon_root: Option<PathBuf> = None;
@@ -156,7 +159,7 @@ pub(crate) fn run_file_tree_worker(
             }
             FileTreeJob::Delete { path, permanent } => {
                 let affected_dir = parent_or_root(&path, workspace_root.as_deref());
-                let res = perform_delete(canon_root.as_deref(), &path, permanent);
+                let res = perform_delete(canon_root.as_deref(), &path, permanent, trash.as_ref());
                 let op = if permanent {
                     CompactString::const_new("delete_permanent")
                 } else {
@@ -375,20 +378,11 @@ pub(crate) fn perform_delete(
     canon_root: Option<&Path>,
     path: &Path,
     permanent: bool,
+    trash: &dyn TrashAdapter,
 ) -> Result<(), String> {
     validate_workspace_target(canon_root, path, true)?;
     if !permanent {
-        #[cfg(feature = "desktop-trash")]
-        {
-            return trash::delete(path).map_err(|e| e.to_string());
-        }
-        #[cfg(not(feature = "desktop-trash"))]
-        {
-            return Err(
-                "OS trash is disabled in this build (compile with feature 'desktop-trash' or use permanent delete)"
-                    .to_owned(),
-            );
-        }
+        return trash.delete_to_trash(path);
     }
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
@@ -473,10 +467,12 @@ mod tests {
         assert!(perform_create_file(Some(&root), &f1).is_ok());
         assert!(perform_create_file(Some(&root), &f1).is_err());
 
+        let unsupported = crate::ports::UnsupportedTrashAdapter;
+
         // 2. Bloqueio incondicional de `.git/**` e path traversal `..`.
         assert!(perform_create_file(Some(&root), &root.join(".git").join("evil")).is_err());
-        assert!(perform_delete(Some(&root), &root.join(".git").join("config"), true).is_err());
-        assert!(perform_delete(Some(&root), &root.join(".git"), false).is_err());
+        assert!(perform_delete(Some(&root), &root.join(".git").join("config"), true, &unsupported).is_err());
+        assert!(perform_delete(Some(&root), &root.join(".git"), false, &unsupported).is_err());
         assert!(perform_create_file(Some(&root), &root.join("..").join("escape.txt")).is_err());
 
         // 3. Rename funciona sem sobrescrever destino existente.
@@ -484,10 +480,12 @@ mod tests {
         assert!(perform_rename(Some(&root), &f1, &f2).is_ok());
         assert!(!f1.exists() && f2.exists());
 
-        // 4. CreateDir + Delete permanente.
+        // 4. CreateDir + Delete permanente + UnsupportedTrashAdapter fail-closed.
         let sub = root.join("subdir");
         assert!(perform_create_dir(Some(&root), &sub).is_ok());
-        assert!(perform_delete(Some(&root), &sub, true).is_ok());
+        assert!(perform_delete(Some(&root), &sub, false, &unsupported).is_err());
+        assert!(sub.exists());
+        assert!(perform_delete(Some(&root), &sub, true, &unsupported).is_ok());
         assert!(!sub.exists());
 
         // 5. Identidade `(dev, ino)` estável no mesmo diretório.

@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/koda-process",
     "crates/koda-text",
@@ -17,14 +17,18 @@ members = [
 
 [workspace.dependencies]
 bitflags = "2"
+compact_str = "0.8"
 crossbeam-channel = "0.5"
 frizbee = { version = "0.13", default-features = false, features = ["std"] }
 ignore = "0.4.35"
 imara-diff = "0.2.0"
 notify = "9.0.0"
+serde_json = { version = "1", features = ["raw_value"] }
 termina = "0.4.0"
+toml-spanner = { version = "1.0.3", default-features = false, features = ["from-toml"] }
 trash = "5.2"
 vte = { version = "0.15.0", default-features = false, features = ["std"] }
+windows-sys = "0.61"
 
 [workspace.package]
 version = "0.1.0"

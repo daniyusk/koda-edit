@@ -12,10 +12,10 @@ workspace = true
 
 [dependencies]
 bitflags = { workspace = true }
-compact_str = "0.8"
+compact_str = { workspace = true }
 frizbee = { workspace = true }
 koda-text = { path = "../koda-text" }
-toml-spanner = { version = "1.0.3", default-features = false, features = ["from-toml"] }
+toml-spanner = { workspace = true }
 
 [dev-dependencies]
 dhat = "0.3"

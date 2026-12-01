@@ -1374,7 +1374,6 @@ dependencies = [
  "bitflags 2.13.2",
  "compact_str",
  "koda-core",
- "koda-git",
  "koda-plugin",
  "koda-render",
  "koda-runtime",
@@ -1383,6 +1382,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "trash",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
@@ -1492,7 +1492,6 @@ dependencies = [
  "libc",
  "notify",
  "serde_json",
- "trash",
  "windows-sys 0.61.2",
 ]
 

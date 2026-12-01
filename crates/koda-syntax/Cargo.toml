@@ -18,7 +18,7 @@ lang-toml = ["dep:tree-sitter-toml-ng"]
 lang-json = ["dep:tree-sitter-json"]
 
 [dependencies]
-compact_str = "0.8"
+compact_str = { workspace = true }
 koda-text = { path = "../koda-text" }
 libloading = { version = "0.8", optional = true }
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "unicode-word-boundary"] }

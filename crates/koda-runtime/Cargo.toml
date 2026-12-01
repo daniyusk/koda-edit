@@ -11,41 +11,42 @@ authors.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["lsp", "git", "syntax", "term"]
+lsp = ["dep:koda-lsp"]
+git = ["dep:koda-git"]
+syntax = ["dep:koda-syntax"]
+term = ["dep:koda-term"]
 dogfood-langs = [
-    "koda-syntax/lang-rust",
-    "koda-syntax/lang-toml",
-    "koda-syntax/lang-json",
+    "syntax",
+    "koda-syntax?/lang-rust",
+    "koda-syntax?/lang-toml",
+    "koda-syntax?/lang-json",
 ]
-wasm-plugins = ["koda-plugin/wasm-plugins"]
-desktop-trash = ["dep:trash"]
 stdio-msgpack = ["koda-plugin/stdio-msgpack"]
-script-luau = ["koda-plugin/script-luau"]
 
 [dependencies]
 bitflags = { workspace = true }
 blake3 = { version = "1", default-features = false, features = ["std"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
-compact_str = "0.8"
+compact_str = { workspace = true }
 crossbeam-channel = { workspace = true }
 frizbee = { workspace = true }
 ignore = { workspace = true }
 koda-core = { path = "../koda-core" }
-koda-git = { path = "../koda-git" }
-koda-lsp = { path = "../koda-lsp" }
+koda-git = { path = "../koda-git", optional = true }
+koda-lsp = { path = "../koda-lsp", optional = true }
 koda-plugin = { path = "../koda-plugin", default-features = false }
-koda-syntax = { path = "../koda-syntax" }
-koda-term = { path = "../koda-term" }
+koda-syntax = { path = "../koda-syntax", optional = true }
+koda-term = { path = "../koda-term", optional = true }
 koda-text = { path = "../koda-text" }
 notify = { workspace = true }
-serde_json = { version = "1", features = ["raw_value"] }
-trash = { workspace = true, optional = true }
+serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",

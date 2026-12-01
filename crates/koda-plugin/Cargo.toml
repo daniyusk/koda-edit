@@ -17,7 +17,7 @@ stdio-msgpack = ["dep:rmp-serde"]
 script-luau = ["dep:mlua"]
 
 [dependencies]
-compact_str = "0.8"
+compact_str = { workspace = true }
 crossbeam-channel = { workspace = true }
 imara-diff = { workspace = true }
 koda-process = { path = "../koda-process", features = ["jsonrpc"] }
@@ -26,9 +26,9 @@ memchr = "2.8"
 mlua = { version = "0.12", default-features = false, features = ["luau"], optional = true }
 rmp-serde = { version = "1.3", optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { workspace = true }
 sha2 = "0.10"
-toml-spanner = { version = "1.0.3", default-features = false, features = ["from-toml"] }
+toml-spanner = { workspace = true }
 wasmi = { version = "2.0.3", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"], optional = true }
 
 [dev-dependencies]

@@ -20,13 +20,11 @@ workspace = true
 
 [features]
 default = []
-wasm-plugins = ["koda-runtime/wasm-plugins"]
-desktop-trash = ["koda-runtime/desktop-trash"]
 
 [dependencies]
-compact_str = "0.8"
+compact_str = { workspace = true }
 koda-core = { path = "../koda-core" }
-koda-runtime = { path = "../koda-runtime", default-features = false }
+koda-runtime = { path = "../koda-runtime", default-features = false, features = ["lsp", "git", "syntax", "term"] }
 koda-text = { path = "../koda-text" }
 termina = { workspace = true }
 
@@ -35,7 +33,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 termina = { workspace = true, features = ["windows-legacy"] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",

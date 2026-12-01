@@ -7,25 +7,36 @@
 //! - [`apply_trust_and_catalog`]: aplicação coordenada de [`DeclarativeCatalog`] e
 //!   [`TrustState`] em [`EditorCore`] e [`WorkerHub`].
 
+#[cfg(feature = "syntax")]
 use core::ops::Range;
+#[cfg(feature = "syntax")]
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use compact_str::CompactString;
+#[cfg(feature = "syntax")]
+use koda_core::HighlightSpan as CoreHighlightSpan;
+#[cfg(feature = "syntax")]
+use koda_core::SyntaxHighlighter;
 use koda_core::{
-    CoreEffect, DeclarativeSnippet, DocumentId, EditorCore, HighlightSpan as CoreHighlightSpan,
-    InputEvent, PickerItem, RegisteredCommand, SyntaxHighlighter, Theme, TrustState,
+    CoreEffect, DeclarativeSnippet, EditorCore, InputEvent, PickerItem, RegisteredCommand, Theme,
+    TrustState,
 };
-use koda_git::GitTrust;
+#[cfg(feature = "syntax")]
+use koda_core::DocumentId;
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, PluginRuntime, WorkspaceTrustState};
+#[cfg(feature = "syntax")]
 use koda_syntax::{HighlightSpan, LanguageRegistration, ParsedTree, ViewportHighlighter};
-use koda_text::{BufferSnapshot, PluginId, TextMeasurer};
+#[cfg(feature = "syntax")]
+use koda_text::BufferSnapshot;
+use koda_text::{PluginId, TextMeasurer};
 
 use crate::{RegisteredPlugin, WorkerHub, WorkerJob};
 
 /// Cache de [`ParsedTree`] na thread principal com consulta efêmera ao `Viewport2D`
 /// (**Camada 4**). Toda árvore substituída ou removida é retornada ao chamador
 /// para envio ao worker via [`WorkerJob::DropSyntaxTree`] (**Camada 6**).
+#[cfg(feature = "syntax")]
 #[derive(Debug, Default)]
 pub struct SyntaxUiCache {
     trees: HashMap<DocumentId, ParsedTree>,
@@ -35,6 +46,7 @@ pub struct SyntaxUiCache {
     scratch: Vec<HighlightSpan>,
 }
 
+#[cfg(feature = "syntax")]
 impl SyntaxUiCache {
     /// Insere ou substitui a [`ParsedTree`] de `doc_id`, retornando a árvore anterior
     /// (caso exista) para descarte assíncrono via [`WorkerJob::DropSyntaxTree`].
@@ -60,6 +72,7 @@ impl SyntaxUiCache {
     }
 }
 
+#[cfg(feature = "syntax")]
 impl SyntaxHighlighter for SyntaxUiCache {
     fn highlight_viewport(
         &mut self,
@@ -166,18 +179,16 @@ pub fn apply_trust_and_catalog(
         TrustState::Trusted => WorkspaceTrustState::Trusted,
         TrustState::StaleConfig => WorkspaceTrustState::StaleConfig,
     };
-    let git_trust = if trust_state.is_trusted() {
-        GitTrust::Trusted
-    } else {
-        GitTrust::Restricted
-    };
-    workers.submit(WorkerJob::GitSetTrust { trust: git_trust });
+    workers.submit(WorkerJob::GitSetTrust {
+        trusted: trust_state.is_trusted(),
+    });
     let effects = editor.dispatch(InputEvent::WorkspaceTrustChanged { state: trust_state }, measurer);
     workers.submit(WorkerJob::SetLspWorkspaceTrust {
         workspace_root,
         trusted: trust_state.is_trusted(),
     });
 
+    #[cfg(feature = "syntax")]
     let mut syntax_regs = Vec::with_capacity(catalog.languages.len());
     for lang in &catalog.languages {
         if !lang.highlights_only {
@@ -187,6 +198,7 @@ pub fn apply_trust_and_catalog(
                 &lang.filenames,
             );
         }
+        #[cfg(feature = "syntax")]
         syntax_regs.push(LanguageRegistration {
             language_id: lang.language_id.clone(),
             extensions: lang.extensions.clone(),
@@ -198,6 +210,7 @@ pub fn apply_trust_and_catalog(
             highlights_only: lang.highlights_only,
         });
     }
+    #[cfg(feature = "syntax")]
     if !syntax_regs.is_empty() {
         workers.submit(WorkerJob::RegisterSyntaxLanguages {
             languages: syntax_regs,

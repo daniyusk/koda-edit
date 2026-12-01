@@ -25,7 +25,6 @@ use koda_core::{
     RegisteredCommand, RenderFrame, SplitAxis, SyntaxHighlighter, SyntaxMode, Theme,
     Tier2IndexingState, TrustState, default_config_toml_template,
 };
-use koda_git::GitTrust;
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, PluginRuntime, WorkspaceTrustState};
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, TextSystem,
@@ -319,7 +318,7 @@ impl KodaApp {
         let mut editor = EditorCore::new();
         editor.config_mut().line_height_px = text_system.metrics().line_height.max(12.0);
 
-        let workers = WorkerHub::start(wake.clone());
+        let workers = WorkerHub::start_with_ports(wake.clone(), crate::ports::desktop_runtime_ports());
 
         // Define a raiz do workspace para o Quick Open (`Ctrl+P`).
         let workspace_root = opts
@@ -1735,12 +1734,9 @@ impl KodaApp {
             TrustState::Trusted => WorkspaceTrustState::Trusted,
             TrustState::StaleConfig => WorkspaceTrustState::StaleConfig,
         };
-        let git_trust = if trust_state.is_trusted() {
-            GitTrust::Trusted
-        } else {
-            GitTrust::Restricted
-        };
-        self.workers.submit(WorkerJob::GitSetTrust { trust: git_trust });
+        self.workers.submit(WorkerJob::GitSetTrust {
+            trusted: trust_state.is_trusted(),
+        });
         self.dispatch_core_event(
             InputEvent::WorkspaceTrustChanged { state: trust_state },
             DirtyFlags::CONTENT,

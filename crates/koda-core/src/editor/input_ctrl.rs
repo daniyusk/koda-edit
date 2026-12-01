@@ -628,8 +628,9 @@ impl EditorCore {
                 let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
                     return;
                 };
-                let fold_col_w = 14.0f32.min(gutter_rect.width * 0.35);
-                if x >= gutter_rect.right() - fold_col_w
+                let metrics = self.chrome_metrics(measurer);
+                let fold_slots = crate::chrome_layout::compute_gutter_slots(&metrics, gutter_rect);
+                if x >= fold_slots.fold_hit_x
                     && self
                         .workspace
                         .document(doc_id)
@@ -831,14 +832,13 @@ impl EditorCore {
                 self.workspace.set_split_ratio(node_id, ratio);
             }
             DragState::BottomDockDivider { area_bounds } => {
-                let scale = if self.is_cell_mode() {
-                    1.0
-                } else {
-                    self.session.config().ui_scale_factor
-                };
-                self.dock
-                    .bottom_dock_mut()
-                    .resize_from_pointer_y(y, area_bounds.bottom(), scale);
+                let metrics =
+                    crate::chrome_layout::ChromeMetrics::from_config(self.session.config(), 1.0);
+                self.dock.bottom_dock_mut().resize_from_pointer_y(
+                    y,
+                    area_bounds.bottom(),
+                    metrics.effective_scale,
+                );
             }
             DragState::TerminalSelection {
                 term_id,

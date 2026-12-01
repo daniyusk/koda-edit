@@ -14,8 +14,12 @@ use koda_core::{
     CompletionOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame, FoldIndicator,
     GitGutterMarkerKind, HoverCardFrame, MiniInputVisual, OverlayFrame, PaneRenderFrame,
     PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, Rgba8, SidebarFrame,
-    SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, Tier2IndexingState,
-    TrustState,
+    SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, TrustState,
+    chrome_layout::{
+        CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX,
+        OVERLAY_CORNER_RADIUS_PX, compute_gutter_slots, compute_sidebar_row_geometry,
+        format_status_bar_segments,
+    },
 };
 use koda_text::VisualSpanKind;
 
@@ -23,23 +27,11 @@ use crate::backend::{RenderError, SurfaceBackend};
 use crate::primitives::{GlyphAtlasKind, GlyphInstance, QuadInstance};
 use crate::text::{FontStyleKey, ShapedGlyph, TextSystem};
 
-/// Margem horizontal interna à direita dos números de linha no gutter (pixels).
-const GUTTER_RIGHT_PADDING_PX: f32 = 8.0;
-
-/// Margem horizontal interna da barra de status (pixels).
-const STATUS_BAR_PADDING_X_PX: f32 = 10.0;
-
 /// Raio sutil dos retângulos de seleção e busca (pixels).
 pub(crate) const SELECTION_CORNER_RADIUS_PX: f32 = 2.0;
 
 /// Raio sutil dos cursores (pixels).
 pub(crate) const CURSOR_CORNER_RADIUS_PX: f32 = 0.5;
-
-/// Raio dos painéis de overlay (pixels).
-const OVERLAY_CORNER_RADIUS_PX: f32 = 6.0;
-
-/// Raio das caixas de entrada e botões dentro de overlays (pixels).
-const CONTROL_CORNER_RADIUS_PX: f32 = 4.0;
 
 /// Comprimento de onda lógico base do *undercurl* SDF (em 1x = `8.0 px`, em 2x = `16.0 px`).
 pub(crate) const BASE_UNDERCURL_WAVELENGTH_PX: f32 = 8.0;
@@ -143,12 +135,12 @@ impl SceneBuilder {
 
         // 0. Barra lateral ortogonal do Explorador de Arquivos (`SidebarDock` — mesmos 2 draw calls).
         if let Some(ref sidebar) = frame.sidebar {
-            self.emit_sidebar(sidebar, text, subpixel_lcd);
+            self.emit_sidebar(sidebar, &frame.chrome, text, subpixel_lcd);
         }
 
         // 1. Painéis folha BSP (texto, gutter, busca, seleções, cursores, scrollbar).
         for pane in &frame.panes {
-            self.emit_pane(pane, frame.divider_color, text, subpixel_lcd);
+            self.emit_pane(pane, &frame.chrome, frame.divider_color, text, subpixel_lcd);
         }
         for term in &frame.terminal_panes {
             self.emit_term_pane(term, text, subpixel_lcd);
@@ -156,12 +148,12 @@ impl SceneBuilder {
 
         // 2. Barras de abas por folha BSP.
         for tab_bar in &frame.tab_bars {
-            self.emit_tab_bar(tab_bar, text, subpixel_lcd);
+            self.emit_tab_bar(tab_bar, &frame.chrome, text, subpixel_lcd);
         }
 
         // 2b. Painel inferior ortogonal de terminais integrados (`BottomDock`).
         if let Some(ref dock) = frame.bottom_dock {
-            self.emit_bottom_dock(dock, frame.divider_color, text, subpixel_lcd);
+            self.emit_bottom_dock(dock, &frame.chrome, frame.divider_color, text, subpixel_lcd);
         }
 
         // 3. Divisores da árvore BSP entre painéis.
@@ -179,7 +171,13 @@ impl SceneBuilder {
 
         // 4. Barra de status inferior.
         if let Some(ref status) = frame.status_bar {
-            self.emit_status_bar(status, frame.divider_color, text, subpixel_lcd);
+            self.emit_status_bar(
+                status,
+                &frame.chrome,
+                frame.divider_color,
+                text,
+                subpixel_lcd,
+            );
         }
 
         // 5. Overlays flutuantes (Find/Replace, Picker, Completion, Hover, SignatureHelp, Rename, FileOpPrompt).
@@ -229,6 +227,7 @@ impl SceneBuilder {
     pub(crate) fn emit_tab_bar(
         &mut self,
         bar: &TabBarFrame,
+        chrome: &ChromeMetrics,
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
@@ -297,9 +296,9 @@ impl SceneBuilder {
 
             // Rótulo da aba (recortado antes do botão `×`).
             let label_clip = Rect::new(
-                tab.rect.x + 8.0,
+                tab.rect.x + chrome.tab_label_inset_x,
                 tab.rect.y,
-                (tab.close_rect.x - tab.rect.x - 10.0).max(0.0),
+                (tab.close_rect.x - tab.rect.x - chrome.tab_close_gap).max(0.0),
                 tab.rect.height,
             );
             if let Some(eff_clip) = clip_rect(label_clip, bar.rect) {
@@ -314,7 +313,7 @@ impl SceneBuilder {
                 };
                 text.shape_into(&self.scratch_left, style, &mut self.shaped_scratch);
                 self.emit_shaped_glyphs(
-                    tab.rect.x + 8.0,
+                    tab.rect.x + chrome.tab_label_inset_x,
                     baseline_y,
                     tab.fg,
                     eff_clip,
@@ -345,6 +344,7 @@ impl SceneBuilder {
     fn emit_pane(
         &mut self,
         pane: &PaneRenderFrame,
+        chrome: &ChromeMetrics,
         divider_color: Rgba8,
         text: &mut TextSystem,
         subpixel_lcd: bool,
@@ -398,7 +398,7 @@ impl SceneBuilder {
             let baseline_y = compute_baseline_y(row.y, row.height, metrics.ascent, metrics.descent);
 
             if row.wrap_subrow == 0 && !pane.gutter_rect.is_empty() {
-                let fold_col_w = 14.0f32.min(pane.gutter_rect.width * 0.35);
+                let fold_slots = compute_gutter_slots(chrome, pane.gutter_rect);
                 self.scratch_left.clear();
                 let _ = write!(self.scratch_left, "{}", row.logical_row.saturating_add(1));
 
@@ -413,8 +413,9 @@ impl SceneBuilder {
                 };
 
                 let num_width = text.shape_into(&self.scratch_left, style, &mut self.shaped_scratch);
-                let num_x = (pane.gutter_rect.right() - fold_col_w - GUTTER_RIGHT_PADDING_PX * 0.5 - num_width)
-                    .max(pane.gutter_rect.x + 2.0);
+                let num_x =
+                    (fold_slots.fold_hit_x - GUTTER_RIGHT_PADDING_PX * 0.5 - num_width)
+                        .max(pane.gutter_rect.x + 2.0);
                 self.emit_shaped_glyphs(
                     num_x,
                     baseline_y,
@@ -431,7 +432,7 @@ impl SceneBuilder {
                         FoldIndicator::Collapsed => "▸",
                     };
                     let ind_w = text.shape_into(glyph, FontStyleKey::default(), &mut self.shaped_scratch);
-                    let ind_x = (pane.gutter_rect.right() - fold_col_w * 0.5 - ind_w * 0.5)
+                    let ind_x = (pane.gutter_rect.right() - fold_slots.fold_col_w * 0.5 - ind_w * 0.5)
                         .max(pane.gutter_rect.x + 2.0);
                     self.emit_shaped_glyphs(
                         ind_x,
@@ -1262,6 +1263,7 @@ impl SceneBuilder {
     fn emit_sidebar(
         &mut self,
         sidebar: &SidebarFrame,
+        chrome: &ChromeMetrics,
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
@@ -1306,11 +1308,10 @@ impl SceneBuilder {
         }
 
         let metrics = text.metrics();
-        let sf = self.scale_factor.max(1.0);
-        let pad_x = (8.0 * sf).round();
-        let indent_step = (14.0 * sf).round();
-        let chevron_slot_w = (16.0 * sf).round();
-        let badge_slot_w = (18.0 * sf).round();
+        let sf = chrome.scale_factor.max(self.scale_factor).max(1.0);
+        let pad_x = chrome.sidebar_pad_x;
+        let indent_step = chrome.sidebar_indent_step;
+        let chevron_slot_w = chrome.sidebar_chevron_w;
 
         // 2. Cabeçalho (título do workspace com `clip_rect` estrito e oclusão de overlays).
         if !sidebar.header_rect.is_empty() && !sidebar.header_title.is_empty() {
@@ -1397,7 +1398,14 @@ impl SceneBuilder {
 
             let baseline_y =
                 compute_baseline_y(row.rect.y, row.rect.height, metrics.ascent, metrics.descent);
-            let item_x = sidebar.list_rect.x + pad_x + f32::from(row.depth) * indent_step;
+            let row_geom = compute_sidebar_row_geometry(
+                chrome,
+                sidebar.list_rect,
+                row.rect,
+                row.depth,
+                row.git_badge.is_some(),
+            );
+            let item_x = row_geom.chevron_x;
 
             // Chevron `▸`/`▾` (pastas) ou marcador de symlink `↪`/`⊗`.
             if row.is_dir || row.is_symlink {
@@ -1422,7 +1430,7 @@ impl SceneBuilder {
             }
 
             // Badge de status Git alinhado à direita (`M`, `A`, `D`, `U`, `!`).
-            let right_reserve = if let Some((badge_ch, badge_color)) = row.git_badge {
+            if let Some((badge_ch, badge_color)) = row.git_badge {
                 let mut tmp = [0u8; 4];
                 let badge_str = badge_ch.encode_utf8(&mut tmp);
                 let bw = text.shape_into(
@@ -1433,7 +1441,7 @@ impl SceneBuilder {
                     },
                     &mut self.shaped_scratch,
                 );
-                let bx = (sidebar.list_rect.right() - pad_x - bw).max(item_x + chevron_slot_w);
+                let bx = (sidebar.list_rect.right() - pad_x - bw).max(row_geom.label_x);
                 self.emit_shaped_glyphs(
                     bx,
                     baseline_y,
@@ -1443,14 +1451,11 @@ impl SceneBuilder {
                     subpixel_lcd,
                     true,
                 );
-                badge_slot_w + pad_x
-            } else {
-                pad_x
-            };
+            }
 
             // Nome do arquivo/pasta com `clip_rect` estrito antes do badge Git.
-            let label_x = item_x + chevron_slot_w;
-            let label_max_w = (sidebar.list_rect.right() - right_reserve - label_x).max(0.0);
+            let label_x = row_geom.label_x;
+            let label_max_w = (row_geom.label_limit_x - label_x).max(0.0);
             if label_max_w > 1.0
                 && let Some(label_clip) = clip_rect(
                     Rect::new(label_x, row.rect.y, label_max_w, row.rect.height),
@@ -1796,6 +1801,7 @@ impl SceneBuilder {
     fn emit_status_bar(
         &mut self,
         status: &StatusBarFrame,
+        chrome: &ChromeMetrics,
         divider_color: Rgba8,
         text: &mut TextSystem,
         subpixel_lcd: bool,
@@ -1828,71 +1834,11 @@ impl SceneBuilder {
         );
         let style_key = FontStyleKey::from_style_attrs(status.style.attrs);
 
-        // Segmento esquerdo: branch Git (passiva) + nome do documento + indicador modificado + chord + indexação Tier 2.
-        self.scratch_left.clear();
-        if let Some(ref branch) = status.git_branch
-            && !branch.is_empty()
-        {
-            let _ = write!(self.scratch_left, "[{branch}]  ");
-        }
-        self.scratch_left.push_str(&status.document_name);
-        if status.is_modified {
-            self.scratch_left.push_str(" *");
-        }
-        if let Some(ref chord) = status.pending_chord {
-            let _ = write!(self.scratch_left, "  [{chord}]");
-        }
-        match &status.indexing_state {
-            Tier2IndexingState::NotApplicable | Tier2IndexingState::Complete => {}
-            Tier2IndexingState::InProgress {
-                indexed_pieces,
-                total_pieces,
-            } => {
-                let _ = write!(
-                    self.scratch_left,
-                    "  Indexing {indexed_pieces}/{total_pieces}"
-                );
-            }
-            Tier2IndexingState::Failed(msg) => {
-                let _ = write!(self.scratch_left, "  Index error: {msg}");
-            }
-        }
-        if !status.diagnostic_counts.is_empty() {
-            let _ = write!(
-                self.scratch_left,
-                "  E:{} W:{}",
-                status.diagnostic_counts.errors, status.diagnostic_counts.warnings
-            );
-        }
-        if let Some(ref lsp) = status.lsp_status
-            && !lsp.is_empty()
-        {
-            let _ = write!(self.scratch_left, "  [{lsp}]");
-        }
-        if let Some(ref link) = status.link_preview
-            && !link.is_empty()
-        {
-            let _ = write!(self.scratch_left, "  -> {link}");
-        }
+        format_status_bar_segments(status, &mut self.scratch_left, &mut self.scratch_right);
 
-        // Segmento direito: posição do cursor + multi-cursor + fim de linha.
-        self.scratch_right.clear();
-        let _ = write!(
-            self.scratch_right,
-            "Ln {}, Col {}",
-            status.cursor_line, status.cursor_col
-        );
-        if status.cursor_count > 1 {
-            let _ = write!(self.scratch_right, " ({} cursors)", status.cursor_count);
-        }
-        let _ = write!(self.scratch_right, "  {}", status.line_ending.label());
-        if !status.syntax_label.is_empty() {
-            let _ = write!(self.scratch_right, "  {}", status.syntax_label);
-        }
-
+        let pad_x = chrome.status_bar_pad_x;
         let right_width = text.shape_into(&self.scratch_right, style_key, &mut self.shaped_scratch);
-        let right_x = (status.rect.right() - STATUS_BAR_PADDING_X_PX - right_width)
-            .max(status.rect.x + STATUS_BAR_PADDING_X_PX);
+        let right_x = (status.rect.right() - pad_x - right_width).max(status.rect.x + pad_x);
         self.emit_shaped_glyphs(
             right_x,
             baseline_y,
@@ -1903,10 +1849,10 @@ impl SceneBuilder {
             true,
         );
 
-        let left_clip_w = (right_x - STATUS_BAR_PADDING_X_PX - status.rect.x).max(0.0);
+        let left_clip_w = (right_x - pad_x - status.rect.x).max(0.0);
         if left_clip_w > 0.0 {
             let left_clip = Rect::new(status.rect.x, status.rect.y, left_clip_w, status.rect.height);
-            let mut cursor_x = status.rect.x + STATUS_BAR_PADDING_X_PX;
+            let mut cursor_x = status.rect.x + pad_x;
 
             // Indicador visual de Workspace Trust (`[⚠ Restricted]` / `[⚠ Stale Config]`),
             // destacado em `warning_fg` ou `error_fg` no mesmo Pass 2 (zero draw call extra).
@@ -1925,7 +1871,7 @@ impl SceneBuilder {
                     subpixel_lcd,
                     true,
                 );
-                cursor_x += badge_w + 12.0;
+                cursor_x += badge_w + chrome.status_bar_badge_gap;
             }
 
             let left_w = text.shape_into(&self.scratch_left, style_key, &mut self.shaped_scratch);
@@ -1949,7 +1895,7 @@ impl SceneBuilder {
 
             // Diagnóstico de erro em `config.toml` destacado em `status.error_fg`.
             if let Some(ref cfg_err) = status.config_error {
-                let err_x = cursor_x + left_w + 16.0;
+                let err_x = cursor_x + left_w + chrome.status_bar_err_gap;
                 if err_x < left_clip.right() {
                     let err_clip = Rect::new(
                         err_x,

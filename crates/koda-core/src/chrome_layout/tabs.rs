@@ -1,0 +1,179 @@
+//! Geometria pura de barras de abas, painéis de texto/gutter e área de status.
+
+use crate::render_frame::Rect;
+
+use super::ChromeMetrics;
+
+/// Geometria resolvida de uma aba individual dentro da barra de abas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TabSlotGeometry {
+    /// Retângulo total da aba em coordenadas de barra.
+    pub tab_rect: Rect,
+    /// Retângulo do botão de fechar `×`.
+    pub close_rect: Rect,
+    /// Retângulo visível recortado para hit-testing da aba.
+    pub clipped_tab: Option<Rect>,
+    /// Retângulo visível recortado para hit-testing do botão `×`.
+    pub clipped_close: Option<Rect>,
+}
+
+/// Geometria de slots da calha de números de linha e do indicador de fold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GutterSlots {
+    /// Largura reservada na borda direita da calha para o indicador de fold (`▾`/`▸`).
+    pub fold_col_w: f32,
+    /// Limite X esquerdo da coluna de clique do indicador de fold (`gutter_rect.right() - fold_col_w`).
+    pub fold_hit_x: f32,
+}
+
+/// Interseção pura de dois retângulos; retorna `None` se vazia.
+#[inline]
+#[must_use]
+pub fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Divide a altura total da janela em `(workspace_rect, status_bar_rect)`.
+#[inline]
+#[must_use]
+pub fn split_workspace_and_status_rects(
+    metrics: &ChromeMetrics,
+    width: f32,
+    height: f32,
+) -> (Rect, Option<Rect>) {
+    let status_h = metrics.status_bar_height;
+    if status_h > 0.0 && height > status_h {
+        let ws_h = height - status_h;
+        (
+            Rect::new(0.0, 0.0, width, ws_h),
+            Some(Rect::new(0.0, ws_h, width, status_h)),
+        )
+    } else {
+        (Rect::new(0.0, 0.0, width, height), None)
+    }
+}
+
+/// Divide um painel BSP em `(tab_bar_rect, content_rect)`.
+#[inline]
+#[must_use]
+pub fn split_pane_tab_bar_rect(metrics: &ChromeMetrics, pane_rect: Rect) -> (Option<Rect>, Rect) {
+    let tb_h = metrics.tab_bar_height;
+    if tb_h > 0.0 && pane_rect.height > tb_h + metrics.tab_bar_min_body_h {
+        (
+            Some(Rect::new(pane_rect.x, pane_rect.y, pane_rect.width, tb_h)),
+            Rect::new(
+                pane_rect.x,
+                pane_rect.y + tb_h,
+                pane_rect.width,
+                pane_rect.height - tb_h,
+            ),
+        )
+    } else {
+        (None, pane_rect)
+    }
+}
+
+/// Divide o retângulo do painel inferior em `(tab_bar_rect, terminal_rect)`.
+#[inline]
+#[must_use]
+pub fn split_bottom_dock_rects(metrics: &ChromeMetrics, dock_rect: Rect) -> (Rect, Rect) {
+    let tab_h = metrics.bottom_dock_tab_h;
+    if dock_rect.height > tab_h + metrics.bottom_dock_min_body_h {
+        (
+            Rect::new(dock_rect.x, dock_rect.y, dock_rect.width, tab_h),
+            Rect::new(
+                dock_rect.x,
+                dock_rect.y + tab_h,
+                dock_rect.width,
+                dock_rect.height - tab_h,
+            ),
+        )
+    } else {
+        (
+            Rect::new(dock_rect.x, dock_rect.y, dock_rect.width, 0.0),
+            dock_rect,
+        )
+    }
+}
+
+/// Subdivide a área de conteúdo do editor em `(gutter_rect, text_rect, scrollbar_rect)`.
+#[must_use]
+pub fn compute_pane_sub_rects(
+    metrics: &ChromeMetrics,
+    content_rect: Rect,
+    total_logical_lines: u32,
+) -> (Rect, Rect, Option<Rect>) {
+    let sb_w = metrics.scrollbar_width;
+    let (body_w, scrollbar_rect) = if sb_w > 0.0 && content_rect.width > sb_w + metrics.pane_min_body_w
+    {
+        let bw = content_rect.width - sb_w;
+        (
+            bw,
+            Some(Rect::new(
+                content_rect.x + bw,
+                content_rect.y,
+                sb_w,
+                content_rect.height,
+            )),
+        )
+    } else {
+        (content_rect.width, None)
+    };
+
+    let digits = total_logical_lines.max(1).ilog10().saturating_add(1).max(3);
+    let desired_gutter = (digits as f32) * metrics.cell_w + metrics.gutter_padding * 2.0;
+    let gutter_w = desired_gutter.min(body_w * 0.4).floor();
+    let gutter_rect = Rect::new(content_rect.x, content_rect.y, gutter_w, content_rect.height);
+    let text_rect = Rect::new(
+        content_rect.x + gutter_w,
+        content_rect.y,
+        (body_w - gutter_w).max(0.0),
+        content_rect.height,
+    );
+    (gutter_rect, text_rect, scrollbar_rect)
+}
+
+/// Calcula largura e fronteira da coluna de indicador de fold na calha.
+#[inline]
+#[must_use]
+pub fn compute_gutter_slots(metrics: &ChromeMetrics, gutter_rect: Rect) -> GutterSlots {
+    let fold_col_w = metrics
+        .gutter_fold_col_max_w
+        .min(gutter_rect.width * 0.35);
+    GutterSlots {
+        fold_col_w,
+        fold_hit_x: gutter_rect.right() - fold_col_w,
+    }
+}
+
+/// Calcula geometria de uma aba em passagem única para renderização e `HitLayout`.
+#[must_use]
+pub fn compute_tab_slot(
+    metrics: &ChromeMetrics,
+    bar_rect: Rect,
+    x: f32,
+    label_chars: usize,
+) -> TabSlotGeometry {
+    let tab_w = ((label_chars as f32) * metrics.tab_cell_w
+        + metrics.tab_pad_x * 2.0
+        + metrics.tab_close_w)
+        .clamp(metrics.tab_min_w, metrics.tab_max_w)
+        .round();
+    let tab_rect = Rect::new(x, bar_rect.y, tab_w, bar_rect.height);
+    let close_rect = Rect::new(
+        tab_rect.right() - metrics.tab_close_w - metrics.tab_close_right_margin,
+        bar_rect.y + (bar_rect.height - metrics.tab_close_w).max(0.0) * 0.5,
+        metrics.tab_close_w,
+        metrics.tab_close_w.min(bar_rect.height),
+    );
+    TabSlotGeometry {
+        tab_rect,
+        close_rect,
+        clipped_tab: intersect_rect(tab_rect, bar_rect),
+        clipped_close: intersect_rect(close_rect, bar_rect),
+    }
+}

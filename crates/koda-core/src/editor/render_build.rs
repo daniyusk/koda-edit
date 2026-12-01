@@ -12,8 +12,13 @@ use koda_text::{
 };
 
 use crate::arena::{ArenaKey, PaneId, TermId, ViewId};
+use crate::chrome_layout::{
+    ChromeMetrics, compute_card_bounds, compute_completion_bounds, compute_find_overlay_geometry,
+    compute_pane_sub_rects, compute_picker_overlay_geometry, compute_rename_bounds,
+    compute_sidebar_chrome, compute_sidebar_row_geometry, compute_tab_slot,
+    split_bottom_dock_rects, split_pane_tab_bar_rect, split_workspace_and_status_rects,
+};
 use crate::completion::MAX_COMPLETION_VISIBLE_ROWS;
-use crate::config::EditorConfig;
 use crate::git::{
     GIT_STATUS_ADDED, GIT_STATUS_CONFLICT, GIT_STATUS_DELETED, GIT_STATUS_MODIFIED,
     GIT_STATUS_RENAMED, GIT_STATUS_UNTRACKED, GitHeadInfo, GitHunkKind, GitStatusIndex,
@@ -38,13 +43,8 @@ use crate::theme::{Rgba8, Style, Theme, ThemeRole};
 use crate::workspace::{PaneItem, PaneLayout, Workspace};
 
 use super::EditorCore;
-use super::dock_state::{TERM_PAD_X_GUI, TERM_PAD_Y_GUI};
 use super::scratch::FrameScratch;
 
-/// Altura mínima do thumb da scrollbar vertical em pixels.
-const MIN_SCROLLBAR_THUMB_PX: f32 = 24.0;
-/// Altura mínima do thumb da scrollbar da barra lateral em pixels.
-const SIDEBAR_MIN_THUMB_PX: f32 = 24.0;
 /// Máximo de linhas visíveis no card de hover LSP.
 const MAX_HOVER_LINES: usize = 16;
 /// Máximo de caracteres por linha nos cards de hover / signature help.
@@ -97,18 +97,21 @@ impl EditorCore {
     ) {
         let width = viewport_px.0.max(0.0);
         let height = viewport_px.1.max(0.0);
+        let metrics = self.chrome_metrics(measurer);
         self.input.set_viewport_px((width, height));
         self.input.hit_layout_mut().clear();
         let recycled_status = out.status_bar.take();
         self.scratch.recycle_render_frame(out);
+        out.chrome = metrics;
 
-        let (workspace_rect, status_rect) = self.split_workspace_and_status_rects(width, height);
+        let (workspace_rect, status_rect) =
+            split_workspace_and_status_rects(&metrics, width, height);
         let bsp_root = self
             .workspace
             .root_node()
             .and_then(|id| self.workspace.bsp_node(id).copied());
-        let pane_divider_px = self.session.config().pane_divider_px;
-        let ui_scale_factor = self.session.config().ui_scale_factor;
+        let pane_divider_px = metrics.pane_divider;
+        let ui_scale_factor = metrics.scale_factor;
         let sidebar_dock = self.dock.sidebar_dock();
         let (
             sidebar_rect,
@@ -132,7 +135,7 @@ impl EditorCore {
         };
 
         out.sidebar = if let (Some(sb_rect), Some(div_rect)) = (sidebar_rect, sidebar_divider_rect) {
-            Some(self.build_sidebar_frame(sb_rect, div_rect, workspace_rect, measurer))
+            Some(self.build_sidebar_frame(&metrics, sb_rect, div_rect, workspace_rect, measurer))
         } else {
             self.input.hit_layout_mut().set_sidebar_bounds(None);
             None
@@ -155,10 +158,10 @@ impl EditorCore {
             let layout = self.scratch.pane_layout_at(idx);
             let is_focused = active_pane == Some(layout.pane_id)
                 && !matches!(focus, FocusTarget::Sidebar | FocusTarget::Overlay);
-            let (tab_bar_opt, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
+            let (tab_bar_opt, content_rect) = split_pane_tab_bar_rect(&metrics, layout.rect);
             if let Some(tb_rect) = tab_bar_opt
                 && let Some(tab_bar) =
-                    self.build_tab_bar_frame(layout.pane_id, is_focused, tb_rect, measurer)
+                    self.build_tab_bar_frame(&metrics, layout.pane_id, is_focused, tb_rect)
             {
                 out.tab_bars.push(tab_bar);
             }
@@ -166,6 +169,7 @@ impl EditorCore {
             match layout.item {
                 PaneItem::Editor(view_id) => {
                     if let Some((pane_frame, primary_pt)) = self.build_pane_frame(
+                        &metrics,
                         layout,
                         content_rect,
                         is_focused,
@@ -184,11 +188,11 @@ impl EditorCore {
                         FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t) if t == term_id
                     );
                     out.terminal_panes.push(self.build_term_pane_frame(
+                        &metrics,
                         term_id,
                         Some(layout.pane_id),
                         content_rect,
                         term_focus,
-                        measurer,
                     ));
                 }
             }
@@ -204,14 +208,14 @@ impl EditorCore {
                 (workspace_rect.right() - right_x).max(0.0),
                 workspace_rect.height,
             );
-            self.build_bottom_dock_frame(bd_rect, bd_div_rect, area_bounds, measurer)
+            self.build_bottom_dock_frame(&metrics, bd_rect, bd_div_rect, area_bounds)
         } else {
             None
         };
 
         out.status_bar =
             status_rect.map(|rect| self.build_status_bar(rect, active_cursor_point, recycled_status));
-        self.build_overlays_into(bsp_rect, workspace_rect, measurer, &mut out.overlays);
+        self.build_overlays_into(&metrics, bsp_rect, workspace_rect, measurer, &mut out.overlays);
 
         out.viewport_px = (width, height);
         out.clear_color = self.session.theme().bg_or_fg(ThemeRole::EditorBg);
@@ -222,19 +226,20 @@ impl EditorCore {
     pub fn active_cursor_ime_rect(&mut self, measurer: &dyn TextMeasurer) -> Option<Rect> {
         let active_pane = self.workspace.active_pane()?;
         let (width, height) = self.input.viewport_px();
-        let (workspace_rect, _) = self.split_workspace_and_status_rects(width, height);
+        let metrics = self.chrome_metrics(measurer);
+        let (workspace_rect, _) = split_workspace_and_status_rects(&metrics, width, height);
         let (layouts, _) = self
             .workspace
-            .layout_panes(workspace_rect, self.session.config().pane_divider_px);
+            .layout_panes(workspace_rect, metrics.pane_divider);
         let layout = layouts.into_iter().find(|l| l.pane_id == active_pane)?;
         let view_id = layout.view_id()?;
-        let (_, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
+        let (_, content_rect) = split_pane_tab_bar_rect(&metrics, layout.rect);
         let doc_id = self.workspace.view(view_id)?.doc_id();
         let total_lines = self.workspace.document(doc_id)?.buffer().line_count();
-        let (_, text_rect, _) = self.pane_sub_rects(content_rect, total_lines, measurer);
+        let (_, text_rect, _) = compute_pane_sub_rects(&metrics, content_rect, total_lines);
 
-        let lh = self.session.config().line_height_px.max(1.0);
-        let cursor_w = self.session.config().cursor_width_px;
+        let lh = metrics.line_height;
+        let cursor_w = metrics.cursor_width;
         let view = self.workspace.view_mut(view_id)?;
         let head = view.selections.primary().head;
         let dp = view.buffer_to_display_nonblocking(head, measurer).ok()?;
@@ -245,12 +250,11 @@ impl EditorCore {
 
     fn build_tab_bar_frame(
         &mut self,
+        metrics: &ChromeMetrics,
         pane_id: PaneId,
         is_focused: bool,
         rect: Rect,
-        measurer: &dyn TextMeasurer,
     ) -> Option<TabBarFrame> {
-        let cell_mode = self.is_cell_mode();
         let workspace = &self.workspace;
         let theme = self.session.theme();
         let terminals = self.dock.terminals();
@@ -269,28 +273,6 @@ impl EditorCore {
         let border = theme.bg_or_fg(ThemeRole::PaneDivider);
 
         hit_layout.push_tab(rect, HitTarget::TabBar { pane_id });
-
-        let cell_w = if cell_mode {
-            1.0
-        } else {
-            measurer.nominal_cell_width().max(6.0)
-        };
-        let pad_x = if cell_mode { 1.0 } else { (cell_w * 1.4).round() };
-        let close_w = if cell_mode {
-            2.0
-        } else {
-            (cell_w * 2.2).max(18.0).round()
-        };
-        let min_tab_w = if cell_mode {
-            10.0
-        } else {
-            (cell_w * 12.0).max(96.0).round()
-        };
-        let max_tab_w = if cell_mode {
-            28.0
-        } else {
-            (cell_w * 28.0).max(220.0).round()
-        };
 
         let mut tab_bar = scratch.take_tab_bar(pane_id);
         tab_bar.is_focused = is_focused;
@@ -326,29 +308,20 @@ impl EditorCore {
             };
 
             let label_chars = title_cow.chars().count() + usize::from(is_modified) * 2;
-            let tab_w = ((label_chars as f32) * cell_w + pad_x * 2.0 + close_w)
-                .clamp(min_tab_w, max_tab_w)
-                .round();
-            let tab_rect = Rect::new(x, rect.y, tab_w, rect.height);
-            let close_rect = Rect::new(
-                tab_rect.right() - close_w - 4.0,
-                rect.y + (rect.height - close_w).max(0.0) * 0.5,
-                close_w,
-                close_w.min(rect.height),
-            );
+            let slot = compute_tab_slot(metrics, rect, x, label_chars);
             let is_active = index == active_tab;
 
-            if let Some(vis_tab) = intersect_rect(tab_rect, rect) {
+            if let Some(vis_tab) = slot.clipped_tab {
                 hit_layout.push_tab(
                     vis_tab,
                     HitTarget::TabItem {
                         pane_id,
                         tab_index: index,
-                        rect: tab_rect,
+                        rect: slot.tab_rect,
                     },
                 );
             }
-            if let Some(vis_close) = intersect_rect(close_rect, rect) {
+            if let Some(vis_close) = slot.clipped_close {
                 hit_layout.push_tab(
                     vis_close,
                     HitTarget::TabClose {
@@ -366,8 +339,8 @@ impl EditorCore {
                 TabItemVisual {
                     index,
                     item: pane_item,
-                    rect: tab_rect,
-                    close_rect,
+                    rect: slot.tab_rect,
+                    close_rect: slot.close_rect,
                     title: CompactString::new(&title_cow),
                     is_modified,
                     is_active,
@@ -377,14 +350,14 @@ impl EditorCore {
             };
             item.index = index;
             item.item = pane_item;
-            item.rect = tab_rect;
-            item.close_rect = close_rect;
+            item.rect = slot.tab_rect;
+            item.close_rect = slot.close_rect;
             item.is_modified = is_modified;
             item.is_active = is_active;
             item.bg = if is_active { active_bg } else { bar_bg };
             item.fg = if is_active { active_fg } else { inactive_fg };
             tab_bar.tabs.push(item);
-            x += tab_w;
+            x += slot.tab_rect.width;
         }
 
         Some(tab_bar)
@@ -392,6 +365,7 @@ impl EditorCore {
 
     fn build_pane_frame<'s>(
         &mut self,
+        metrics: &ChromeMetrics,
         layout: PaneLayout,
         content_rect: Rect,
         is_focused: bool,
@@ -406,9 +380,9 @@ impl EditorCore {
             (doc.revision(), doc.buffer().line_count())
         };
         let (gutter_rect, text_rect, scrollbar_track) =
-            self.pane_sub_rects(content_rect, total_logical_lines, measurer);
-        let lh = self.session.config().line_height_px.max(1.0);
-        let cursor_w = self.session.config().cursor_width_px.max(1.0);
+            compute_pane_sub_rects(metrics, content_rect, total_logical_lines);
+        let lh = metrics.line_height;
+        let cursor_w = metrics.cursor_width;
         let theme = self.session.theme();
 
         let editor_fg_style = theme.style(ThemeRole::EditorFg);
@@ -880,7 +854,7 @@ impl EditorCore {
             };
 
             let thumb_h = (thumb_frac * track.height).clamp(
-                MIN_SCROLLBAR_THUMB_PX.min(track.height),
+                metrics.min_scrollbar_thumb.min(track.height),
                 track.height,
             );
             let thumb_y = track.y + ratio * (track.height - thumb_h).max(0.0);
@@ -965,68 +939,43 @@ impl EditorCore {
 
     fn build_overlays_into(
         &mut self,
+        metrics: &ChromeMetrics,
         bsp_rect: Rect,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
         overlays: &mut Vec<OverlayFrame>,
     ) {
         if self.find.is_open()
-            && let Some(find_overlay) = self.build_find_overlay(bsp_rect, measurer)
+            && let Some(find_overlay) = self.build_find_overlay(metrics, bsp_rect, measurer)
         {
             overlays.push(OverlayFrame::FindReplace(find_overlay));
         }
 
-        if let Some(picker_overlay) = self.build_picker_overlay(workspace_rect, measurer) {
+        if let Some(picker_overlay) = self.build_picker_overlay(metrics, workspace_rect, measurer) {
             overlays.push(OverlayFrame::Picker(picker_overlay));
         }
 
-        if let Some(prompt_overlay) = self.build_file_op_prompt_overlay(workspace_rect, measurer) {
+        if let Some(prompt_overlay) =
+            self.build_file_op_prompt_overlay(metrics, workspace_rect, measurer)
+        {
             overlays.push(prompt_overlay);
         }
 
-        self.push_lsp_overlays(bsp_rect, measurer, overlays);
+        self.push_lsp_overlays(metrics, bsp_rect, measurer, overlays);
     }
 
     fn build_find_overlay(
         &mut self,
+        metrics: &ChromeMetrics,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<FindReplaceOverlayFrame> {
-        let cell_mode = self.is_cell_mode();
-        let (min_w, min_h) = if cell_mode { (40.0, 4.0) } else { (180.0, 60.0) };
-        if workspace_rect.width < min_w || workspace_rect.height < min_h {
-            return None;
-        }
-        let config = self.session.config();
-        let theme = self.session.theme();
-        let lh = if cell_mode {
-            1.0
-        } else {
-            config.line_height_px.max(16.0)
-        };
-        let row_h = if cell_mode { 1.0 } else { (lh + 8.0).round() };
-        let pad = if cell_mode { 1.0 } else { 8.0 };
-        let gap = if cell_mode { 1.0 } else { 6.0 };
         let find = self.find.state();
         let show_replace = find.show_replace;
-        let panel_w = if cell_mode {
-            (workspace_rect.width - 4.0).clamp(36.0, 64.0).round()
-        } else {
-            (workspace_rect.width - 24.0).clamp(260.0, 520.0).round()
-        };
-        let panel_h = if show_replace {
-            pad * 2.0 + row_h * 2.0 + gap
-        } else {
-            pad * 2.0 + row_h
-        };
-        let panel_x = if cell_mode {
-            (workspace_rect.right() - panel_w - 1.0).max(workspace_rect.x + 1.0)
-        } else {
-            (workspace_rect.right() - panel_w - 18.0).max(workspace_rect.x + 8.0)
-        };
-        let panel_y = workspace_rect.y + config.tab_bar_height_px + if cell_mode { 0.0 } else { 8.0 };
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
+        let geom = compute_find_overlay_geometry(metrics, workspace_rect, show_replace)?;
+        let bounds = geom.bounds;
 
+        let theme = self.session.theme();
         let bg = theme.bg_or_fg(ThemeRole::OverlayBg);
         let border = theme.style(ThemeRole::OverlayBorder).fg;
         let active_border = theme.style(ThemeRole::TabAccent).fg;
@@ -1041,35 +990,14 @@ impl EditorCore {
         let hit_layout = self.input.hit_layout_mut();
         hit_layout.push_overlay(bounds, HitTarget::OverlayPanel);
 
-        let btn_h = row_h;
-        let btn_w = if cell_mode {
-            2.0
-        } else {
-            (lh * 1.4).max(26.0).round()
-        };
-        let counter_w = if cell_mode {
-            8.0
-        } else {
-            (lh * 4.4).max(76.0).round()
-        };
-        let right_controls_w = counter_w + btn_w * 5.0 + gap * 5.0;
-        let query_w = (panel_w - pad * 2.0 - right_controls_w - gap).max(if cell_mode {
-            8.0
-        } else {
-            90.0
-        });
-
-        let row1_y = panel_y + pad;
-        let query_box = Rect::new(panel_x + pad, row1_y, query_w, row_h);
         let query_focused = focus == FocusTarget::Overlay
             && active_overlay == Some(ActiveOverlay::FindReplace)
             && find.focused_field == FindField::Query;
         let query_input = build_mini_input_visual_with(
             theme,
-            config,
-            cell_mode,
+            metrics,
             &find.query,
-            query_box,
+            geom.query_box,
             query_focused,
             input_bg,
             if query_focused { active_border } else { border },
@@ -1085,7 +1013,7 @@ impl EditorCore {
             },
         );
 
-        let counter_rect = Rect::new(query_box.right() + gap, row1_y, counter_w, row_h);
+        let counter_rect = geom.counter_rect;
         let counter_text = find.counter_label();
         let counter_fg = if find.regex_error.is_some() {
             error_fg
@@ -1094,7 +1022,6 @@ impl EditorCore {
         };
 
         let mut buttons = Vec::with_capacity(7);
-        let mut bx = counter_rect.right() + gap;
         let row1_btns = [
             (OverlayButtonId::FindCaseSensitive, "Aa", find.case_sensitive),
             (OverlayButtonId::FindRegex, ".*", find.use_regex),
@@ -1102,8 +1029,7 @@ impl EditorCore {
             (OverlayButtonId::FindNext, "↓", false),
             (OverlayButtonId::FindClose, "×", false),
         ];
-        for (id, label, active) in row1_btns {
-            let r = Rect::new(bx, row1_y, btn_w, btn_h);
+        for ((id, label, active), r) in row1_btns.into_iter().zip(geom.row1_buttons) {
             hit_layout.push_overlay(r, HitTarget::OverlayButton(id));
             buttons.push(OverlayButtonVisual {
                 id,
@@ -1114,31 +1040,15 @@ impl EditorCore {
                 border_color: if active { active_border } else { border },
                 fg,
             });
-            bx += btn_w + gap;
         }
 
-        let replace_input = if show_replace {
-            let row2_y = row1_y + row_h + gap;
-            let repl_btn_w = if cell_mode {
-                7.0
-            } else {
-                (lh * 3.5).max(62.0).round()
-            };
-            let all_btn_w = if cell_mode {
-                3.0
-            } else {
-                (lh * 2.2).max(40.0).round()
-            };
-            let repl_input_w = (panel_w - pad * 2.0 - repl_btn_w - all_btn_w - gap * 2.0)
-                .max(if cell_mode { 8.0 } else { 90.0 });
-            let repl_box = Rect::new(panel_x + pad, row2_y, repl_input_w, row_h);
+        let replace_input = if let Some((repl_box, r1, r2)) = geom.replace_row {
             let repl_focused = focus == FocusTarget::Overlay
                 && active_overlay == Some(ActiveOverlay::FindReplace)
                 && find.focused_field == FindField::Replace;
             let visual = build_mini_input_visual_with(
                 theme,
-                config,
-                cell_mode,
+                metrics,
                 &find.replace,
                 repl_box,
                 repl_focused,
@@ -1156,8 +1066,6 @@ impl EditorCore {
                 },
             );
 
-            let r1 = Rect::new(repl_box.right() + gap, row2_y, repl_btn_w, btn_h);
-            let r2 = Rect::new(r1.right() + gap, row2_y, all_btn_w, btn_h);
             hit_layout.push_overlay(r1, HitTarget::OverlayButton(OverlayButtonId::ReplaceCurrent));
             hit_layout.push_overlay(r2, HitTarget::OverlayButton(OverlayButtonId::ReplaceAll));
             buttons.push(OverlayButtonVisual {
@@ -1199,50 +1107,20 @@ impl EditorCore {
 
     fn build_picker_overlay(
         &mut self,
+        metrics: &ChromeMetrics,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<crate::render_frame::PickerOverlayFrame> {
         let picker = self.overlays.picker()?;
-        let cell_mode = self.is_cell_mode();
-        let (min_w, min_h) = if cell_mode { (36.0, 6.0) } else { (200.0, 100.0) };
-        if workspace_rect.width < min_w || workspace_rect.height < min_h {
-            return None;
-        }
-
-        let config = self.session.config();
-        let theme = self.session.theme();
-        let lh = if cell_mode {
-            1.0
-        } else {
-            config.line_height_px.max(16.0)
-        };
-        let input_h = if cell_mode { 1.0 } else { (lh + 10.0).round() };
-        let item_h = if cell_mode { 1.0 } else { (lh + 6.0).round() };
-        let pad = if cell_mode { 1.0 } else { 8.0 };
         let visible_count = picker
             .items
             .len()
             .saturating_sub(picker.scroll_offset)
             .min(PickerState::MAX_VISIBLE_ROWS);
+        let geom = compute_picker_overlay_geometry(metrics, workspace_rect, visible_count)?;
+        let bounds = geom.bounds;
 
-        let list_gap = if cell_mode { 1.0 } else { 6.0 };
-        let panel_w = if cell_mode {
-            (workspace_rect.width - 8.0).clamp(32.0, 72.0).round()
-        } else {
-            (workspace_rect.width - 40.0).clamp(280.0, 640.0).round()
-        };
-        let panel_h = (pad * 2.0
-            + input_h
-            + if visible_count > 0 {
-                list_gap + (visible_count as f32) * item_h
-            } else {
-                0.0
-            })
-        .min((workspace_rect.height - if cell_mode { 2.0 } else { 24.0 }).max(3.0));
-        let panel_x = (workspace_rect.x + (workspace_rect.width - panel_w) * 0.5).round();
-        let panel_y = (workspace_rect.y + if cell_mode { 1.0 } else { 36.0 }).round();
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
-
+        let theme = self.session.theme();
         let bg = theme.bg_or_fg(ThemeRole::OverlayBg);
         let border = theme.style(ThemeRole::OverlayBorder).fg;
         let active_border = theme.style(ThemeRole::TabAccent).fg;
@@ -1256,24 +1134,11 @@ impl EditorCore {
         hit_layout.push_overlay(workspace_rect, HitTarget::PickerBackdrop);
         hit_layout.push_overlay(bounds, HitTarget::OverlayPanel);
 
-        let status_w = if cell_mode {
-            12.0
-        } else {
-            (lh * 5.0).max(88.0).round()
-        };
-        let input_box = Rect::new(
-            panel_x + pad,
-            panel_y + pad,
-            (panel_w - pad * 2.0 - status_w - if cell_mode { 1.0 } else { 6.0 })
-                .max(if cell_mode { 10.0 } else { 120.0 }),
-            input_h,
-        );
         let input_visual = build_mini_input_visual_with(
             theme,
-            config,
-            cell_mode,
+            metrics,
             &picker.input,
-            input_box,
+            geom.input_box,
             true,
             input_bg,
             active_border,
@@ -1288,18 +1153,11 @@ impl EditorCore {
             },
         );
 
-        let status_rect = Rect::new(
-            input_box.right() + if cell_mode { 1.0 } else { 6.0 },
-            panel_y + pad,
-            status_w,
-            input_h,
-        );
-
         let mut frame = self.scratch.take_picker_overlay(picker.kind, input_visual);
         frame.bounds = bounds;
         frame.bg = bg;
         frame.border_color = border;
-        frame.status_rect = status_rect;
+        frame.status_rect = geom.status_rect;
         frame.status_fg = detail_fg;
         frame.status_text = if picker.indexing {
             format_compact!("Indexing ({})", picker.total_candidates)
@@ -1307,17 +1165,16 @@ impl EditorCore {
             format_compact!("{}/{}", picker.items.len(), picker.total_candidates)
         };
 
-        let list_y = input_box.bottom() + list_gap;
         for row_i in 0..visible_count {
             let abs_idx = picker.scroll_offset + row_i;
             let Some(item) = picker.items.get(abs_idx) else {
                 break;
             };
             let item_rect = Rect::new(
-                panel_x + pad,
-                list_y + (row_i as f32) * item_h,
-                panel_w - pad * 2.0,
-                item_h,
+                geom.item_x,
+                geom.list_y + (row_i as f32) * geom.item_h,
+                geom.item_w,
+                geom.item_h,
             );
             if item_rect.bottom() > bounds.bottom() {
                 break;
@@ -1466,130 +1323,37 @@ impl EditorCore {
         }
     }
 
-    fn split_workspace_and_status_rects(&self, width: f32, height: f32) -> (Rect, Option<Rect>) {
-        let status_h = self.session.config().status_bar_height_px.max(0.0);
-        if status_h > 0.0 && height > status_h {
-            let ws_h = height - status_h;
-            (
-                Rect::new(0.0, 0.0, width, ws_h),
-                Some(Rect::new(0.0, ws_h, width, status_h)),
-            )
-        } else {
-            (Rect::new(0.0, 0.0, width, height), None)
-        }
-    }
-
-    pub(crate) fn split_pane_tab_bar_rect(&self, pane_rect: Rect) -> (Option<Rect>, Rect) {
-        let tb_h = self.session.config().tab_bar_height_px.max(0.0);
-        if tb_h > 0.0 && pane_rect.height > tb_h + 10.0 {
-            (
-                Some(Rect::new(pane_rect.x, pane_rect.y, pane_rect.width, tb_h)),
-                Rect::new(
-                    pane_rect.x,
-                    pane_rect.y + tb_h,
-                    pane_rect.width,
-                    pane_rect.height - tb_h,
-                ),
-            )
-        } else {
-            (None, pane_rect)
-        }
-    }
-
-    pub(crate) fn pane_sub_rects(
-        &self,
-        content_rect: Rect,
-        total_logical_lines: u32,
-        measurer: &dyn TextMeasurer,
-    ) -> (Rect, Rect, Option<Rect>) {
-        let config = self.session.config();
-        let sb_w = config.scrollbar_width_px.max(0.0);
-        let min_body_w = if self.is_cell_mode() { 10.0 } else { 40.0 };
-        let (body_w, scrollbar_rect) = if sb_w > 0.0 && content_rect.width > sb_w + min_body_w {
-            let bw = content_rect.width - sb_w;
-            (
-                bw,
-                Some(Rect::new(
-                    content_rect.x + bw,
-                    content_rect.y,
-                    sb_w,
-                    content_rect.height,
-                )),
-            )
-        } else {
-            (content_rect.width, None)
-        };
-
-        let digits = total_logical_lines.max(1).ilog10().saturating_add(1).max(3);
-        let cell_w = measurer.nominal_cell_width().max(1.0);
-        let desired_gutter = (digits as f32) * cell_w + config.gutter_padding_px * 2.0;
-        let gutter_w = desired_gutter.min(body_w * 0.4).floor();
-        let gutter_rect = Rect::new(content_rect.x, content_rect.y, gutter_w, content_rect.height);
-        let text_rect = Rect::new(
-            content_rect.x + gutter_w,
-            content_rect.y,
-            (body_w - gutter_w).max(0.0),
-            content_rect.height,
-        );
-        (gutter_rect, text_rect, scrollbar_rect)
-    }
-
     pub(crate) fn build_sidebar_frame(
         &mut self,
+        metrics: &ChromeMetrics,
         sidebar_rect: Rect,
         divider_rect: Rect,
         workspace_bounds: Rect,
         measurer: &dyn TextMeasurer,
     ) -> SidebarFrame {
-        let cell_mode = self.is_cell_mode();
         let focus = self.input.focus();
         let is_dragging_thumb = matches!(
             self.input.drag_state(),
             Some(crate::hit_test::DragState::SidebarScrollbarThumb { .. })
         );
         let theme = self.session.theme();
-        let config = self.session.config();
-        let sf = config.ui_scale_factor.max(1.0);
-        let header_h = if cell_mode {
-            1.0
-        } else {
-            config.tab_bar_height_px.max(26.0 * sf).round()
-        };
-        let header_rect = Rect::new(
-            sidebar_rect.x,
-            sidebar_rect.y,
-            sidebar_rect.width,
-            header_h.min(sidebar_rect.height),
-        );
-
-        let pad = if cell_mode { 1.0 } else { (6.0 * sf).round() };
-        let mut list_top = header_rect.bottom();
+        let filter_active = self.dock.file_tree().is_filter_active();
+        let total_rows = self.dock.file_tree().display_row_count();
+        let sb_geom = compute_sidebar_chrome(metrics, sidebar_rect, filter_active, total_rows);
 
         let hit_layout = self.input.hit_layout_mut();
         hit_layout.set_sidebar_bounds(Some(sidebar_rect));
         hit_layout.push_sidebar(sidebar_rect, HitTarget::SidebarArea);
         hit_layout.push_sidebar_divider(divider_rect, workspace_bounds);
 
-        let filter_input = if self.dock.file_tree().is_filter_active() {
-            let filter_h = if cell_mode {
-                1.0
-            } else {
-                (config.line_height_px + 8.0).round()
-            };
-            let box_rect = Rect::new(
-                sidebar_rect.x + pad,
-                list_top + if cell_mode { 0.0 } else { pad * 0.5 },
-                (sidebar_rect.width - pad * 2.0).max(0.0),
-                filter_h,
-            );
+        let filter_input = sb_geom.filter_box_rect.map(|box_rect| {
             let input_bg = theme.bg_or_fg(ThemeRole::OverlayInputBg);
             let active_border = theme.style(ThemeRole::TabAccent).fg;
             let fg = theme.style(ThemeRole::SidebarFg).fg;
             let placeholder_fg = theme.style(ThemeRole::SidebarIgnoredFg).fg;
             let visual = build_mini_input_visual_with(
                 theme,
-                config,
-                cell_mode,
+                metrics,
                 self.dock.file_tree().filter_input(),
                 box_rect,
                 focus == FocusTarget::Sidebar,
@@ -1605,33 +1369,16 @@ impl EditorCore {
                     text_rect: visual.text_rect,
                 },
             );
-            list_top = box_rect.bottom() + if cell_mode { 0.0 } else { pad * 0.5 };
-            Some(visual)
-        } else {
-            None
-        };
+            visual
+        });
 
-        let sb_w = if cell_mode {
-            config.scrollbar_width_px.max(0.0)
-        } else {
-            config.scrollbar_width_px.max(6.0)
-        };
-        let list_h = (sidebar_rect.bottom() - list_top).max(0.0);
-        let row_h = super::dock_state::DockState::sidebar_row_height_px(cell_mode, config.line_height_px);
+        let list_rect = sb_geom.list_rect;
+        let list_h = list_rect.height;
+        let row_h = metrics.sidebar_row_h;
         let file_tree = self.dock.file_tree_mut();
         file_tree.set_last_list_height_px(list_h);
 
-        let total_rows = file_tree.display_row_count();
         let content_h = (total_rows as f64) * f64::from(row_h);
-        let has_scrollbar = content_h > f64::from(list_h) + 1.0 && sidebar_rect.width > sb_w * 3.0;
-
-        let list_w = if has_scrollbar {
-            (sidebar_rect.width - sb_w).max(0.0)
-        } else {
-            sidebar_rect.width
-        };
-        let list_rect = Rect::new(sidebar_rect.x, list_top, list_w, list_h);
-
         let max_scroll = file_tree.max_scroll(row_h);
         let mut scroll = file_tree.scroll();
         scroll.clamp_to_max(max_scroll, row_h);
@@ -1649,8 +1396,6 @@ impl EditorCore {
 
         let selected_node = file_tree.selected_node();
         let hovered_row = file_tree.hovered_row();
-        let indent_step = if cell_mode { 2.0 } else { (14.0 * sf).round() };
-        let chevron_w = if cell_mode { 2.0 } else { (16.0 * sf).round() };
         let mut rows = Vec::with_capacity(end_idx.saturating_sub(first_idx));
 
         for idx in first_idx..end_idx {
@@ -1691,30 +1436,24 @@ impl EditorCore {
                 fg_default
             };
 
-            let clipped_hit = Rect::new(
-                row_rect.x,
-                row_rect.y.max(list_rect.y),
-                row_rect.width,
-                (row_rect.bottom().min(list_rect.bottom()) - row_rect.y.max(list_rect.y)).max(0.0),
-            );
-            let chevron_x = list_rect.x + pad + f32::from(disp.visual_depth) * indent_step;
-            let chevron_rect = Rect::new(
-                chevron_x,
-                clipped_hit.y,
-                chevron_w.min((clipped_hit.right() - chevron_x).max(0.0)),
-                clipped_hit.height,
+            let row_geom = compute_sidebar_row_geometry(
+                metrics,
+                list_rect,
+                row_rect,
+                disp.visual_depth,
+                git_badge.is_some(),
             );
             hit_layout.push_sidebar(
-                clipped_hit,
+                row_geom.clipped_hit,
                 HitTarget::SidebarRow {
                     visible_index: idx,
                     node_id: disp.node_id.0,
                     is_chevron: false,
                 },
             );
-            if node.is_dir() && !chevron_rect.is_empty() {
+            if node.is_dir() && !row_geom.chevron_rect.is_empty() {
                 hit_layout.push_sidebar(
-                    chevron_rect,
+                    row_geom.chevron_rect,
                     HitTarget::SidebarRow {
                         visible_index: idx,
                         node_id: disp.node_id.0,
@@ -1747,16 +1486,20 @@ impl EditorCore {
             });
         }
 
-        let scrollbar_v = if has_scrollbar && list_h > 4.0 {
-            let track_rect = Rect::new(list_rect.right(), list_rect.y, sb_w, list_h);
+        let scrollbar_v = sb_geom.scrollbar_track.map(|track_rect| {
             let thumb_h = ((f64::from(list_h) / content_h.max(1.0)) * f64::from(list_h))
-                .clamp(f64::from(SIDEBAR_MIN_THUMB_PX * sf), f64::from(list_h))
+                .clamp(f64::from(metrics.sidebar_min_thumb), f64::from(list_h))
                 .round() as f32;
             let frac = file_tree.scroll_fraction(row_h) as f32;
             let thumb_y = track_rect.y + frac * (list_h - thumb_h).max(0.0);
-            let thumb_rect = Rect::new(track_rect.x + 1.0, thumb_y, (sb_w - 2.0).max(2.0), thumb_h);
+            let thumb_rect = Rect::new(
+                track_rect.x + 1.0,
+                thumb_y,
+                (track_rect.width - 2.0).max(2.0),
+                thumb_h,
+            );
             hit_layout.push_sidebar_scrollbar(track_rect, thumb_rect);
-            Some(ScrollbarVisual {
+            ScrollbarVisual {
                 track_rect,
                 thumb_rect,
                 track_color: theme.bg_or_fg(ThemeRole::ScrollbarTrack),
@@ -1766,14 +1509,12 @@ impl EditorCore {
                     ThemeRole::ScrollbarThumb
                 }),
                 byte_proportional: false,
-            })
-        } else {
-            None
-        };
+            }
+        });
 
         SidebarFrame {
             bounds: sidebar_rect,
-            header_rect,
+            header_rect: sb_geom.header_rect,
             header_title: CompactString::new(file_tree.root_name().to_uppercase()),
             filter_input,
             list_rect,
@@ -1791,27 +1532,22 @@ impl EditorCore {
 
     pub(crate) fn build_file_op_prompt_overlay(
         &mut self,
+        metrics: &ChromeMetrics,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<OverlayFrame> {
         let prompt = self.overlays.file_op_prompt()?;
-        let cell_mode = self.is_cell_mode();
-        let (min_w, min_h) = if cell_mode { (36.0, 7.0) } else { (220.0, 120.0) };
+        let (min_w, min_h) = metrics.file_op_min_viewport;
         if workspace_rect.width < min_w || workspace_rect.height < min_h {
             return None;
         }
 
-        let config = self.session.config();
         let theme = self.session.theme();
-        let lh = if cell_mode {
-            1.0
-        } else {
-            config.line_height_px.max(16.0)
-        };
-        let pad = if cell_mode { 1.0 } else { 12.0 };
-        let gap = if cell_mode { 1.0 } else { 8.0 };
-        let input_h = if cell_mode { 1.0 } else { (lh + 10.0).round() };
-        let btn_h = if cell_mode { 1.0 } else { (lh + 8.0).round() };
+        let lh = metrics.overlay_lh;
+        let pad = metrics.file_op_pad;
+        let gap = metrics.file_op_gap;
+        let input_h = metrics.overlay_input_h;
+        let btn_h = metrics.file_op_btn_h;
 
         let (title, message, show_input, is_danger, confirm_label) = match &prompt.kind {
             FileOpKind::CreateFile { parent_dir } => (
@@ -1880,20 +1616,19 @@ impl EditorCore {
             }
         };
 
-        let panel_w = if cell_mode {
-            (workspace_rect.width - 4.0).clamp(32.0, 60.0).round()
-        } else {
-            (workspace_rect.width - 40.0).clamp(320.0, 480.0).round()
-        };
+        let (w_margin, w_min, w_max) = metrics.file_op_panel_w;
+        let panel_w = (workspace_rect.width - w_margin)
+            .clamp(w_min, w_max)
+            .round();
         let mut panel_h = pad * 2.0 + lh + gap + lh + gap + btn_h;
         if show_input {
             panel_h += input_h + gap;
         }
         if prompt.error.is_some() {
-            panel_h += lh + if cell_mode { 0.0 } else { 4.0 };
+            panel_h += lh + metrics.file_op_error_gap;
         }
         let panel_x = (workspace_rect.x + (workspace_rect.width - panel_w) * 0.5).round();
-        let panel_y = (workspace_rect.y + if cell_mode { 2.0 } else { 48.0 }).round();
+        let panel_y = (workspace_rect.y + metrics.file_op_top_offset).round();
         let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
         let bg = theme.bg_or_fg(ThemeRole::OverlayBg);
@@ -1924,8 +1659,7 @@ impl EditorCore {
             let box_rect = Rect::new(panel_x + pad, cursor_y, panel_w - pad * 2.0, input_h);
             let visual = build_mini_input_visual_with(
                 theme,
-                config,
-                cell_mode,
+                metrics,
                 &prompt.input,
                 box_rect,
                 true,
@@ -1949,12 +1683,12 @@ impl EditorCore {
 
         let error_rect = prompt.error.as_ref().map(|_| {
             let r = Rect::new(panel_x + pad, cursor_y, panel_w - pad * 2.0, lh);
-            cursor_y += lh + 4.0;
+            cursor_y += lh + metrics.file_op_error_gap;
             r
         });
 
-        let cancel_w = if cell_mode { 8.0 } else { 84.0f32.round() };
-        let confirm_w = if cell_mode {
+        let cancel_w = metrics.file_op_cancel_w;
+        let confirm_w = if metrics.cell_mode {
             ((confirm_label.len() as f32) + 2.0).clamp(8.0, 22.0).round()
         } else {
             ((confirm_label.len() as f32) * 8.5 + 24.0)
@@ -2012,20 +1746,16 @@ impl EditorCore {
 
     pub(crate) fn build_term_pane_frame(
         &mut self,
+        metrics: &ChromeMetrics,
         term_id: TermId,
         pane_id: Option<PaneId>,
         bounds: Rect,
         is_focused: bool,
-        measurer: &dyn TextMeasurer,
     ) -> TermPaneRenderFrame {
-        let cell_mode = self.is_cell_mode();
-        let (cell_w, cell_h) = super::dock_state::DockState::terminal_cell_metrics(
-            cell_mode,
-            self.session.config(),
-            measurer,
-        );
-        let pad_x = if cell_mode { 0.0 } else { TERM_PAD_X_GUI };
-        let pad_y = if cell_mode { 0.0 } else { TERM_PAD_Y_GUI };
+        let cell_w = metrics.term_cell_w;
+        let cell_h = metrics.term_cell_h;
+        let pad_x = metrics.term_pad_x;
+        let pad_y = metrics.term_pad_y;
         let content_rect = Rect::new(
             bounds.x + pad_x,
             bounds.y + pad_y,
@@ -2127,47 +1857,25 @@ impl EditorCore {
 
     pub(crate) fn build_bottom_dock_frame(
         &mut self,
+        metrics: &ChromeMetrics,
         dock_rect: Rect,
         divider_rect: Rect,
         area_bounds: Rect,
-        measurer: &dyn TextMeasurer,
     ) -> Option<BottomDockFrame> {
         let active_tid = self.dock.bottom_dock().active_term_id()?;
         self.input
             .hit_layout_mut()
             .push_bottom_dock_divider(divider_rect, area_bounds);
 
-        let cell_mode = self.is_cell_mode();
-        let tab_h = self
-            .session
-            .config()
-            .tab_bar_height_px
-            .max(if cell_mode { 1.0 } else { 22.0 });
-        let (tab_rect, term_rect) =
-            if dock_rect.height > tab_h + (if cell_mode { 1.0 } else { 12.0 }) {
-                (
-                    Rect::new(dock_rect.x, dock_rect.y, dock_rect.width, tab_h),
-                    Rect::new(
-                        dock_rect.x,
-                        dock_rect.y + tab_h,
-                        dock_rect.width,
-                        dock_rect.height - tab_h,
-                    ),
-                )
-            } else {
-                (
-                    Rect::new(dock_rect.x, dock_rect.y, dock_rect.width, 0.0),
-                    dock_rect,
-                )
-            };
+        let (tab_rect, term_rect) = split_bottom_dock_rects(metrics, dock_rect);
 
         let is_focused = matches!(
             self.input.focus(),
             FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t) if t == active_tid
         );
 
-        let tab_bar = self.build_bottom_dock_tab_bar(tab_rect, is_focused, measurer);
-        let terminal = self.build_term_pane_frame(active_tid, None, term_rect, is_focused, measurer);
+        let tab_bar = self.build_bottom_dock_tab_bar(metrics, tab_rect, is_focused);
+        let terminal = self.build_term_pane_frame(metrics, active_tid, None, term_rect, is_focused);
 
         Some(BottomDockFrame {
             bounds: dock_rect,
@@ -2179,11 +1887,10 @@ impl EditorCore {
 
     fn build_bottom_dock_tab_bar(
         &mut self,
+        metrics: &ChromeMetrics,
         rect: Rect,
         is_focused: bool,
-        measurer: &dyn TextMeasurer,
     ) -> TabBarFrame {
-        let cell_mode = self.is_cell_mode();
         let theme = self.session.theme();
         let bar_bg = theme.bg_or_fg(ThemeRole::TabBarBg);
         let active_bg = theme.bg_or_fg(ThemeRole::TabActiveBg);
@@ -2196,28 +1903,6 @@ impl EditorCore {
         if !rect.is_empty() {
             hit_layout.push_tab(rect, HitTarget::BottomDockTabBar);
         }
-
-        let cell_w = if cell_mode {
-            1.0
-        } else {
-            measurer.nominal_cell_width().max(6.0)
-        };
-        let pad_x = if cell_mode { 1.0 } else { (cell_w * 1.4).round() };
-        let close_w = if cell_mode {
-            2.0
-        } else {
-            (cell_w * 2.2).max(18.0).round()
-        };
-        let min_tab_w = if cell_mode {
-            10.0
-        } else {
-            (cell_w * 12.0).max(96.0).round()
-        };
-        let max_tab_w = if cell_mode {
-            28.0
-        } else {
-            (cell_w * 28.0).max(220.0).round()
-        };
 
         let mut tab_bar = self
             .scratch
@@ -2243,28 +1928,19 @@ impl EditorCore {
                 .filter(|t| !t.is_empty())
                 .unwrap_or("terminal");
             let label_chars = title_str.chars().count();
-            let tab_w = ((label_chars as f32) * cell_w + pad_x * 2.0 + close_w)
-                .clamp(min_tab_w, max_tab_w)
-                .round();
-            let tab_rect = Rect::new(x, rect.y, tab_w, rect.height);
-            let close_rect = Rect::new(
-                tab_rect.right() - close_w - 4.0,
-                rect.y + (rect.height - close_w).max(0.0) * 0.5,
-                close_w,
-                close_w.min(rect.height),
-            );
+            let slot = compute_tab_slot(metrics, rect, x, label_chars);
             let is_active = index == active_tab;
 
-            if let Some(vis_tab) = intersect_rect(tab_rect, rect) {
+            if let Some(vis_tab) = slot.clipped_tab {
                 hit_layout.push_tab(
                     vis_tab,
                     HitTarget::BottomDockTabItem {
                         tab_index: index,
-                        rect: tab_rect,
+                        rect: slot.tab_rect,
                     },
                 );
             }
-            if let Some(vis_close) = intersect_rect(close_rect, rect) {
+            if let Some(vis_close) = slot.clipped_close {
                 hit_layout.push_tab(vis_close, HitTarget::BottomDockTabClose { tab_index: index });
             }
 
@@ -2276,8 +1952,8 @@ impl EditorCore {
                 TabItemVisual {
                     index,
                     item: PaneItem::Terminal(term_id),
-                    rect: tab_rect,
-                    close_rect,
+                    rect: slot.tab_rect,
+                    close_rect: slot.close_rect,
                     title: CompactString::new(title_str),
                     is_modified: false,
                     is_active,
@@ -2287,73 +1963,55 @@ impl EditorCore {
             };
             item.index = index;
             item.item = PaneItem::Terminal(term_id);
-            item.rect = tab_rect;
-            item.close_rect = close_rect;
+            item.rect = slot.tab_rect;
+            item.close_rect = slot.close_rect;
             item.is_modified = false;
             item.is_active = is_active;
             item.bg = if is_active { active_bg } else { bar_bg };
             item.fg = if is_active { active_fg } else { inactive_fg };
             tab_bar.tabs.push(item);
-            x += tab_w;
+            x += slot.tab_rect.width;
         }
         tab_bar
     }
 
     pub(crate) fn push_lsp_overlays(
         &mut self,
+        metrics: &ChromeMetrics,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
         overlays: &mut Vec<OverlayFrame>,
     ) {
-        if let Some(sig_card) = self.build_signature_help_overlay(workspace_rect, measurer) {
+        if let Some(sig_card) = self.build_signature_help_overlay(metrics, workspace_rect, measurer)
+        {
             overlays.push(OverlayFrame::SignatureHelp(sig_card));
         }
-        if let Some(hover_card) = self.build_hover_overlay(workspace_rect, measurer) {
+        if let Some(hover_card) = self.build_hover_overlay(metrics, workspace_rect, measurer) {
             overlays.push(OverlayFrame::Hover(hover_card));
         }
-        if let Some(comp_card) = self.build_completion_overlay(workspace_rect, measurer) {
+        if let Some(comp_card) = self.build_completion_overlay(metrics, workspace_rect, measurer) {
             overlays.push(OverlayFrame::Completion(comp_card));
         }
-        if let Some(rename_card) = self.build_rename_overlay(workspace_rect, measurer) {
+        if let Some(rename_card) = self.build_rename_overlay(metrics, workspace_rect, measurer) {
             overlays.push(OverlayFrame::Rename(rename_card));
         }
     }
 
     fn anchor_screen_rect_parts(
         workspace: &mut Workspace,
-        config: &EditorConfig,
-        cell_mode: bool,
+        metrics: &ChromeMetrics,
         view_id: ViewId,
         anchor_offset: ByteOffset,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<Rect> {
-        let (layouts, _) = workspace.layout_panes(workspace_rect, config.pane_divider_px);
+        let (layouts, _) = workspace.layout_panes(workspace_rect, metrics.pane_divider);
         let layout = layouts.into_iter().find(|l| l.view_id() == Some(view_id))?;
-        let (_, content_rect) = {
-            let tb_h = config.tab_bar_height_px.max(0.0);
-            if tb_h > 0.0 && layout.rect.height > tb_h + 10.0 {
-                (
-                    Some(Rect::new(layout.rect.x, layout.rect.y, layout.rect.width, tb_h)),
-                    Rect::new(
-                        layout.rect.x,
-                        layout.rect.y + tb_h,
-                        layout.rect.width,
-                        layout.rect.height - tb_h,
-                    ),
-                )
-            } else {
-                (None, layout.rect)
-            }
-        };
+        let (_, content_rect) = split_pane_tab_bar_rect(metrics, layout.rect);
         let doc_id = workspace.view(view_id)?.doc_id();
         let total_lines = workspace.document(doc_id)?.buffer().line_count();
-        let (_, text_rect, _) = pane_sub_rects_with(config, cell_mode, content_rect, total_lines, measurer);
-        let lh = if cell_mode {
-            1.0
-        } else {
-            config.line_height_px.max(16.0)
-        };
+        let (_, text_rect, _) = compute_pane_sub_rects(metrics, content_rect, total_lines);
+        let lh = metrics.overlay_lh;
         let view = workspace.view_mut(view_id)?;
         let dp = view.buffer_to_display(anchor_offset, measurer).ok()?;
         let x = (text_rect.x + (dp.x - view.scroll_x)).clamp(text_rect.x, text_rect.right());
@@ -2364,35 +2022,24 @@ impl EditorCore {
 
     fn build_completion_overlay(
         &mut self,
+        metrics: &ChromeMetrics,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<CompletionOverlayFrame> {
         let session = self.overlays.completion()?;
-        let cell_mode = self.is_cell_mode();
-        if session.filtered.is_empty()
-            || workspace_rect.width < if cell_mode { 30.0 } else { 180.0 }
-        {
+        if session.filtered.is_empty() || workspace_rect.width < metrics.lsp_min_workspace_w {
             return None;
         }
-        let config = self.session.config();
         let theme = self.session.theme();
         let anchor = Self::anchor_screen_rect_parts(
             &mut self.workspace,
-            config,
-            cell_mode,
+            metrics,
             session.view_id,
             session.trigger_offset,
             workspace_rect,
             measurer,
         )?;
 
-        let lh = if cell_mode {
-            1.0
-        } else {
-            config.line_height_px.max(16.0)
-        };
-        let item_h = if cell_mode { 1.0 } else { (lh + 4.0).round() };
-        let pad = if cell_mode { 1.0 } else { 6.0 };
         let visible_count = session
             .filtered
             .len()
@@ -2408,34 +2055,16 @@ impl EditorCore {
                 .map(|s| CompactString::new(truncate_chars(s.trim(), 72)))
         });
 
-        let footer_h = if selected_footer.is_some() {
-            item_h + if cell_mode { 0.0 } else { 2.0 }
-        } else {
-            0.0
-        };
-        let panel_w = if cell_mode {
-            (workspace_rect.width - 2.0).clamp(24.0, 56.0).round()
-        } else {
-            (workspace_rect.width - 24.0).clamp(260.0, 460.0).round()
-        };
-        let panel_h = (pad * 2.0 + (visible_count as f32) * item_h + footer_h)
-            .min((workspace_rect.height - if cell_mode { 2.0 } else { 16.0 }).max(3.0));
-
-        let margin = if cell_mode { 1.0 } else { 8.0 };
-        let panel_x = anchor
-            .x
-            .min(workspace_rect.right() - panel_w - margin)
-            .max(workspace_rect.x + margin)
-            .round();
-        let gap_y = if cell_mode { 0.0 } else { 2.0 };
-        let below_y = anchor.bottom() + gap_y;
-        let panel_y = if below_y + panel_h <= workspace_rect.bottom() {
-            below_y
-        } else {
-            (anchor.y - panel_h - gap_y).max(workspace_rect.y + if cell_mode { 0.0 } else { 4.0 })
-        }
-        .round();
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
+        let (bounds, pad, item_h, _) = compute_completion_bounds(
+            metrics,
+            workspace_rect,
+            anchor,
+            visible_count,
+            selected_footer.is_some(),
+        );
+        let panel_x = bounds.x;
+        let panel_y = bounds.y;
+        let panel_w = bounds.width;
 
         let bg = theme.bg_or_fg(ThemeRole::OverlayBg);
         let border = theme.style(ThemeRole::OverlayBorder).fg;
@@ -2512,22 +2141,18 @@ impl EditorCore {
 
     fn build_hover_overlay(
         &mut self,
+        metrics: &ChromeMetrics,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<HoverCardFrame> {
         let hover = self.overlays.hover()?;
-        let cell_mode = self.is_cell_mode();
-        if hover.markdown.trim().is_empty()
-            || workspace_rect.width < if cell_mode { 30.0 } else { 180.0 }
-        {
+        if hover.markdown.trim().is_empty() || workspace_rect.width < metrics.lsp_min_workspace_w {
             return None;
         }
-        let config = self.session.config();
         let theme = self.session.theme();
         let anchor = Self::anchor_screen_rect_parts(
             &mut self.workspace,
-            config,
-            cell_mode,
+            metrics,
             hover.view_id,
             hover.anchor_offset,
             workspace_rect,
@@ -2539,49 +2164,24 @@ impl EditorCore {
             return None;
         }
 
-        let lh = if cell_mode {
-            1.0
-        } else {
-            config.line_height_px.max(16.0)
-        };
-        let cell_w = if cell_mode {
-            1.0
-        } else {
-            measurer.nominal_cell_width().max(7.0)
-        };
-        let pad = if cell_mode { 1.0 } else { 8.0 };
         let max_chars = formatted
             .iter()
             .map(|(text, _)| text.chars().count())
             .max()
             .unwrap_or(16)
             .clamp(16, MAX_CARD_LINE_CHARS);
-        let panel_w = if cell_mode {
-            ((max_chars as f32) * cell_w + pad * 2.0)
-                .clamp(24.0, (workspace_rect.width - 2.0).max(24.0))
-                .round()
-        } else {
-            ((max_chars as f32) * cell_w + pad * 2.0 + 8.0)
-                .clamp(180.0, (workspace_rect.width - 24.0).min(560.0))
-                .round()
-        };
-        let panel_h = (pad * 2.0 + (formatted.len() as f32) * lh)
-            .min((workspace_rect.height - if cell_mode { 2.0 } else { 16.0 }).max(3.0))
-            .round();
-
-        let panel_x = anchor
-            .x
-            .min(workspace_rect.right() - panel_w - 8.0)
-            .max(workspace_rect.x + 8.0)
-            .round();
-        let above_y = anchor.y - panel_h - 4.0;
-        let panel_y = if above_y >= workspace_rect.y + 4.0 {
-            above_y
-        } else {
-            (anchor.bottom() + 4.0).min((workspace_rect.bottom() - panel_h).max(workspace_rect.y))
-        }
-        .round();
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
+        let (bounds, pad, lh) = compute_card_bounds(
+            metrics,
+            workspace_rect,
+            anchor,
+            max_chars,
+            formatted.len(),
+            false,
+            metrics.hover_max_w,
+        );
+        let panel_x = bounds.x;
+        let panel_y = bounds.y;
+        let panel_w = bounds.width;
 
         let bg = theme.bg_or_fg(ThemeRole::OverlayBg);
         let border = theme.style(ThemeRole::OverlayBorder).fg;
@@ -2618,6 +2218,7 @@ impl EditorCore {
 
     fn build_signature_help_overlay(
         &mut self,
+        metrics: &ChromeMetrics,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<SignatureHelpCardFrame> {
@@ -2627,13 +2228,10 @@ impl EditorCore {
             .signatures
             .get(sig_state.data.active_signature)
             .or_else(|| sig_state.data.signatures.first())?;
-        let cell_mode = self.is_cell_mode();
-        let config = self.session.config();
         let theme = self.session.theme();
         let anchor = Self::anchor_screen_rect_parts(
             &mut self.workspace,
-            config,
-            cell_mode,
+            metrics,
             sig_state.view_id,
             sig_state.anchor_offset,
             workspace_rect,
@@ -2652,17 +2250,6 @@ impl EditorCore {
             .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
             .map(|l| CompactString::new(truncate_chars(l.trim(), MAX_CARD_LINE_CHARS)));
 
-        let lh = if cell_mode {
-            1.0
-        } else {
-            config.line_height_px.max(16.0)
-        };
-        let cell_w = if cell_mode {
-            1.0
-        } else {
-            measurer.nominal_cell_width().max(7.0)
-        };
-        let pad = if cell_mode { 1.0 } else { 8.0 };
         let sig_label = CompactString::new(truncate_chars(&active_sig.label, MAX_CARD_LINE_CHARS));
         let clamped_range = active_param_byte_range.filter(|&(a, b)| {
             a < b
@@ -2677,26 +2264,18 @@ impl EditorCore {
             .max(doc_line.as_ref().map_or(0, |d| d.chars().count()))
             .clamp(16, MAX_CARD_LINE_CHARS);
         let line_count = if doc_line.is_some() { 2 } else { 1 };
-        let panel_w = if cell_mode {
-            ((max_chars as f32) * cell_w + pad * 2.0)
-                .clamp(24.0, (workspace_rect.width - 2.0).max(24.0))
-                .round()
-        } else {
-            ((max_chars as f32) * cell_w + pad * 2.0 + 8.0)
-                .clamp(180.0, (workspace_rect.width - 24.0).min(580.0))
-                .round()
-        };
-        let panel_h = (pad * 2.0 + (line_count as f32) * lh).round();
-
-        let panel_x = anchor
-            .x
-            .min(workspace_rect.right() - panel_w - 8.0)
-            .max(workspace_rect.x + 8.0)
-            .round();
-        let panel_y = (anchor.y - panel_h - 4.0)
-            .max(workspace_rect.y + 4.0)
-            .round();
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
+        let (bounds, pad, lh) = compute_card_bounds(
+            metrics,
+            workspace_rect,
+            anchor,
+            max_chars,
+            line_count,
+            true,
+            metrics.sig_max_w,
+        );
+        let panel_x = bounds.x;
+        let panel_y = bounds.y;
+        let panel_w = bounds.width;
 
         let bg = theme.bg_or_fg(ThemeRole::OverlayBg);
         let border = theme.style(ThemeRole::OverlayBorder).fg;
@@ -2728,17 +2307,15 @@ impl EditorCore {
 
     fn build_rename_overlay(
         &mut self,
+        metrics: &ChromeMetrics,
         workspace_rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<RenameOverlayFrame> {
         let prompt = self.overlays.rename()?;
-        let cell_mode = self.is_cell_mode();
-        let config = self.session.config();
         let theme = self.session.theme();
         let anchor = Self::anchor_screen_rect_parts(
             &mut self.workspace,
-            config,
-            cell_mode,
+            metrics,
             prompt.view_id,
             prompt.anchor_offset,
             workspace_rect,
@@ -2746,28 +2323,11 @@ impl EditorCore {
         )
         .unwrap_or_else(|| Rect::new(workspace_rect.x + 80.0, workspace_rect.y + 60.0, 2.0, 20.0));
 
-        let lh = if cell_mode {
-            1.0
-        } else {
-            config.line_height_px.max(16.0)
-        };
-        let input_h = if cell_mode { 1.0 } else { (lh + 8.0).round() };
-        let pad = if cell_mode { 1.0 } else { 8.0 };
-        let panel_w = if cell_mode {
-            34.0f32.min((workspace_rect.width - 4.0).max(20.0))
-        } else {
-            300.0f32.min((workspace_rect.width - 16.0).max(160.0))
-        };
-        let panel_h = (pad * 2.0 + lh + if cell_mode { 0.0 } else { 4.0 } + input_h).round();
-        let panel_x = anchor
-            .x
-            .min(workspace_rect.right() - panel_w - 8.0)
-            .max(workspace_rect.x + 8.0)
-            .round();
-        let panel_y = (anchor.bottom() + 4.0)
-            .min((workspace_rect.bottom() - panel_h).max(workspace_rect.y + 4.0))
-            .round();
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
+        let (bounds, pad, lh, input_h, title_gap) =
+            compute_rename_bounds(metrics, workspace_rect, anchor);
+        let panel_x = bounds.x;
+        let panel_y = bounds.y;
+        let panel_w = bounds.width;
 
         let bg = theme.bg_or_fg(ThemeRole::OverlayBg);
         let border = theme.style(ThemeRole::OverlayBorder).fg;
@@ -2783,14 +2343,13 @@ impl EditorCore {
         let title_rect = Rect::new(panel_x + pad, panel_y + pad, panel_w - pad * 2.0, lh);
         let input_box = Rect::new(
             panel_x + pad,
-            title_rect.bottom() + 4.0,
+            title_rect.bottom() + title_gap,
             panel_w - pad * 2.0,
             input_h,
         );
         let input_visual = build_mini_input_visual_with(
             theme,
-            config,
-            cell_mode,
+            metrics,
             &prompt.input,
             input_box,
             true,
@@ -2819,49 +2378,10 @@ impl EditorCore {
     }
 }
 
-fn pane_sub_rects_with(
-    config: &EditorConfig,
-    cell_mode: bool,
-    content_rect: Rect,
-    total_logical_lines: u32,
-    measurer: &dyn TextMeasurer,
-) -> (Rect, Rect, Option<Rect>) {
-    let sb_w = config.scrollbar_width_px.max(0.0);
-    let min_body_w = if cell_mode { 10.0 } else { 40.0 };
-    let (body_w, scrollbar_rect) = if sb_w > 0.0 && content_rect.width > sb_w + min_body_w {
-        let bw = content_rect.width - sb_w;
-        (
-            bw,
-            Some(Rect::new(
-                content_rect.x + bw,
-                content_rect.y,
-                sb_w,
-                content_rect.height,
-            )),
-        )
-    } else {
-        (content_rect.width, None)
-    };
-
-    let digits = total_logical_lines.max(1).ilog10().saturating_add(1).max(3);
-    let cell_w = measurer.nominal_cell_width().max(1.0);
-    let desired_gutter = (digits as f32) * cell_w + config.gutter_padding_px * 2.0;
-    let gutter_w = desired_gutter.min(body_w * 0.4).floor();
-    let gutter_rect = Rect::new(content_rect.x, content_rect.y, gutter_w, content_rect.height);
-    let text_rect = Rect::new(
-        content_rect.x + gutter_w,
-        content_rect.y,
-        (body_w - gutter_w).max(0.0),
-        content_rect.height,
-    );
-    (gutter_rect, text_rect, scrollbar_rect)
-}
-
 #[expect(clippy::too_many_arguments)]
 fn build_mini_input_visual_with(
     theme: &Theme,
-    config: &EditorConfig,
-    cell_mode: bool,
+    metrics: &ChromeMetrics,
     input: &MiniInput,
     box_rect: Rect,
     is_focused: bool,
@@ -2871,7 +2391,8 @@ fn build_mini_input_visual_with(
     placeholder_fg: Rgba8,
     measurer: &dyn TextMeasurer,
 ) -> MiniInputVisual {
-    let (pad_x, pad_y) = if cell_mode { (0.0, 0.0) } else { (6.0, 2.0) };
+    let pad_x = metrics.mini_pad_x;
+    let pad_y = metrics.mini_pad_y;
     let text_rect = Rect::new(
         box_rect.x + pad_x,
         box_rect.y + pad_y,
@@ -2879,24 +2400,17 @@ fn build_mini_input_visual_with(
         (box_rect.height - pad_y * 2.0).max(0.0),
     );
     let text = input.text();
-    let cursor_w = if cell_mode {
-        1.0
-    } else {
-        config.cursor_width_px.max(1.5)
-    };
+    let cursor_w = metrics.mini_cursor_w;
     let cursor_prefix = &text[..input.cursor().min(text.len())];
     let (_, cursor_x_off) = measurer.fit_prefix(cursor_prefix, 0.0, f32::INFINITY);
+    let marker_h = (text_rect.height - metrics.mini_cursor_v_shrink).max(metrics.mini_cursor_min_h);
 
     let cursor_rect = is_focused.then(|| {
         Rect::new(
             (text_rect.x + cursor_x_off).min((text_rect.right() - cursor_w).max(text_rect.x)),
             text_rect.y + pad_y,
             cursor_w,
-            if cell_mode {
-                1.0
-            } else {
-                (text_rect.height - 4.0).max(4.0)
-            },
+            marker_h,
         )
     });
 
@@ -2905,18 +2419,7 @@ fn build_mini_input_visual_with(
         let (_, x1) = measurer.fit_prefix(&text[..b], 0.0, f32::INFINITY);
         let left = (text_rect.x + x0).clamp(text_rect.x, text_rect.right());
         let right = (text_rect.x + x1).clamp(text_rect.x, text_rect.right());
-        (right > left).then(|| {
-            Rect::new(
-                left,
-                text_rect.y + pad_y,
-                right - left,
-                if cell_mode {
-                    1.0
-                } else {
-                    (text_rect.height - 4.0).max(4.0)
-                },
-            )
-        })
+        (right > left).then(|| Rect::new(left, text_rect.y + pad_y, right - left, marker_h))
     });
 
     MiniInputVisual {
@@ -3195,15 +2698,6 @@ pub(crate) fn logical_line_span_no_materialize(buf: &TextBuffer, row: u32) -> Ra
         ByteOffset(buf.len())
     };
     start..end
-}
-
-#[inline]
-fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = a.right().min(b.right());
-    let y1 = a.bottom().min(b.bottom());
-    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 #[expect(clippy::too_many_arguments)]

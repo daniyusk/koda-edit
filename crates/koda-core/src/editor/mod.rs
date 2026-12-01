@@ -139,10 +139,16 @@ impl EditorCore {
         self.session.set_theme(theme);
     }
 
-    /// Indica se o editor opera com unidades de célula (`1.0 × 1.0`, frontend TUI).
+    /// Resolve as métricas geométricas unificadas do chrome a partir de `config` e `measurer`.
     #[inline]
-    pub(crate) fn is_cell_mode(&self) -> bool {
-        self.session.config().line_height_px <= 2.0
+    pub(crate) fn chrome_metrics(
+        &self,
+        measurer: &dyn TextMeasurer,
+    ) -> crate::chrome_layout::ChromeMetrics {
+        crate::chrome_layout::ChromeMetrics::from_config(
+            self.session.config(),
+            measurer.nominal_cell_width(),
+        )
     }
 
     /// Ajusta métricas geométricas de [`EditorConfig`] e [`SidebarDock`] para

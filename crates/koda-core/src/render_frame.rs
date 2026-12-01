@@ -814,6 +814,8 @@ pub struct BottomDockFrame {
 pub struct RenderFrame {
     /// Dimensões totais do viewport em pixels `(width, height)`.
     pub viewport_px: (f32, f32),
+    /// Métricas declarativas compartilhadas para renderização GPU/TUI do chrome.
+    pub chrome: crate::chrome_layout::ChromeMetrics,
     /// Cor de limpeza do fundo da janela.
     pub clear_color: Rgba8,
     /// Cor dos divisores entre painéis BSP.

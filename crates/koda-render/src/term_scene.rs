@@ -3,7 +3,7 @@
 
 use koda_core::{
     BottomDockFrame, CellFlags, Rect, Rgba8, ScreenCell, TermPaneRenderFrame,
-    TerminalCursorShape,
+    TerminalCursorShape, chrome_layout::ChromeMetrics,
 };
 
 use crate::primitives::QuadInstance;
@@ -19,6 +19,7 @@ impl SceneBuilder {
     pub(crate) fn emit_bottom_dock(
         &mut self,
         dock: &BottomDockFrame,
+        chrome: &ChromeMetrics,
         divider_color: Rgba8,
         text: &mut TextSystem,
         subpixel_lcd: bool,
@@ -32,7 +33,7 @@ impl SceneBuilder {
                 divider_color,
             ));
         }
-        self.emit_tab_bar(&dock.tab_bar, text, subpixel_lcd);
+        self.emit_tab_bar(&dock.tab_bar, chrome, text, subpixel_lcd);
         self.emit_term_pane(&dock.terminal, text, subpixel_lcd);
     }
 

@@ -9,6 +9,7 @@ use koda_text::{ByteOffset, SelectionSet, TextMeasurer};
 
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
 use crate::arena::{Arena, PaneId, TermId};
+use crate::chrome_layout::ChromeMetrics;
 use crate::config::EditorConfig;
 use crate::effect::{ClipboardPayload, CoreEffect, HostEffect, RuntimeEffect};
 use crate::file_tree::{
@@ -29,11 +30,6 @@ use crate::workspace::SplitAxis;
 
 use super::EditorCore;
 use super::overlay_stack::apply_mini_input_key;
-
-/// Margem horizontal interna aplicada ao conteúdo de células do terminal em pixels (GUI).
-pub(crate) const TERM_PAD_X_GUI: f32 = 6.0;
-/// Margem vertical interna aplicada ao conteúdo de células do terminal em pixels (GUI).
-pub(crate) const TERM_PAD_Y_GUI: f32 = 4.0;
 
 /// Sub-controlador de docks ortogonais (Explorador de Arquivos e Terminais Integrados).
 #[derive(Debug)]
@@ -140,16 +136,6 @@ impl DockState {
         }
     }
 
-    /// Altura de cada linha do explorador de arquivos em pixels físicos (ou `1.0` em modo célula TUI).
-    #[inline]
-    pub(crate) fn sidebar_row_height_px(cell_mode: bool, line_height_px: f32) -> f32 {
-        if cell_mode {
-            1.0
-        } else {
-            (line_height_px + 4.0).max(20.0).round()
-        }
-    }
-
     /// Emite `RuntimeEffect::FileTreeReadDir` e `RuntimeEffect::FileTreeWatchDir` para pedidos.
     pub(crate) fn emit_tree_read_requests(
         requests: Vec<DirReadRequest>,
@@ -181,59 +167,34 @@ impl DockState {
         (!text.is_empty()).then_some(text)
     }
 
-    pub(crate) fn terminal_cell_metrics(
-        cell_mode: bool,
-        config: &EditorConfig,
-        measurer: &dyn TextMeasurer,
-    ) -> (f32, f32) {
-        if cell_mode {
-            (1.0, 1.0)
-        } else {
-            (
-                measurer.nominal_cell_width().max(4.0),
-                config.line_height_px.max(10.0),
-            )
-        }
-    }
-
-    fn apply_terminal_dock_height_default(&mut self, cell_mode: bool, config: &EditorConfig) {
-        if cell_mode {
-            let cells = (config.terminal.default_height_px / 18.0)
-                .round()
-                .clamp(4.0, 40.0);
+    fn apply_terminal_dock_height_default(&mut self, metrics: &ChromeMetrics) {
+        if metrics.cell_mode {
             if self.bottom_dock.min_height_px >= 20.0 {
-                self.bottom_dock.set_cell_unit_bounds(cells);
+                self.bottom_dock
+                    .set_cell_unit_bounds(metrics.term_default_dock_h);
             }
         } else {
             self.bottom_dock
-                .set_height_logical(config.terminal.default_height_px);
+                .set_height_logical(metrics.term_default_dock_h);
         }
     }
 
     fn estimate_dock_term_size(
         &self,
-        cell_mode: bool,
+        metrics: &ChromeMetrics,
         viewport_px: (f32, f32),
-        config: &EditorConfig,
-        measurer: &dyn TextMeasurer,
     ) -> (u16, u16) {
-        let (cell_w, cell_h) = Self::terminal_cell_metrics(cell_mode, config, measurer);
-        let pad_x = if cell_mode { 0.0 } else { TERM_PAD_X_GUI * 2.0 };
-        let pad_y = if cell_mode { 0.0 } else { TERM_PAD_Y_GUI * 2.0 };
+        let cell_w = metrics.term_cell_w;
+        let cell_h = metrics.term_cell_h;
+        let pad_x = metrics.term_pad_x * 2.0;
+        let pad_y = metrics.term_pad_y * 2.0;
         let tab_h = if self.bottom_dock.tabs.is_empty() {
-            config.tab_bar_height_px.max(if cell_mode { 1.0 } else { 24.0 })
+            metrics.bottom_dock_tab_h.max(if metrics.cell_mode { 1.0 } else { 24.0 })
         } else {
-            config.tab_bar_height_px.max(0.0)
-        };
-        let dock_h = if cell_mode {
-            (config.terminal.default_height_px / 18.0)
-                .round()
-                .clamp(4.0, 40.0)
-        } else {
-            config.terminal.default_height_px
+            metrics.tab_bar_height
         };
         let avail_w = (viewport_px.0 - pad_x).max(cell_w * 20.0);
-        let avail_h = (dock_h - tab_h - pad_y).max(cell_h * 4.0);
+        let avail_h = (metrics.term_default_dock_h - tab_h - pad_y).max(cell_h * 4.0);
         let cols = (avail_w / cell_w).floor().clamp(20.0, 400.0) as u16;
         let rows = (avail_h / cell_h).floor().clamp(4.0, 120.0) as u16;
         (cols, rows)
@@ -268,7 +229,7 @@ impl DockState {
 impl EditorCore {
     #[inline]
     pub(crate) fn sidebar_row_height_px(&self) -> f32 {
-        DockState::sidebar_row_height_px(self.is_cell_mode(), self.session.config().line_height_px)
+        ChromeMetrics::from_config(self.session.config(), 1.0).sidebar_row_h
     }
 
     /// Alterna a visibilidade do `SidebarDock` (`Ctrl+B`) sem alterar proporções BSP.
@@ -305,11 +266,11 @@ impl EditorCore {
         open_sidebar: bool,
         effects: &mut Vec<CoreEffect>,
     ) {
-        let cell_mode = self.is_cell_mode();
+        let metrics = ChromeMetrics::from_config(self.session.config(), 1.0);
         let auto_fold = self.session.config().auto_fold_dirs;
         let sb_width = self.session.config().sidebar_width_px;
         self.dock.file_tree_mut().set_auto_fold_dirs(auto_fold);
-        if cell_mode {
+        if metrics.cell_mode {
             self.dock.sidebar_dock_mut().set_cell_unit_bounds(sb_width);
         } else {
             self.dock.sidebar_dock_mut().set_width_logical(sb_width);
@@ -1004,20 +965,17 @@ impl EditorCore {
             return;
         }
 
-        let cell_mode = self.is_cell_mode();
+        let metrics = self.chrome_metrics(measurer);
         let viewport_px = self.input.viewport_px();
         let config = self.session.config_arc();
         if self.dock.bottom_dock().tabs.is_empty() {
-            let (cols, rows) =
-                self.dock
-                    .estimate_dock_term_size(cell_mode, viewport_px, &config, measurer);
+            let (cols, rows) = self.dock.estimate_dock_term_size(&metrics, viewport_px);
             let term_id = self.dock.spawn_terminal_session(cols, rows, &config, effects);
             self.dock.bottom_dock_mut().tabs.push(term_id);
             self.dock.bottom_dock_mut().active_tab = 0;
         }
 
-        self.dock
-            .apply_terminal_dock_height_default(cell_mode, &config);
+        self.dock.apply_terminal_dock_height_default(&metrics);
         self.dock.bottom_dock_mut().visible = true;
         self.overlays.close_modal();
         self.input.set_mode(EditorMode::Normal);
@@ -1041,12 +999,10 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        let cell_mode = self.is_cell_mode();
+        let metrics = self.chrome_metrics(measurer);
         let viewport_px = self.input.viewport_px();
         let config = self.session.config_arc();
-        let (cols, rows) =
-            self.dock
-                .estimate_dock_term_size(cell_mode, viewport_px, &config, measurer);
+        let (cols, rows) = self.dock.estimate_dock_term_size(&metrics, viewport_px);
         let term_id = self.dock.spawn_terminal_session(cols, rows, &config, effects);
         if self
             .workspace
@@ -1056,8 +1012,7 @@ impl EditorCore {
             self.dock.bottom_dock_mut().tabs.push(term_id);
             let len = self.dock.bottom_dock().tabs.len();
             self.dock.bottom_dock_mut().active_tab = len - 1;
-            self.dock
-                .apply_terminal_dock_height_default(cell_mode, &config);
+            self.dock.apply_terminal_dock_height_default(&metrics);
             self.dock.bottom_dock_mut().visible = true;
         }
         self.overlays.close_modal();

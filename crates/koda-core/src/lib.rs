@@ -17,6 +17,7 @@
 pub mod action;
 pub mod arena;
 pub mod cell;
+pub mod chrome_layout;
 pub mod completion;
 pub mod config;
 pub mod document;
@@ -45,6 +46,7 @@ pub use arena::{Arena, ArenaKey, BspNodeId, DocumentId, PaneId, TermId, ViewId};
 pub use cell::{
     CellFlags, CellStyle, OVERFLOW_LEN_SENTINEL, PackedColor, ScreenCell, blend_over,
 };
+pub use chrome_layout::ChromeMetrics;
 pub use completion::{
     CompletionApplyPlan, CompletionSession, FilteredCompletion, MAX_COMPLETION_VISIBLE_ROWS,
     build_completion_changeset, completion_anchor_before_cursor, detect_completion_trigger,

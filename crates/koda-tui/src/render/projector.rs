@@ -6,11 +6,15 @@
 //! unitárias de terminal sem alocações na heap em *steady state*.
 
 use koda_core::{
-    BottomDockFrame, CompletionOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame,
-    FoldIndicator, GitGutterMarkerKind, HoverCardFrame, MiniInputVisual, OverlayButtonVisual,
-    OverlayFrame, PaneRenderFrame, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame,
-    SidebarFrame, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TermPaneRenderFrame,
-    TrustState,
+    BottomDockFrame, CompletionOverlayFrame, EditorConfig, FileOpPromptFrame,
+    FindReplaceOverlayFrame, FoldIndicator, GitGutterMarkerKind, HoverCardFrame, MiniInputVisual,
+    OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerOverlayFrame, Rect,
+    RenameOverlayFrame, RenderFrame, SidebarFrame, SignatureHelpCardFrame, StatusBarFrame,
+    TabBarFrame, TermPaneRenderFrame, TrustState,
+    chrome_layout::{
+        ChromeMetrics, compute_gutter_slots, compute_sidebar_row_geometry,
+        format_status_bar_segments,
+    },
 };
 use koda_text::VisualSpanKind;
 
@@ -26,19 +30,40 @@ pub struct ProjectionOutput {
 }
 
 /// Projetor reutilizável de [`RenderFrame`] → [`CellGrid`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FrameProjector {
     box_grid: BoxMaskGrid,
-    scratch: String,
+    scratch_left: String,
+    scratch_right: String,
+    fallback_chrome: ChromeMetrics,
+}
+
+impl Default for FrameProjector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FrameProjector {
     /// Cria um novo projetor com buffers internos reutilizáveis.
     #[must_use]
     pub fn new() -> Self {
+        let tui_cfg = EditorConfig {
+            line_height_px: 1.0,
+            gutter_padding_px: 1.0,
+            status_bar_height_px: 1.0,
+            tab_bar_height_px: 1.0,
+            scrollbar_width_px: 1.0,
+            pane_divider_px: 1.0,
+            cursor_width_px: 1.0,
+            ui_scale_factor: 1.0,
+            ..Default::default()
+        };
         Self {
             box_grid: BoxMaskGrid::default(),
-            scratch: String::with_capacity(256),
+            scratch_left: String::with_capacity(256),
+            scratch_right: String::with_capacity(128),
+            fallback_chrome: ChromeMetrics::from_config(&tui_cfg, 1.0),
         }
     }
 
@@ -54,23 +79,28 @@ impl FrameProjector {
         if cols == 0 || rows == 0 {
             return ProjectionOutput::default();
         }
+        let chrome = if frame.chrome.cell_mode {
+            frame.chrome
+        } else {
+            self.fallback_chrome
+        };
 
         let clear_bg = frame.clear_color;
         grid.clear(PackedColor::rgb(clear_bg.r, clear_bg.g, clear_bg.b));
         let mut out = ProjectionOutput::default();
 
         if let Some(sidebar) = &frame.sidebar {
-            self.project_sidebar(sidebar, grid, &mut out);
+            self.project_sidebar(sidebar, &chrome, grid, &mut out);
         }
 
         self.project_dividers(frame, grid);
 
         for tab_bar in &frame.tab_bars {
-            self.project_tab_bar(tab_bar, frame.clear_color, grid);
+            self.project_tab_bar(tab_bar, &chrome, frame.clear_color, grid);
         }
 
         for pane in &frame.panes {
-            self.project_pane(pane, tab_size, grid, &mut out);
+            self.project_pane(pane, &chrome, tab_size, grid, &mut out);
         }
 
         for term in &frame.terminal_panes {
@@ -78,11 +108,11 @@ impl FrameProjector {
         }
 
         if let Some(dock) = &frame.bottom_dock {
-            self.project_bottom_dock(dock, frame.clear_color, grid, &mut out);
+            self.project_bottom_dock(dock, &chrome, frame.clear_color, grid, &mut out);
         }
 
         if let Some(status_bar) = &frame.status_bar {
-            self.project_status_bar(status_bar, frame.clear_color, grid);
+            self.project_status_bar(status_bar, &chrome, frame.clear_color, grid);
         }
 
         for overlay in &frame.overlays {
@@ -127,6 +157,7 @@ impl FrameProjector {
     fn project_sidebar(
         &mut self,
         sidebar: &SidebarFrame,
+        chrome: &ChromeMetrics,
         grid: &mut CellGrid,
         out: &mut ProjectionOutput,
     ) {
@@ -180,6 +211,8 @@ impl FrameProjector {
         let (lx0, ly0, lx1, ly1) = rect_bounds(sidebar.list_rect, cols, rows);
         let guide_fg = PackedColor::from_rgba_on(sidebar.divider_color, sidebar.background);
         let match_fg = PackedColor::from_rgba_on(sidebar.match_fg, sidebar.background);
+        let pad_cols = coord_round(chrome.sidebar_pad_x, cols);
+        let indent_cols = coord_round(chrome.sidebar_indent_step, cols).max(1);
 
         for row in &sidebar.rows {
             let ry = coord_round(row.rect.y, rows);
@@ -194,11 +227,33 @@ impl FrameProjector {
             let fg = PackedColor::from_rgba_on(row.fg, row_bg_rgba);
             if row.bg.is_some() {
                 grid.fill_rect(lx0, ry, lx1, ry + 1, fg, row_bg);
+                if row.is_selected && sidebar.is_focused && pad_cols > 0 && lx0 < lx1 {
+                    let accent = PackedColor::from_rgba_on(sidebar.accent_color, row_bg_rgba);
+                    grid.write_text_clipped(
+                        lx0,
+                        ry,
+                        lx1,
+                        "▎",
+                        accent,
+                        None,
+                        PackedColor::DEFAULT,
+                        CellFlags::empty(),
+                    );
+                }
             }
 
-            let max_depth = row.depth.min(lx1.saturating_sub(lx0) / 2);
+            let row_geom = compute_sidebar_row_geometry(
+                chrome,
+                sidebar.list_rect,
+                row.rect,
+                row.depth,
+                row.git_badge.is_some(),
+            );
+            let max_depth = row
+                .depth
+                .min(lx1.saturating_sub(lx0 + pad_cols) / indent_cols);
             for lvl in 0..max_depth {
-                let gx = lx0 + lvl * 2;
+                let gx = lx0 + pad_cols + lvl * indent_cols;
                 if gx < lx1 {
                     grid.write_text_clipped(
                         gx,
@@ -213,8 +268,8 @@ impl FrameProjector {
                 }
             }
 
-            let icon_col = lx0.saturating_add(max_depth * 2);
-            let mut label_col = icon_col;
+            let icon_col = coord_round(row_geom.chevron_x, cols).min(lx1);
+            let label_col = coord_round(row_geom.label_x, cols).min(lx1);
             if icon_col < lx1 {
                 let chevron_fg = PackedColor::from_rgba_on(row.chevron_fg, row_bg_rgba);
                 let icon = if row.is_cycle {
@@ -226,7 +281,7 @@ impl FrameProjector {
                 } else {
                     " "
                 };
-                label_col = grid.write_text_clipped(
+                grid.write_text_clipped(
                     icon_col,
                     ry,
                     lx1,
@@ -236,30 +291,27 @@ impl FrameProjector {
                     PackedColor::DEFAULT,
                     CellFlags::empty(),
                 );
-                if label_col < lx1 {
-                    label_col += 1;
-                }
             }
 
-            let mut text_limit = lx1;
+            let mut text_limit = coord_round(row_geom.label_limit_x, cols).min(lx1);
             if let Some((badge, badge_rgba)) = row.git_badge
-                && text_limit >= label_col + 2
+                && lx1 >= label_col + pad_cols.max(1) + 2
             {
-                let bcol = text_limit - 1;
+                let bcol = lx1.saturating_sub(pad_cols.max(1) + 1);
                 let mut buf = [0u8; 4];
                 let bstr = badge.encode_utf8(&mut buf);
                 let bfg = PackedColor::from_rgba_on(badge_rgba, row_bg_rgba);
                 grid.write_text_clipped(
                     bcol,
                     ry,
-                    text_limit,
+                    lx1,
                     bstr,
                     bfg,
                     None,
                     PackedColor::DEFAULT,
                     CellFlags::BOLD,
                 );
-                text_limit = bcol.saturating_sub(1);
+                text_limit = text_limit.min(bcol.saturating_sub(1));
             }
 
             if label_col < text_limit {
@@ -285,6 +337,7 @@ impl FrameProjector {
     fn project_tab_bar(
         &self,
         tab_bar: &TabBarFrame,
+        chrome: &ChromeMetrics,
         clear_bg: koda_core::Rgba8,
         grid: &mut CellGrid,
     ) {
@@ -311,6 +364,7 @@ impl FrameProjector {
             let tfg = PackedColor::from_rgba_on(tab.fg, tbg_rgba);
             grid.fill_rect(tx0, ry0, tx1, ry0 + 1, tfg, tbg);
 
+            let label_inset = coord_round(chrome.tab_label_inset_x, cols).max(1);
             let mut cur_x = tx0;
             if tab.is_active && tab_bar.is_focused && cur_x < tx1 {
                 grid.write_text_clipped(
@@ -323,12 +377,11 @@ impl FrameProjector {
                     PackedColor::DEFAULT,
                     CellFlags::empty(),
                 );
-                cur_x += 1;
-            } else if cur_x < tx1 {
-                cur_x += 1;
             }
+            cur_x = cur_x.saturating_add(label_inset).min(tx1);
 
             let close_x = coord_round(tab.close_rect.x, cols).min(tx1);
+            let close_gap = coord_round(chrome.tab_close_gap, cols);
             let title_limit = if close_x > cur_x + 1 && close_x < tx1 {
                 grid.write_text_clipped(
                     close_x,
@@ -340,7 +393,7 @@ impl FrameProjector {
                     PackedColor::DEFAULT,
                     CellFlags::empty(),
                 );
-                close_x.saturating_sub(1)
+                close_x.saturating_sub(close_gap)
             } else {
                 tx1
             };
@@ -378,6 +431,7 @@ impl FrameProjector {
     fn project_pane(
         &self,
         pane: &PaneRenderFrame,
+        chrome: &ChromeMetrics,
         tab_size: u8,
         grid: &mut CellGrid,
         out: &mut ProjectionOutput,
@@ -415,8 +469,9 @@ impl FrameProjector {
                         PackedColor::from_rgba_on(pane.gutter_fg, pane.gutter_bg)
                     };
                     let gutter_w = gx1 - gx0;
-                    let fold_reserved = u16::from(gutter_w >= 4) + u16::from(gutter_w >= 5);
-                    let num_right = gx1.saturating_sub(fold_reserved);
+                    let fold_slots = compute_gutter_slots(chrome, pane.gutter_rect);
+                    let fold_hit_col = coord_round(fold_slots.fold_hit_x, cols).clamp(gx0, gx1);
+                    let num_right = if gutter_w >= 4 { fold_hit_col } else { gx1 };
                     let num_left = gx0.saturating_add(u16::from(gutter_w >= 5));
                     if num_right > num_left {
                         let mut num_buf = [b' '; 16];
@@ -438,7 +493,7 @@ impl FrameProjector {
                     }
 
                     if let Some(ind) = row.fold_indicator {
-                        let ind_col = gx1.saturating_sub(if gutter_w >= 5 { 2 } else { 1 });
+                        let ind_col = fold_hit_col.min(gx1.saturating_sub(1));
                         if ind_col >= gx0 && ind_col < gx1 {
                             let sym = match ind {
                                 FoldIndicator::Expanded => "▾",
@@ -703,6 +758,7 @@ impl FrameProjector {
     fn project_status_bar(
         &mut self,
         sb: &StatusBarFrame,
+        chrome: &ChromeMetrics,
         clear_bg: koda_core::Rgba8,
         grid: &mut CellGrid,
     ) {
@@ -724,33 +780,24 @@ impl FrameProjector {
 
         grid.fill_rect(rx0, ry0, rx1, ry0 + 1, fg, bg);
 
-        let mut cur_x = rx0 + 1;
+        let pad_x = coord_round(chrome.status_bar_pad_x, cols).max(1);
+        let mut cur_x = rx0 + pad_x;
         if cur_x >= rx1 {
             return;
         }
 
-        // Lado direito primeiro para saber o limite exato disponível ao lado esquerdo.
-        self.scratch.clear();
-        {
-            use std::fmt::Write as _;
-            let _ = write!(self.scratch, "Ln {}, Col {}", sb.cursor_line, sb.cursor_col);
-            if sb.cursor_count > 1 {
-                let _ = write!(self.scratch, " ({} cursors)", sb.cursor_count);
-            }
-            let eol = match sb.line_ending {
-                koda_core::LineEnding::Lf => "LF",
-                koda_core::LineEnding::CrLf => "CRLF",
-            };
-            let _ = write!(self.scratch, "  {eol}  {} ", sb.syntax_label);
-        }
-        let right_w = str_display_width(&self.scratch);
-        let right_start = rx1.saturating_sub(right_w).max(rx0);
+        // Formatação compartilhada zero-alocação (inclui branch, arquivo, modificado, chord,
+        // progresso Tier 2 `Indexing`, diagnósticos `E:.. W:..`, `[lsp]`, `-> link`, `Ln/Col/EOL`).
+        format_status_bar_segments(sb, &mut self.scratch_left, &mut self.scratch_right);
+
+        let right_w = str_display_width(&self.scratch_right);
+        let right_start = rx1.saturating_sub(right_w + pad_x).max(rx0 + pad_x);
         if right_start < rx1 {
             grid.write_text_clipped(
                 right_start,
                 ry0,
                 rx1,
-                &self.scratch,
+                &self.scratch_right,
                 fg,
                 None,
                 PackedColor::DEFAULT,
@@ -788,176 +835,50 @@ impl FrameProjector {
             TrustState::Trusted => {}
         }
 
-        if let Some(branch) = &sb.git_branch {
-            cur_x = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                branch,
-                fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::empty(),
-            );
-            cur_x = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                "  ",
-                fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::empty(),
-            );
-        }
-
+        let left_flags = if sb.is_modified {
+            CellFlags::BOLD
+        } else {
+            CellFlags::empty()
+        };
         cur_x = grid.write_text_clipped(
             cur_x,
             ry0,
             left_limit,
-            &sb.document_name,
+            &self.scratch_left,
             fg,
             None,
             PackedColor::DEFAULT,
-            CellFlags::BOLD,
+            left_flags,
         );
-        if sb.is_modified {
-            cur_x = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                "*",
-                warn_fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::BOLD,
-            );
-        }
 
-        if sb.diagnostic_counts.errors > 0 || sb.diagnostic_counts.warnings > 0 {
-            self.scratch.clear();
-            {
-                use std::fmt::Write as _;
-                if sb.diagnostic_counts.errors > 0 {
-                    let _ = write!(self.scratch, "  E:{}", sb.diagnostic_counts.errors);
-                }
-                if sb.diagnostic_counts.warnings > 0 {
-                    let _ = write!(self.scratch, "  W:{}", sb.diagnostic_counts.warnings);
-                }
+        if let Some(cfg_err) = &sb.config_error {
+            let err_gap = coord_round(chrome.status_bar_err_gap, cols).max(1);
+            cur_x = cur_x.saturating_add(err_gap);
+            if cur_x < left_limit {
+                let _ = grid.write_text_clipped(
+                    cur_x,
+                    ry0,
+                    left_limit,
+                    cfg_err,
+                    err_fg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::empty(),
+                );
             }
-            let d_fg = if sb.diagnostic_counts.errors > 0 {
-                err_fg
-            } else {
-                warn_fg
-            };
-            cur_x = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                &self.scratch,
-                d_fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::empty(),
-            );
-        }
-
-        if let Some(chord) = &sb.pending_chord {
-            cur_x = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                "  ",
-                fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::empty(),
-            );
-            let _ = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                chord,
-                warn_fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::BOLD,
-            );
-        } else if let Some(cfg_err) = &sb.config_error {
-            cur_x = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                "  ",
-                err_fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::empty(),
-            );
-            let _ = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                cfg_err,
-                err_fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::empty(),
-            );
-        } else if let Some(link) = &sb.link_preview {
-            cur_x = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                "  -> ",
-                fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::empty(),
-            );
-            let _ = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                link,
-                warn_fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::UNDERLINE,
-            );
-        } else if let Some(lsp) = &sb.lsp_status {
-            cur_x = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                "  ",
-                fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::empty(),
-            );
-            let _ = grid.write_text_clipped(
-                cur_x,
-                ry0,
-                left_limit,
-                lsp,
-                fg,
-                None,
-                PackedColor::DEFAULT,
-                CellFlags::DIM,
-            );
         }
     }
 
     fn project_bottom_dock(
         &self,
         dock: &BottomDockFrame,
+        chrome: &ChromeMetrics,
         clear_bg: koda_core::Rgba8,
         grid: &mut CellGrid,
         out: &mut ProjectionOutput,
     ) {
         if !dock.tab_bar.rect.is_empty() {
-            self.project_tab_bar(&dock.tab_bar, clear_bg, grid);
+            self.project_tab_bar(&dock.tab_bar, chrome, clear_bg, grid);
         }
         self.project_term_pane(&dock.terminal, grid, out);
     }
@@ -1861,5 +1782,65 @@ mod tests {
         assert!(grid.cell(4, 1).unwrap().flags.contains(CellFlags::CONTINUATION));
         assert_eq!(grid.cell_str(grid.cell(5, 1).unwrap()), emoji);
         assert_eq!(grid.cell_str(grid.cell(7, 1).unwrap()), " ");
+    }
+
+    #[test]
+    fn tui_projector_aligns_sidebar_chevron_with_hit_layout_and_displays_indexing_status() {
+        use compact_str::CompactString;
+        use koda_core::{DirEntryData, EditorCore, HitTarget, InputEvent, Tier2IndexingState};
+        use koda_text::MonospaceMeasurer;
+
+        let mut core = EditorCore::new();
+        core.configure_tui_cell_metrics();
+        let measurer = MonospaceMeasurer::terminal(4);
+        core.dispatch(
+            InputEvent::FileTreeSetRoot {
+                root: std::path::PathBuf::from("/repo"),
+                root_file_id: Some((1, 1)),
+                entries: vec![DirEntryData {
+                    name: CompactString::const_new("src"),
+                    is_dir: true,
+                    is_symlink: false,
+                    is_ignored: false,
+                    file_id: Some((1, 2)),
+                }],
+                open_sidebar: true,
+            },
+            &measurer,
+        );
+
+        let mut frame = RenderFrame::default();
+        core.build_render_frame_into((80.0, 24.0), &measurer, &mut frame);
+        let status = frame.status_bar.as_mut().expect("status bar");
+        status.indexing_state = Tier2IndexingState::InProgress {
+            indexed_pieces: 3,
+            total_pieces: 8,
+        };
+
+        let mut grid = CellGrid::new(80, 24);
+        let mut projector = FrameProjector::new();
+        projector.project(&frame, &mut grid, 4);
+
+        let sb = frame.sidebar.as_ref().expect("sidebar");
+        let row_y = sb.rows[0].rect.y as u16;
+        // Col 0 é a margem esquerda (`sidebar_pad_x == 1.0`), Col 1 é o chevron alinhado com HitTarget.
+        assert_eq!(grid.cell_str(grid.cell(1, row_y).unwrap()), "▸");
+        assert_eq!(grid.cell_str(grid.cell(3, row_y).unwrap()), "s");
+        assert!(matches!(
+            core.hit_layout().hit_test(1.5, f32::from(row_y) + 0.5),
+            Some(HitTarget::SidebarRow {
+                is_chevron: true,
+                visible_index: 0,
+                ..
+            })
+        ));
+
+        let status_row: String = (0..80)
+            .map(|c| grid.cell_str(grid.cell(c, 23).unwrap()))
+            .collect();
+        assert!(
+            status_row.contains("Indexing 3/8"),
+            "status bar TUI deve exibir Indexing 3/8: {status_row}"
+        );
     }
 }

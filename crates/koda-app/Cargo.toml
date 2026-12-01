@@ -57,8 +57,20 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = "0.13"
 
-[target.'cfg(not(any(target_os = "windows", target_os = "linux")))'.dependencies]
-arboard = { version = "3.7", default-features = false }
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSPasteboard",
+    "NSPasteboardItem",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSData",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+] }
 
 [package.metadata.deb]
 name = "koda-edit"

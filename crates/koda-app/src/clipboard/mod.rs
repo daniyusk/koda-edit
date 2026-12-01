@@ -1,6 +1,6 @@
 //! Provedores nativos preguiçosos e em streaming para a área de transferência do SO.
 //!
-//! Substitui o caminho síncrono baseado em `arboard` por backends dedicados fora
+//! Substitui integralmente o caminho baseado em `arboard` por backends dedicados fora
 //! da thread principal de UI (`winit` / `TtyBackend`):
 //! - **Windows (`win32`):** janela `HWND_MESSAGE` em thread dedicada, entrega imediata
 //!   `<= 256 KiB`, *Delayed Rendering* (`SetClipboardData(CF_UNICODETEXT, NULL)`) acima
@@ -9,8 +9,10 @@
 //! - **Linux (`linux`):** Wayland (`ext-data-control-v1` → `wlr-data-control-unstable-v1`
 //!   → `wl_data_device`) com streaming em pipe `64 KiB` e X11 (`x11rb`) com protocolo `INCR`
 //!   (`256 KiB`/chunk).
-//! - **macOS:** fallback temporário no Commit 1 substituído por `macos.rs` (`objc2-app-kit`)
-//!   no Commit 2.
+//! - **macOS (`macos`):** `objc2-app-kit` com entrega imediata `<= 256 KiB`,
+//!   `NSPasteboardItemDataProvider` acima disso, `NSPasteboardContentsCurrentHostOnly` +
+//!   `org.nspasteboard.TransientType`, `changeCount` e `clearContents()` antes de
+//!   `terminate:` / `Drop`.
 
 use core::fmt;
 
@@ -23,6 +25,9 @@ use koda_runtime::{
 
 #[cfg(any(target_os = "linux", test))]
 mod linux;
+
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
@@ -102,8 +107,8 @@ pub(crate) struct SystemClipboard {
     inner: win32::Win32Clipboard,
     #[cfg(target_os = "linux")]
     inner: linux::LinuxClipboard,
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    inner: arboard::Clipboard,
+    #[cfg(target_os = "macos")]
+    inner: macos::MacOsClipboard,
 }
 
 impl fmt::Debug for SystemClipboard {
@@ -127,21 +132,28 @@ impl SystemClipboard {
                 inner: linux::LinuxClipboard::new()?,
             })
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "macos")]
         {
-            let inner = arboard::Clipboard::new().map_err(|e| ClipboardError::new(e.to_string()))?;
-            Ok(Self { inner })
+            Ok(Self {
+                inner: macos::MacOsClipboard::new()?,
+            })
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        {
+            Err(ClipboardError::new(
+                "área de transferência nativa não suportada nesta plataforma",
+            ))
         }
     }
 }
 
 impl ClipboardPort for SystemClipboard {
     fn sequence_token(&self) -> u64 {
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         {
             self.inner.sequence_token()
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             0
         }
@@ -152,58 +164,29 @@ impl ClipboardPort for SystemClipboard {
         payload: &ClipboardPayload,
         max_os_bytes: usize,
     ) -> Result<ClipboardWriteOutcome, ClipboardPortError> {
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         {
             self.inner
                 .set_payload(payload, max_os_bytes)
                 .map_err(|e| ClipboardPortError::new(e.to_string()))
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
-            let total = payload.total_bytes();
-            if total > max_os_bytes as u64 {
-                return Ok(ClipboardWriteOutcome {
-                    seq_token: 0,
-                    notice: Some(limit_exceeded_notice(total, max_os_bytes)),
-                });
-            }
-            let Some(text) = payload
-                .extract_text_within(max_os_bytes)
-                .map_err(|e| ClipboardPortError::new(e.to_string()))?
-            else {
-                return Ok(ClipboardWriteOutcome::default());
-            };
-            self.inner
-                .set_text(&text)
-                .map_err(|e| ClipboardPortError::new(e.to_string()))?;
+            let _ = (payload, max_os_bytes);
             Ok(ClipboardWriteOutcome::default())
         }
     }
 
     fn request_paste(&mut self, reply: ClipboardPasteSender) -> Result<(), ClipboardPortError> {
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         {
             self.inner
                 .request_paste(reply)
                 .map_err(|e| ClipboardPortError::new(e.to_string()))
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
-            std::thread::Builder::new()
-                .name("koda-clipboard-paste".to_owned())
-                .spawn(move || {
-                    let text = arboard::Clipboard::new().and_then(|mut cb| cb.get_text());
-                    match text {
-                        Ok(s) => reply.send_text(s),
-                        Err(arboard::Error::ContentNotAvailable) => {}
-                        Err(err) => {
-                            reply.send_notice(CompactString::new(format!(
-                                "Clipboard read failed: {err}"
-                            )));
-                        }
-                    }
-                })
-                .map_err(|e| ClipboardPortError::new(e.to_string()))?;
+            let _ = reply;
             Ok(())
         }
     }

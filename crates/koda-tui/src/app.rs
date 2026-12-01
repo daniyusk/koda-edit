@@ -18,7 +18,7 @@ use koda_runtime::{
 use koda_text::{MonospaceMeasurer, TextBuffer};
 
 use crate::backend::{self, TerminalSize, TtyBackend, WriteStatus};
-use crate::clipboard::Osc52Clipboard;
+use crate::clipboard::TuiClipboard;
 use crate::input::{InputTranslator, TranslatedInput};
 use crate::probe::TerminalCapabilities;
 use crate::render::{CellDiffRenderer, CellGrid, FrameProjector};
@@ -51,7 +51,7 @@ pub struct TuiApp {
     projector: FrameProjector,
     diff: CellDiffRenderer,
     syntax_ui: SyntaxUiCache,
-    clipboard: Osc52Clipboard,
+    clipboard: TuiClipboard,
     clipboard_scratch: Vec<u8>,
     workers: WorkerHub,
     wake: CoalescedWaker,
@@ -198,7 +198,7 @@ impl TuiApp {
             base_config.tui.escape_timeout_ms,
             base_config.tui.mouse_hover,
         );
-        let clipboard = Osc52Clipboard::new(
+        let clipboard = TuiClipboard::new(
             caps.osc5522_supported,
             base_config.tui.osc5522_max_bytes,
             base_config.tui.osc52_max_bytes,
@@ -327,8 +327,9 @@ impl TuiApp {
         Ok(!self.should_quit)
     }
 
-    /// Encerra workers, devolve árvores Tree-sitter fora da thread principal e libera buffers.
+    /// Encerra workers, provedor nativo de clipboard, árvores Tree-sitter e buffers.
     pub fn shutdown(&mut self) {
+        self.clipboard.shutdown();
         for old_tree in self.syntax_ui.drain_all() {
             self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
         }

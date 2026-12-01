@@ -16,6 +16,10 @@ use koda_runtime::{
     format_bytes_human,
 };
 
+#[path = "../../koda-app/src/clipboard/mod.rs"]
+#[allow(dead_code, unsafe_code)]
+mod native;
+
 /// Limite padrão de bytes de entrada UTF-8 antes da codificação Base64 no OSC 52.
 pub const DEFAULT_OSC52_MAX_BYTES: usize = koda_core::DEFAULT_OSC52_MAX_BYTES;
 
@@ -407,6 +411,124 @@ impl ClipboardPort for Osc52Clipboard {
     }
 }
 
+#[derive(Debug)]
+enum TuiClipboardKind {
+    Native(native::SystemClipboard),
+    Terminal(Osc52Clipboard),
+}
+
+/// Área de transferência híbrida do `koda-tui`:
+/// - **Sessão local (sem SSH):** usa o provedor nativo da plataforma (Camada 2)
+///   compartilhado com o `koda-app`, com fallback transparente para [`Osc52Clipboard`]
+///   caso nenhum servidor gráfico/clipboard do SO esteja disponível.
+/// - **Sessão remota via SSH:** usa exclusivamente [`Osc52Clipboard`] (OSC 5522 / OSC 52).
+#[derive(Debug)]
+pub struct TuiClipboard {
+    inner: TuiClipboardKind,
+}
+
+impl TuiClipboard {
+    /// Constrói o backend adequado para a sessão (`Local` tenta provedor nativo;
+    /// `Ssh` usa [`Osc52Clipboard`]).
+    #[must_use]
+    pub fn new(
+        osc5522_supported: bool,
+        osc5522_max_bytes: usize,
+        osc52_max_bytes: usize,
+        tmux_dcs: bool,
+        is_ssh: bool,
+    ) -> Self {
+        if !is_ssh && let Ok(native_cb) = native::SystemClipboard::new() {
+            return Self {
+                inner: TuiClipboardKind::Native(native_cb),
+            };
+        }
+        Self {
+            inner: TuiClipboardKind::Terminal(Osc52Clipboard::new(
+                osc5522_supported,
+                osc5522_max_bytes,
+                osc52_max_bytes,
+                tmux_dcs,
+                is_ssh,
+            )),
+        }
+    }
+
+    /// Retorna `true` se a sessão está utilizando o provedor nativo do SO.
+    #[inline]
+    #[must_use]
+    pub const fn is_native(&self) -> bool {
+        matches!(self.inner, TuiClipboardKind::Native(_))
+    }
+
+    /// Atualiza parâmetros de transporte VT após *hot-reload* de `[tui]`.
+    pub fn reconfigure(&mut self, osc5522_max_bytes: usize, osc52_max_bytes: usize, tmux_dcs: bool) {
+        if let TuiClipboardKind::Terminal(ref mut osc) = self.inner {
+            osc.reconfigure(osc5522_max_bytes, osc52_max_bytes, tmux_dcs);
+        }
+    }
+
+    /// Indica se há pacotes OSC 5522 / OSC 52 pendentes para envio ao TTY.
+    #[inline]
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        match self.inner {
+            TuiClipboardKind::Native(_) => false,
+            TuiClipboardKind::Terminal(ref osc) => osc.has_pending(),
+        }
+    }
+
+    /// Emite pacotes OSC 5522 / OSC 52 pendentes em streaming constante $O(1)$.
+    pub fn write_pending_with<E, F>(
+        &mut self,
+        scratch: &mut Vec<u8>,
+        emit: F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(&[u8]) -> Result<(), E>,
+    {
+        match self.inner {
+            TuiClipboardKind::Native(_) => Ok(()),
+            TuiClipboardKind::Terminal(ref mut osc) => osc.write_pending_with(scratch, emit),
+        }
+    }
+
+    /// Libera o provedor nativo determinística e seguramente no encerramento do app.
+    pub fn shutdown(&mut self) {
+        if self.is_native() {
+            self.inner = TuiClipboardKind::Terminal(Osc52Clipboard::new(false, 0, 0, false, true));
+        }
+    }
+}
+
+impl ClipboardPort for TuiClipboard {
+    #[inline]
+    fn sequence_token(&self) -> u64 {
+        match self.inner {
+            TuiClipboardKind::Native(ref cb) => cb.sequence_token(),
+            TuiClipboardKind::Terminal(ref osc) => osc.sequence_token(),
+        }
+    }
+
+    fn set_payload(
+        &mut self,
+        payload: &ClipboardPayload,
+        max_os_bytes: usize,
+    ) -> Result<ClipboardWriteOutcome, ClipboardPortError> {
+        match self.inner {
+            TuiClipboardKind::Native(ref mut cb) => cb.set_payload(payload, max_os_bytes),
+            TuiClipboardKind::Terminal(ref mut osc) => osc.set_payload(payload, max_os_bytes),
+        }
+    }
+
+    fn request_paste(&mut self, reply: ClipboardPasteSender) -> Result<(), ClipboardPortError> {
+        match self.inner {
+            TuiClipboardKind::Native(ref mut cb) => cb.request_paste(reply),
+            TuiClipboardKind::Terminal(ref mut osc) => osc.request_paste(reply),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,5 +654,19 @@ mod tests {
         let capped_bytes = capped.drain_pending(&mut wire);
         let capped_s = std::str::from_utf8(capped_bytes).unwrap();
         assert_eq!(capped_s.matches("5522;type=wdata").count(), 2); // 3072 + 1024 = 4096
+    }
+
+    #[test]
+    fn tui_clipboard_uses_osc_transport_over_ssh_and_native_locally() {
+        let ssh_cb = TuiClipboard::new(true, DEFAULT_OSC5522_MAX_BYTES, DEFAULT_OSC52_MAX_BYTES, false, true);
+        assert!(!ssh_cb.is_native());
+
+        let mut local_cb =
+            TuiClipboard::new(false, DEFAULT_OSC5522_MAX_BYTES, DEFAULT_OSC52_MAX_BYTES, false, false);
+        #[cfg(target_os = "windows")]
+        assert!(local_cb.is_native());
+        assert!(!local_cb.has_pending());
+        local_cb.shutdown();
+        assert!(!local_cb.is_native());
     }
 }

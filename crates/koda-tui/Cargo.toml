@@ -24,6 +24,7 @@ wasm-plugins = ["koda-runtime/wasm-plugins"]
 desktop-trash = ["koda-runtime/desktop-trash"]
 
 [dependencies]
+compact_str = "0.8"
 koda-core = { path = "../koda-core" }
 koda-runtime = { path = "../koda-runtime", default-features = false }
 koda-text = { path = "../koda-text" }
@@ -34,7 +35,38 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 termina = { workspace = true, features = ["windows-legacy"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = "0.13"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSPasteboard",
+    "NSPasteboardItem",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSData",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+] }
 
 [dev-dependencies]
 dhat = "0.3"

@@ -24,6 +24,8 @@ script-luau = ["koda-plugin/script-luau"]
 
 [dependencies]
 bitflags = { workspace = true }
+blake3 = { version = "1", default-features = false, features = ["std"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 compact_str = "0.8"
 crossbeam-channel = { workspace = true }
 frizbee = { workspace = true }
@@ -45,6 +47,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",

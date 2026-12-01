@@ -1009,6 +1009,37 @@ impl KodaApp {
                         snapshot,
                     });
                 }
+                CoreEffect::WalConfigure {
+                    mode,
+                    flush_interval_ms,
+                } => {
+                    self.workers.submit(WorkerJob::WalConfigure {
+                        mode,
+                        flush_interval_ms,
+                    });
+                }
+                CoreEffect::WalAppend {
+                    doc_id,
+                    path,
+                    changeset,
+                } => {
+                    self.workers.submit(WorkerJob::WalAppend {
+                        doc_id,
+                        path,
+                        changeset,
+                    });
+                }
+                CoreEffect::WalDocumentSaved { doc_id, path } => {
+                    self.workers
+                        .submit(WorkerJob::WalDocumentSaved { doc_id, path });
+                }
+                CoreEffect::WalDocumentClosed { doc_id } => {
+                    self.workers.submit(WorkerJob::WalDocumentClosed { doc_id });
+                }
+                CoreEffect::WalRecoverDocument { doc_id, path } => {
+                    self.workers
+                        .submit(WorkerJob::WalRecoverDocument { doc_id, path });
+                }
             }
         }
     }
@@ -1643,6 +1674,28 @@ impl KodaApp {
                     self.dispatch_core_event(
                         InputEvent::HistorySpillFailed { doc_id, rev_id },
                         DirtyFlags::empty(),
+                    );
+                }
+                WorkerEvent::WalRecovered {
+                    doc_id,
+                    path,
+                    buffer,
+                    recovered_records,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::WalRecovered {
+                            doc_id,
+                            path,
+                            buffer,
+                            recovered_records,
+                        },
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+                    );
+                }
+                WorkerEvent::WalRecoveryRejected { path, reason } => {
+                    self.dispatch_core_event(
+                        InputEvent::WalRecoveryRejected { path, reason },
+                        DirtyFlags::CONTENT,
                     );
                 }
                 WorkerEvent::IoError {

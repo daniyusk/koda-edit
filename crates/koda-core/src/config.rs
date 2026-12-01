@@ -75,6 +75,64 @@ pub enum Osc52TmuxPassthrough {
     Dcs,
 }
 
+/// Modo de operação do Crash-Recovery WAL (`[recovery].mode` em `config.toml`).
+///
+/// Por construção *privacy-first*, o padrão absoluto é [`Self::Off`] (zero bytes
+/// gravados em disco sem opt-in explícito).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecoveryMode {
+    /// Desativado (padrão *privacy-first* absoluto: zero gravação de recovery em disco).
+    #[default]
+    Off,
+    /// Criptografia AEAD (`XChaCha20-Poly1305`) com chave de 256 bits armazenada
+    /// no cofre nativo do SO (Credential Manager / Keychain / Secret Service).
+    Keychain,
+    /// Arquivo local restrito exclusivamente ao usuário (`0o600` no Unix / ACL exclusiva no Windows).
+    Local0600,
+}
+
+impl RecoveryMode {
+    /// Nome canônico no `config.toml`.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Keychain => "keychain",
+            Self::Local0600 => "local_0600",
+        }
+    }
+
+    /// Retorna `true` quando o WAL opt-in está ativo (`Keychain` ou `Local0600`).
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Intervalo padrão de coalescência em lote do WAL no worker (1500 ms = 1,5 s).
+pub const DEFAULT_WAL_FLUSH_INTERVAL_MS: u64 = 1_500;
+
+/// Configurações do Crash-Recovery WAL opt-in (`[recovery]` em `config.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RecoveryConfig {
+    /// Política de persistência do WAL (`"off" | "keychain" | "local_0600"`, padrão `"off"`).
+    pub mode: RecoveryMode,
+    /// Intervalo alvo de flush em lote no worker em ms (`500..=10_000`, padrão `1500`).
+    pub flush_interval_ms: u64,
+}
+
+impl Default for RecoveryConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            mode: RecoveryMode::Off,
+            flush_interval_ms: DEFAULT_WAL_FLUSH_INTERVAL_MS,
+        }
+    }
+}
+
 /// Teto padrão em bytes para exportação ao clipboard do SO (`128 MiB`).
 pub const DEFAULT_CLIPBOARD_OS_MAX_BYTES: usize = 128 * 1024 * 1024;
 
@@ -285,6 +343,10 @@ pub struct EditorConfig {
     // --- Terminal Integrado da Fase 6C (ADR-009) ---
     /// Configurações do terminal integrado (`[terminal]`).
     pub terminal: TerminalConfig,
+
+    // --- Crash-Recovery WAL Opt-in da Fase 7 (ADR-010) ---
+    /// Configurações de recuperação após falha (`[recovery]`).
+    pub recovery: RecoveryConfig,
 }
 
 impl Default for EditorConfig {
@@ -326,6 +388,7 @@ impl Default for EditorConfig {
             ui_scale_factor: 1.0,
             tui: TuiConfig::default(),
             terminal: TerminalConfig::default(),
+            recovery: RecoveryConfig::default(),
         }
     }
 }
@@ -380,7 +443,10 @@ pub const fn default_config_toml_template() -> &'static str {
         "scrollback_bytes = 8388608    # 8 MiB hard cap\n",
         "sync_explorer_cwd = true\n",
         "default_height_px = 240.0\n",
-        "intercept_keys = [\"Ctrl+`\", \"Ctrl+Shift+C\", \"Ctrl+Shift+V\", \"Ctrl+Shift+Up\", \"Ctrl+Shift+Down\", \"Ctrl+Shift+Space\", \"Ctrl+PageUp\", \"Ctrl+PageDown\"]\n",
+        "intercept_keys = [\"Ctrl+`\", \"Ctrl+Shift+C\", \"Ctrl+Shift+V\", \"Ctrl+Shift+Up\", \"Ctrl+Shift+Down\", \"Ctrl+Shift+Space\", \"Ctrl+PageUp\", \"Ctrl+PageDown\"]\n\n",
+        "[recovery]\n",
+        "mode = \"off\"                  # \"off\" | \"keychain\" | \"local_0600\"\n",
+        "flush_interval_ms = 1500      # 500..=10000\n",
     )
 }
 
@@ -495,6 +561,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [terminal]",
+                    &mut diagnostics,
+                ),
+            },
+            "recovery" => match item.as_table() {
+                Some(table) => parse_recovery_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [recovery]",
                     &mut diagnostics,
                 ),
             },
@@ -1273,6 +1348,64 @@ fn parse_terminal_section(
     }
 }
 
+fn parse_recovery_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "mode" => match item.as_str() {
+                Some(s) if s.eq_ignore_ascii_case("off") => cfg.recovery.mode = RecoveryMode::Off,
+                Some(s) if s.eq_ignore_ascii_case("keychain") => {
+                    cfg.recovery.mode = RecoveryMode::Keychain;
+                }
+                Some(s) if s.eq_ignore_ascii_case("local_0600") => {
+                    cfg.recovery.mode = RecoveryMode::Local0600;
+                }
+                Some(other) => push_diag(
+                    source,
+                    item.span(),
+                    &format!(
+                        "invalid recovery.mode '{other}': expected 'off', 'keychain' or 'local_0600'"
+                    ),
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "recovery.mode must be a string",
+                    diagnostics,
+                ),
+            },
+            "flush_interval_ms" => match item.as_i64() {
+                Some(v) if (500..=10_000).contains(&v) => {
+                    cfg.recovery.flush_interval_ms = v as u64;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "recovery.flush_interval_ms must be between 500 and 10000",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "recovery.flush_interval_ms must be an integer",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                &format!("unknown key 'recovery.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
 #[inline]
 fn item_as_f32(item: &Item<'_>) -> Option<f32> {
     match item.value() {
@@ -1439,5 +1572,36 @@ osc52_tmux_passthrough = "wrap"
         let bad = parse_editor_config_toml(invalid);
         assert!(bad.config.is_none());
         assert_eq!(bad.diagnostics.len(), 4, "{:?}", bad.diagnostics);
+    }
+
+    #[test]
+    fn parses_recovery_section_defaults_overrides_and_diagnostics() {
+        let defaults = EditorConfig::default();
+        assert_eq!(defaults.recovery.mode, RecoveryMode::Off);
+        assert!(!defaults.recovery.mode.is_enabled());
+        assert_eq!(defaults.recovery.flush_interval_ms, DEFAULT_WAL_FLUSH_INTERVAL_MS);
+
+        let valid_local = r#"
+[recovery]
+mode = "local_0600"
+flush_interval_ms = 2000
+"#;
+        let parsed = parse_editor_config_toml(valid_local);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let cfg = parsed.config.expect("valid [recovery]");
+        assert_eq!(cfg.recovery.mode, RecoveryMode::Local0600);
+        assert!(cfg.recovery.mode.is_enabled());
+        assert_eq!(cfg.recovery.flush_interval_ms, 2000);
+
+        let valid_kc = r#"
+[recovery]
+mode = "keychain"
+"#;
+        let kc_cfg = parse_editor_config_toml(valid_kc).config.expect("keychain");
+        assert_eq!(kc_cfg.recovery.mode, RecoveryMode::Keychain);
+
+        let bad = parse_editor_config_toml("[recovery]\nmode = \"plain\"\nflush_interval_ms = 10\n");
+        assert!(bad.config.is_none());
+        assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
     }
 }

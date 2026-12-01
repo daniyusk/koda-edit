@@ -18,9 +18,14 @@ mod plugin_worker;
 mod search_worker;
 mod spill_worker;
 mod syntax_worker;
+mod wal;
 mod workspace_edit_worker;
 
 pub use plugin_worker::RegisteredPlugin;
+pub use wal::{
+    FileIntegrityAnchor, OsWalKeyStore, WalEngine, WalKeyStore, WalRecoveryOutcome,
+    default_wal_dir, recover_wal_from_file, wal_file_path_for,
+};
 
 use core::ops::Range;
 use std::collections::{HashMap, HashSet};
@@ -37,7 +42,7 @@ use koda_core::{
     GitHeadInfo, GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding,
     LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
     LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch,
-    SyntaxMode, TermId, TermViewportSnapshot, TrustState, parse_editor_config_toml,
+    RecoveryMode, SyntaxMode, TermId, TermViewportSnapshot, TrustState, parse_editor_config_toml,
 };
 use koda_git::GitTrust;
 use koda_plugin::{
@@ -61,6 +66,7 @@ use plugin_worker::{PluginInvokeTask, PluginJob, run_plugin_worker};
 use search_worker::{SearchJob, run_search_worker};
 use spill_worker::{SpillJob, run_spill_worker};
 use syntax_worker::{SyntaxJob, run_syntax_worker};
+use wal::{WalJob, run_wal_worker};
 use workspace_edit_worker::{WorkspaceEditJob, run_workspace_edit_worker};
 
 /// Quantidade de threads dedicadas a I/O de abertura e salvamento.
@@ -562,6 +568,44 @@ pub enum WorkerJob {
         /// Snapshot CoW `O(1)`.
         snapshot: BufferSnapshot,
     },
+    /// Atualiza a política opt-in e intervalo de batching do Crash-Recovery WAL.
+    WalConfigure {
+        /// Política configurada (`Off` | `Keychain` | `Local0600`).
+        mode: RecoveryMode,
+        /// Intervalo de coalescência em lote em milissegundos (`500..=10_000`).
+        flush_interval_ms: u64,
+    },
+    /// Enfileira um `ChangeSet` aplicado a `doc_id` para flush coalescido em lote no WAL.
+    WalAppend {
+        /// Documento editado.
+        doc_id: DocumentId,
+        /// Caminho base do arquivo em disco (`None` para `[untitled]`).
+        path: Option<PathBuf>,
+        /// Transação aplicada.
+        changeset: ChangeSet,
+    },
+    /// Reseta o WAL de `doc_id` após salvamento atômico limpo em disco.
+    WalDocumentSaved {
+        /// Documento salvo.
+        doc_id: DocumentId,
+        /// Novo caminho persistido.
+        path: PathBuf,
+    },
+    /// Remove o WAL efêmero após fechamento limpo do documento.
+    WalDocumentClosed {
+        /// Documento fechado sem crash.
+        doc_id: DocumentId,
+    },
+    /// Verifica e recupera eventual WAL pendente ao abrir `path`.
+    WalRecoverDocument {
+        /// Documento aberto.
+        doc_id: DocumentId,
+        /// Caminho do arquivo base em disco.
+        path: PathBuf,
+    },
+    /// Descarrega imediatamente o lote pendente do WAL (uso exclusivo em testes).
+    #[cfg(test)]
+    WalFlushNow(crossbeam_channel::Sender<()>),
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -941,6 +985,24 @@ pub enum WorkerEvent {
         /// Mensagem descritiva do erro.
         message: String,
     },
+    /// Recuperação automática bem-sucedida a partir do Crash-Recovery WAL.
+    WalRecovered {
+        /// Documento aberto recuperado.
+        doc_id: DocumentId,
+        /// Caminho do arquivo recuperado.
+        path: PathBuf,
+        /// Buffer reconstituído com as transações válidas do WAL.
+        buffer: TextBuffer,
+        /// Quantidade de transações aplicadas na recuperação.
+        recovered_records: usize,
+    },
+    /// WAL descartado por mutação externa (`FileIntegrityAnchor` / `BLAKE3`) ou erro de I/O.
+    WalRecoveryRejected {
+        /// Caminho do arquivo cujo WAL foi rejeitado.
+        path: PathBuf,
+        /// Motivo resumido.
+        reason: CompactString,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -1061,6 +1123,37 @@ impl Default for GitLazyState {
     }
 }
 
+struct WalLazyState {
+    slot: LazyWorkerSlot<WalJob>,
+    mode: RecoveryMode,
+    flush_interval: Duration,
+    wal_dir: PathBuf,
+    key_store: Arc<dyn WalKeyStore>,
+}
+
+impl std::fmt::Debug for WalLazyState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalLazyState")
+            .field("slot", &self.slot)
+            .field("mode", &self.mode)
+            .field("flush_interval", &self.flush_interval)
+            .field("wal_dir", &self.wal_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for WalLazyState {
+    fn default() -> Self {
+        Self {
+            slot: LazyWorkerSlot::default(),
+            mode: RecoveryMode::Off,
+            flush_interval: Duration::from_millis(koda_core::DEFAULT_WAL_FLUSH_INTERVAL_MS),
+            wal_dir: wal::default_wal_dir(),
+            key_store: Arc::new(wal::OsWalKeyStore),
+        }
+    }
+}
+
 /// Pool síncrono de workers OS com encerramento limpo (`RAII`).
 ///
 /// Inicia apenas os workers essenciais (`2× io` + `1× watcher` = 3 threads OS) e
@@ -1084,6 +1177,7 @@ pub struct WorkerHub {
     file_tree_slot: Mutex<LazyWorkerSlot<FileTreeJob>>,
     term_slot: Mutex<LazyWorkerSlot<TermJob>>,
     spill_slot: Mutex<LazyWorkerSlot<SpillJob>>,
+    wal_slot: Mutex<WalLazyState>,
     watch_ft_tx: SharedLazyTx<FileTreeJob>,
     watch_git_tx: SharedLazyTx<GitJob>,
     active_search_gen: Arc<AtomicU64>,
@@ -1162,6 +1256,7 @@ impl WorkerHub {
             file_tree_slot: Mutex::new(LazyWorkerSlot::default()),
             term_slot: Mutex::new(LazyWorkerSlot::default()),
             spill_slot: Mutex::new(LazyWorkerSlot::default()),
+            wal_slot: Mutex::new(WalLazyState::default()),
             watch_ft_tx,
             watch_git_tx,
             active_search_gen,
@@ -1213,7 +1308,17 @@ impl WorkerHub {
         if self.spill_slot.lock().is_ok_and(|g| g.is_spawned()) {
             count += 1;
         }
+        if self.wal_slot.lock().is_ok_and(|g| g.slot.is_spawned()) {
+            count += 1;
+        }
         count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wal_dir_for_tests(&mut self, dir: PathBuf) {
+        if let Ok(mut state) = self.wal_slot.lock() {
+            state.wal_dir = dir;
+        }
     }
 
     fn send_spill(&self, job: SpillJob) {
@@ -1230,6 +1335,64 @@ impl WorkerHub {
             let handle = thread::Builder::new()
                 .name("koda-spill-worker".to_owned())
                 .spawn(move || run_spill_worker(rx, event_tx, wake))
+                .ok();
+            (tx, handle)
+        }) {
+            let _ = tx.send(job);
+        }
+    }
+
+    fn send_wal(&self, job: WalJob, spawn_if_enabled: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut state) = self.wal_slot.lock() else {
+            return;
+        };
+        if let WalJob::Configure {
+            mode,
+            flush_interval,
+        } = &job
+        {
+            state.mode = *mode;
+            state.flush_interval = *flush_interval;
+        }
+        #[cfg(test)]
+        if let WalJob::FlushNow(ack) = job {
+            if let Some(ref tx) = state.slot.tx {
+                let _ = tx.send(WalJob::FlushNow(ack));
+            } else {
+                let _ = ack.send(());
+            }
+            return;
+        }
+        if !spawn_if_enabled && state.slot.tx.is_none() {
+            return;
+        }
+        if state.slot.tx.is_none() && !state.mode.is_enabled() {
+            return;
+        }
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let initial_mode = state.mode;
+        let initial_flush_interval = state.flush_interval;
+        let wal_dir = state.wal_dir.clone();
+        let key_store = Arc::clone(&state.key_store);
+        if let Some(tx) = state.slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<WalJob>();
+            let handle = thread::Builder::new()
+                .name("koda-wal-worker".to_owned())
+                .spawn(move || {
+                    run_wal_worker(
+                        rx,
+                        event_tx,
+                        wake,
+                        initial_mode,
+                        initial_flush_interval,
+                        wal_dir,
+                        key_store,
+                    )
+                })
                 .ok();
             (tx, handle)
         }) {
@@ -2157,6 +2320,45 @@ impl WorkerHub {
                     snapshot,
                 });
             }
+            WorkerJob::WalConfigure {
+                mode,
+                flush_interval_ms,
+            } => {
+                self.send_wal(
+                    WalJob::Configure {
+                        mode,
+                        flush_interval: Duration::from_millis(flush_interval_ms),
+                    },
+                    false,
+                );
+            }
+            WorkerJob::WalAppend {
+                doc_id,
+                path,
+                changeset,
+            } => {
+                self.send_wal(
+                    WalJob::Append {
+                        doc_id,
+                        path,
+                        changeset,
+                    },
+                    true,
+                );
+            }
+            WorkerJob::WalDocumentSaved { doc_id, path } => {
+                self.send_wal(WalJob::DocumentSaved { doc_id, path }, true);
+            }
+            WorkerJob::WalDocumentClosed { doc_id } => {
+                self.send_wal(WalJob::DocumentClosed { doc_id }, false);
+            }
+            WorkerJob::WalRecoverDocument { doc_id, path } => {
+                self.send_wal(WalJob::RecoverDocument { doc_id, path }, true);
+            }
+            #[cfg(test)]
+            WorkerJob::WalFlushNow(ack) => {
+                self.send_wal(WalJob::FlushNow(ack), false);
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -2270,6 +2472,12 @@ impl WorkerHub {
             }
             s.handle.take()
         });
+        let wal_handle = self.wal_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.slot.tx.take() {
+                let _ = tx.send(WalJob::Shutdown);
+            }
+            s.slot.handle.take()
+        });
 
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
@@ -2289,6 +2497,7 @@ impl WorkerHub {
             file_tree_handle,
             term_handle,
             spill_handle,
+            wal_handle,
         ]
         .into_iter()
         .flatten()

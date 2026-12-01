@@ -12,6 +12,8 @@ use std::sync::Arc;
 use compact_str::CompactString;
 use koda_text::{BufferSnapshot, ChangeSet, PluginId, PluginMarkSpec, RevisionId, TextEditEvent};
 
+use crate::config::RecoveryMode;
+
 /// Limiar em bytes até o qual cópias para o clipboard são materializadas inline
 /// em [`CompactString`] sem reter um [`BufferSnapshot`] (`4 KiB`).
 pub const CLIPBOARD_INLINE_THRESHOLD_BYTES: usize = 4 * 1024;
@@ -838,5 +840,40 @@ pub enum CoreEffect {
         doc_rev: u64,
         /// Snapshot CoW `O(1)` do conteúdo a gravar.
         snapshot: BufferSnapshot,
+    },
+    /// Atualiza a política opt-in do Crash-Recovery WAL no worker dedicado.
+    WalConfigure {
+        /// Política configurada (`Off` | `Keychain` | `Local0600`).
+        mode: RecoveryMode,
+        /// Intervalo de coalescência em lote em milissegundos (`500..=10_000`).
+        flush_interval_ms: u64,
+    },
+    /// Enfileira um `ChangeSet` aplicado ao documento para flush coalescido em lote no WAL.
+    WalAppend {
+        /// Documento editado.
+        doc_id: DocumentId,
+        /// Caminho do arquivo base em disco (ou `None` para `[untitled]`).
+        path: Option<PathBuf>,
+        /// Transação aplicada a gravar no log append-only.
+        changeset: ChangeSet,
+    },
+    /// Reseta/trunca o WAL de `doc_id` após salvamento atômico limpo em disco.
+    WalDocumentSaved {
+        /// Documento salvo.
+        doc_id: DocumentId,
+        /// Novo caminho salvo em disco (base para o próximo `FileIntegrityAnchor`).
+        path: PathBuf,
+    },
+    /// Remove o WAL efêmero de `doc_id` após fechamento limpo do documento.
+    WalDocumentClosed {
+        /// Documento fechado sem crash.
+        doc_id: DocumentId,
+    },
+    /// Solicita verificar e recuperar eventual WAL pendente ao abrir `path`.
+    WalRecoverDocument {
+        /// Documento recém-aberto.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
     },
 }

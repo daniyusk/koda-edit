@@ -493,4 +493,23 @@ pub enum InputEvent {
         /// Nova altura em pixels.
         height: f32,
     },
+    /// Resultado de recuperação automática via Crash-Recovery WAL ao abrir `path`.
+    WalRecovered {
+        /// Documento aberto alvo da recuperação.
+        doc_id: DocumentId,
+        /// Caminho do arquivo recuperado.
+        path: PathBuf,
+        /// Buffer reconstituído com as transações válidas do WAL.
+        buffer: TextBuffer,
+        /// Quantidade de transações aplicadas na recuperação.
+        recovered_records: usize,
+    },
+    /// Aviso de que o WAL existente para `path` foi rejeitado por mutação externa
+    /// (`(file_len, mtime_ns, file_id)` ou pré-hash `BLAKE3`).
+    WalRecoveryRejected {
+        /// Caminho do arquivo cujo WAL foi rejeitado.
+        path: PathBuf,
+        /// Motivo resumido para exibição não-bloqueante na barra de status.
+        reason: CompactString,
+    },
 }

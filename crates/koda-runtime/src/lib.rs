@@ -26,7 +26,11 @@ pub use crash::{
 pub use koda_plugin::{FormatterRegistry, WorkspaceTrustState, default_koda_data_dir};
 pub use term_hub::TermHub;
 pub use ui_bridge::{SyntaxUiCache, apply_trust_and_catalog, open_external_url, resolve_config_path};
-pub use workers::{RegisteredPlugin, WorkerEvent, WorkerHub, WorkerJob};
+pub use workers::{
+    FileIntegrityAnchor, OsWalKeyStore, RegisteredPlugin, WalEngine, WalKeyStore,
+    WalRecoveryOutcome, WorkerEvent, WorkerHub, WorkerJob, default_wal_dir, recover_wal_from_file,
+    wal_file_path_for,
+};
 
 use core::fmt;
 use std::fs::OpenOptions;

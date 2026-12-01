@@ -23,7 +23,7 @@ use koda_text::{
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
 use crate::arena::{Arena, DocumentId, PaneId, TermId, ViewId};
 use crate::completion::CompletionSession;
-use crate::config::{ConfigDiagnostic, EditorConfig, ThemePreset};
+use crate::config::{ConfigDiagnostic, EditorConfig, RecoveryConfig, ThemePreset};
 use crate::editor_lsp::PendingWorkspaceEditTx;
 use crate::effect::{
     CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, InlineRanges,
@@ -417,6 +417,8 @@ pub struct EditorCore {
     pub(crate) internal_clipboard: Option<ClipboardPayload>,
     /// Último token de sequência externo associado a `internal_clipboard` (`None` = não rastreado).
     pub(crate) internal_clipboard_seq_token: Option<u64>,
+    /// Última configuração `recovery` sincronizada com o worker de WAL.
+    last_emitted_recovery: RecoveryConfig,
 }
 
 impl Default for EditorCore {
@@ -510,6 +512,7 @@ impl EditorCore {
             frame_scratch: FrameScratch::default(),
             internal_clipboard: None,
             internal_clipboard_seq_token: None,
+            last_emitted_recovery: RecoveryConfig::default(),
         }
     }
 
@@ -1025,6 +1028,7 @@ impl EditorCore {
     /// os [`CoreEffect`]s declarativos a serem executados pelo host.
     pub fn dispatch(&mut self, event: InputEvent, measurer: &dyn TextMeasurer) -> Vec<CoreEffect> {
         let mut effects = Vec::new();
+        self.ensure_wal_configured(&mut effects);
 
         match event {
             InputEvent::Key { stroke, text } => {
@@ -1179,6 +1183,16 @@ impl EditorCore {
                 if self.trust_state.is_trusted() {
                     effects.push(CoreEffect::GitRefreshWorkspaceStatus);
                 }
+                if self.config.recovery.mode.is_enabled()
+                    && let Some(doc) = self.workspace.document(doc_id)
+                    && !doc.is_modified()
+                    && let Some(path) = doc.path()
+                {
+                    effects.push(CoreEffect::WalDocumentSaved {
+                        doc_id,
+                        path: path.to_path_buf(),
+                    });
+                }
             }
             InputEvent::FileLoaded { path, buffer } => {
                 let (doc_id, view_id, _pane_id) =
@@ -1227,6 +1241,9 @@ impl EditorCore {
                 self.request_visible_inlay_hints(&mut effects);
                 if self.find_state.open {
                     self.trigger_find_search(&mut effects);
+                }
+                if self.config.recovery.mode.is_enabled() {
+                    effects.push(CoreEffect::WalRecoverDocument { doc_id, path });
                 }
             }
             InputEvent::ExternalFileReloaded { doc_id, buffer } => {
@@ -1329,6 +1346,17 @@ impl EditorCore {
                         self.find_state.status_message = Some(CompactString::new(format!(
                             "Replaced {replacement_count}"
                         )));
+                        if self.config.recovery.mode.is_enabled() {
+                            let path = self
+                                .workspace
+                                .document(doc_id)
+                                .and_then(|d| d.path().map(Path::to_path_buf));
+                            effects.push(CoreEffect::WalAppend {
+                                doc_id,
+                                path,
+                                changeset,
+                            });
+                        }
                     }
                 }
             }
@@ -1807,6 +1835,35 @@ impl EditorCore {
                         .apply_view_preferences(self.config.tab_size, true);
                 }
             }
+            InputEvent::WalRecovered {
+                doc_id,
+                path,
+                buffer,
+                recovered_records,
+            } => {
+                let can_apply = self
+                    .workspace
+                    .document(doc_id)
+                    .is_some_and(|d| d.path() == Some(path.as_path()) && !d.is_modified());
+                if can_apply && let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.replace_buffer_as_modified(buffer);
+                    self.workspace.reset_views_for_document(doc_id);
+                    self.emit_update_syntax(doc_id, Vec::new(), true, &mut effects);
+                    self.on_document_full_replaced_lsp(doc_id, &mut effects);
+                    self.status_notice = Some(CompactString::new(format!(
+                        "WAL: recovered {recovered_records} unsaved edit(s)"
+                    )));
+                }
+            }
+            InputEvent::WalRecoveryRejected { path, reason } => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file");
+                self.status_notice = Some(CompactString::new(format!(
+                    "WAL recovery skipped for '{name}': {reason}"
+                )));
+            }
         }
 
         if self.inline_blame_enabled {
@@ -1818,7 +1875,18 @@ impl EditorCore {
         effects
     }
 
+    fn ensure_wal_configured(&mut self, effects: &mut Vec<CoreEffect>) {
+        if self.config.recovery != self.last_emitted_recovery {
+            self.last_emitted_recovery = self.config.recovery;
+            effects.push(CoreEffect::WalConfigure {
+                mode: self.config.recovery.mode,
+                flush_interval_ms: self.config.recovery.flush_interval_ms,
+            });
+        }
+    }
+
     fn emit_pending_spill_and_promotion_effects(&mut self, effects: &mut Vec<CoreEffect>) {
+        self.ensure_wal_configured(effects);
         for (doc_id, doc) in self.workspace.documents_mut().iter_mut() {
             if doc.needs_untitled_promotion() {
                 let (snapshot, doc_rev) = doc.begin_untitled_promotion();
@@ -4578,6 +4646,17 @@ impl EditorCore {
         if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
             self.trigger_find_search(effects);
         }
+        if self.config.recovery.mode.is_enabled() {
+            let path = self
+                .workspace
+                .document(doc_id)
+                .and_then(|d| d.path().map(Path::to_path_buf));
+            effects.push(CoreEffect::WalAppend {
+                doc_id,
+                path,
+                changeset,
+            });
+        }
     }
 
     fn insert_str_at_active_view(
@@ -4617,8 +4696,10 @@ impl EditorCore {
             return;
         };
         let is_lsp_open = doc.lsp_status() == LspSyncStatus::Open;
+        let wal_enabled = self.config.recovery.mode.is_enabled();
         let before_buf = is_lsp_open.then(|| doc.buffer().clone());
-        let changes_for_shared = shared_views.then(|| tx.changes().clone());
+        let changes_for_shared_or_wal = (shared_views || wal_enabled).then(|| tx.changes().clone());
+        let doc_path_for_wal = wal_enabled.then(|| doc.path().map(Path::to_path_buf)).flatten();
 
         let Ok(result) = doc.apply_transaction(tx, &mut view.selections) else {
             return;
@@ -4628,7 +4709,9 @@ impl EditorCore {
         self.workspace.sync_views_for_document(
             doc_id,
             Some(view_id),
-            changes_for_shared.as_ref(),
+            shared_views
+                .then_some(changes_for_shared_or_wal.as_ref())
+                .flatten(),
             &result.events,
         );
 
@@ -4645,7 +4728,9 @@ impl EditorCore {
                 self.on_document_edited_lsp_from_ring(
                     doc_id,
                     before,
-                    changes_for_shared.as_ref(),
+                    shared_views
+                        .then_some(changes_for_shared_or_wal.as_ref())
+                        .flatten(),
                     Some(&result.events),
                     effects,
                 );
@@ -4654,6 +4739,13 @@ impl EditorCore {
             }
             self.emit_update_syntax(doc_id, result.events, false, effects);
             self.schedule_git_diff_debounce(doc_id, effects);
+            if wal_enabled && let Some(changeset) = changes_for_shared_or_wal {
+                effects.push(CoreEffect::WalAppend {
+                    doc_id,
+                    path: doc_path_for_wal,
+                    changeset,
+                });
+            }
         }
 
         if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
@@ -4723,6 +4815,28 @@ impl EditorCore {
             }
             self.emit_update_syntax(doc_id, out.events, false, effects);
             self.schedule_git_diff_debounce(doc_id, effects);
+            if self.config.recovery.mode.is_enabled()
+                && let Some(doc) = self.workspace.document(doc_id)
+            {
+                let wal_cs = if is_undo {
+                    doc.history()
+                        .revision(out.revision)
+                        .and_then(|r| r.last_child)
+                        .and_then(|id| doc.history().revision(id))
+                        .map(|r| r.inverse.clone())
+                } else {
+                    doc.history()
+                        .revision(out.revision)
+                        .map(|r| r.changes.clone())
+                };
+                if let Some(changeset) = wal_cs {
+                    effects.push(CoreEffect::WalAppend {
+                        doc_id,
+                        path: doc.path().map(Path::to_path_buf),
+                        changeset,
+                    });
+                }
+            }
         }
 
         if self.find_state.open && self.find_state.target_doc == Some(doc_id) {
@@ -6534,6 +6648,9 @@ impl EditorCore {
                     });
                 }
                 effects.push(CoreEffect::GitCloseDocument { doc_id: *doc_id });
+                if self.config.recovery.mode.is_enabled() {
+                    effects.push(CoreEffect::WalDocumentClosed { doc_id: *doc_id });
+                }
             }
         }
     }

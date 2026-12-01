@@ -55,9 +55,10 @@ pub use completion::{
 };
 pub use config::{
     ConfigDiagnostic, ConfigParseOutcome, DEFAULT_CLIPBOARD_OS_MAX_BYTES, DEFAULT_OSC52_MAX_BYTES,
-    DEFAULT_OSC5522_MAX_BYTES, DEFAULT_TERMINAL_INTERCEPT_KEYS, EditorConfig,
-    Osc52TmuxPassthrough, TerminalConfig, ThemePreset, TuiColorMode, TuiConfig, TuiUndercurlMode,
-    default_config_toml_template, parse_editor_config_toml, span_to_line_col,
+    DEFAULT_OSC5522_MAX_BYTES, DEFAULT_TERMINAL_INTERCEPT_KEYS, DEFAULT_WAL_FLUSH_INTERVAL_MS,
+    EditorConfig, Osc52TmuxPassthrough, RecoveryConfig, RecoveryMode, TerminalConfig, ThemePreset,
+    TuiColorMode, TuiConfig, TuiUndercurlMode, default_config_toml_template,
+    parse_editor_config_toml, span_to_line_col,
 };
 pub use document::{Document, LineEnding, Tier2IndexingState};
 pub use editor::{AcceptedLspResponse, EditorCore, MAX_REGEX_REPLACE_SELECTION_BYTES};

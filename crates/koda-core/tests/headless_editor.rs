@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use compact_str::CompactString;
 use koda_core::{
-    Action, CoreEffect, EditorCore, ImeEvent, InputEvent, KeyStroke, LineEnding, Modifiers,
+    Action, CoreEffect, EditorCore, HostEffect, RuntimeEffect, ImeEvent, InputEvent, KeyStroke, LineEnding, Modifiers,
     NamedKey, PaneNode, SplitAxis, ThemeRole,
 };
 use koda_text::{ByteOffset, MonospaceMeasurer, TextBuffer};
@@ -25,7 +25,7 @@ fn type_ascii_text(core: &mut EditorCore, text: &str, measurer: &MonospaceMeasur
         assert!(
             effects
                 .iter()
-                .all(|e| matches!(e, CoreEffect::UpdateSyntax { .. })),
+                .all(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::UpdateSyntax { .. }))),
             "unexpected effects while typing: {effects:?}"
         );
     }
@@ -229,12 +229,12 @@ fn full_headless_editor_workflow_typing_chords_undo_redo_bsp_save_and_render_fra
     );
     assert_eq!(save_effects.len(), 1);
     let saved_rev = match &save_effects[0] {
-        CoreEffect::SaveSnapshot {
+        CoreEffect::Runtime(RuntimeEffect::SaveSnapshot {
             doc_id: eff_doc,
             path,
             snapshot,
             rev,
-        } => {
+        }) => {
             assert_eq!(*eff_doc, doc_id);
             assert_eq!(path, &PathBuf::from("src/main.rs"));
             assert_eq!(snapshot.buffer().to_string(), "olá\nkoda-core!");
@@ -277,11 +277,11 @@ fn ime_preedit_commit_and_file_loaded_watch_parent_dir_effects() {
     );
     assert_eq!(effects.len(), 2);
     match &effects[0] {
-        CoreEffect::WatchParentDir {
+        CoreEffect::Runtime(RuntimeEffect::WatchParentDir {
             parent_dir,
             file_name,
             ..
-        } => {
+        }) => {
             assert_eq!(parent_dir, &PathBuf::from("/workspace/project"));
             assert_eq!(file_name, "notes.txt");
         }
@@ -289,10 +289,10 @@ fn ime_preedit_commit_and_file_loaded_watch_parent_dir_effects() {
     }
     assert!(matches!(
         &effects[1],
-        CoreEffect::UpdateSyntax {
+        CoreEffect::Runtime(RuntimeEffect::UpdateSyntax {
             full_reparse: true,
             ..
-        }
+        })
     ));
 
     let doc_id = core.workspace().active_document_id().expect("doc");
@@ -311,7 +311,7 @@ fn ime_preedit_commit_and_file_loaded_watch_parent_dir_effects() {
     );
     assert!(matches!(
         preedit_effects.as_slice(),
-        [CoreEffect::UpdateImeArea(_)]
+        [CoreEffect::Host(HostEffect::UpdateImeArea(_))]
     ));
 
     let frame = core.build_render_frame((640.0, 320.0), &measurer);
@@ -422,13 +422,13 @@ fn clipboard_copy_cut_and_paste_emit_effects_and_mutate_buffer() {
     let copy_eff = core.dispatch(InputEvent::Action(Action::Copy), &measurer);
     assert_eq!(copy_eff.len(), 1);
     assert!(
-        matches!(&copy_eff[0], CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("beta"))
+        matches!(&copy_eff[0], CoreEffect::Host(HostEffect::SetClipboard(p)) if p.as_inline_str() == Some("beta"))
     );
 
     // Cut remove "beta" e emite SetClipboard
     let cut_eff = core.dispatch(InputEvent::Action(Action::Cut), &measurer);
     assert!(
-        matches!(&cut_eff[0], CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("beta"))
+        matches!(&cut_eff[0], CoreEffect::Host(HostEffect::SetClipboard(p)) if p.as_inline_str() == Some("beta"))
     );
     let doc_id = core.workspace().active_document_id().expect("doc");
     assert_eq!(
@@ -444,7 +444,7 @@ fn clipboard_copy_cut_and_paste_emit_effects_and_mutate_buffer() {
     let paste_eff = core.dispatch(InputEvent::Action(Action::Paste), &measurer);
     assert!(matches!(
         paste_eff.as_slice(),
-        [CoreEffect::RequestClipboardPaste]
+        [CoreEffect::Host(HostEffect::RequestClipboardPaste)]
     ));
     core.dispatch(InputEvent::ClipboardPaste("gamma".to_owned()), &measurer);
     assert_eq!(
@@ -644,7 +644,7 @@ fn mouse_multi_click_giant_line_drag_granularity_and_auto_scroll() {
     );
     assert!(eff_out.iter().any(|e| matches!(
         e,
-        CoreEffect::ScheduleAutoScroll { active: true, .. }
+        CoreEffect::Host(HostEffect::ScheduleAutoScroll { active: true, .. })
     )));
 
     let eff_up = core.dispatch(
@@ -656,7 +656,7 @@ fn mouse_multi_click_giant_line_drag_granularity_and_auto_scroll() {
     );
     assert!(eff_up.iter().any(|e| matches!(
         e,
-        CoreEffect::ScheduleAutoScroll { active: false, .. }
+        CoreEffect::Host(HostEffect::ScheduleAutoScroll { active: false, .. })
     )));
 
     // 5. Duplo clique dentro da palavra gigante (8 KiB) respeita teto rígido de 512 bytes.
@@ -730,7 +730,7 @@ fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
         },
         &measurer,
     );
-    assert!(open_eff.iter().any(|e| matches!(e, CoreEffect::CancelSearch { .. })));
+    assert!(open_eff.iter().any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::CancelSearch { .. }))));
 
     for ch in "foo".chars() {
         let mut s = CompactString::default();
@@ -742,7 +742,7 @@ fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
             },
             &measurer,
         );
-        assert!(eff.iter().any(|e| matches!(e, CoreEffect::StartSearch { .. })));
+        assert!(eff.iter().any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::StartSearch { .. }))));
     }
 
     let find_frame = core.build_render_frame((900.0, 500.0), &measurer);
@@ -763,10 +763,10 @@ fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
     );
     assert!(pal_eff.iter().any(|e| matches!(
         e,
-        CoreEffect::FilterPicker {
+        CoreEffect::Runtime(RuntimeEffect::FilterPicker {
             kind: koda_core::PickerKind::CommandPalette,
             ..
-        }
+        })
     )));
     let qo_eff = core.dispatch(
         InputEvent::Key {
@@ -777,10 +777,10 @@ fn bsp_tabs_overlays_find_replace_picker_and_config_hot_reload() {
     );
     assert!(qo_eff.iter().any(|e| matches!(
         e,
-        CoreEffect::FilterPicker {
+        CoreEffect::Runtime(RuntimeEffect::FilterPicker {
             kind: koda_core::PickerKind::QuickOpen,
             ..
-        }
+        })
     )));
 
     // 4. Hot-reload de EditorConfig preserva config anterior em caso de erro.
@@ -860,7 +860,7 @@ fn syntax_highlighting_splits_spans_and_shifts_optimistically_on_fast_typing() {
     assert!(
         effects
             .iter()
-            .any(|e| matches!(e, CoreEffect::UpdateSyntax { full_reparse: true, .. })),
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::UpdateSyntax { full_reparse: true, .. }))),
         "FileLoaded must emit CoreEffect::UpdateSyntax"
     );
 
@@ -903,7 +903,7 @@ fn syntax_highlighting_splits_spans_and_shifts_optimistically_on_fast_typing() {
     assert!(
         edit_effects
             .iter()
-            .any(|e| matches!(e, CoreEffect::UpdateSyntax { full_reparse: false, rev: 1, .. }))
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::UpdateSyntax { full_reparse: false, rev: 1, .. })))
     );
 
     let frame1 = core.build_render_frame_with_syntax((800.0, 400.0), &measurer, Some(&mut mock));
@@ -939,12 +939,12 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
     let doc_id = core.workspace().active_document_id().expect("doc");
     assert!(open_effs.iter().any(|e| matches!(
         e,
-        CoreEffect::LspOpen {
+        CoreEffect::Runtime(RuntimeEffect::LspOpen {
             doc_id: id,
             lsp_version: 1,
             language_id,
             ..
-        } if *id == doc_id && language_id == "rust"
+        }) if *id == doc_id && language_id == "rust"
     )));
     assert_eq!(core.workspace().document(doc_id).expect("doc").lsp_version(), 1);
     assert_eq!(
@@ -987,19 +987,19 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
     let hover_effs = core.dispatch(InputEvent::Action(Action::LspHover), &measurer);
     let last_change_idx = hover_effs
         .iter()
-        .rposition(|e| matches!(e, CoreEffect::LspDidChange { doc_id: id, .. } if *id == doc_id))
+        .rposition(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::LspDidChange { doc_id: id, .. }) if *id == doc_id))
         .expect("causal barrier must flush pending didChange before request");
     let req_idx = hover_effs
         .iter()
         .position(|e| {
             matches!(
                 e,
-                CoreEffect::LspRequest {
+                CoreEffect::Runtime(RuntimeEffect::LspRequest {
                     doc_id: id,
                     lsp_version: 5,
                     kind: LspRequestKind::Hover,
                     ..
-                } if *id == doc_id
+                }) if *id == doc_id
             )
         })
         .expect("must emit LspRequest::Hover at version 5");
@@ -1010,7 +1010,7 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
     assert!(!core.has_pending_lsp_changes(doc_id));
 
     let hover_gen = match &hover_effs[req_idx] {
-        CoreEffect::LspRequest { generation, .. } => *generation,
+        CoreEffect::Runtime(RuntimeEffect::LspRequest { generation, .. }) => *generation,
         _ => unreachable!(),
     };
 
@@ -1023,11 +1023,11 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
     );
     assert!(move_effs.iter().any(|e| matches!(
         e,
-        CoreEffect::LspCancel {
+        CoreEffect::Runtime(RuntimeEffect::LspCancel {
             doc_id: id,
             kind: LspRequestKind::Hover,
             generation,
-        } if *id == doc_id && *generation == hover_gen
+        }) if *id == doc_id && *generation == hover_gen
     )));
 
     // Resposta obsoleta após cancelamento deve ser descartada.
@@ -1049,11 +1049,11 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
     let def_gen = def_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::LspRequest {
+            CoreEffect::Runtime(RuntimeEffect::LspRequest {
                 kind: LspRequestKind::Definition,
                 generation,
                 ..
-            } => Some(*generation),
+            }) => Some(*generation),
             _ => None,
         })
         .expect("definition request");
@@ -1082,7 +1082,7 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
     );
     assert!(gate_effs.iter().any(|e| matches!(
         e,
-        CoreEffect::LspClose { doc_id: id, .. } if *id == doc_id
+        CoreEffect::Runtime(RuntimeEffect::LspClose { doc_id: id, .. }) if *id == doc_id
     )));
     assert_eq!(
         core.workspace().document(doc_id).expect("doc").lsp_status(),
@@ -1109,7 +1109,7 @@ fn lsp_sync_versioning_tier2_gate_causal_barrier_and_cancel() {
     assert!(
         !big_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::LspOpen { .. })),
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::LspOpen { .. }))),
         "files exceeding max_lsp_bytes must never emit LspOpen"
     );
     let big_id = core.workspace().active_document_id().expect("big doc");
@@ -1294,11 +1294,11 @@ fn phase4_inlay_hints_inline_projection_and_mouse_click_anchor_hit_test() {
     let inlay_gen = ready_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::LspRequest {
+            CoreEffect::Runtime(RuntimeEffect::LspRequest {
                 kind: LspRequestKind::InlayHint,
                 generation,
                 ..
-            } => Some(*generation),
+            }) => Some(*generation),
             _ => None,
         })
         .expect("LspServerReady must request visible inlay hints");
@@ -1425,11 +1425,11 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
     let comp_gen = comp_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::LspRequest {
+            CoreEffect::Runtime(RuntimeEffect::LspRequest {
                 kind: LspRequestKind::Completion,
                 generation,
                 ..
-            } => Some(*generation),
+            }) => Some(*generation),
             _ => None,
         })
         .expect("completion req");
@@ -1478,11 +1478,11 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
     let res_gen = resolve_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::LspRequest {
+            CoreEffect::Runtime(RuntimeEffect::LspRequest {
                 kind: LspRequestKind::CompletionResolve,
                 generation,
                 ..
-            } => Some(*generation),
+            }) => Some(*generation),
             _ => None,
         })
         .expect("lazy completionItem/resolve dispatched");
@@ -1546,11 +1546,11 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
     let h_gen = hover_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::LspRequest {
+            CoreEffect::Runtime(RuntimeEffect::LspRequest {
                 kind: LspRequestKind::Hover,
                 generation,
                 ..
-            } => Some(*generation),
+            }) => Some(*generation),
             _ => None,
         })
         .expect("hover req");
@@ -1573,11 +1573,11 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
     let s_gen = sig_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::LspRequest {
+            CoreEffect::Runtime(RuntimeEffect::LspRequest {
                 kind: LspRequestKind::SignatureHelp,
                 generation,
                 ..
-            } => Some(*generation),
+            }) => Some(*generation),
             _ => None,
         })
         .expect("sig req");
@@ -1622,11 +1622,11 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
     let r_gen = ref_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::LspRequest {
+            CoreEffect::Runtime(RuntimeEffect::LspRequest {
                 kind: LspRequestKind::References,
                 generation,
                 ..
-            } => Some(*generation),
+            }) => Some(*generation),
             _ => None,
         })
         .expect("refs req");
@@ -1720,11 +1720,11 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
     let tx_id = tx_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::PrepareWorkspaceEdit {
+            CoreEffect::Runtime(RuntimeEffect::PrepareWorkspaceEdit {
                 tx_id,
                 closed_edits,
                 ..
-            } if closed_edits.len() == 1 => Some(*tx_id),
+            }) if closed_edits.len() == 1 => Some(*tx_id),
             _ => None,
         })
         .expect("must emit PrepareWorkspaceEdit for closed file");
@@ -1749,7 +1749,7 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
     );
     assert!(commit_effs.iter().any(|e| matches!(
         e,
-        CoreEffect::CommitWorkspaceEdit { tx_id: id } if *id == tx_id
+        CoreEffect::Runtime(RuntimeEffect::CommitWorkspaceEdit { tx_id: id }) if *id == tx_id
     )));
     assert!(
         core.workspace()
@@ -1772,11 +1772,11 @@ fn phase4_completion_snippets_hover_signature_definition_and_transactional_works
     );
     assert!(rename_effs.iter().any(|e| matches!(
         e,
-        CoreEffect::LspRequest {
+        CoreEffect::Runtime(RuntimeEffect::LspRequest {
             kind: LspRequestKind::Rename,
             payload: LspRequestPayload::Rename { .. },
             ..
-        }
+        })
     )));
 }
 
@@ -1833,7 +1833,7 @@ fn workspace_trust_status_badges_privileged_command_isolation_and_declarative_re
         .expect("direct user trust allowed");
     assert!(trust_effs
         .iter()
-        .any(|e| matches!(e, CoreEffect::TrustWorkspace)));
+        .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::TrustWorkspace))));
 
     // 4. Transições `Restricted -> Trusted -> StaleConfig` refletidas no StatusBarFrame.
     core.dispatch(
@@ -1954,7 +1954,7 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     // 1. `:format` deve ser recusado em O(1) sem emitir `CoreEffect::FormatBuffer`.
     let effs = core.dispatch(InputEvent::Action(Action::FormatDocument), &measurer);
     assert!(
-        !effs.iter().any(|e| matches!(e, CoreEffect::FormatBuffer { .. })),
+        !effs.iter().any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::FormatBuffer { .. }))),
         "O(1) gate must block :format when longest_row_bytes exceeds max_format_line_bytes"
     );
     assert!(
@@ -1969,13 +1969,13 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     let expected_rev = force_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::FormatBuffer {
+            CoreEffect::Runtime(RuntimeEffect::FormatBuffer {
                 doc_id: d,
                 expected_rev,
                 force: true,
                 trigger: koda_core::FormatTrigger::Manual,
                 ..
-            } if *d == doc_id => Some(*expected_rev),
+            }) if *d == doc_id => Some(*expected_rev),
             _ => None,
         })
         .expect("FormatDocumentForce must emit FormatBuffer");
@@ -1988,7 +1988,7 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     );
     assert!(edit_effs.iter().any(|e| matches!(
         e,
-        CoreEffect::CancelFormat { doc_id: d } if *d == doc_id
+        CoreEffect::Runtime(RuntimeEffect::CancelFormat { doc_id: d }) if *d == doc_id
     )));
     let text_after_user_edit = core
         .workspace()
@@ -2030,13 +2030,13 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     let (fmt_rev, timeout_ms) = save_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::FormatBuffer {
+            CoreEffect::Runtime(RuntimeEffect::FormatBuffer {
                 doc_id: d,
                 expected_rev,
                 trigger: koda_core::FormatTrigger::OnSave,
                 timeout_ms,
                 ..
-            } if *d == doc_id => Some((*expected_rev, *timeout_ms)),
+            }) if *d == doc_id => Some((*expected_rev, *timeout_ms)),
             _ => None,
         })
         .expect("Save with format_on_save=true must emit FormatBuffer(OnSave)");
@@ -2044,7 +2044,7 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     assert!(
         !save_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::SaveSnapshot { .. })),
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::SaveSnapshot { .. }))),
         "SaveSnapshot must wait for FormatCompleted(OnSave)"
     );
 
@@ -2070,9 +2070,9 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     let saved_rev = after_fmt_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::SaveSnapshot {
+            CoreEffect::Runtime(RuntimeEffect::SaveSnapshot {
                 doc_id: d, rev, ..
-            } if *d == doc_id => Some(*rev),
+            }) if *d == doc_id => Some(*rev),
             _ => None,
         })
         .expect("FormatCompleted(OnSave) must emit SaveSnapshot");
@@ -2091,7 +2091,7 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     let fmt_rev2 = save_effs2
         .iter()
         .find_map(|e| match e {
-            CoreEffect::FormatBuffer { expected_rev, .. } => Some(*expected_rev),
+            CoreEffect::Runtime(RuntimeEffect::FormatBuffer { expected_rev, .. }) => Some(*expected_rev),
             _ => None,
         })
         .expect("FormatBuffer");
@@ -2109,7 +2109,7 @@ fn format_o1_gate_force_override_cancel_on_edit_and_format_on_save() {
     assert!(
         err_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::SaveSnapshot { doc_id: d, .. } if *d == doc_id)),
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::SaveSnapshot { doc_id: d, .. }) if *d == doc_id)),
         "timeout/error during format-on-save must still save the file"
     );
 }
@@ -2149,13 +2149,13 @@ fn plugin_command_invocation_validates_rev_utf8_crlf_and_commits_marks_atomicall
     let expected_rev = effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::InvokePluginCommand {
+            CoreEffect::Runtime(RuntimeEffect::InvokePluginCommand {
                 plugin_id,
                 command_id,
                 doc_id: d,
                 expected_rev,
                 ..
-            } if plugin_id == "todo-checker" && command_id == "todo.check" && *d == doc_id => {
+            }) if plugin_id == "todo-checker" && command_id == "todo.check" && *d == doc_id => {
                 Some(*expected_rev)
             }
             _ => None,
@@ -2415,7 +2415,7 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
     assert!(
         open_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::OpenFile { path } if path == &PathBuf::from("/proj/Cargo.toml")))
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::OpenFile { path }) if path == &PathBuf::from("/proj/Cargo.toml")))
     );
     assert_eq!(core.focus(), FocusTarget::Editor);
 
@@ -2476,7 +2476,7 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
     assert!(
         step2_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::FileTreeDelete { permanent: true, .. }))
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::FileTreeDelete { permanent: true, .. })))
     );
     assert_eq!(core.focus(), FocusTarget::Sidebar);
 }
@@ -2626,7 +2626,7 @@ fn etapa4_syntax_gate_blocks_update_syntax_in_core_and_regex_replace_caps_select
     assert!(
         !open_effects
             .iter()
-            .any(|e| matches!(e, CoreEffect::UpdateSyntax { .. })),
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::UpdateSyntax { .. }))),
         "FileLoaded acima de max_syntax_bytes não deve despachar CoreEffect::UpdateSyntax"
     );
     let doc_id = core.workspace().active_document_id().expect("doc");
@@ -2642,7 +2642,7 @@ fn etapa4_syntax_gate_blocks_update_syntax_in_core_and_regex_replace_caps_select
     assert!(
         !edit_effects
             .iter()
-            .any(|e| matches!(e, CoreEffect::UpdateSyntax { .. })),
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::UpdateSyntax { .. }))),
         "digitar em arquivo acima de max_syntax_bytes não pode emitir CoreEffect::UpdateSyntax nem acordar worker"
     );
 
@@ -2731,7 +2731,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     let term_id = spawn_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::TermSpawn { term_id, .. } => Some(*term_id),
+            CoreEffect::Runtime(RuntimeEffect::TermSpawn { term_id, .. }) => Some(*term_id),
             _ => None,
         })
         .expect("ToggleTerminal deve emitir CoreEffect::TermSpawn");
@@ -2749,7 +2749,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     assert!(
         no_mark_up
             .iter()
-            .any(|e| matches!(e, CoreEffect::TermInput { term_id: id, .. } if *id == term_id)),
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::TermInput { term_id: id, .. }) if *id == term_id)),
         "Ctrl+Shift+Up sem PromptMark deve ser encaminhado ao PTY"
     );
 
@@ -2763,7 +2763,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
         let effs = core.dispatch(InputEvent::Key { stroke, text: None }, &measurer);
         assert!(
             effs.iter().any(
-                |e| matches!(e, CoreEffect::TermInput { term_id: id, bytes } if *id == term_id && bytes == expected)
+                |e| matches!(e, CoreEffect::Runtime(RuntimeEffect::TermInput { term_id: id, bytes }) if *id == term_id && bytes == expected)
             ),
             "tecla {stroke:?} deve chegar ao PTY como {expected:?}, recebido: {effs:?}"
         );
@@ -2840,7 +2840,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     assert!(
         snap_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::SyncExplorerCwd { path, .. } if path == std::path::Path::new("/workspace/repo"))),
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::SyncExplorerCwd { path, .. }) if path == std::path::Path::new("/workspace/repo"))),
         "OSC 7 deve sincronizar CWD com SidebarDock quando sync_explorer_cwd = true"
     );
 
@@ -2860,7 +2860,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     assert!(
         prompt_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::TermScroll { term_id: id, .. } if *id == term_id)),
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::TermScroll { term_id: id, .. }) if *id == term_id)),
         "Ctrl+Shift+Up com PromptMark deve pular para o prompt anterior via TermScroll"
     );
 
@@ -2871,7 +2871,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     );
     assert!(
         cmd_out_effs.iter().any(
-            |e| matches!(e, CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("hello link"))
+            |e| matches!(e, CoreEffect::Host(HostEffect::SetClipboard(p)) if p.as_inline_str() == Some("hello link"))
         ),
         "CopyLastCommandOutput deve copiar a saída do último comando: {cmd_out_effs:?}"
     );
@@ -2897,7 +2897,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     );
     assert!(
         click_osc8.iter().any(
-            |e| matches!(e, CoreEffect::OpenExternalUrl { url } if url == "https://example.com")
+            |e| matches!(e, CoreEffect::Runtime(RuntimeEffect::OpenExternalUrl { url }) if url == "https://example.com")
         )
     );
 
@@ -2914,7 +2914,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     );
     assert!(click_file.iter().any(|e| matches!(
         e,
-        CoreEffect::OpenFileAt { path, line: 42, col: Some(7) }
+        CoreEffect::Runtime(RuntimeEffect::OpenFileAt { path, line: 42, col: Some(7) })
         if *path == PathBuf::from("/workspace/repo").join("src/lib.rs")
     )));
 
@@ -2946,7 +2946,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     assert!(
         copy_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("hello"))),
+            .any(|e| matches!(e, CoreEffect::Host(HostEffect::SetClipboard(p)) if p.as_inline_str() == Some("hello"))),
         "Shift+Drag + Ctrl+Shift+C deve copiar seleção mesmo com mouse reporting ativo: {copy_effs:?}"
     );
 
@@ -2991,7 +2991,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     assert!(
         yank_effs
             .iter()
-            .any(|e| matches!(e, CoreEffect::SetClipboard(p) if p.as_inline_str() == Some("$ e"))),
+            .any(|e| matches!(e, CoreEffect::Host(HostEffect::SetClipboard(p)) if p.as_inline_str() == Some("$ e"))),
         "Copy Mode yank deve copiar faixa selecionada e sair para Terminal: {yank_effs:?}"
     );
     assert_eq!(core.focus(), FocusTarget::Terminal(term_id));
@@ -3001,7 +3001,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     let split_tid = split_effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::TermSpawn { term_id: id, .. } => Some(*id),
+            CoreEffect::Runtime(RuntimeEffect::TermSpawn { term_id: id, .. }) => Some(*id),
             _ => None,
         })
         .expect("TerminalInSplit deve spawnar segundo terminal");
@@ -3144,7 +3144,7 @@ fn snapshot_slice_clipboard_over_64mib_tier2_copy_cut_and_cow_paste() {
     let copy_eff = core.dispatch(InputEvent::Action(Action::Copy), &measurer);
     assert!(matches!(
         copy_eff.as_slice(),
-        [CoreEffect::SetClipboard(ClipboardPayload::SnapshotSlice { total_bytes: n, os_seq_token: 0, .. })]
+        [CoreEffect::Host(HostEffect::SetClipboard(ClipboardPayload::SnapshotSlice { total_bytes: n, os_seq_token: 0, .. }))]
             if *n == total_bytes
     ));
 
@@ -3168,7 +3168,7 @@ fn snapshot_slice_clipboard_over_64mib_tier2_copy_cut_and_cow_paste() {
     assert!(
         cut_eff.iter().any(|e| matches!(
             e,
-            CoreEffect::SetClipboard(ClipboardPayload::SnapshotSlice { total_bytes: n, .. })
+            CoreEffect::Host(HostEffect::SetClipboard(ClipboardPayload::SnapshotSlice { total_bytes: n, .. }))
                 if *n == total_bytes
         )),
         "esperado SetClipboard(SnapshotSlice) em Cut: {cut_eff:?}"

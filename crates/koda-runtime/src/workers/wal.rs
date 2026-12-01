@@ -1875,15 +1875,18 @@ mod tests {
     }
 
     fn map_wal_effect(eff: koda_core::CoreEffect) -> Option<WorkerJob> {
+        let koda_core::CoreEffect::Runtime(eff) = eff else {
+            return None;
+        };
         match eff {
-            koda_core::CoreEffect::WalConfigure {
+            koda_core::RuntimeEffect::WalConfigure {
                 mode,
                 flush_interval_ms,
             } => Some(WorkerJob::WalConfigure {
                 mode,
                 flush_interval_ms,
             }),
-            koda_core::CoreEffect::WalAppend {
+            koda_core::RuntimeEffect::WalAppend {
                 doc_id,
                 path,
                 changeset,
@@ -1892,13 +1895,13 @@ mod tests {
                 path,
                 changeset,
             }),
-            koda_core::CoreEffect::WalDocumentSaved { doc_id, path } => {
+            koda_core::RuntimeEffect::WalDocumentSaved { doc_id, path } => {
                 Some(WorkerJob::WalDocumentSaved { doc_id, path })
             }
-            koda_core::CoreEffect::WalDocumentClosed { doc_id } => {
+            koda_core::RuntimeEffect::WalDocumentClosed { doc_id } => {
                 Some(WorkerJob::WalDocumentClosed { doc_id })
             }
-            koda_core::CoreEffect::WalRecoverDocument { doc_id, path } => {
+            koda_core::RuntimeEffect::WalRecoverDocument { doc_id, path } => {
                 Some(WorkerJob::WalRecoverDocument { doc_id, path })
             }
             _ => None,

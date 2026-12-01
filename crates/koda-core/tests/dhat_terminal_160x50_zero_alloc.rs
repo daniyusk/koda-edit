@@ -7,8 +7,9 @@
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 use koda_core::{
-    Action, CellFlags, CoreEffect, EditorCore, InputEvent, PackedColor, RenderFrame, ScreenCell,
-    TermViewportSnapshot, TerminalCursorShape, TerminalPromptMark, TerminalPromptMarkKind,
+    Action, CellFlags, CoreEffect, EditorCore, InputEvent, PackedColor, RenderFrame,
+    RuntimeEffect, ScreenCell, TermViewportSnapshot, TerminalCursorShape, TerminalPromptMark,
+    TerminalPromptMarkKind,
 };
 use koda_text::MonospaceMeasurer;
 
@@ -24,7 +25,7 @@ fn steady_state_terminal_160x50_render_frame_performs_zero_heap_allocations() {
     let term_id = effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::TermSpawn { term_id, .. } => Some(*term_id),
+            CoreEffect::Runtime(RuntimeEffect::TermSpawn { term_id, .. }) => Some(*term_id),
             _ => None,
         })
         .expect("spawn terminal");

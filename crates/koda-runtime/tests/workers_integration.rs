@@ -291,7 +291,8 @@ fn phase6a_empirical_release_baseline() {
         .join("crates")
         .join("koda-core")
         .join("src")
-        .join("editor.rs");
+        .join("editor")
+        .join("actions.rs");
 
     let (ws0, pv0) = sample_rss_kib();
     let git_before = count_git_processes();
@@ -338,12 +339,12 @@ fn phase6a_empirical_release_baseline() {
         &measurer,
     );
     for eff in init_effs {
-        if let CoreEffect::FileTreeReadDir {
+        if let CoreEffect::Runtime(koda_core::RuntimeEffect::FileTreeReadDir {
             node_id,
             path,
             ancestor_file_ids,
             generation,
-        } = eff
+        }) = eff
         {
             pool.submit(WorkerJob::FileTreeReadDir {
                 node_id,
@@ -446,16 +447,18 @@ fn phase6a_empirical_release_baseline() {
                 );
                 for eff in effs {
                     match eff {
-                        CoreEffect::FileTreeWatchDir { path } => {
+                        CoreEffect::Runtime(koda_core::RuntimeEffect::FileTreeWatchDir {
+                            path,
+                        }) => {
                             watch_count += 1;
                             pool.submit(WorkerJob::FileTreeWatchDir { path });
                         }
-                        CoreEffect::FileTreeReadDir {
+                        CoreEffect::Runtime(koda_core::RuntimeEffect::FileTreeReadDir {
                             node_id,
                             path,
                             ancestor_file_ids,
                             generation,
-                        } => {
+                        }) => {
                             expanded_count += 1;
                             pending += 1;
                             pool.submit(WorkerJob::FileTreeReadDir {
@@ -511,7 +514,7 @@ fn phase6a_empirical_release_baseline() {
         &measurer,
     );
     for eff in open_effs {
-        if let CoreEffect::GitRefreshDocument {
+        if let CoreEffect::Runtime(koda_core::RuntimeEffect::GitRefreshDocument {
             doc_id,
             path,
             rev,
@@ -519,7 +522,7 @@ fn phase6a_empirical_release_baseline() {
             max_bytes,
             max_line_bytes,
             force_reload_base,
-        } = eff
+        }) = eff
         {
             pool.submit(WorkerJob::GitRefreshDocument {
                 doc_id,
@@ -551,13 +554,13 @@ fn phase6a_empirical_release_baseline() {
     let t_blame = Instant::now();
     let blame_effs = editor.dispatch(InputEvent::Action(Action::ToggleInlineBlame), &measurer);
     for eff in blame_effs {
-        if let CoreEffect::GitRequestBlame {
+        if let CoreEffect::Runtime(koda_core::RuntimeEffect::GitRequestBlame {
             doc_id,
             path,
             rev,
             snapshot,
             line_0based,
-        } = eff
+        }) = eff
         {
             pool.submit(WorkerJob::GitRequestBlame {
                 doc_id,

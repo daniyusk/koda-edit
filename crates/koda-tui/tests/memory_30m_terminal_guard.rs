@@ -145,7 +145,9 @@ fn peak_memory_30m_lines_plus_active_terminal_stays_within_16mib() {
     let term_id = effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::TermSpawn { term_id, .. } => Some(*term_id),
+            koda_core::CoreEffect::Runtime(koda_core::RuntimeEffect::TermSpawn {
+                term_id, ..
+            }) => Some(*term_id),
             _ => None,
         })
         .expect("spawn terminal");
@@ -218,7 +220,7 @@ fn peak_memory_30m_lines_plus_active_terminal_stays_within_16mib() {
     );
     let mut wire_scratch = Vec::with_capacity(8192);
     for eff in copy_effs {
-        if let CoreEffect::SetClipboard(payload) = eff {
+        if let CoreEffect::Host(koda_core::HostEffect::SetClipboard(payload)) = eff {
             let outcome = tui_cb
                 .set_payload(&payload, core.config().clipboard_os_max_bytes)
                 .expect("set_payload");

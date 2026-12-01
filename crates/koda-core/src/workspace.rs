@@ -401,7 +401,7 @@ impl Workspace {
                 pane.tab_scroll_x = 0.0;
             }
             self.views.remove(old_view_id);
-            self.gc_unreferenced_unmodified_doc(old_doc_id);
+            self.gc_unreferenced_doc(old_doc_id);
             return (doc_id, view_id, active_pane_id);
         }
 
@@ -513,7 +513,7 @@ impl Workspace {
             if let PaneItem::Editor(old_view_id) = old_item {
                 let old_doc_id = self.views.get(old_view_id).map(View::doc_id);
                 self.views.remove(old_view_id);
-                self.gc_unreferenced_unmodified_doc(old_doc_id);
+                self.gc_unreferenced_doc(old_doc_id);
             }
             return Some(old_item);
         }
@@ -527,7 +527,7 @@ impl Workspace {
         if let PaneItem::Editor(removed_view) = removed_item {
             let doc_id = self.views.get(removed_view).map(View::doc_id);
             self.views.remove(removed_view);
-            self.gc_unreferenced_unmodified_doc(doc_id);
+            self.gc_unreferenced_doc(doc_id);
         }
         Some(removed_item)
     }
@@ -687,7 +687,7 @@ impl Workspace {
             }
         }
         for doc_id in doc_ids {
-            self.gc_unreferenced_unmodified_doc(doc_id);
+            self.gc_unreferenced_doc(doc_id);
         }
 
         removed_items
@@ -1087,17 +1087,12 @@ impl Workspace {
         pane_id
     }
 
-    fn gc_unreferenced_unmodified_doc(&mut self, doc_id: Option<DocumentId>) {
+    fn gc_unreferenced_doc(&mut self, doc_id: Option<DocumentId>) {
         let Some(doc_id) = doc_id else {
             return;
         };
         let still_referenced = self.views.iter().any(|(_, v)| v.doc_id() == doc_id);
-        if !still_referenced
-            && self
-                .documents
-                .get(doc_id)
-                .is_some_and(|d| !d.is_modified())
-        {
+        if !still_referenced {
             self.documents.remove(doc_id);
         }
     }

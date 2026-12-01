@@ -21,9 +21,6 @@ pub mod completion;
 pub mod config;
 pub mod document;
 pub mod editor;
-mod editor_lsp;
-mod editor_sidebar;
-mod editor_terminal;
 pub mod effect;
 pub mod file_tree;
 pub mod folding;
@@ -63,8 +60,8 @@ pub use config::{
 pub use document::{Document, LineEnding, Tier2IndexingState};
 pub use editor::{AcceptedLspResponse, EditorCore, MAX_REGEX_REPLACE_SELECTION_BYTES};
 pub use effect::{
-    CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, InlineRanges,
-    InlineRangesIter, PluginMarkBatch,
+    CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, HostEffect,
+    InlineRanges, InlineRangesIter, PluginMarkBatch, RuntimeEffect,
 };
 pub use file_tree::{
     DirEntryData, DirReadRequest, FileTreeState, FilteredTreeRow, NodeId, TreeNode,

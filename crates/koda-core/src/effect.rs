@@ -366,9 +366,10 @@ pub enum FormatTrigger {
     OnSave,
 }
 
-/// Intenção de efeito colateral produzida pelo núcleo headless para o host.
+/// Efeito colateral emitido pelo núcleo headless para execução nos workers OS
+/// compartilhados ([`koda_runtime::SessionDriver`]).
 #[derive(Debug, Clone)]
-pub enum CoreEffect {
+pub enum RuntimeEffect {
     /// Solicita ao host abrir um arquivo do disco (Tier 1 ou Tier 2 via `TextBuffer::open_file`).
     OpenFile {
         /// Caminho do arquivo a ser aberto.
@@ -386,12 +387,6 @@ pub enum CoreEffect {
         /// Revisão monotônica do documento correspondente a `snapshot`.
         rev: u64,
     },
-    /// Solicita ao host um caminho de destino quando `Action::Save` é disparado
-    /// em um documento sem caminho associado (`path == None`).
-    RequestSavePath {
-        /// Documento que aguarda caminho para salvamento.
-        doc_id: DocumentId,
-    },
     /// Solicita ao host vigiar o **diretório pai** do arquivo via `notify` com
     /// *debounce* (Invariante 6 da Fase 2 — resiliente a *atomic saves* via rename).
     WatchParentDir {
@@ -401,24 +396,6 @@ pub enum CoreEffect {
         parent_dir: PathBuf,
         /// Nome do arquivo dentro de `parent_dir` usado para filtrar eventos.
         file_name: CompactString,
-    },
-    /// Atualiza a área de transferência do sistema com carga útil em duas camadas
-    /// (inline `<= 4 KiB` ou [`ClipboardPayload::SnapshotSlice`] zero-copy).
-    SetClipboard(ClipboardPayload),
-    /// Solicita ao host o conteúdo atual da área de transferência (entregue via
-    /// [`crate::InputEvent::ClipboardPaste`]).
-    RequestClipboardPaste,
-    /// Atualiza o retângulo âncora do IME no sistema operacional para posicionar
-    /// a janela de candidatos junto ao cursor primário.
-    UpdateImeArea(Rect),
-    /// Ativa ou desativa o timer periódico de auto-scroll durante arraste de seleção
-    /// fora da viewport (`ControlFlow::WaitUntil` enquanto `active == true`,
-    /// retornando imediatamente a `ControlFlow::Wait` quando `active == false`).
-    ScheduleAutoScroll {
-        /// `true` para agendar ticks de auto-scroll; `false` para cancelar imediatamente.
-        active: bool,
-        /// Intervalo alvo em milissegundos entre ticks (ex.: `16`).
-        interval_ms: u32,
     },
     /// Dispara uma busca streaming cancelável em background sobre um [`BufferSnapshot`].
     StartSearch {
@@ -475,10 +452,6 @@ pub enum CoreEffect {
         /// Quantidade máxima de itens visíveis que precisam de `MatchIndices`.
         max_visible: usize,
     },
-    /// Solicita ao host abrir (criando se não existir) o arquivo `config.toml` em uma aba.
-    OpenConfigFile,
-    /// Notifica o host que uma nova `Arc<EditorConfig>` foi aplicada no núcleo.
-    ConfigApplied(Arc<EditorConfig>),
     /// Solicita ao worker `koda-syntax` atualizar (ou inicializar) a CST incremental
     /// de `doc_id` para a revisão `rev`, respeitando os limites `max_bytes` / `max_line_bytes`.
     UpdateSyntax {
@@ -568,13 +541,6 @@ pub enum CoreEffect {
         kind: LspRequestKind,
         /// Geração da requisição a cancelar.
         generation: u64,
-    },
-    /// Ativa ou desativa o timer curto de coalescência para descarga de `didChange` pendentes.
-    ScheduleLspFlush {
-        /// `true` para agendar `InputEvent::LspFlushTick`; `false` para cancelar.
-        active: bool,
-        /// Atraso alvo em milissegundos (ex.: `50`).
-        delay_ms: u32,
     },
     /// **Estágio 1 do `WorkspaceEdit` transacional:** prepara arquivos fechados em
     /// arquivos temporários irmãos (aplicando substituições do fim para o início) e
@@ -697,13 +663,6 @@ pub enum CoreEffect {
     },
     /// Solicita atualização *single-flight* do status Git do workspace (`git status --porcelain=v2 -z`).
     GitRefreshWorkspaceStatus,
-    /// Ativa ou desativa o timer curto de *debounce* (~200 ms) para recálculo de gutter diffs Git.
-    ScheduleGitDiffDebounce {
-        /// `true` para agendar `InputEvent::GitDiffDebounceTick`; `false` para cancelar.
-        active: bool,
-        /// Atraso alvo em milissegundos (padrão `200`).
-        delay_ms: u32,
-    },
     /// Solicita ao worker OS (`koda-filetree-worker`) ler apenas os filhos imediatos de `path`
     /// classificando ignorados via `IncrementalIgnore` e verificando ciclos `(dev, ino)`.
     FileTreeReadDir {
@@ -876,4 +835,75 @@ pub enum CoreEffect {
         /// Caminho do arquivo em disco.
         path: PathBuf,
     },
+}
+
+/// Efeito colateral emitido pelo núcleo headless exclusivamente para o frontend
+/// de UI (`UiHost`: clipboard, IME, timers de event loop, diálogos/config).
+#[derive(Debug, Clone)]
+pub enum HostEffect {
+    /// Solicita ao host um caminho de destino quando `Action::Save` é disparado
+    /// em um documento sem caminho associado (`path == None`).
+    RequestSavePath {
+        /// Documento que aguarda caminho para salvamento.
+        doc_id: DocumentId,
+    },
+    /// Atualiza a área de transferência do sistema com carga útil em duas camadas
+    /// (inline `<= 4 KiB` ou [`ClipboardPayload::SnapshotSlice`] zero-copy).
+    SetClipboard(ClipboardPayload),
+    /// Solicita ao host o conteúdo atual da área de transferência (entregue via
+    /// [`crate::InputEvent::ClipboardPaste`]).
+    RequestClipboardPaste,
+    /// Atualiza o retângulo âncora do IME no sistema operacional para posicionar
+    /// a janela de candidatos junto ao cursor primário.
+    UpdateImeArea(Rect),
+    /// Ativa ou desativa o timer periódico de auto-scroll durante arraste de seleção
+    /// fora da viewport (`ControlFlow::WaitUntil` enquanto `active == true`,
+    /// retornando imediatamente a `ControlFlow::Wait` quando `active == false`).
+    ScheduleAutoScroll {
+        /// `true` para agendar ticks de auto-scroll; `false` para cancelar imediatamente.
+        active: bool,
+        /// Intervalo alvo em milissegundos entre ticks (ex.: `16`).
+        interval_ms: u32,
+    },
+    /// Solicita ao host abrir (criando se não existir) o arquivo `config.toml` em uma aba.
+    OpenConfigFile,
+    /// Notifica o host que uma nova `Arc<EditorConfig>` foi aplicada no núcleo.
+    ConfigApplied(Arc<EditorConfig>),
+    /// Ativa ou desativa o timer curto de coalescência para descarga de `didChange` pendentes.
+    ScheduleLspFlush {
+        /// `true` para agendar `InputEvent::LspFlushTick`; `false` para cancelar.
+        active: bool,
+        /// Atraso alvo em milissegundos (ex.: `50`).
+        delay_ms: u32,
+    },
+    /// Ativa ou desativa o timer curto de *debounce* (~200 ms) para recálculo de gutter diffs Git.
+    ScheduleGitDiffDebounce {
+        /// `true` para agendar `InputEvent::GitDiffDebounceTick`; `false` para cancelar.
+        active: bool,
+        /// Atraso alvo em milissegundos (padrão `200`).
+        delay_ms: u32,
+    },
+}
+
+/// Intenção de efeito colateral produzida pelo núcleo headless para o host/runtime.
+#[derive(Debug, Clone)]
+pub enum CoreEffect {
+    /// Efeito destinado aos workers OS compartilhados (`koda_runtime::SessionDriver`).
+    Runtime(RuntimeEffect),
+    /// Efeito destinado exclusivamente ao adaptador de frontend (`UiHost`).
+    Host(HostEffect),
+}
+
+impl From<RuntimeEffect> for CoreEffect {
+    #[inline]
+    fn from(effect: RuntimeEffect) -> Self {
+        Self::Runtime(effect)
+    }
+}
+
+impl From<HostEffect> for CoreEffect {
+    #[inline]
+    fn from(effect: HostEffect) -> Self {
+        Self::Host(effect)
+    }
 }

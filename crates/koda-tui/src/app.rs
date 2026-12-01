@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koda_core::{
-    Action, CoreEffect, CoreKey, EditorConfig, EditorCore, FormatTrigger, InputEvent, Modifiers,
-    RenderFrame,
+    Action, CoreEffect, CoreKey, EditorConfig, EditorCore, FormatTrigger, HostEffect, InputEvent,
+    Modifiers, RenderFrame, RuntimeEffect,
 };
 use koda_runtime::{
     ClipboardPort, CoalescedWaker, FormatterRegistry, SyntaxUiCache, WorkerEvent, WorkerHub,
@@ -595,88 +595,105 @@ impl TuiApp {
         let now = Instant::now();
         for effect in effects {
             match effect {
-                CoreEffect::OpenFile { path } => {
-                    self.workers.submit(WorkerJob::OpenFile { path });
-                }
-                CoreEffect::SaveSnapshot {
-                    doc_id,
-                    path,
-                    snapshot,
-                    rev,
-                } => {
-                    self.workers.submit(WorkerJob::SaveSnapshot {
+                CoreEffect::Host(host_effect) => match host_effect {
+                    HostEffect::RequestSavePath { doc_id } => {
+                        eprintln!(
+                            "koda-tui: documento {doc_id:?} sem caminho associado (informe um caminho na CLI)"
+                        );
+                    }
+                    HostEffect::SetClipboard(payload) => {
+                        let max_os_bytes = self.editor.config().clipboard_os_max_bytes;
+                        match self.clipboard.set_payload(&payload, max_os_bytes) {
+                            Ok(outcome) => {
+                                self.editor
+                                    .set_internal_clipboard_seq_token(outcome.seq_token);
+                                if let Some(notice) = outcome.notice {
+                                    self.editor.set_status_notice(notice);
+                                    self.needs_redraw = true;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("koda-tui: falha ao gravar clipboard: {err}");
+                            }
+                        }
+                    }
+                    HostEffect::RequestClipboardPaste => {
+                        let cur_seq = self.clipboard.sequence_token();
+                        if self.editor.has_unchanged_internal_clipboard(cur_seq) {
+                            self.dispatch_core_event(InputEvent::ClipboardPasteInternal);
+                        } else {
+                            let sender = self.workers.clipboard_paste_sender();
+                            if let Err(err) = self.clipboard.request_paste(sender) {
+                                eprintln!("koda-tui: falha ao solicitar colagem: {err}");
+                            }
+                        }
+                    }
+                    HostEffect::UpdateImeArea(_) => {}
+                    HostEffect::ScheduleAutoScroll {
+                        active,
+                        interval_ms,
+                    } => {
+                        if active {
+                            let iv = Duration::from_millis(u64::from(interval_ms.clamp(8, 100)));
+                            self.auto_scroll_interval = iv;
+                            self.auto_scroll_next = Some(now + iv);
+                        } else {
+                            self.auto_scroll_next = None;
+                        }
+                    }
+                    HostEffect::OpenConfigFile => {
+                        self.open_or_create_config_file();
+                    }
+                    HostEffect::ConfigApplied(cfg) => {
+                        self.apply_config_override(cfg, false);
+                    }
+                    HostEffect::ScheduleLspFlush { active, delay_ms } => {
+                        if active {
+                            let delay = Duration::from_millis(u64::from(delay_ms.clamp(5, 500)));
+                            self.lsp_flush_due = Some(now + delay);
+                        } else {
+                            self.lsp_flush_due = None;
+                        }
+                    }
+                    HostEffect::ScheduleGitDiffDebounce { active, delay_ms } => {
+                        if active {
+                            let delay =
+                                Duration::from_millis(u64::from(delay_ms.clamp(16, 2_000)));
+                            self.git_diff_debounce_due = Some(now + delay);
+                        } else {
+                            self.git_diff_debounce_due = None;
+                        }
+                    }
+                },
+                CoreEffect::Runtime(rt_effect) => match rt_effect {
+                    RuntimeEffect::OpenFile { path } => {
+                        self.workers.submit(WorkerJob::OpenFile { path });
+                    }
+                    RuntimeEffect::SaveSnapshot {
                         doc_id,
                         path,
                         snapshot,
                         rev,
-                    });
-                }
-                CoreEffect::RequestSavePath { doc_id } => {
-                    eprintln!(
-                        "koda-tui: documento {doc_id:?} sem caminho associado (informe um caminho na CLI)"
-                    );
-                }
-                CoreEffect::WatchParentDir {
-                    doc_id,
-                    parent_dir,
-                    file_name,
-                } => {
-                    self.workers.submit(WorkerJob::WatchParentDir {
+                    } => {
+                        self.workers.submit(WorkerJob::SaveSnapshot {
+                            doc_id,
+                            path,
+                            snapshot,
+                            rev,
+                        });
+                    }
+                    RuntimeEffect::WatchParentDir {
                         doc_id,
                         parent_dir,
                         file_name,
-                    });
-                }
-                CoreEffect::SetClipboard(payload) => {
-                    let max_os_bytes = self.editor.config().clipboard_os_max_bytes;
-                    match self.clipboard.set_payload(&payload, max_os_bytes) {
-                        Ok(outcome) => {
-                            self.editor
-                                .set_internal_clipboard_seq_token(outcome.seq_token);
-                            if let Some(notice) = outcome.notice {
-                                self.editor.set_status_notice(notice);
-                                self.needs_redraw = true;
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!("koda-tui: falha ao gravar clipboard: {err}");
-                        }
+                    } => {
+                        self.workers.submit(WorkerJob::WatchParentDir {
+                            doc_id,
+                            parent_dir,
+                            file_name,
+                        });
                     }
-                }
-                CoreEffect::RequestClipboardPaste => {
-                    let cur_seq = self.clipboard.sequence_token();
-                    if self.editor.has_unchanged_internal_clipboard(cur_seq) {
-                        self.dispatch_core_event(InputEvent::ClipboardPasteInternal);
-                    } else {
-                        let sender = self.workers.clipboard_paste_sender();
-                        if let Err(err) = self.clipboard.request_paste(sender) {
-                            eprintln!("koda-tui: falha ao solicitar colagem: {err}");
-                        }
-                    }
-                }
-                CoreEffect::UpdateImeArea(_) => {}
-                CoreEffect::ScheduleAutoScroll {
-                    active,
-                    interval_ms,
-                } => {
-                    if active {
-                        let iv = Duration::from_millis(u64::from(interval_ms.clamp(8, 100)));
-                        self.auto_scroll_interval = iv;
-                        self.auto_scroll_next = Some(now + iv);
-                    } else {
-                        self.auto_scroll_next = None;
-                    }
-                }
-                CoreEffect::StartSearch {
-                    generation,
-                    doc_id,
-                    snapshot,
-                    pattern,
-                    case_sensitive,
-                    use_regex,
-                    max_matches,
-                } => {
-                    self.workers.submit(WorkerJob::StartSearch {
+                    RuntimeEffect::StartSearch {
                         generation,
                         doc_id,
                         snapshot,
@@ -684,23 +701,21 @@ impl TuiApp {
                         case_sensitive,
                         use_regex,
                         max_matches,
-                    });
-                }
-                CoreEffect::CancelSearch { generation } => {
-                    self.workers.submit(WorkerJob::CancelSearch { generation });
-                }
-                CoreEffect::StartReplaceAll {
-                    generation,
-                    doc_id,
-                    doc_rev,
-                    snapshot,
-                    pattern,
-                    replacement,
-                    case_sensitive,
-                    use_regex,
-                    ram_budget_bytes,
-                } => {
-                    self.workers.submit(WorkerJob::StartReplaceAll {
+                    } => {
+                        self.workers.submit(WorkerJob::StartSearch {
+                            generation,
+                            doc_id,
+                            snapshot,
+                            pattern,
+                            case_sensitive,
+                            use_regex,
+                            max_matches,
+                        });
+                    }
+                    RuntimeEffect::CancelSearch { generation } => {
+                        self.workers.submit(WorkerJob::CancelSearch { generation });
+                    }
+                    RuntimeEffect::StartReplaceAll {
                         generation,
                         doc_id,
                         doc_rev,
@@ -710,38 +725,33 @@ impl TuiApp {
                         case_sensitive,
                         use_regex,
                         ram_budget_bytes,
-                    });
-                }
-                CoreEffect::FilterPicker {
-                    generation,
-                    kind,
-                    query,
-                    max_visible,
-                } => {
-                    self.workers.submit(WorkerJob::FilterPicker {
+                    } => {
+                        self.workers.submit(WorkerJob::StartReplaceAll {
+                            generation,
+                            doc_id,
+                            doc_rev,
+                            snapshot,
+                            pattern,
+                            replacement,
+                            case_sensitive,
+                            use_regex,
+                            ram_budget_bytes,
+                        });
+                    }
+                    RuntimeEffect::FilterPicker {
                         generation,
                         kind,
                         query,
                         max_visible,
-                    });
-                }
-                CoreEffect::OpenConfigFile => {
-                    self.open_or_create_config_file();
-                }
-                CoreEffect::ConfigApplied(cfg) => {
-                    self.apply_config_override(cfg, false);
-                }
-                CoreEffect::UpdateSyntax {
-                    doc_id,
-                    path,
-                    rev,
-                    snapshot,
-                    edits,
-                    full_reparse,
-                    max_bytes,
-                    max_line_bytes,
-                } => {
-                    self.workers.submit(WorkerJob::UpdateSyntax {
+                    } => {
+                        self.workers.submit(WorkerJob::FilterPicker {
+                            generation,
+                            kind,
+                            query,
+                            max_visible,
+                        });
+                    }
+                    RuntimeEffect::UpdateSyntax {
                         doc_id,
                         path,
                         rev,
@@ -750,208 +760,201 @@ impl TuiApp {
                         full_reparse,
                         max_bytes,
                         max_line_bytes,
-                    });
-                }
-                CoreEffect::CloseSyntax { doc_id } => {
-                    if let Some(old_tree) = self.syntax_ui.remove(doc_id) {
-                        self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
+                    } => {
+                        self.workers.submit(WorkerJob::UpdateSyntax {
+                            doc_id,
+                            path,
+                            rev,
+                            snapshot,
+                            edits,
+                            full_reparse,
+                            max_bytes,
+                            max_line_bytes,
+                        });
                     }
-                    self.workers.submit(WorkerJob::CloseSyntax { doc_id });
-                }
-                CoreEffect::LspOpen {
-                    doc_id,
-                    path,
-                    language_id,
-                    lsp_version,
-                    snapshot,
-                } => {
-                    self.workers.submit(WorkerJob::LspOpen {
+                    RuntimeEffect::CloseSyntax { doc_id } => {
+                        if let Some(old_tree) = self.syntax_ui.remove(doc_id) {
+                            self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
+                        }
+                        self.workers.submit(WorkerJob::CloseSyntax { doc_id });
+                    }
+                    RuntimeEffect::LspOpen {
                         doc_id,
                         path,
                         language_id,
                         lsp_version,
                         snapshot,
-                    });
-                }
-                CoreEffect::LspDidChange {
-                    doc_id,
-                    lsp_version,
-                    changes,
-                    snapshot,
-                    ..
-                } => {
-                    self.workers.submit(WorkerJob::LspDidChange {
+                    } => {
+                        self.workers.submit(WorkerJob::LspOpen {
+                            doc_id,
+                            path,
+                            language_id,
+                            lsp_version,
+                            snapshot,
+                        });
+                    }
+                    RuntimeEffect::LspDidChange {
                         doc_id,
                         lsp_version,
                         changes,
                         snapshot,
-                    });
-                }
-                CoreEffect::LspDidSave { doc_id, .. } => {
-                    self.workers.submit(WorkerJob::LspDidSave { doc_id });
-                }
-                CoreEffect::LspClose { doc_id, .. } => {
-                    self.workers.submit(WorkerJob::LspClose { doc_id });
-                }
-                CoreEffect::LspRequest {
-                    doc_id,
-                    lsp_version,
-                    generation,
-                    kind,
-                    payload,
-                    ..
-                } => {
-                    self.workers.submit(WorkerJob::LspRequest {
+                        ..
+                    } => {
+                        self.workers.submit(WorkerJob::LspDidChange {
+                            doc_id,
+                            lsp_version,
+                            changes,
+                            snapshot,
+                        });
+                    }
+                    RuntimeEffect::LspDidSave { doc_id, .. } => {
+                        self.workers.submit(WorkerJob::LspDidSave { doc_id });
+                    }
+                    RuntimeEffect::LspClose { doc_id, .. } => {
+                        self.workers.submit(WorkerJob::LspClose { doc_id });
+                    }
+                    RuntimeEffect::LspRequest {
                         doc_id,
                         lsp_version,
                         generation,
                         kind,
                         payload,
-                    });
-                }
-                CoreEffect::LspCancel {
-                    doc_id,
-                    kind,
-                    generation,
-                } => {
-                    self.workers.submit(WorkerJob::LspCancel {
+                        ..
+                    } => {
+                        self.workers.submit(WorkerJob::LspRequest {
+                            doc_id,
+                            lsp_version,
+                            generation,
+                            kind,
+                            payload,
+                        });
+                    }
+                    RuntimeEffect::LspCancel {
                         doc_id,
                         kind,
                         generation,
-                    });
-                }
-                CoreEffect::ScheduleLspFlush { active, delay_ms } => {
-                    if active {
-                        let delay = Duration::from_millis(u64::from(delay_ms.clamp(5, 500)));
-                        self.lsp_flush_due = Some(now + delay);
-                    } else {
-                        self.lsp_flush_due = None;
+                    } => {
+                        self.workers.submit(WorkerJob::LspCancel {
+                            doc_id,
+                            kind,
+                            generation,
+                        });
                     }
-                }
-                CoreEffect::PrepareWorkspaceEdit {
-                    tx_id,
-                    encoding,
-                    closed_edits,
-                    resource_ops,
-                } => {
-                    self.workers.submit(WorkerJob::PrepareWorkspaceEdit {
+                    RuntimeEffect::PrepareWorkspaceEdit {
                         tx_id,
                         encoding,
                         closed_edits,
                         resource_ops,
-                    });
-                }
-                CoreEffect::CommitWorkspaceEdit { tx_id } => {
-                    self.workers.submit(WorkerJob::CommitWorkspaceEdit { tx_id });
-                }
-                CoreEffect::AbortWorkspaceEdit { tx_id } => {
-                    self.workers.submit(WorkerJob::AbortWorkspaceEdit { tx_id });
-                }
-                CoreEffect::TrustWorkspace => {
-                    self.workers.submit(WorkerJob::TrustWorkspace {
-                        workspace_root: self.workspace_root.clone(),
-                    });
-                }
-                CoreEffect::UntrustWorkspace => {
-                    self.workers.submit(WorkerJob::UntrustWorkspace {
-                        workspace_root: self.workspace_root.clone(),
-                    });
-                }
-                CoreEffect::FormatBuffer {
-                    doc_id,
-                    expected_rev,
-                    path,
-                    language_id,
-                    snapshot,
-                    range,
-                    trigger,
-                    force: _,
-                    max_format_bytes,
-                    timeout_ms,
-                    tab_size,
-                    insert_spaces,
-                } => {
-                    let cli_spec = language_id
-                        .as_deref()
-                        .and_then(|lang| self.formatters.for_language(lang))
-                        .cloned();
-                    if let Some(spec) = cli_spec {
-                        let max_output_bytes = max_format_bytes
-                            .max(snapshot.buffer().len())
-                            .saturating_mul(2);
-                        self.workers.submit(WorkerJob::FormatCli {
-                            doc_id,
-                            expected_rev,
-                            spec: Box::new(spec),
-                            file_path: path,
-                            workspace_root: self.workspace_root.clone(),
-                            trust_state: self.workspace_trust,
-                            snapshot,
-                            range,
-                            trigger,
-                            max_output_bytes,
-                            timeout_ms,
-                            tab_size,
-                            insert_spaces,
-                        });
-                    } else if language_id.as_deref().is_some_and(|lang| {
-                        self.editor.lsp_supports_formatting(lang, range.is_some())
-                    }) {
-                        self.workers.submit(WorkerJob::LspFormatFallback {
-                            doc_id,
-                            expected_rev,
-                            range,
-                            trigger,
-                            tab_size,
-                            insert_spaces,
-                        });
-                    } else {
-                        let err = (trigger == FormatTrigger::Manual).then(|| {
-                            "No formatter configured for this language".into()
-                        });
-                        self.dispatch_core_event(InputEvent::FormatCompleted {
-                            doc_id,
-                            expected_rev,
-                            trigger,
-                            changeset: None,
-                            status_message: None,
-                            error: err,
+                    } => {
+                        self.workers.submit(WorkerJob::PrepareWorkspaceEdit {
+                            tx_id,
+                            encoding,
+                            closed_edits,
+                            resource_ops,
                         });
                     }
-                }
-                CoreEffect::CancelFormat { doc_id } => {
-                    self.workers.submit(WorkerJob::CancelFormat { doc_id });
-                }
-                CoreEffect::InvokePluginCommand {
-                    plugin_id,
-                    command_id,
-                    doc_id,
-                    expected_rev,
-                    path: _,
-                    snapshot,
-                    selections,
-                } => {
-                    self.workers.submit(WorkerJob::InvokePluginCommand {
+                    RuntimeEffect::CommitWorkspaceEdit { tx_id } => {
+                        self.workers.submit(WorkerJob::CommitWorkspaceEdit { tx_id });
+                    }
+                    RuntimeEffect::AbortWorkspaceEdit { tx_id } => {
+                        self.workers.submit(WorkerJob::AbortWorkspaceEdit { tx_id });
+                    }
+                    RuntimeEffect::TrustWorkspace => {
+                        self.workers.submit(WorkerJob::TrustWorkspace {
+                            workspace_root: self.workspace_root.clone(),
+                        });
+                    }
+                    RuntimeEffect::UntrustWorkspace => {
+                        self.workers.submit(WorkerJob::UntrustWorkspace {
+                            workspace_root: self.workspace_root.clone(),
+                        });
+                    }
+                    RuntimeEffect::FormatBuffer {
+                        doc_id,
+                        expected_rev,
+                        path,
+                        language_id,
+                        snapshot,
+                        range,
+                        trigger,
+                        force: _,
+                        max_format_bytes,
+                        timeout_ms,
+                        tab_size,
+                        insert_spaces,
+                    } => {
+                        let cli_spec = language_id
+                            .as_deref()
+                            .and_then(|lang| self.formatters.for_language(lang))
+                            .cloned();
+                        if let Some(spec) = cli_spec {
+                            let max_output_bytes = max_format_bytes
+                                .max(snapshot.buffer().len())
+                                .saturating_mul(2);
+                            self.workers.submit(WorkerJob::FormatCli {
+                                doc_id,
+                                expected_rev,
+                                spec: Box::new(spec),
+                                file_path: path,
+                                workspace_root: self.workspace_root.clone(),
+                                trust_state: self.workspace_trust,
+                                snapshot,
+                                range,
+                                trigger,
+                                max_output_bytes,
+                                timeout_ms,
+                                tab_size,
+                                insert_spaces,
+                            });
+                        } else if language_id.as_deref().is_some_and(|lang| {
+                            self.editor.lsp_supports_formatting(lang, range.is_some())
+                        }) {
+                            self.workers.submit(WorkerJob::LspFormatFallback {
+                                doc_id,
+                                expected_rev,
+                                range,
+                                trigger,
+                                tab_size,
+                                insert_spaces,
+                            });
+                        } else {
+                            let err = (trigger == FormatTrigger::Manual).then(|| {
+                                "No formatter configured for this language".into()
+                            });
+                            self.dispatch_core_event(InputEvent::FormatCompleted {
+                                doc_id,
+                                expected_rev,
+                                trigger,
+                                changeset: None,
+                                status_message: None,
+                                error: err,
+                            });
+                        }
+                    }
+                    RuntimeEffect::CancelFormat { doc_id } => {
+                        self.workers.submit(WorkerJob::CancelFormat { doc_id });
+                    }
+                    RuntimeEffect::InvokePluginCommand {
                         plugin_id,
                         command_id,
                         doc_id,
                         expected_rev,
-                        workspace_root: self.workspace_root.clone(),
-                        trust_state: self.workspace_trust,
+                        path: _,
                         snapshot,
                         selections,
-                    });
-                }
-                CoreEffect::GitRefreshDocument {
-                    doc_id,
-                    path,
-                    rev,
-                    snapshot,
-                    max_bytes,
-                    max_line_bytes,
-                    force_reload_base,
-                } => {
-                    self.workers.submit(WorkerJob::GitRefreshDocument {
+                    } => {
+                        self.workers.submit(WorkerJob::InvokePluginCommand {
+                            plugin_id,
+                            command_id,
+                            doc_id,
+                            expected_rev,
+                            workspace_root: self.workspace_root.clone(),
+                            trust_state: self.workspace_trust,
+                            snapshot,
+                            selections,
+                        });
+                    }
+                    RuntimeEffect::GitRefreshDocument {
                         doc_id,
                         path,
                         rev,
@@ -959,191 +962,193 @@ impl TuiApp {
                         max_bytes,
                         max_line_bytes,
                         force_reload_base,
-                    });
-                }
-                CoreEffect::GitCloseDocument { doc_id } => {
-                    self.workers.submit(WorkerJob::GitCloseDocument { doc_id });
-                }
-                CoreEffect::GitRequestBlame {
-                    doc_id,
-                    path,
-                    rev,
-                    snapshot,
-                    line_0based,
-                } => {
-                    self.workers.submit(WorkerJob::GitRequestBlame {
+                    } => {
+                        self.workers.submit(WorkerJob::GitRefreshDocument {
+                            doc_id,
+                            path,
+                            rev,
+                            snapshot,
+                            max_bytes,
+                            max_line_bytes,
+                            force_reload_base,
+                        });
+                    }
+                    RuntimeEffect::GitCloseDocument { doc_id } => {
+                        self.workers.submit(WorkerJob::GitCloseDocument { doc_id });
+                    }
+                    RuntimeEffect::GitRequestBlame {
                         doc_id,
                         path,
                         rev,
                         snapshot,
                         line_0based,
-                    });
-                }
-                CoreEffect::GitRefreshWorkspaceStatus => {
-                    self.workers.submit(WorkerJob::GitRefreshStatus);
-                }
-                CoreEffect::ScheduleGitDiffDebounce { active, delay_ms } => {
-                    if active {
-                        let delay = Duration::from_millis(u64::from(delay_ms.clamp(16, 2_000)));
-                        self.git_diff_debounce_due = Some(now + delay);
-                    } else {
-                        self.git_diff_debounce_due = None;
+                    } => {
+                        self.workers.submit(WorkerJob::GitRequestBlame {
+                            doc_id,
+                            path,
+                            rev,
+                            snapshot,
+                            line_0based,
+                        });
                     }
-                }
-                CoreEffect::FileTreeReadDir {
-                    node_id,
-                    path,
-                    ancestor_file_ids,
-                    generation,
-                } => {
-                    self.workers.submit(WorkerJob::FileTreeReadDir {
+                    RuntimeEffect::GitRefreshWorkspaceStatus => {
+                        self.workers.submit(WorkerJob::GitRefreshStatus);
+                    }
+                    RuntimeEffect::FileTreeReadDir {
                         node_id,
                         path,
                         ancestor_file_ids,
                         generation,
-                    });
-                }
-                CoreEffect::FileTreeWatchDir { path } => {
-                    self.workers.submit(WorkerJob::FileTreeWatchDir { path });
-                }
-                CoreEffect::FileTreeUnwatchDir { path } => {
-                    self.workers.submit(WorkerJob::FileTreeUnwatchDir { path });
-                }
-                CoreEffect::FileTreeCreateFile { path } => {
-                    self.workers.submit(WorkerJob::FileTreeCreateFile { path });
-                }
-                CoreEffect::FileTreeCreateDir { path } => {
-                    self.workers.submit(WorkerJob::FileTreeCreateDir { path });
-                }
-                CoreEffect::FileTreeRename { from, to } => {
-                    self.workers.submit(WorkerJob::FileTreeRename { from, to });
-                }
-                CoreEffect::FileTreeDelete { path, permanent } => {
-                    self.workers
-                        .submit(WorkerJob::FileTreeDelete { path, permanent });
-                }
-                CoreEffect::TermSpawn {
-                    term_id,
-                    cols,
-                    rows,
-                    cwd,
-                    shell,
-                    max_scrollback_bytes,
-                } => {
-                    self.workers.submit(WorkerJob::TermSpawn {
+                    } => {
+                        self.workers.submit(WorkerJob::FileTreeReadDir {
+                            node_id,
+                            path,
+                            ancestor_file_ids,
+                            generation,
+                        });
+                    }
+                    RuntimeEffect::FileTreeWatchDir { path } => {
+                        self.workers.submit(WorkerJob::FileTreeWatchDir { path });
+                    }
+                    RuntimeEffect::FileTreeUnwatchDir { path } => {
+                        self.workers.submit(WorkerJob::FileTreeUnwatchDir { path });
+                    }
+                    RuntimeEffect::FileTreeCreateFile { path } => {
+                        self.workers.submit(WorkerJob::FileTreeCreateFile { path });
+                    }
+                    RuntimeEffect::FileTreeCreateDir { path } => {
+                        self.workers.submit(WorkerJob::FileTreeCreateDir { path });
+                    }
+                    RuntimeEffect::FileTreeRename { from, to } => {
+                        self.workers.submit(WorkerJob::FileTreeRename { from, to });
+                    }
+                    RuntimeEffect::FileTreeDelete { path, permanent } => {
+                        self.workers
+                            .submit(WorkerJob::FileTreeDelete { path, permanent });
+                    }
+                    RuntimeEffect::TermSpawn {
                         term_id,
                         cols,
                         rows,
                         cwd,
                         shell,
                         max_scrollback_bytes,
-                    });
-                }
-                CoreEffect::TermInput { term_id, bytes } => {
-                    self.workers.submit(WorkerJob::TermInput { term_id, bytes });
-                }
-                CoreEffect::TermResize {
-                    term_id,
-                    cols,
-                    rows,
-                } => {
-                    self.workers.submit(WorkerJob::TermResize {
+                    } => {
+                        self.workers.submit(WorkerJob::TermSpawn {
+                            term_id,
+                            cols,
+                            rows,
+                            cwd,
+                            shell,
+                            max_scrollback_bytes,
+                        });
+                    }
+                    RuntimeEffect::TermInput { term_id, bytes } => {
+                        self.workers.submit(WorkerJob::TermInput { term_id, bytes });
+                    }
+                    RuntimeEffect::TermResize {
                         term_id,
                         cols,
                         rows,
-                    });
-                }
-                CoreEffect::TermScroll {
-                    term_id,
-                    scrollback_offset,
-                } => {
-                    self.workers.submit(WorkerJob::TermScroll {
+                    } => {
+                        self.workers.submit(WorkerJob::TermResize {
+                            term_id,
+                            cols,
+                            rows,
+                        });
+                    }
+                    RuntimeEffect::TermScroll {
                         term_id,
                         scrollback_offset,
-                    });
-                }
-                CoreEffect::TermClose { term_id } => {
-                    self.workers.submit(WorkerJob::TermClose { term_id });
-                }
-                CoreEffect::OpenExternalUrl { url } => {
-                    koda_runtime::open_external_url(&url);
-                }
-                CoreEffect::OpenFileAt { path, line, col } => {
-                    if !self
-                        .editor
-                        .prepare_or_jump_open_file_at(&path, line, col, &self.measurer)
-                        && path.is_file()
-                    {
-                        self.workers.submit(WorkerJob::OpenFile { path });
+                    } => {
+                        self.workers.submit(WorkerJob::TermScroll {
+                            term_id,
+                            scrollback_offset,
+                        });
                     }
-                }
-                CoreEffect::SyncExplorerCwd { path, open_sidebar } => {
-                    self.workspace_root = path.clone();
-                    self.workers.submit(WorkerJob::SetWorkspaceRoot {
-                        root: path.clone(),
-                    });
-                    self.workers.submit(WorkerJob::FileTreeSetRoot {
-                        root: path,
-                        open_sidebar,
-                    });
-                }
-                CoreEffect::SpillHistoryRevision {
-                    doc_id,
-                    rev_id,
-                    spill_epoch,
-                    changes,
-                    inverse,
-                } => {
-                    self.workers.submit(WorkerJob::SpillHistoryRevision {
+                    RuntimeEffect::TermClose { term_id } => {
+                        self.workers.submit(WorkerJob::TermClose { term_id });
+                    }
+                    RuntimeEffect::OpenExternalUrl { url } => {
+                        koda_runtime::open_external_url(&url);
+                    }
+                    RuntimeEffect::OpenFileAt { path, line, col } => {
+                        if !self
+                            .editor
+                            .prepare_or_jump_open_file_at(&path, line, col, &self.measurer)
+                            && path.is_file()
+                        {
+                            self.workers.submit(WorkerJob::OpenFile { path });
+                        }
+                    }
+                    RuntimeEffect::SyncExplorerCwd { path, open_sidebar } => {
+                        self.workspace_root = path.clone();
+                        self.workers.submit(WorkerJob::SetWorkspaceRoot {
+                            root: path.clone(),
+                        });
+                        self.workers.submit(WorkerJob::FileTreeSetRoot {
+                            root: path,
+                            open_sidebar,
+                        });
+                    }
+                    RuntimeEffect::SpillHistoryRevision {
                         doc_id,
                         rev_id,
                         spill_epoch,
                         changes,
                         inverse,
-                    });
-                }
-                CoreEffect::PromoteUntitledBuffer {
-                    doc_id,
-                    doc_rev,
-                    snapshot,
-                } => {
-                    self.workers.submit(WorkerJob::PromoteUntitledBuffer {
+                    } => {
+                        self.workers.submit(WorkerJob::SpillHistoryRevision {
+                            doc_id,
+                            rev_id,
+                            spill_epoch,
+                            changes,
+                            inverse,
+                        });
+                    }
+                    RuntimeEffect::PromoteUntitledBuffer {
                         doc_id,
                         doc_rev,
                         snapshot,
-                    });
-                }
-                CoreEffect::WalConfigure {
-                    mode,
-                    flush_interval_ms,
-                } => {
-                    self.workers.submit(WorkerJob::WalConfigure {
+                    } => {
+                        self.workers.submit(WorkerJob::PromoteUntitledBuffer {
+                            doc_id,
+                            doc_rev,
+                            snapshot,
+                        });
+                    }
+                    RuntimeEffect::WalConfigure {
                         mode,
                         flush_interval_ms,
-                    });
-                }
-                CoreEffect::WalAppend {
-                    doc_id,
-                    path,
-                    changeset,
-                } => {
-                    self.workers.submit(WorkerJob::WalAppend {
+                    } => {
+                        self.workers.submit(WorkerJob::WalConfigure {
+                            mode,
+                            flush_interval_ms,
+                        });
+                    }
+                    RuntimeEffect::WalAppend {
                         doc_id,
                         path,
                         changeset,
-                    });
-                }
-                CoreEffect::WalDocumentSaved { doc_id, path } => {
-                    self.workers
-                        .submit(WorkerJob::WalDocumentSaved { doc_id, path });
-                }
-                CoreEffect::WalDocumentClosed { doc_id } => {
-                    self.workers.submit(WorkerJob::WalDocumentClosed { doc_id });
-                }
-                CoreEffect::WalRecoverDocument { doc_id, path } => {
-                    self.workers
-                        .submit(WorkerJob::WalRecoverDocument { doc_id, path });
-                }
+                    } => {
+                        self.workers.submit(WorkerJob::WalAppend {
+                            doc_id,
+                            path,
+                            changeset,
+                        });
+                    }
+                    RuntimeEffect::WalDocumentSaved { doc_id, path } => {
+                        self.workers
+                            .submit(WorkerJob::WalDocumentSaved { doc_id, path });
+                    }
+                    RuntimeEffect::WalDocumentClosed { doc_id } => {
+                        self.workers.submit(WorkerJob::WalDocumentClosed { doc_id });
+                    }
+                    RuntimeEffect::WalRecoverDocument { doc_id, path } => {
+                        self.workers
+                            .submit(WorkerJob::WalRecoverDocument { doc_id, path });
+                    }
+                },
             }
         }
     }

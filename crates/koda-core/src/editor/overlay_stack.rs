@@ -1,0 +1,676 @@
+//! Sub-controlador de pilha de overlays modais e cartões flutuantes ([`OverlayStack`]).
+//!
+//! Substitui os campos booleanos/opcionais paralelos (`active_overlay`, `picker_state`,
+//! `rename_prompt`, `file_op_prompt`) por um enum fechado [`ModalOverlay`], eliminando
+//! estados impossíveis e clones por frame via *split borrows*.
+
+use std::path::PathBuf;
+
+use compact_str::CompactString;
+use koda_text::TextMeasurer;
+
+use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
+use crate::completion::CompletionSession;
+use crate::effect::{ClipboardPayload, CoreEffect, HostEffect, RuntimeEffect};
+use crate::input::ImeEvent;
+use crate::keymap::{EditorMode, FocusTarget};
+use crate::overlay::{
+    ActiveOverlay, FileOpPromptState, FindField, HoverCardState, MiniInput, PickerKind,
+    PickerState, RenamePromptState, SignatureHelpState,
+};
+use crate::snippet::SnippetSession;
+
+use super::EditorCore;
+use super::actions::command_id_to_action;
+
+/// Quantidade máxima de itens visíveis retornados com `MatchIndices` pelo Picker.
+pub(crate) const MAX_PICKER_VISIBLE_INDICES: usize = 50;
+
+/// Estado modal exclusivo atualmente com foco de teclado.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum ModalOverlay {
+    /// Nenhum modal ativo.
+    #[default]
+    None,
+    /// Barra flutuante de Find / Replace com foco de teclado.
+    FindReplace,
+    /// Modal de Command Palette, Quick Open, Locations ou Code Actions.
+    Picker(PickerState),
+    /// Prompt inline de renomeação semântica (`F2`).
+    Rename(RenamePromptState),
+    /// Prompt modal de operações de arquivo do Explorador.
+    FileOpPrompt(FileOpPromptState),
+}
+
+impl ModalOverlay {
+    /// Categoria semântica do modal ativo, se houver.
+    #[inline]
+    pub(crate) const fn kind(&self) -> Option<ActiveOverlay> {
+        match self {
+            Self::None => None,
+            Self::FindReplace => Some(ActiveOverlay::FindReplace),
+            Self::Picker(_) => Some(ActiveOverlay::Picker),
+            Self::Rename(_) => Some(ActiveOverlay::Rename),
+            Self::FileOpPrompt(_) => Some(ActiveOverlay::FileOpPrompt),
+        }
+    }
+
+    /// Retorna `true` se houver algum modal ativo.
+    #[inline]
+    pub(crate) const fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Sub-controlador unificado de overlays modais e cartões LSP transitórios.
+#[derive(Debug, Default)]
+pub(crate) struct OverlayStack {
+    modal: ModalOverlay,
+    picker_generation: u64,
+    completion: Option<CompletionSession>,
+    snippet: Option<SnippetSession>,
+    hover: Option<HoverCardState>,
+    signature_help: Option<SignatureHelpState>,
+}
+
+impl OverlayStack {
+    /// Cria uma pilha de overlays vazia.
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) const fn active_kind(&self) -> Option<ActiveOverlay> {
+        self.modal.kind()
+    }
+
+    #[inline]
+    pub(crate) const fn has_modal(&self) -> bool {
+        self.modal.is_some()
+    }
+
+    #[inline]
+    pub(crate) const fn picker(&self) -> Option<&PickerState> {
+        match &self.modal {
+            ModalOverlay::Picker(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn picker_mut(&mut self) -> Option<&mut PickerState> {
+        match &mut self.modal {
+            ModalOverlay::Picker(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_picker(&mut self) -> Option<PickerState> {
+        if matches!(self.modal, ModalOverlay::Picker(_))
+            && let ModalOverlay::Picker(p) = core::mem::take(&mut self.modal)
+        {
+            return Some(p);
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn next_picker_generation(&mut self) -> u64 {
+        self.picker_generation = self.picker_generation.saturating_add(1);
+        self.picker_generation
+    }
+
+    pub(crate) fn open_picker(&mut self, kind: PickerKind) -> u64 {
+        let generation = self.next_picker_generation();
+        self.modal = ModalOverlay::Picker(PickerState::new(kind, generation));
+        generation
+    }
+
+    #[inline]
+    pub(crate) fn set_picker(&mut self, picker: PickerState) {
+        self.modal = ModalOverlay::Picker(picker);
+    }
+
+    #[inline]
+    pub(crate) fn open_find_replace(&mut self) {
+        self.modal = ModalOverlay::FindReplace;
+    }
+
+    #[inline]
+    pub(crate) const fn rename(&self) -> Option<&RenamePromptState> {
+        match &self.modal {
+            ModalOverlay::Rename(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rename_mut(&mut self) -> Option<&mut RenamePromptState> {
+        match &mut self.modal {
+            ModalOverlay::Rename(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn open_rename(&mut self, prompt: RenamePromptState) {
+        self.hover = None;
+        self.modal = ModalOverlay::Rename(prompt);
+    }
+
+    #[inline]
+    pub(crate) fn take_rename(&mut self) -> Option<RenamePromptState> {
+        if matches!(self.modal, ModalOverlay::Rename(_))
+            && let ModalOverlay::Rename(r) = core::mem::take(&mut self.modal)
+        {
+            return Some(r);
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) const fn file_op_prompt(&self) -> Option<&FileOpPromptState> {
+        match &self.modal {
+            ModalOverlay::FileOpPrompt(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn file_op_prompt_mut(&mut self) -> Option<&mut FileOpPromptState> {
+        match &mut self.modal {
+            ModalOverlay::FileOpPrompt(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn open_file_op_prompt(&mut self, prompt: FileOpPromptState) {
+        self.modal = ModalOverlay::FileOpPrompt(prompt);
+    }
+
+    #[inline]
+    pub(crate) fn close_modal(&mut self) {
+        self.modal = ModalOverlay::None;
+    }
+
+    #[inline]
+    pub(crate) const fn completion(&self) -> Option<&CompletionSession> {
+        self.completion.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn completion_mut(&mut self) -> Option<&mut CompletionSession> {
+        self.completion.as_mut()
+    }
+
+    #[inline]
+    pub(crate) fn set_completion(&mut self, session: Option<CompletionSession>) {
+        self.completion = session;
+    }
+
+    #[inline]
+    pub(crate) fn take_completion(&mut self) -> Option<CompletionSession> {
+        self.completion.take()
+    }
+
+    #[inline]
+    pub(crate) const fn snippet(&self) -> Option<&SnippetSession> {
+        self.snippet.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn set_snippet(&mut self, session: Option<SnippetSession>) {
+        self.snippet = session;
+    }
+
+    #[inline]
+    pub(crate) fn take_snippet(&mut self) -> Option<SnippetSession> {
+        self.snippet.take()
+    }
+
+    #[inline]
+    pub(crate) const fn hover(&self) -> Option<&HoverCardState> {
+        self.hover.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn set_hover(&mut self, hover: Option<HoverCardState>) {
+        self.hover = hover;
+    }
+
+    #[inline]
+    pub(crate) const fn signature_help(&self) -> Option<&SignatureHelpState> {
+        self.signature_help.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn set_signature_help(&mut self, sig: Option<SignatureHelpState>) {
+        self.signature_help = sig;
+    }
+
+    /// Retorna referência mutável ao [`MiniInput`] do overlay modal atualmente focado.
+    pub(crate) fn active_input_mut<'a>(
+        &'a mut self,
+        find: &'a mut super::find_session::FindSession,
+    ) -> Option<&'a mut MiniInput> {
+        match &mut self.modal {
+            ModalOverlay::Picker(p) => Some(&mut p.input),
+            ModalOverlay::FindReplace => Some(find.active_input_mut()),
+            ModalOverlay::Rename(r) => Some(&mut r.input),
+            ModalOverlay::FileOpPrompt(f) => Some(&mut f.input),
+            ModalOverlay::None => None,
+        }
+    }
+}
+
+pub(crate) fn push_clipboard_effect_into(
+    internal_clipboard: &mut Option<ClipboardPayload>,
+    internal_seq: &mut Option<u64>,
+    effect: CoreEffect,
+    effects: &mut Vec<CoreEffect>,
+) {
+    if let CoreEffect::Host(HostEffect::SetClipboard(ref payload)) = effect {
+        *internal_clipboard = Some(payload.clone());
+        *internal_seq = None;
+    }
+    effects.push(effect);
+}
+
+pub(crate) fn apply_mini_input_key(
+    input: &mut MiniInput,
+    stroke: KeyStroke,
+    text: Option<&str>,
+) -> (bool, Option<CoreEffect>) {
+    let ctrl = stroke.mods.contains(Modifiers::CTRL);
+    let shift = stroke.mods.contains(Modifiers::SHIFT);
+    let alt = stroke.mods.contains(Modifiers::ALT);
+
+    match stroke.normalized_key() {
+        CoreKey::Named(NamedKey::Backspace) => return (input.backspace(), None),
+        CoreKey::Named(NamedKey::Delete) => return (input.delete(), None),
+        CoreKey::Named(NamedKey::ArrowLeft) => {
+            input.move_left(shift);
+            return (false, None);
+        }
+        CoreKey::Named(NamedKey::ArrowRight) => {
+            input.move_right(shift);
+            return (false, None);
+        }
+        CoreKey::Named(NamedKey::Home) => {
+            input.move_home(shift);
+            return (false, None);
+        }
+        CoreKey::Named(NamedKey::End) => {
+            input.move_end(shift);
+            return (false, None);
+        }
+        CoreKey::Character('a') if ctrl && !alt => {
+            input.select_all();
+            return (false, None);
+        }
+        CoreKey::Character('c') if ctrl && !alt => {
+            let eff = input.selected_text().map(|s| {
+                CoreEffect::Host(HostEffect::SetClipboard(ClipboardPayload::Inline(
+                    CompactString::new(s),
+                )))
+            });
+            return (false, eff);
+        }
+        CoreKey::Character('x') if ctrl && !alt => {
+            if let Some(sel) = input.selected_text().map(CompactString::new) {
+                let changed = input.backspace();
+                return (
+                    changed,
+                    Some(CoreEffect::Host(HostEffect::SetClipboard(
+                        ClipboardPayload::Inline(sel),
+                    ))),
+                );
+            }
+            return (false, None);
+        }
+        CoreKey::Character('v') if ctrl && !alt => {
+            return (false, Some(CoreEffect::Host(HostEffect::RequestClipboardPaste)));
+        }
+        _ => {}
+    }
+
+    if let Some(raw) = text
+        && !raw.is_empty()
+        && !raw.chars().all(char::is_control)
+    {
+        return (input.insert_str(raw), None);
+    }
+
+    (false, None)
+}
+
+impl EditorCore {
+    pub(crate) fn open_picker(&mut self, kind: PickerKind, effects: &mut Vec<CoreEffect>) {
+        let generation = self.overlays.open_picker(kind);
+        self.input.set_focus(FocusTarget::Overlay);
+        self.input.set_mode(EditorMode::CommandPalette);
+        effects.push(
+            RuntimeEffect::FilterPicker {
+                generation,
+                kind,
+                query: String::new(),
+                max_visible: MAX_PICKER_VISIBLE_INDICES,
+            }
+            .into(),
+        );
+    }
+
+    pub(crate) fn close_active_overlay(&mut self, effects: &mut Vec<CoreEffect>) {
+        match self.overlays.active_kind() {
+            Some(ActiveOverlay::Picker) => {
+                self.overlays.close_modal();
+                self.input.set_mode(EditorMode::Normal);
+                self.input.set_focus(FocusTarget::Editor);
+            }
+            Some(ActiveOverlay::FindReplace) => {
+                self.find.close(effects);
+                self.overlays.close_modal();
+                self.input.set_focus(FocusTarget::Editor);
+            }
+            Some(ActiveOverlay::Rename) => {
+                self.overlays.close_modal();
+                self.input.set_focus(FocusTarget::Editor);
+                self.input.set_mode(EditorMode::Normal);
+            }
+            Some(ActiveOverlay::FileOpPrompt) => {
+                self.close_file_op_prompt();
+            }
+            None => {
+                if self.find.is_open() {
+                    self.find.close(effects);
+                }
+                self.input.set_focus(FocusTarget::Editor);
+                self.input.set_mode(EditorMode::Normal);
+            }
+        }
+    }
+
+    pub(crate) fn handle_overlay_key(
+        &mut self,
+        stroke: KeyStroke,
+        text: Option<&str>,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let ctrl = stroke.mods.contains(Modifiers::CTRL);
+        let shift = stroke.mods.contains(Modifiers::SHIFT);
+        let alt = stroke.mods.contains(Modifiers::ALT);
+
+        match stroke.normalized_key() {
+            CoreKey::Named(NamedKey::Escape) if stroke.mods.is_empty() => {
+                self.close_active_overlay(effects);
+                return;
+            }
+            CoreKey::Character('f') if ctrl && !alt && !shift => {
+                self.open_find_replace(false, effects);
+                return;
+            }
+            CoreKey::Character('h') if ctrl && !alt && !shift => {
+                self.open_find_replace(true, effects);
+                return;
+            }
+            CoreKey::Character('p') if ctrl && !alt && shift => {
+                self.open_picker(PickerKind::CommandPalette, effects);
+                return;
+            }
+            CoreKey::Character('p') if ctrl && !alt && !shift => {
+                self.open_picker(PickerKind::QuickOpen, effects);
+                return;
+            }
+            CoreKey::Named(NamedKey::F(3)) if !ctrl && !alt => {
+                self.jump_to_match(!shift, measurer);
+                return;
+            }
+            _ => {}
+        }
+
+        match self.overlays.active_kind() {
+            Some(ActiveOverlay::Picker) => {
+                self.handle_picker_key(stroke, text, measurer, effects);
+            }
+            Some(ActiveOverlay::FindReplace) => {
+                self.handle_find_key(stroke, text, measurer, effects);
+            }
+            Some(ActiveOverlay::Rename) => {
+                if stroke.normalized_key() == CoreKey::Named(NamedKey::Enter) && !ctrl && !alt {
+                    self.confirm_rename_prompt(effects);
+                    return;
+                }
+                if let Some(prompt) = self.overlays.rename_mut() {
+                    let (_, clipboard_eff) = apply_mini_input_key(&mut prompt.input, stroke, text);
+                    if let Some(eff) = clipboard_eff {
+                        self.session.push_clipboard_effect(eff, effects);
+                    }
+                }
+            }
+            Some(ActiveOverlay::FileOpPrompt) => {
+                self.handle_file_op_prompt_key(stroke, text, effects);
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn handle_picker_key(
+        &mut self,
+        stroke: KeyStroke,
+        text: Option<&str>,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let ctrl = stroke.mods.contains(Modifiers::CTRL);
+        let alt = stroke.mods.contains(Modifiers::ALT);
+
+        match stroke.normalized_key() {
+            CoreKey::Named(NamedKey::ArrowUp) => {
+                if let Some(p) = self.overlays.picker_mut() {
+                    p.move_selection(-1);
+                }
+                return;
+            }
+            CoreKey::Named(NamedKey::ArrowDown) => {
+                if let Some(p) = self.overlays.picker_mut() {
+                    p.move_selection(1);
+                }
+                return;
+            }
+            CoreKey::Named(NamedKey::PageUp) => {
+                if let Some(p) = self.overlays.picker_mut() {
+                    p.move_selection(-6);
+                }
+                return;
+            }
+            CoreKey::Named(NamedKey::PageDown) => {
+                if let Some(p) = self.overlays.picker_mut() {
+                    p.move_selection(6);
+                }
+                return;
+            }
+            CoreKey::Named(NamedKey::Enter) if !ctrl && !alt => {
+                self.confirm_picker_selection(measurer, effects);
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(picker) = self.overlays.picker_mut() else {
+            return;
+        };
+        let (changed, clipboard_eff) = apply_mini_input_key(&mut picker.input, stroke, text);
+        let kind = picker.kind;
+
+        if let Some(eff) = clipboard_eff {
+            let (clip, seq) = self.session.clipboard_slots_mut();
+            push_clipboard_effect_into(clip, seq, eff, effects);
+        }
+
+        if changed {
+            let generation = self.overlays.next_picker_generation();
+            let query = {
+                let Some(picker) = self.overlays.picker_mut() else {
+                    return;
+                };
+                picker.generation = generation;
+                picker.selected_index = 0;
+                picker.scroll_offset = 0;
+                picker.input.text().to_owned()
+            };
+            if matches!(kind, PickerKind::LspLocations | PickerKind::CodeActions) {
+                self.refilter_local_lsp_picker();
+                return;
+            }
+            if kind == PickerKind::CommandPalette
+                && query.is_empty()
+                && let Some(picker) = self.overlays.picker_mut()
+            {
+                let all = PickerState::all_builtin_command_items();
+                let count = all.len();
+                picker.apply_results(all, count, false);
+            }
+            effects.push(
+                RuntimeEffect::FilterPicker {
+                    generation,
+                    kind,
+                    query,
+                    max_visible: MAX_PICKER_VISIBLE_INDICES,
+                }
+                .into(),
+            );
+        }
+    }
+
+    pub(crate) fn handle_overlay_ime(
+        &mut self,
+        ime_event: ImeEvent,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        match ime_event {
+            ImeEvent::Preedit { text, .. } => {
+                if let Some(input) = self.overlays.active_input_mut(&mut self.find) {
+                    input.set_preedit(Some(text));
+                }
+            }
+            ImeEvent::Commit(text) => {
+                if let Some(input) = self.overlays.active_input_mut(&mut self.find) {
+                    input.set_preedit(None);
+                }
+                if !text.is_empty() {
+                    self.paste_into_active_overlay(&text, effects);
+                }
+            }
+            ImeEvent::Disabled => {
+                if let Some(input) = self.overlays.active_input_mut(&mut self.find) {
+                    input.set_preedit(None);
+                }
+            }
+            ImeEvent::Enabled => {}
+        }
+    }
+
+    pub(crate) fn paste_into_active_overlay(
+        &mut self,
+        text: &str,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        match self.overlays.active_kind() {
+            Some(ActiveOverlay::Picker) => {
+                let inserted = self
+                    .overlays
+                    .picker_mut()
+                    .is_some_and(|p| p.input.insert_str(text));
+                if inserted {
+                    let generation = self.overlays.next_picker_generation();
+                    let Some((kind, query)) = self.overlays.picker_mut().map(|p| {
+                        p.generation = generation;
+                        p.selected_index = 0;
+                        p.scroll_offset = 0;
+                        (p.kind, p.input.text().to_owned())
+                    }) else {
+                        return;
+                    };
+                    if matches!(kind, PickerKind::LspLocations | PickerKind::CodeActions) {
+                        self.refilter_local_lsp_picker();
+                    } else {
+                        effects.push(
+                            RuntimeEffect::FilterPicker {
+                                generation,
+                                kind,
+                                query,
+                                max_visible: MAX_PICKER_VISIBLE_INDICES,
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            }
+            Some(ActiveOverlay::FindReplace) => {
+                let is_query = self.find.focused_field() == FindField::Query;
+                if self.find.active_input_mut().insert_str(text) && is_query {
+                    self.trigger_find_search(effects);
+                }
+            }
+            Some(ActiveOverlay::Rename) => {
+                if let Some(prompt) = self.overlays.rename_mut() {
+                    prompt.input.insert_str(text);
+                }
+            }
+            Some(ActiveOverlay::FileOpPrompt) => {
+                if let Some(prompt) = self.overlays.file_op_prompt_mut() {
+                    prompt.input.insert_str(text);
+                    prompt.error = None;
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn confirm_picker_selection(
+        &mut self,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some(picker) = self.overlays.take_picker() else {
+            return;
+        };
+        self.input.set_focus(FocusTarget::Editor);
+        self.input.set_mode(EditorMode::Normal);
+
+        let Some(item) = picker.selected_item() else {
+            return;
+        };
+
+        match picker.kind {
+            PickerKind::QuickOpen => {
+                effects.push(
+                    RuntimeEffect::OpenFile {
+                        path: PathBuf::from(item.id.as_str()),
+                    }
+                    .into(),
+                );
+            }
+            PickerKind::CommandPalette => {
+                if let Some(action) = command_id_to_action(item.id.as_str()) {
+                    self.execute_action(action, measurer, effects);
+                } else if self
+                    .session
+                    .registered_commands()
+                    .iter()
+                    .any(|c| c.id == item.id)
+                {
+                    self.execute_action(Action::Dynamic(item.id.clone()), measurer, effects);
+                }
+            }
+            PickerKind::LspLocations | PickerKind::CodeActions => {
+                let id = item.id.clone();
+                self.confirm_lsp_picker_item(picker.kind, id.as_str(), measurer, effects);
+            }
+        }
+    }
+}

@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use compact_str::CompactString;
 use koda_core::{
-    BaseBlob, DiagnosticSeverity, DocumentId, EditorCore, GitHeadInfo, GitHunk, GitHunkIndex,
-    HighlightSpan, InputEvent, LspDiagnosticInput, LspPosition, LspPositionEncoding, LspRange,
-    RenderFrame, SyntaxHighlighter, TrustState,
+    Action, BaseBlob, DiagnosticSeverity, DocumentId, EditorCore, GitHeadInfo, GitHunk,
+    GitHunkIndex, HighlightSpan, InputEvent, LspDiagnosticInput, LspPosition, LspPositionEncoding,
+    LspRange, PickerItem, PickerKind, PickerState, RenderFrame, SyntaxHighlighter, TrustState,
 };
 use koda_text::{BufferSnapshot, ByteOffset, MonospaceMeasurer, TextBuffer};
 
@@ -265,4 +265,61 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
         "multi-cursor build_render_frame_with_syntax_into deve executar com 0 alocações"
     );
     assert_eq!(after_mc.total_bytes - before_mc.total_bytes, 0);
+
+    // Picker aberto com múltiplos resultados e match_indices também deve manter 0 alocações/frame.
+    let _ = core.dispatch(InputEvent::Action(Action::OpenCommandPalette), &measurer);
+    let generation = core.picker_state().expect("picker open").generation;
+    let items: Vec<PickerItem> = PickerState::all_builtin_command_items()
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut item)| {
+            item.match_indices = vec![0, (i % 5) as u32 + 1, 3];
+            item.detail = Some(CompactString::new(
+                "extended command detail exceeding twenty four bytes on heap",
+            ));
+            item
+        })
+        .collect();
+    let total_candidates = items.len();
+    core.dispatch(
+        InputEvent::PickerResults {
+            generation,
+            kind: PickerKind::CommandPalette,
+            items,
+            total_candidates,
+            indexing: false,
+        },
+        &measurer,
+    );
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(
+        frame
+            .overlays
+            .iter()
+            .any(|o| matches!(o, koda_core::OverlayFrame::Picker(p) if !p.items.is_empty()))
+    );
+    let before_picker = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_picker = dhat::HeapStats::get();
+    let picker_blocks = after_picker.total_blocks - before_picker.total_blocks;
+    let picker_bytes = after_picker.total_bytes - before_picker.total_bytes;
+    assert_eq!(
+        picker_blocks, 0,
+        "picker aberto em build_render_frame_with_syntax_into deve executar com 0 alocações, observou {picker_blocks} blocos ({picker_bytes} bytes)"
+    );
+    assert_eq!(picker_bytes, 0);
 }

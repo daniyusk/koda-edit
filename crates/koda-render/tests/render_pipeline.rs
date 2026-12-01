@@ -369,11 +369,11 @@ fn inlay_pills_and_lsp_floating_cards_render_in_exact_two_draw_calls() {
         &measurer,
     );
     if let Some(inlay_gen) = ready_effs.iter().find_map(|e| match e {
-        koda_core::CoreEffect::LspRequest {
+        koda_core::CoreEffect::Runtime(koda_core::RuntimeEffect::LspRequest {
             kind: LspRequestKind::InlayHint,
             generation,
             ..
-        } => Some(*generation),
+        }) => Some(*generation),
         _ => None,
     }) {
         editor.dispatch(
@@ -403,7 +403,7 @@ fn inlay_pills_and_lsp_floating_cards_render_in_exact_two_draw_calls() {
     // Abre Hover + SignatureHelp + Completion simultaneamente para validar renderização em 2 passes.
     let h_effs = editor.dispatch(InputEvent::Action(Action::LspHover), &measurer);
     let h_gen = h_effs.iter().find_map(|e| match e {
-        koda_core::CoreEffect::LspRequest { kind: LspRequestKind::Hover, generation, .. } => Some(*generation),
+        koda_core::CoreEffect::Runtime(koda_core::RuntimeEffect::LspRequest { kind: LspRequestKind::Hover, generation, .. }) => Some(*generation),
         _ => None,
     }).expect("hover gen");
     editor.dispatch(
@@ -423,7 +423,7 @@ fn inlay_pills_and_lsp_floating_cards_render_in_exact_two_draw_calls() {
 
     let s_effs = editor.dispatch(InputEvent::Action(Action::LspSignatureHelp), &measurer);
     let s_gen = s_effs.iter().find_map(|e| match e {
-        koda_core::CoreEffect::LspRequest { kind: LspRequestKind::SignatureHelp, generation, .. } => Some(*generation),
+        koda_core::CoreEffect::Runtime(koda_core::RuntimeEffect::LspRequest { kind: LspRequestKind::SignatureHelp, generation, .. }) => Some(*generation),
         _ => None,
     }).expect("sig gen");
     editor.dispatch(
@@ -452,7 +452,7 @@ fn inlay_pills_and_lsp_floating_cards_render_in_exact_two_draw_calls() {
 
     let c_effs = editor.dispatch(InputEvent::Action(Action::LspCompletion), &measurer);
     let c_gen = c_effs.iter().find_map(|e| match e {
-        koda_core::CoreEffect::LspRequest { kind: LspRequestKind::Completion, generation, .. } => Some(*generation),
+        koda_core::CoreEffect::Runtime(koda_core::RuntimeEffect::LspRequest { kind: LspRequestKind::Completion, generation, .. }) => Some(*generation),
         _ => None,
     }).expect("comp gen");
     editor.dispatch(
@@ -693,8 +693,8 @@ fn virtualized_sidebar_and_file_op_prompt_render_clipped_in_exact_two_draw_calls
 #[test]
 fn terminal_160x50_rle_coalesces_quads_in_two_draw_calls_without_hot_reallocs() {
     use koda_core::{
-        Action, CoreEffect, PackedColor, RenderFrame, ScreenCell, TermViewportSnapshot,
-        TerminalCursorShape,
+        Action, CoreEffect, PackedColor, RenderFrame, RuntimeEffect, ScreenCell,
+        TermViewportSnapshot, TerminalCursorShape,
     };
 
     let config = FontConfig::default();
@@ -707,7 +707,7 @@ fn terminal_160x50_rle_coalesces_quads_in_two_draw_calls_without_hot_reallocs() 
     let term_id = effs
         .iter()
         .find_map(|e| match e {
-            CoreEffect::TermSpawn { term_id, .. } => Some(*term_id),
+            CoreEffect::Runtime(RuntimeEffect::TermSpawn { term_id, .. }) => Some(*term_id),
             _ => None,
         })
         .expect("term_id");

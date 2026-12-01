@@ -724,7 +724,7 @@ mod tests {
         assert!(
             effects
                 .iter()
-                .any(|e| matches!(e, crate::CoreEffect::GitRequestBlame { line_0based: 0, .. }))
+                .any(|e| matches!(e, crate::CoreEffect::Runtime(crate::RuntimeEffect::GitRequestBlame { line_0based: 0, .. })))
         );
 
         let doc_id = editor.workspace().active_document_id().expect("doc");

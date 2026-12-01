@@ -1,56 +1,79 @@
-//! Orquestração da Inteligência de Código LSP no [`EditorCore`]:
-//! - Inlay Hints sob demanda na faixa visível (`textDocument/inlayHint` + `InlayMap`).
-//! - Autocomplete (`CompletionSession`) com filtragem local `frizbee`, `isIncomplete`,
-//!   `completionItem/resolve` e confirmação atômica em um único `ChangeSet` + `SnippetSession`.
-//! - Cartões flutuantes leves (`Hover`, `SignatureHelp`), `Go-to-Definition`,
-//!   `References`, `Code Actions` e `Rename` (`F2`) com `WorkspaceEdit` transacional em 2 estágios.
+//! Sub-controlador de coordenação LSP ([`LspCoordinator`]): sincronização
+//! causal `didChange`, barreira *flush-before-request*, autocomplete, snippets,
+//! hover, signature help, rename e `WorkspaceEdit` transacional em 2 estágios.
 
 use core::ops::Range;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use koda_text::{
-    ByteOffset, ChangeSet, MARK_DIAG_LAYERS_MASK, ResolvedSpan, SelectionSet, TextBuffer,
-    TextMeasurer, try_word_range_at,
+    BufferSnapshot, ByteOffset, ChangeSet, MARK_DIAG_LAYERS_MASK, ResolvedSpan, SelectionSet,
+    TextBuffer, TextEditEvent, TextMeasurer, try_word_range_at,
 };
 
 use crate::arena::{DocumentId, ViewId};
 use crate::completion::{
-    CompletionSession, MAX_COMPLETION_VISIBLE_ROWS, build_completion_changeset,
-    completion_anchor_before_cursor, detect_completion_trigger, extract_completion_prefix,
+    CompletionSession, build_completion_changeset, completion_anchor_before_cursor,
+    detect_completion_trigger, extract_completion_prefix,
 };
-use crate::editor::{
-    AcceptedLspResponse, ActiveLspRequest, EditorCore, MAX_PICKER_VISIBLE_INDICES,
-};
-use crate::effect::CoreEffect;
+use crate::effect::{CoreEffect, HostEffect, RuntimeEffect};
 use crate::hit_test::HitTarget;
 use crate::keymap::{EditorMode, FocusTarget};
 use crate::lsp::{
-    DiagnosticSeverity, LspCodeActionItem, LspCompletionItem, LspCompletionListResult,
-    LspCompletionTriggerKind, LspDiagnosticInput, LspLocation, LspPosition, LspPositionEncoding,
-    LspRange, LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload, LspSyncStatus,
-    LspTextDocumentEdit, LspWorkspaceEdit, detect_lsp_language_id, lsp_position_from_offset,
-    lsp_position_to_byte, lsp_range_to_byte_range,
+    DiagnosticSeverity, LSP_FLUSH_DEBOUNCE_MS, LspCodeActionItem, LspCompletionItem,
+    LspCompletionListResult, LspCompletionTriggerKind, LspDiagnosticInput, LspLocation,
+    LspPosition, LspPositionEncoding, LspRange, LspRequestKind, LspRequestPayload, LspResourceOp,
+    LspResponsePayload, LspServerCapabilitiesSummary, LspSyncStatus, LspTextDocumentEdit,
+    LspWorkspaceEdit, detect_lsp_language_id, extract_pre_edit_lsp_events,
+    lsp_position_from_offset, lsp_position_to_byte, lsp_range_to_byte_range,
+    snapshot_to_full_lsp_change, text_edits_to_lsp_changes,
 };
 use crate::overlay::{
-    ActiveOverlay, HoverCardState, MiniInput, PickerItem, PickerKind, PickerState,
-    RenamePromptState, SignatureHelpState, filter_picker_items_local,
-};
-use crate::render_frame::{
-    CompletionItemVisual, CompletionOverlayFrame, HoverCardFrame, HoverLineVisual, OverlayFrame,
-    Rect, RenameOverlayFrame, SignatureHelpCardFrame,
+    HoverCardState, MiniInput, PickerItem, PickerKind, PickerState, RenamePromptState,
+    SignatureHelpState, filter_picker_items_local,
 };
 use crate::snippet::SnippetSession;
-use crate::theme::ThemeRole;
+
+use super::EditorCore;
+use super::overlay_stack::MAX_PICKER_VISIBLE_INDICES;
 
 /// Margem vertical (linhas acima/abaixo do viewport) ao solicitar `textDocument/inlayHint`.
 const INLAY_HINT_OVERSCAN_LINES: u32 = 20;
 
-/// Quantidade máxima de linhas exibidas em um cartão flutuante `Hover`.
-const MAX_HOVER_LINES: usize = 16;
+#[derive(Debug, Clone)]
+enum PendingLspPayload {
+    Incremental(Vec<TextEditEvent>),
+    FullSync,
+}
 
-/// Comprimento máximo em caracteres por linha em cartões `Hover` / `SignatureHelp`.
-const MAX_CARD_LINE_CHARS: usize = 84;
+#[derive(Debug, Clone)]
+struct PendingLspBatch {
+    lsp_version: i32,
+    payload: PendingLspPayload,
+    snapshot: BufferSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveLspRequest {
+    pub(crate) lsp_version: i32,
+    pub(crate) generation: u64,
+}
+
+/// Resposta LSP interativa aceita após validação estrita de `(doc_id, lsp_version, generation)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedLspResponse {
+    /// Documento de origem.
+    pub doc_id: DocumentId,
+    /// Versão LSP validada.
+    pub lsp_version: i32,
+    /// Geração validada.
+    pub generation: u64,
+    /// Categoria da requisição.
+    pub kind: LspRequestKind,
+    /// Carga textual retornada, se houver.
+    pub payload: Option<String>,
+}
 
 /// Plano de alteração validado para um documento aberto em um `WorkspaceEdit` transacional.
 #[derive(Debug, Clone)]
@@ -69,52 +92,134 @@ pub(crate) struct PendingWorkspaceEditTx {
     pub resource_ops: Vec<LspResourceOp>,
 }
 
+/// Sub-controlador encapsulando estado de protocolo e coordenação LSP.
+#[derive(Debug, Default)]
+pub(crate) struct LspCoordinator {
+    encodings: HashMap<CompactString, LspPositionEncoding>,
+    capabilities: HashMap<CompactString, LspServerCapabilitiesSummary>,
+    pending_changes: HashMap<DocumentId, Vec<PendingLspBatch>>,
+    flush_scheduled: bool,
+    request_gen: u64,
+    active_requests: HashMap<(DocumentId, LspRequestKind), ActiveLspRequest>,
+    progress: HashMap<CompactString, CompactString>,
+    last_response: Option<AcceptedLspResponse>,
+    pending_completion_anchor: Option<(DocumentId, ViewId, ByteOffset)>,
+    pending_hover_anchor: Option<(DocumentId, ViewId, ByteOffset)>,
+    pending_signature_anchor: Option<(DocumentId, ViewId, ByteOffset)>,
+    pending_rename_anchor: Option<(DocumentId, ViewId, ByteOffset, LspPosition)>,
+    pending_navigation: Option<(PathBuf, LspPosition, LspPositionEncoding)>,
+    picker_locations: Vec<LspLocation>,
+    picker_actions: Vec<LspCodeActionItem>,
+    picker_code_action_doc: Option<DocumentId>,
+    picker_source_items: Vec<PickerItem>,
+    ws_edit_tx_gen: u64,
+    pending_workspace_edit: Option<PendingWorkspaceEditTx>,
+}
+
+impl LspCoordinator {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) const fn last_response(&self) -> Option<&AcceptedLspResponse> {
+        self.last_response.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn encoding_for_language(&self, language_id: &str) -> LspPositionEncoding {
+        self.encodings
+            .get(language_id)
+            .copied()
+            .unwrap_or(LspPositionEncoding::Utf16)
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_changes(&self, doc_id: DocumentId) -> bool {
+        self.pending_changes
+            .get(&doc_id)
+            .is_some_and(|batches| !batches.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn active_progress(&self) -> Option<CompactString> {
+        self.progress.values().next().cloned()
+    }
+
+    #[inline]
+    pub(crate) fn supports_formatting(&self, lang: &str, range: bool) -> bool {
+        self.capabilities.get(lang).is_some_and(|caps| {
+            if range {
+                caps.supports_range_formatting
+            } else {
+                caps.supports_formatting
+            }
+        })
+    }
+
+    #[inline]
+    pub(crate) fn set_flush_scheduled(&mut self, scheduled: bool) {
+        self.flush_scheduled = scheduled;
+    }
+
+    #[inline]
+    pub(crate) fn register_server_ready(
+        &mut self,
+        language_ids: &[CompactString],
+        encoding: LspPositionEncoding,
+        capabilities: &LspServerCapabilitiesSummary,
+    ) {
+        for lang in language_ids {
+            self.encodings.insert(lang.clone(), encoding);
+            self.capabilities.insert(lang.clone(), capabilities.clone());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update_progress(&mut self, server_id: CompactString, status_text: Option<CompactString>) -> bool {
+        match status_text {
+            Some(text) if !text.is_empty() => {
+                self.progress.insert(server_id, text);
+                false
+            }
+            _ => {
+                self.progress.remove(&server_id);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove_progress(&mut self, server_id: &str) {
+        self.progress.remove(server_id);
+    }
+
+    pub(crate) fn remove_pending_changes_for_doc(
+        &mut self,
+        doc_id: DocumentId,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        self.pending_changes.remove(&doc_id);
+        self.maybe_clear_flush_schedule(effects);
+    }
+
+    fn maybe_clear_flush_schedule(&mut self, effects: &mut Vec<CoreEffect>) {
+        if self.pending_changes.is_empty() && self.flush_scheduled {
+            self.flush_scheduled = false;
+            effects.push(
+                HostEffect::ScheduleLspFlush {
+                    active: false,
+                    delay_ms: 0,
+                }
+                .into(),
+            );
+        }
+    }
+}
+
 impl EditorCore {
-    /// Sessão de autocomplete atualmente ativa, se houver.
-    #[inline]
-    pub const fn completion_session(&self) -> Option<&CompletionSession> {
-        self.completion_session.as_ref()
-    }
-
-    /// Sessão de tab-stops de snippet atualmente ativa, se houver.
-    #[inline]
-    pub const fn snippet_session(&self) -> Option<&SnippetSession> {
-        self.snippet_session.as_ref()
-    }
-
-    /// Estado atual do cartão flutuante `Hover`, se visível.
-    #[inline]
-    pub const fn hover_card(&self) -> Option<&HoverCardState> {
-        self.hover_card.as_ref()
-    }
-
-    /// Estado atual do cartão flutuante `SignatureHelp`, se visível.
-    #[inline]
-    pub const fn signature_help(&self) -> Option<&SignatureHelpState> {
-        self.signature_help.as_ref()
-    }
-
-    /// Estado atual do prompt inline de renomeação (`F2`), se aberto.
-    #[inline]
-    pub const fn rename_prompt(&self) -> Option<&RenamePromptState> {
-        self.rename_prompt.as_ref()
-    }
-
-    /// Aviso transitório exibível na barra de status (ex.: conflito de versão no `WorkspaceEdit`).
-    #[inline]
-    pub fn status_notice(&self) -> Option<&str> {
-        self.status_notice.as_deref()
-    }
-
-    /// Define um aviso transitório na barra de status (ex.: aviso de relatório de crash anterior).
-    #[inline]
-    pub fn set_status_notice(&mut self, msg: impl Into<CompactString>) {
-        self.status_notice = Some(msg.into());
-    }
-
-    /// Solicita `textDocument/inlayHint` para a faixa visível (+ overscan) da view ativa
-    /// caso o servidor anuncie suporte, o documento esteja elegível (abaixo dos limiares
-    /// Tier 2 / linha gigante) e o cache ainda não cubra a faixa na `lsp_version` atual.
+    /// Solicita `textDocument/inlayHint` para a faixa visível (+ overscan) da view ativa.
     pub fn request_visible_inlay_hints(&mut self, effects: &mut Vec<CoreEffect>) {
         let Some(view_id) = self.workspace.active_view_id() else {
             return;
@@ -122,10 +227,11 @@ impl EditorCore {
         let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
             return;
         };
-        let max_bytes = self.config.max_lsp_bytes;
-        let max_line_bytes = self.config.max_lsp_line_bytes;
+        let max_bytes = self.session.config().max_lsp_bytes;
+        let max_line_bytes = self.session.config().max_lsp_line_bytes;
+        let line_height_px = self.session.config().line_height_px;
 
-        let Some((lang, lsp_version, total_lines, visible_lines)) = ({
+        let Some((lang, total_lines, visible_lines)) = ({
             let Some(doc) = self.workspace.document(doc_id) else {
                 return;
             };
@@ -138,7 +244,8 @@ impl EditorCore {
                 return;
             };
             let supports = self
-                .lsp_capabilities
+                .lsp
+                .capabilities
                 .get(lang)
                 .is_some_and(|c| c.supports_inlay_hints);
             if !supports {
@@ -157,7 +264,7 @@ impl EditorCore {
                     last.logical_row.saturating_add(1).min(total_lines),
                 )
             } else {
-                let lh = self.config.line_height_px.max(1.0);
+                let lh = line_height_px.max(1.0);
                 let first = view.scroll.anchor_row.min(u64::from(u32::MAX)) as u32;
                 let count = ((view.last_text_area_px().1 / lh).ceil() as u32).max(24);
                 (
@@ -169,15 +276,15 @@ impl EditorCore {
             if doc.inlays().covers(doc.lsp_version(), &vis_range) {
                 return;
             }
-            // Evita re-envio duplicado se já existe requisição em voo para esta versão.
             if self
-                .lsp_active_requests
+                .lsp
+                .active_requests
                 .get(&(doc_id, LspRequestKind::InlayHint))
                 .is_some_and(|r| r.lsp_version == doc.lsp_version())
             {
                 return;
             }
-            Some((lang, doc.lsp_version(), total_lines, vis_range))
+            Some((lang, total_lines, vis_range))
         }) else {
             return;
         };
@@ -200,7 +307,6 @@ impl EditorCore {
             return;
         };
 
-        let _ = lsp_version;
         self.send_lsp_request_for_doc(
             doc_id,
             LspRequestKind::InlayHint,
@@ -209,8 +315,7 @@ impl EditorCore {
         );
     }
 
-    /// Dispara uma requisição LSP interativa com barreira causal obrigatória
-    /// (*flush-before-request*) e cancelamento da requisição anterior da mesma categoria.
+    /// Dispara uma requisição LSP interativa com barreira causal (*flush-before-request*).
     pub(crate) fn send_lsp_request_for_doc(
         &mut self,
         doc_id: DocumentId,
@@ -226,16 +331,17 @@ impl EditorCore {
             return None;
         }
 
-        // 1. Barreira causal: descarrega `didChange` pendentes ANTES da requisição.
         self.flush_pending_lsp_changes(doc_id, effects);
 
-        // 2. Cancela requisição anterior pendente da mesma categoria neste documento.
-        if let Some(prev) = self.lsp_active_requests.remove(&(doc_id, kind)) {
-            effects.push(CoreEffect::LspCancel {
-                doc_id,
-                kind,
-                generation: prev.generation,
-            });
+        if let Some(prev) = self.lsp.active_requests.remove(&(doc_id, kind)) {
+            effects.push(
+                RuntimeEffect::LspCancel {
+                    doc_id,
+                    kind,
+                    generation: prev.generation,
+                }
+                .into(),
+            );
         }
 
         let (path, lsp_version) = self
@@ -243,24 +349,26 @@ impl EditorCore {
             .document(doc_id)
             .and_then(|doc| Some((doc.path()?.to_path_buf(), doc.lsp_version())))?;
 
-        // 3. Registra geração monotônica para validação `(doc_id, lsp_version, generation)`.
-        self.lsp_request_gen = self.lsp_request_gen.saturating_add(1);
-        let generation = self.lsp_request_gen;
-        self.lsp_active_requests.insert(
+        self.lsp.request_gen = self.lsp.request_gen.saturating_add(1);
+        let generation = self.lsp.request_gen;
+        self.lsp.active_requests.insert(
             (doc_id, kind),
             ActiveLspRequest {
                 lsp_version,
                 generation,
             },
         );
-        effects.push(CoreEffect::LspRequest {
-            doc_id,
-            path,
-            lsp_version,
-            generation,
-            kind,
-            payload,
-        });
+        effects.push(
+            RuntimeEffect::LspRequest {
+                doc_id,
+                path,
+                lsp_version,
+                generation,
+                kind,
+                payload,
+            }
+            .into(),
+        );
         Some(generation)
     }
 
@@ -296,7 +404,6 @@ impl EditorCore {
                 Some((lang, enc, pos, range, anchor))
             })
         else {
-            // Mesmo sem servidor LSP, `Hover` pode exibir diagnóstico se houver.
             if kind == LspRequestKind::Hover {
                 self.show_diagnostic_only_hover(doc_id, view_id, head);
             }
@@ -305,11 +412,11 @@ impl EditorCore {
 
         let payload = match kind {
             LspRequestKind::Hover => {
-                self.pending_hover_anchor = Some((doc_id, view_id, head));
+                self.lsp.pending_hover_anchor = Some((doc_id, view_id, head));
                 LspRequestPayload::Hover { position }
             }
             LspRequestKind::Completion => {
-                self.pending_completion_anchor = Some((doc_id, view_id, anchor_offset));
+                self.lsp.pending_completion_anchor = Some((doc_id, view_id, anchor_offset));
                 LspRequestPayload::Completion {
                     position,
                     trigger_kind: LspCompletionTriggerKind::Invoked,
@@ -317,11 +424,11 @@ impl EditorCore {
                 }
             }
             LspRequestKind::SignatureHelp => {
-                self.pending_signature_anchor = Some((doc_id, view_id, head));
+                self.lsp.pending_signature_anchor = Some((doc_id, view_id, head));
                 LspRequestPayload::SignatureHelp {
                     position,
                     trigger_character: None,
-                    is_retrigger: self.signature_help.is_some(),
+                    is_retrigger: self.overlays.signature_help().is_some(),
                 }
             }
             LspRequestKind::Definition => LspRequestPayload::Definition { position },
@@ -330,17 +437,21 @@ impl EditorCore {
                 include_declaration: true,
             },
             LspRequestKind::CodeAction => {
-                let diagnostics =
-                    self.collect_overlapping_lsp_diagnostics(doc_id, primary.from()..primary.to(), enc);
+                let diagnostics = self.collect_overlapping_lsp_diagnostics(
+                    doc_id,
+                    primary.from()..primary.to(),
+                    enc,
+                );
                 LspRequestPayload::CodeAction {
                     range: sel_range,
                     diagnostics,
                 }
             }
             LspRequestKind::PrepareRename => {
-                self.pending_rename_anchor = Some((doc_id, view_id, head, position));
+                self.lsp.pending_rename_anchor = Some((doc_id, view_id, head, position));
                 let supports_prepare = self
-                    .lsp_capabilities
+                    .lsp
+                    .capabilities
                     .get(lang)
                     .is_some_and(|c| c.supports_prepare_rename);
                 if !supports_prepare {
@@ -367,8 +478,7 @@ impl EditorCore {
         }
     }
 
-    /// Chamado após `InsertText` no editor para atualizar `CompletionSession` local via
-    /// `frizbee`, disparar gatilhos (`::`, `->`, `.`, etc.) e `SignatureHelp` (`(`, `,`).
+    /// Chamado após `InsertText` para atualizar `CompletionSession` local e gatilhos LSP.
     pub(crate) fn on_text_inserted_lsp_intel(
         &mut self,
         doc_id: DocumentId,
@@ -376,8 +486,8 @@ impl EditorCore {
         typed_text: &str,
         effects: &mut Vec<CoreEffect>,
     ) {
-        self.hover_card = None;
-        self.status_notice = None;
+        self.overlays.set_hover(None);
+        self.session.clear_status_notice();
 
         let Some(cursor_head) = self
             .workspace
@@ -397,19 +507,19 @@ impl EditorCore {
         };
         if !is_open {
             self.dismiss_completion(effects);
-            self.signature_help = None;
+            self.overlays.set_signature_help(None);
             return;
         }
         let Some(lang) = lang else {
             return;
         };
 
-        // 1. Atualiza SignatureHelp (`)` fecha; `(` ou `,` dispara/reatualiza).
         if typed_text == ")" {
-            self.signature_help = None;
+            self.overlays.set_signature_help(None);
         } else {
             let (sig_triggers, sig_retriggers) = self
-                .lsp_capabilities
+                .lsp
+                .capabilities
                 .get(lang)
                 .map(|c| {
                     (
@@ -420,7 +530,7 @@ impl EditorCore {
                 .unwrap_or_default();
             let is_sig_trigger = sig_triggers.iter().any(|t| t.as_str() == typed_text)
                 || (sig_triggers.is_empty() && (typed_text == "(" || typed_text == ","));
-            let is_sig_retrigger = self.signature_help.is_some()
+            let is_sig_retrigger = self.overlays.signature_help().is_some()
                 && sig_retriggers.iter().any(|t| t.as_str() == typed_text);
             if is_sig_trigger || is_sig_retrigger {
                 let enc = self.lsp_encoding_for_language(lang);
@@ -429,14 +539,15 @@ impl EditorCore {
                     .document(doc_id)
                     .map(|d| lsp_position_from_offset(d.buffer(), cursor_head, enc))
                 {
-                    self.pending_signature_anchor = Some((doc_id, view_id, cursor_head));
+                    let is_retrigger = self.overlays.signature_help().is_some();
+                    self.lsp.pending_signature_anchor = Some((doc_id, view_id, cursor_head));
                     self.send_lsp_request_for_doc(
                         doc_id,
                         LspRequestKind::SignatureHelp,
                         LspRequestPayload::SignatureHelp {
                             position: pos,
                             trigger_character: Some(CompactString::new(typed_text)),
-                            is_retrigger: self.signature_help.is_some(),
+                            is_retrigger,
                         },
                         effects,
                     );
@@ -444,15 +555,13 @@ impl EditorCore {
             }
         }
 
-        // 2. Se já há CompletionSession ativa nesta view, refiltra localmente com `frizbee`.
-        if let Some(ref mut session) = self.completion_session
+        if let Some(session) = self.overlays.completion_mut()
             && session.doc_id == doc_id
             && session.view_id == view_id
         {
-            let prefix = self
-                .workspace
-                .document(doc_id)
-                .and_then(|d| extract_completion_prefix(d.buffer(), session.trigger_offset, cursor_head));
+            let prefix = self.workspace.document(doc_id).and_then(|d| {
+                extract_completion_prefix(d.buffer(), session.trigger_offset, cursor_head)
+            });
             if let Some(prefix) = prefix {
                 session.refilter(&prefix);
                 let is_empty = session.filtered.is_empty();
@@ -488,9 +597,9 @@ impl EditorCore {
             }
         }
 
-        // 3. Verifica gatilhos de completion (incluindo verificação multi-caractere `::` e `->`).
         let triggers = self
-            .lsp_capabilities
+            .lsp
+            .capabilities
             .get(lang)
             .map(|c| c.completion_trigger_characters.clone())
             .unwrap_or_default();
@@ -505,7 +614,7 @@ impl EditorCore {
                 .document(doc_id)
                 .map(|d| lsp_position_from_offset(d.buffer(), cursor_head, enc))
             {
-                self.pending_completion_anchor = Some((doc_id, view_id, cursor_head));
+                self.lsp.pending_completion_anchor = Some((doc_id, view_id, cursor_head));
                 self.send_lsp_request_for_doc(
                     doc_id,
                     LspRequestKind::Completion,
@@ -527,7 +636,7 @@ impl EditorCore {
         view_id: ViewId,
         effects: &mut Vec<CoreEffect>,
     ) {
-        self.hover_card = None;
+        self.overlays.set_hover(None);
         let Some(cursor_head) = self
             .workspace
             .view(view_id)
@@ -535,14 +644,13 @@ impl EditorCore {
         else {
             return;
         };
-        if let Some(ref mut session) = self.completion_session
+        if let Some(session) = self.overlays.completion_mut()
             && session.doc_id == doc_id
             && session.view_id == view_id
         {
-            let prefix = self
-                .workspace
-                .document(doc_id)
-                .and_then(|d| extract_completion_prefix(d.buffer(), session.trigger_offset, cursor_head));
+            let prefix = self.workspace.document(doc_id).and_then(|d| {
+                extract_completion_prefix(d.buffer(), session.trigger_offset, cursor_head)
+            });
             match prefix {
                 Some(p) => {
                     session.refilter(&p);
@@ -559,29 +667,33 @@ impl EditorCore {
 
     /// Fecha o popup de autocomplete e cancela qualquer `completionItem/resolve` em voo.
     pub(crate) fn dismiss_completion(&mut self, effects: &mut Vec<CoreEffect>) {
-        if let Some(session) = self.completion_session.take()
+        if let Some(session) = self.overlays.take_completion()
             && let Some((_, req_gen)) = session.resolve_in_flight
         {
-            self.lsp_active_requests
+            self.lsp
+                .active_requests
                 .remove(&(session.doc_id, LspRequestKind::CompletionResolve));
-            effects.push(CoreEffect::LspCancel {
-                doc_id: session.doc_id,
-                kind: LspRequestKind::CompletionResolve,
-                generation: req_gen,
-            });
+            effects.push(
+                RuntimeEffect::LspCancel {
+                    doc_id: session.doc_id,
+                    kind: LspRequestKind::CompletionResolve,
+                    generation: req_gen,
+                }
+                .into(),
+            );
         }
     }
 
     /// Fecha cartões transitórios (`Hover`, `SignatureHelp`, `Completion`) ao navegar/clicar.
     pub(crate) fn dismiss_transient_lsp_popups(&mut self, effects: &mut Vec<CoreEffect>) {
-        self.hover_card = None;
-        self.signature_help = None;
+        self.overlays.set_hover(None);
+        self.overlays.set_signature_help(None);
         self.dismiss_completion(effects);
     }
 
     /// Encerra a sessão ativa de snippet e remove a camada temporária `MARK_LAYER_SNIPPET_TABSTOPS`.
     pub(crate) fn exit_snippet_session(&mut self) {
-        if let Some(session) = self.snippet_session.take()
+        if let Some(session) = self.overlays.take_snippet()
             && let Some(doc) = self.workspace.document_mut(session.doc_id())
         {
             doc.clear_snippet_tabstops();
@@ -590,7 +702,7 @@ impl EditorCore {
 
     /// Verifica se o cursor saiu do tab-stop ativo após navegação manual, encerrando o snippet.
     pub(crate) fn validate_snippet_cursor_after_move(&mut self) {
-        let Some(ref snippet) = self.snippet_session else {
+        let Some(snippet) = self.overlays.snippet() else {
             return;
         };
         let keep = self
@@ -605,7 +717,7 @@ impl EditorCore {
 
     /// Navega para o próximo (`forward == true`) ou anterior tab-stop do snippet ativo.
     pub(crate) fn step_snippet_tabstop(&mut self, forward: bool, measurer: &dyn TextMeasurer) {
-        let Some(mut snippet) = self.snippet_session.take() else {
+        let Some(mut snippet) = self.overlays.take_snippet() else {
             return;
         };
         let doc_id = snippet.doc_id();
@@ -620,25 +732,26 @@ impl EditorCore {
             }
             None => (None, true),
         };
+        let lh = self.session.config().line_height_px;
         if let Some(sel) = next_sel
             && let Some(view) = self.workspace.view_mut(view_id)
         {
             view.selections = sel;
             view.preferred_x = None;
-            view.ensure_primary_cursor_visible(self.config.line_height_px, measurer);
+            view.ensure_primary_cursor_visible(lh, measurer);
         }
         if finished {
             if let Some(doc) = self.workspace.document_mut(doc_id) {
                 doc.clear_snippet_tabstops();
             }
         } else {
-            self.snippet_session = Some(snippet);
+            self.overlays.set_snippet(Some(snippet));
         }
     }
 
     /// Move a seleção do popup de completion e dispara `completionItem/resolve` sob demanda.
     pub(crate) fn move_completion_selection(&mut self, delta: isize, effects: &mut Vec<CoreEffect>) {
-        if let Some(ref mut session) = self.completion_session {
+        if let Some(session) = self.overlays.completion_mut() {
             session.move_selection(delta);
         }
         self.maybe_resolve_selected_completion(effects);
@@ -646,7 +759,7 @@ impl EditorCore {
 
     /// Dispara `completionItem/resolve` preguiçosamente para o item atualmente selecionado.
     pub(crate) fn maybe_resolve_selected_completion(&mut self, effects: &mut Vec<CoreEffect>) {
-        let Some((doc_id, item_index, raw_json)) = self.completion_session.as_ref().and_then(|s| {
+        let Some((doc_id, item_index, raw_json)) = self.overlays.completion().and_then(|s| {
             let (idx, _) = s.selected_item()?;
             if s.resolve_in_flight.is_some_and(|(in_idx, _)| in_idx == idx) {
                 return None;
@@ -657,7 +770,8 @@ impl EditorCore {
                 .path()
                 .and_then(detect_lsp_language_id)?;
             if !self
-                .lsp_capabilities
+                .lsp
+                .capabilities
                 .get(lang)
                 .is_some_and(|c| c.completion_resolve_provider)
             {
@@ -677,21 +791,19 @@ impl EditorCore {
                 raw_item_json: raw_json,
             },
             effects,
-        ) && let Some(ref mut session) = self.completion_session
+        ) && let Some(session) = self.overlays.completion_mut()
         {
             session.resolve_in_flight = Some((item_index, req_gen));
         }
     }
 
-    /// Confirma o item selecionado na `CompletionSession`, aguardando `completionItem/resolve`
-    /// se necessário (para trazer `additionalTextEdits` de auto-import) e aplicando tudo em
-    /// um único `ChangeSet` atômico + ativação de `SnippetSession`.
+    /// Confirma o item selecionado na `CompletionSession`.
     pub(crate) fn confirm_completion(
         &mut self,
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        let needs_wait_resolve = self.completion_session.as_ref().is_some_and(|s| {
+        let needs_wait_resolve = self.overlays.completion().is_some_and(|s| {
             let Some((idx, item)) = s.selected_item() else {
                 return false;
             };
@@ -703,20 +815,20 @@ impl EditorCore {
                 .document(s.doc_id)
                 .and_then(|d| d.path())
                 .and_then(detect_lsp_language_id)
-                .and_then(|l| self.lsp_capabilities.get(l))
+                .and_then(|l| self.lsp.capabilities.get(l))
                 .is_some_and(|c| c.completion_resolve_provider);
             supports_resolve && s.needs_resolve_json(idx).is_some()
         });
 
         if needs_wait_resolve {
-            if let Some(ref mut s) = self.completion_session {
+            if let Some(s) = self.overlays.completion_mut() {
                 s.pending_confirm_after_resolve = true;
             }
             self.maybe_resolve_selected_completion(effects);
             return;
         }
 
-        let Some(session) = self.completion_session.take() else {
+        let Some(session) = self.overlays.take_completion() else {
             return;
         };
         let Some((_, item)) = session.selected_item() else {
@@ -751,7 +863,6 @@ impl EditorCore {
             return;
         };
 
-        // Limpa eventual sessão de snippet anterior antes de aplicar.
         self.exit_snippet_session();
 
         let shared_views = self.count_views_for_document(doc_id) > 1;
@@ -772,7 +883,6 @@ impl EditorCore {
             return;
         }
 
-        // Ativa tab-stops do snippet na camada temporária da MarkTree (ou posiciona cursor final).
         let next_selection = if let Some(ref parsed) = plan.parsed_snippet
             && parsed.has_interactive_tabstops()
             && let Some(doc) = self.workspace.document_mut(doc_id)
@@ -786,7 +896,7 @@ impl EditorCore {
                 doc.marks_mut(),
                 &buf_clone,
             );
-            self.snippet_session = snip_opt;
+            self.overlays.set_snippet(snip_opt);
             sel_opt.unwrap_or_else(|| SelectionSet::point(plan.final_cursor_offset))
         } else if let Some(ref parsed) = plan.parsed_snippet
             && let Some(zero) = parsed.tabstops.iter().find(|g| g.index == 0)
@@ -818,7 +928,7 @@ impl EditorCore {
             &[],
         );
         self.workspace.reset_views_for_document(doc_id);
-        let lh = self.config.line_height_px;
+        let lh = self.session.config().line_height_px;
         if let Some(view) = self.workspace.view_mut(view_id) {
             view.ensure_primary_cursor_visible(lh, measurer);
         }
@@ -837,21 +947,22 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        if self.active_overlay.is_some()
-            || self.completion_session.is_some()
-            || self.drag_state.is_some()
+        if self.overlays.has_modal()
+            || self.overlays.completion().is_some()
+            || self.input.drag_state().is_some()
         {
             return;
         }
         let Some(HitTarget::TextArea {
             pane_id, view_id, ..
-        }) = self.hit_layout.hit_test(x, y)
+        }) = self.input.hit_layout().hit_test(x, y)
         else {
-            self.hover_card = None;
+            self.overlays.set_hover(None);
             return;
         };
         let Some((_, offset)) = self
-            .hit_layout
+            .input
+            .hit_layout()
             .pane_rows(pane_id)
             .and_then(|p| p.hit_test_text(x, y, measurer))
         else {
@@ -861,7 +972,7 @@ impl EditorCore {
             return;
         };
 
-        self.pending_hover_anchor = Some((doc_id, view_id, offset));
+        self.lsp.pending_hover_anchor = Some((doc_id, view_id, offset));
         let Some(pos) = self.workspace.document(doc_id).and_then(|doc| {
             let lang = detect_lsp_language_id(doc.path()?)?;
             let enc = self.lsp_encoding_for_language(lang);
@@ -898,7 +1009,8 @@ impl EditorCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         let matches_active = self
-            .lsp_active_requests
+            .lsp
+            .active_requests
             .get(&(doc_id, kind))
             .is_some_and(|req| req.generation == generation && req.lsp_version == lsp_version);
         let matches_doc = self
@@ -908,16 +1020,16 @@ impl EditorCore {
         if !matches_active || !matches_doc {
             return;
         }
-        self.lsp_active_requests.remove(&(doc_id, kind));
+        self.lsp.active_requests.remove(&(doc_id, kind));
 
         if let Some(err) = error {
             if kind == LspRequestKind::CompletionResolve
-                && let Some(ref mut s) = self.completion_session
+                && let Some(s) = self.overlays.completion_mut()
             {
                 s.resolve_in_flight = None;
                 if s.pending_confirm_after_resolve {
                     s.pending_confirm_after_resolve = false;
-                    if let Some(session) = self.completion_session.take()
+                    if let Some(session) = self.overlays.take_completion()
                         && let Some((_, item)) = session.selected_item()
                     {
                         let owned = item.clone();
@@ -925,7 +1037,8 @@ impl EditorCore {
                     }
                 }
             }
-            self.status_notice = Some(CompactString::new(format!("LSP: {err}")));
+            self.session
+                .set_status_notice(CompactString::new(format!("LSP: {err}")));
             return;
         }
 
@@ -934,7 +1047,7 @@ impl EditorCore {
             LspResponsePayload::RawText(t) => t.clone(),
             _ => None,
         };
-        self.last_lsp_response = Some(AcceptedLspResponse {
+        self.lsp.last_response = Some(AcceptedLspResponse {
             doc_id,
             lsp_version,
             generation,
@@ -948,14 +1061,12 @@ impl EditorCore {
                 encoding,
                 hints,
             } => {
+                let max_b = self.session.config().max_lsp_bytes;
+                let max_l = self.session.config().max_lsp_line_bytes;
                 if let Some(doc) = self.workspace.document_mut(doc_id)
                     && doc.apply_lsp_inlay_hints(covered_lines, lsp_version, encoding, hints)
                 {
-                    self.workspace.sync_inlays_for_document(
-                        doc_id,
-                        self.config.max_lsp_bytes,
-                        self.config.max_lsp_line_bytes,
-                    );
+                    self.workspace.sync_inlays_for_document(doc_id, max_b, max_l);
                 }
             }
             LspResponsePayload::FoldingRanges(candidates) => {
@@ -968,7 +1079,7 @@ impl EditorCore {
             }
             LspResponsePayload::CompletionResolved { item_index, item } => {
                 let mut should_confirm = false;
-                if let Some(ref mut session) = self.completion_session
+                if let Some(session) = self.overlays.completion_mut()
                     && session.doc_id == doc_id
                 {
                     session.apply_resolved_item(item_index, *item);
@@ -978,7 +1089,7 @@ impl EditorCore {
                     }
                 }
                 if should_confirm
-                    && let Some(session) = self.completion_session.take()
+                    && let Some(session) = self.overlays.take_completion()
                     && let Some((_, sel_item)) = session.selected_item()
                 {
                     let owned = sel_item.clone();
@@ -987,6 +1098,7 @@ impl EditorCore {
             }
             LspResponsePayload::Hover(hover_opt) => {
                 let Some((view_id, anchor_offset)) = self
+                    .lsp
                     .pending_hover_anchor
                     .filter(|(d, _, _)| *d == doc_id)
                     .map(|(_, v, off)| (v, off))
@@ -1011,23 +1123,24 @@ impl EditorCore {
                     }
                     combined.push_str(h.markdown.trim());
                 }
-                if combined.is_empty() {
-                    self.hover_card = None;
+                self.overlays.set_hover(if combined.is_empty() {
+                    None
                 } else {
-                    self.hover_card = Some(HoverCardState {
+                    Some(HoverCardState {
                         doc_id,
                         view_id,
                         anchor_offset,
                         markdown: combined,
-                    });
-                }
+                    })
+                });
             }
             LspResponsePayload::SignatureHelp(sig_opt) => {
                 let Some(sig) = sig_opt.filter(|s| !s.signatures.is_empty()) else {
-                    self.signature_help = None;
+                    self.overlays.set_signature_help(None);
                     return;
                 };
                 if let Some((view_id, anchor_offset)) = self
+                    .lsp
                     .pending_signature_anchor
                     .filter(|(d, _, _)| *d == doc_id)
                     .map(|(_, v, off)| (v, off))
@@ -1037,17 +1150,18 @@ impl EditorCore {
                         (v.doc_id() == doc_id).then_some((vid, v.selections.primary().head))
                     })
                 {
-                    self.signature_help = Some(SignatureHelpState {
+                    self.overlays.set_signature_help(Some(SignatureHelpState {
                         doc_id,
                         view_id,
                         anchor_offset,
                         data: sig,
-                    });
+                    }));
                 }
             }
             LspResponsePayload::Locations(locs) => {
                 if locs.is_empty() {
-                    self.status_notice = Some(CompactString::const_new("LSP: No locations found"));
+                    self.session
+                        .set_status_notice(CompactString::const_new("LSP: No locations found"));
                 } else if locs.len() == 1 {
                     self.navigate_to_location(&locs[0], measurer, effects);
                 } else {
@@ -1056,8 +1170,9 @@ impl EditorCore {
             }
             LspResponsePayload::CodeActions(actions) => {
                 if actions.is_empty() {
-                    self.status_notice =
-                        Some(CompactString::const_new("LSP: No code actions available"));
+                    self.session.set_status_notice(CompactString::const_new(
+                        "LSP: No code actions available",
+                    ));
                 } else if actions.len() == 1 {
                     let action = actions.into_iter().next().expect("len == 1");
                     self.execute_code_action(doc_id, action, measurer, effects);
@@ -1071,7 +1186,7 @@ impl EditorCore {
                 }
             }
             LspResponsePayload::PrepareRename(prep_opt) => {
-                let Some((anchor_doc, view_id, anchor_off, lsp_pos)) = self.pending_rename_anchor
+                let Some((anchor_doc, view_id, anchor_off, lsp_pos)) = self.lsp.pending_rename_anchor
                 else {
                     return;
                 };
@@ -1080,8 +1195,8 @@ impl EditorCore {
                 }
                 match prep_opt {
                     None => {
-                        self.status_notice =
-                            Some(CompactString::const_new("LSP: Cannot rename symbol"));
+                        self.session
+                            .set_status_notice(CompactString::const_new("LSP: Cannot rename symbol"));
                     }
                     Some(prep) => {
                         let initial = prep.placeholder.or_else(|| {
@@ -1090,8 +1205,11 @@ impl EditorCore {
                             let lang = detect_lsp_language_id(doc.path()?)?;
                             let enc = self.lsp_encoding_for_language(lang);
                             let br = lsp_range_to_byte_range(doc.buffer(), r, enc);
-                            extract_bounded_str(doc.buffer(), ByteOffset(br.start)..ByteOffset(br.end))
-                                .map(CompactString::new)
+                            extract_bounded_str(
+                                doc.buffer(),
+                                ByteOffset(br.start)..ByteOffset(br.end),
+                            )
+                            .map(CompactString::new)
                         });
                         self.open_rename_prompt_from_buffer(
                             doc_id,
@@ -1106,8 +1224,8 @@ impl EditorCore {
             LspResponsePayload::WorkspaceEdit(edit_opt) => match edit_opt {
                 Some(ws_edit) => self.begin_workspace_edit(ws_edit, measurer, effects),
                 None => {
-                    self.status_notice =
-                        Some(CompactString::const_new("LSP: Empty workspace edit"));
+                    self.session
+                        .set_status_notice(CompactString::const_new("LSP: Empty workspace edit"));
                 }
             },
             LspResponsePayload::FormatChangeSet(cs_opt) => {
@@ -1138,12 +1256,13 @@ impl EditorCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         let Some((view_id, trigger_offset)) = self
-            .completion_session
-            .as_ref()
+            .overlays
+            .completion()
             .filter(|s| s.doc_id == doc_id)
             .map(|s| (s.view_id, s.trigger_offset))
             .or_else(|| {
-                self.pending_completion_anchor
+                self.lsp
+                    .pending_completion_anchor
                     .filter(|(d, _, _)| *d == doc_id)
                     .map(|(_, v, off)| (v, off))
             })
@@ -1171,7 +1290,7 @@ impl EditorCore {
             .and_then(|d| extract_completion_prefix(d.buffer(), trigger_offset, cursor_head))
             .unwrap_or_default();
 
-        if let Some(ref mut existing) = self.completion_session
+        if let Some(existing) = self.overlays.completion_mut()
             && existing.doc_id == doc_id
             && existing.view_id == view_id
         {
@@ -1185,12 +1304,12 @@ impl EditorCore {
                 list,
                 &prefix,
             );
-            self.completion_session = Some(session);
+            self.overlays.set_completion(Some(session));
         }
 
         if self
-            .completion_session
-            .as_ref()
+            .overlays
+            .completion()
             .is_some_and(|s| s.filtered.is_empty() && !s.is_incomplete)
         {
             self.dismiss_completion(effects);
@@ -1198,10 +1317,6 @@ impl EditorCore {
             self.maybe_resolve_selected_completion(effects);
         }
     }
-
-    // ========================================================================
-    // Navegação (Go-to-Definition / References) e Code Actions
-    // ========================================================================
 
     pub(crate) fn navigate_to_location(
         &mut self,
@@ -1212,10 +1327,14 @@ impl EditorCore {
         if let Some(doc_id) = self.workspace.find_document_by_path(&loc.path) {
             self.focus_document_at_position(doc_id, loc.range.start, loc.encoding, measurer);
         } else {
-            self.pending_navigation = Some((loc.path.clone(), loc.range.start, loc.encoding));
-            effects.push(CoreEffect::OpenFile {
-                path: loc.path.clone(),
-            });
+            self.lsp.pending_navigation =
+                Some((loc.path.clone(), loc.range.start, loc.encoding));
+            effects.push(
+                RuntimeEffect::OpenFile {
+                    path: loc.path.clone(),
+                }
+                .into(),
+            );
         }
     }
 
@@ -1226,10 +1345,11 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
     ) {
         let matches = self
+            .lsp
             .pending_navigation
             .as_ref()
             .is_some_and(|(p, _, _)| paths_eq_loose(p, loaded_path));
-        if matches && let Some((_, pos, enc)) = self.pending_navigation.take() {
+        if matches && let Some((_, pos, enc)) = self.lsp.pending_navigation.take() {
             self.focus_document_at_position(doc_id, pos, enc, measurer);
         }
     }
@@ -1241,18 +1361,14 @@ impl EditorCore {
         encoding: LspPositionEncoding,
         measurer: &dyn TextMeasurer,
     ) {
-        // Procura se já há aba exibindo `doc_id` em algum painel.
         let found_tab = self.workspace.panes().iter().find_map(|(pane_id, pane)| {
-            pane.tabs
-                .iter()
-                .enumerate()
-                .find_map(|(tab_idx, &item)| {
-                    let vid = item.view_id()?;
-                    self.workspace
-                        .view(vid)
-                        .is_some_and(|v| v.doc_id() == doc_id)
-                        .then_some((pane_id, tab_idx, vid))
-                })
+            pane.tabs.iter().enumerate().find_map(|(tab_idx, &item)| {
+                let vid = item.view_id()?;
+                self.workspace
+                    .view(vid)
+                    .is_some_and(|v| v.doc_id() == doc_id)
+                    .then_some((pane_id, tab_idx, vid))
+            })
         });
 
         let target_view_id = if let Some((pane_id, tab_idx, vid)) = found_tab {
@@ -1276,9 +1392,8 @@ impl EditorCore {
             .map_or(ByteOffset::ZERO, |doc| {
                 lsp_position_to_byte(doc.buffer(), pos, encoding)
             });
-        // Auto-unfold determinístico de dobras que envolvam o destino de navegação.
         self.reveal_offset_in_document(doc_id, offset);
-        let lh = self.config.line_height_px;
+        let lh = self.session.config().line_height_px;
         if let Some(view) = self.workspace.view_mut(target_view_id) {
             view.selections = SelectionSet::point(offset);
             view.preferred_x = None;
@@ -1286,27 +1401,25 @@ impl EditorCore {
         }
     }
 
-    /// Solicita `textDocument/foldingRange` para `doc_id` se o servidor LSP suportar
-    /// `foldingRangeProvider` e o documento respeitar o portão Tier 2.
     pub(crate) fn request_lsp_folding_ranges(
         &mut self,
         doc_id: DocumentId,
         effects: &mut Vec<CoreEffect>,
     ) {
-        let Some((lang_id, supports)) = self.workspace.document(doc_id).and_then(|d| {
+        let Some(supports) = self.workspace.document(doc_id).and_then(|d| {
             if d.lsp_status() != LspSyncStatus::Open {
                 return None;
             }
             let lang = d.path().and_then(detect_lsp_language_id)?;
-            let sup = self
-                .lsp_capabilities
-                .get(lang)
-                .is_some_and(|c| c.supports_folding_range);
-            Some((lang, sup))
+            Some(
+                self.lsp
+                    .capabilities
+                    .get(lang)
+                    .is_some_and(|c| c.supports_folding_range),
+            )
         }) else {
             return;
         };
-        let _ = lang_id;
         if !supports {
             return;
         }
@@ -1319,8 +1432,7 @@ impl EditorCore {
     }
 
     fn open_lsp_locations_picker(&mut self, locs: Vec<LspLocation>) {
-        self.picker_generation = self.picker_generation.saturating_add(1);
-        let generation = self.picker_generation;
+        let generation = self.overlays.next_picker_generation();
         let items: Vec<PickerItem> = locs
             .iter()
             .enumerate()
@@ -1349,15 +1461,14 @@ impl EditorCore {
             })
             .collect();
         let count = items.len();
-        self.lsp_picker_locations = locs;
-        self.lsp_picker_actions.clear();
-        self.lsp_picker_source_items = items.clone();
+        self.lsp.picker_locations = locs;
+        self.lsp.picker_actions.clear();
+        self.lsp.picker_source_items = items.clone();
         let mut picker = PickerState::new(PickerKind::LspLocations, generation);
         picker.apply_results(items, count, false);
-        self.picker_state = Some(picker);
-        self.active_overlay = Some(ActiveOverlay::Picker);
-        self.focus = FocusTarget::Overlay;
-        self.mode = EditorMode::CommandPalette;
+        self.overlays.set_picker(picker);
+        self.input.set_focus(FocusTarget::Overlay);
+        self.input.set_mode(EditorMode::CommandPalette);
     }
 
     fn open_lsp_code_actions_picker(
@@ -1365,8 +1476,7 @@ impl EditorCore {
         doc_id: DocumentId,
         actions: Vec<LspCodeActionItem>,
     ) {
-        self.picker_generation = self.picker_generation.saturating_add(1);
-        let generation = self.picker_generation;
+        let generation = self.overlays.next_picker_generation();
         let items: Vec<PickerItem> = actions
             .iter()
             .enumerate()
@@ -1385,32 +1495,31 @@ impl EditorCore {
             })
             .collect();
         let count = items.len();
-        self.lsp_picker_code_action_doc = Some(doc_id);
-        self.lsp_picker_actions = actions;
-        self.lsp_picker_locations.clear();
-        self.lsp_picker_source_items = items.clone();
+        self.lsp.picker_code_action_doc = Some(doc_id);
+        self.lsp.picker_actions = actions;
+        self.lsp.picker_locations.clear();
+        self.lsp.picker_source_items = items.clone();
         let mut picker = PickerState::new(PickerKind::CodeActions, generation);
         picker.apply_results(items, count, false);
-        self.picker_state = Some(picker);
-        self.active_overlay = Some(ActiveOverlay::Picker);
-        self.focus = FocusTarget::Overlay;
-        self.mode = EditorMode::CommandPalette;
+        self.overlays.set_picker(picker);
+        self.input.set_focus(FocusTarget::Overlay);
+        self.input.set_mode(EditorMode::CommandPalette);
     }
 
     /// Refiltra localmente os pickers síncronos (`LspLocations` / `CodeActions`) com `frizbee`.
     pub(crate) fn refilter_local_lsp_picker(&mut self) {
-        let Some(ref mut picker) = self.picker_state else {
+        let Some(picker) = self.overlays.picker_mut() else {
             return;
         };
         if !matches!(picker.kind, PickerKind::LspLocations | PickerKind::CodeActions) {
             return;
         }
         let filtered = filter_picker_items_local(
-            &self.lsp_picker_source_items,
+            &self.lsp.picker_source_items,
             picker.input.text(),
             MAX_PICKER_VISIBLE_INDICES,
         );
-        picker.apply_results(filtered, self.lsp_picker_source_items.len(), false);
+        picker.apply_results(filtered, self.lsp.picker_source_items.len(), false);
     }
 
     /// Confirma uma seleção nos pickers locais `LspLocations` ou `CodeActions`.
@@ -1426,14 +1535,15 @@ impl EditorCore {
         };
         match kind {
             PickerKind::LspLocations => {
-                if let Some(loc) = self.lsp_picker_locations.get(idx).cloned() {
+                if let Some(loc) = self.lsp.picker_locations.get(idx).cloned() {
                     self.navigate_to_location(&loc, measurer, effects);
                 }
             }
             PickerKind::CodeActions => {
-                if let Some(action) = self.lsp_picker_actions.get(idx).cloned()
+                if let Some(action) = self.lsp.picker_actions.get(idx).cloned()
                     && let Some(doc_id) = self
-                        .lsp_picker_code_action_doc
+                        .lsp
+                        .picker_code_action_doc
                         .or_else(|| self.workspace.active_document_id())
                 {
                     self.execute_code_action(doc_id, action, measurer, effects);
@@ -1450,8 +1560,6 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        // Defesa em profundidade: impede que qualquer CodeAction oriundo de servidor LSP
-        // solicite comandos privilegiados de Workspace Trust ou instalação de extensões.
         if crate::trust::is_privileged_command_id(&action.title)
             || action.raw_action_json.as_deref().is_some_and(|raw| {
                 raw.contains("workspace.trust")
@@ -1462,7 +1570,7 @@ impl EditorCore {
                     || raw.contains("plugin.install")
             })
         {
-            self.status_notice = Some(CompactString::const_new(
+            self.session.set_status_notice(CompactString::const_new(
                 "Blocked privileged command from LSP response",
             ));
             return;
@@ -1478,10 +1586,6 @@ impl EditorCore {
             );
         }
     }
-
-    // ========================================================================
-    // Rename (`F2`) e `WorkspaceEdit` Transacional em 2 Estágios
-    // ========================================================================
 
     fn open_rename_prompt_from_buffer(
         &mut self,
@@ -1505,27 +1609,23 @@ impl EditorCore {
             input.set_text(&initial_word, true);
         }
 
-        self.picker_state = None;
-        self.hover_card = None;
-        self.rename_prompt = Some(RenamePromptState {
+        self.overlays.open_rename(RenamePromptState {
             doc_id,
             view_id,
             lsp_position,
             anchor_offset,
             input,
         });
-        self.active_overlay = Some(ActiveOverlay::Rename);
-        self.focus = FocusTarget::Overlay;
-        self.mode = EditorMode::Normal;
+        self.input.set_focus(FocusTarget::Overlay);
+        self.input.set_mode(EditorMode::Normal);
     }
 
     /// Confirma o prompt inline de Rename (`Enter`) emitindo `textDocument/rename`.
     pub(crate) fn confirm_rename_prompt(&mut self, effects: &mut Vec<CoreEffect>) {
-        let Some(prompt) = self.rename_prompt.take() else {
+        let Some(prompt) = self.overlays.take_rename() else {
             return;
         };
-        self.active_overlay = None;
-        self.focus = FocusTarget::Editor;
+        self.input.set_focus(FocusTarget::Editor);
 
         let new_name = prompt.input.text().trim().to_owned();
         if new_name.is_empty() {
@@ -1542,26 +1642,17 @@ impl EditorCore {
         );
     }
 
-    /// **Estágio 0 + Estágio 1 do `WorkspaceEdit` transacional:**
-    /// 1. Valida rigorosamente todas as versões `OptionalVersionedTextDocumentIdentifier`
-    ///    nos documentos abertos (abortando limpo com 0 mutações em caso de conflito).
-    /// 2. Constrói todos os [`ChangeSet`]s dos documentos abertos em memória (abortando
-    ///    limpo se houver intervalos inválidos/sobrepostos).
-    /// 3. Se houver arquivos fechados ou ops estruturais (`CreateFile`/`RenameFile`/`DeleteFile`),
-    ///    envia [`CoreEffect::PrepareWorkspaceEdit`] ao worker OS e aguarda confirmação antes
-    ///    de mutar qualquer buffer aberto; caso contrário comita imediatamente.
+    /// Estágio 0 + Estágio 1 do `WorkspaceEdit` transacional.
     pub fn begin_workspace_edit(
         &mut self,
         ws_edit: LspWorkspaceEdit,
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        // Se já havia uma transação em voo, aborta-a primeiro.
-        if let Some(prev) = self.pending_workspace_edit.take() {
-            effects.push(CoreEffect::AbortWorkspaceEdit { tx_id: prev.tx_id });
+        if let Some(prev) = self.lsp.pending_workspace_edit.take() {
+            effects.push(RuntimeEffect::AbortWorkspaceEdit { tx_id: prev.tx_id }.into());
         }
 
-        // Agrupa edições direcionadas ao mesmo documento aberto.
         let mut open_grouped: Vec<(DocumentId, Option<i32>, Vec<crate::lsp::LspTextEdit>)> =
             Vec::new();
         let mut closed_edits: Vec<LspTextDocumentEdit> = Vec::new();
@@ -1581,18 +1672,17 @@ impl EditorCore {
             }
         }
 
-        // Estágio 0: valida TODAS as versões esperadas e constrói todos os ChangeSets sem mutar nada.
         let mut open_plans: Vec<OpenDocEditPlan> = Vec::with_capacity(open_grouped.len());
         for (doc_id, expected_version, edits) in open_grouped {
             let Some(doc) = self.workspace.document(doc_id) else {
-                self.status_notice =
-                    Some(CompactString::const_new("WorkspaceEdit aborted: document closed"));
+                self.session
+                    .set_status_notice(CompactString::const_new("WorkspaceEdit aborted: document closed"));
                 return;
             };
             if let Some(expected_ver) = expected_version
                 && doc.lsp_version() != expected_ver
             {
-                self.status_notice = Some(CompactString::new(format!(
+                self.session.set_status_notice(CompactString::new(format!(
                     "WorkspaceEdit aborted: version conflict (expected v{expected_ver}, current v{})",
                     doc.lsp_version()
                 )));
@@ -1601,7 +1691,7 @@ impl EditorCore {
             let Some(changeset) =
                 build_document_edits_changeset(doc.buffer(), &edits, ws_edit.encoding)
             else {
-                self.status_notice = Some(CompactString::const_new(
+                self.session.set_status_notice(CompactString::const_new(
                     "WorkspaceEdit aborted: overlapping or invalid edits",
                 ));
                 return;
@@ -1614,35 +1704,34 @@ impl EditorCore {
             });
         }
 
-        // Fast-path: apenas buffers abertos, sem arquivos fechados nem ops estruturais.
         if closed_edits.is_empty() && ws_edit.resource_ops.is_empty() {
             let count = open_plans.len();
             self.commit_open_workspace_edit_plans(open_plans, &[], measurer, effects);
-            self.status_notice = Some(CompactString::new(format!(
+            self.session.set_status_notice(CompactString::new(format!(
                 "Applied edits to {count} file(s)"
             )));
             return;
         }
 
-        // Estágio 1: delega preparação dos arquivos fechados em arquivos temporários irmãos ao worker OS.
-        self.ws_edit_tx_gen = self.ws_edit_tx_gen.saturating_add(1);
-        let tx_id = self.ws_edit_tx_gen;
-        self.pending_workspace_edit = Some(PendingWorkspaceEditTx {
+        self.lsp.ws_edit_tx_gen = self.lsp.ws_edit_tx_gen.saturating_add(1);
+        let tx_id = self.lsp.ws_edit_tx_gen;
+        self.lsp.pending_workspace_edit = Some(PendingWorkspaceEditTx {
             tx_id,
             open_plans,
             resource_ops: ws_edit.resource_ops.clone(),
         });
-        effects.push(CoreEffect::PrepareWorkspaceEdit {
-            tx_id,
-            encoding: ws_edit.encoding,
-            closed_edits,
-            resource_ops: ws_edit.resource_ops,
-        });
+        effects.push(
+            RuntimeEffect::PrepareWorkspaceEdit {
+                tx_id,
+                encoding: ws_edit.encoding,
+                closed_edits,
+                resource_ops: ws_edit.resource_ops,
+            }
+            .into(),
+        );
     }
 
-    /// **Estágio 2 do `WorkspaceEdit` transacional:** chamado quando o worker OS conclui
-    /// a preparação dos arquivos temporários irmãos. Revalida as revisões dos buffers abertos,
-    /// comita todos os `ChangeSet`s em memória e libera a promoção atômica em disco.
+    /// Estágio 2 do `WorkspaceEdit` transacional.
     pub(crate) fn handle_workspace_edit_prepared(
         &mut self,
         tx_id: u64,
@@ -1651,24 +1740,23 @@ impl EditorCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         let Some(tx) = self
+            .lsp
             .pending_workspace_edit
             .take_if(|pending| pending.tx_id == tx_id)
         else {
             if result.is_ok() {
-                effects.push(CoreEffect::AbortWorkspaceEdit { tx_id });
+                effects.push(RuntimeEffect::AbortWorkspaceEdit { tx_id }.into());
             }
             return;
         };
 
         if let Err(err) = result {
-            self.status_notice = Some(CompactString::new(format!(
+            self.session.set_status_notice(CompactString::new(format!(
                 "WorkspaceEdit aborted: {err}"
             )));
             return;
         }
 
-        // Revalidação obrigatória antes de qualquer mutação (garante atomicidade se o usuário
-        // digitou enquanto o worker preparava arquivos fechados em paralelo).
         let still_valid = tx.open_plans.iter().all(|plan| {
             self.workspace.document(plan.doc_id).is_some_and(|doc| {
                 doc.revision() == plan.expected_revision
@@ -1676,15 +1764,15 @@ impl EditorCore {
             })
         });
         if !still_valid {
-            effects.push(CoreEffect::AbortWorkspaceEdit { tx_id });
-            self.status_notice = Some(CompactString::const_new(
+            effects.push(RuntimeEffect::AbortWorkspaceEdit { tx_id }.into());
+            self.session.set_status_notice(CompactString::const_new(
                 "WorkspaceEdit aborted: buffer modified during prepare",
             ));
             return;
         }
 
         self.commit_open_workspace_edit_plans(tx.open_plans, &tx.resource_ops, measurer, effects);
-        effects.push(CoreEffect::CommitWorkspaceEdit { tx_id });
+        effects.push(RuntimeEffect::CommitWorkspaceEdit { tx_id }.into());
     }
 
     fn commit_open_workspace_edit_plans(
@@ -1704,38 +1792,19 @@ impl EditorCore {
                 .document(doc_id)
                 .map(|d| d.buffer().clone());
 
-            // Seleciona a primeira view do documento (ou cria seleção temporária) para `apply_bulk_changeset`.
             let primary_view_id = self
                 .workspace
                 .views()
                 .iter()
                 .find_map(|(vid, v)| (v.doc_id() == doc_id).then_some(vid));
 
-            let mut dummy_sel = primary_view_id
-                .and_then(|vid| self.workspace.view(vid).map(|v| v.selections.clone()))
-                .unwrap_or_default();
-
-            let applied = if let Some(doc) = self.workspace.document_mut(doc_id) {
-                doc.break_history_coalesce();
-                doc.apply_bulk_changeset(&plan.changeset, &mut dummy_sel)
-                    .is_ok()
-            } else {
-                false
-            };
-
+            let applied = super::actions::apply_bulk_changeset_to_doc_views(
+                &mut self.workspace,
+                doc_id,
+                primary_view_id,
+                &plan.changeset,
+            );
             if applied {
-                if let Some(vid) = primary_view_id
-                    && let Some(v) = self.workspace.view_mut(vid)
-                {
-                    v.selections = dummy_sel;
-                    v.preferred_x = None;
-                }
-                self.workspace.sync_views_for_document(
-                    doc_id,
-                    primary_view_id,
-                    Some(&plan.changeset),
-                    &[],
-                );
                 self.workspace.reset_views_for_document(doc_id);
                 if let Some(before) = before_buf {
                     self.on_document_edited_lsp(doc_id, &before, &plan.changeset, None, effects);
@@ -1744,7 +1813,6 @@ impl EditorCore {
             }
         }
 
-        // Atualiza caminhos de documentos abertos caso o WorkspaceEdit inclua `RenameFile`.
         for op in resource_ops {
             if let LspResourceOp::RenameFile {
                 old_path, new_path, ..
@@ -1756,17 +1824,13 @@ impl EditorCore {
             }
         }
 
-        let lh = self.config.line_height_px;
+        let lh = self.session.config().line_height_px;
         if let Some(active_vid) = self.workspace.active_view_id()
             && let Some(view) = self.workspace.view_mut(active_vid)
         {
             view.ensure_primary_cursor_visible(lh, measurer);
         }
     }
-
-    // ========================================================================
-    // Helpers de Diagnósticos para CodeAction e Hover
-    // ========================================================================
 
     fn collect_overlapping_lsp_diagnostics(
         &self,
@@ -1847,465 +1911,343 @@ impl EditorCore {
         offset: ByteOffset,
     ) {
         if let Some(summary) = self.diagnostic_summary_at_offset(doc_id, offset) {
-            self.hover_card = Some(HoverCardState {
+            self.overlays.set_hover(Some(HoverCardState {
                 doc_id,
                 view_id,
                 anchor_offset: offset,
                 markdown: summary,
-            });
-        } else {
-            self.hover_card = None;
+            }));
         }
     }
 
     // ========================================================================
-    // Projeção Visual dos Overlays LSP (Renderizados nos mesmos 2 Draw Calls!)
+    // Sincronização Causal LSP, Portão O(1) e Barreira Flush-Before-Request
     // ========================================================================
 
-    pub(crate) fn push_lsp_overlays(
+    pub(crate) fn maybe_open_document_lsp(
         &mut self,
-        workspace_rect: Rect,
-        measurer: &dyn TextMeasurer,
-        overlays: &mut Vec<OverlayFrame>,
+        doc_id: DocumentId,
+        effects: &mut Vec<CoreEffect>,
     ) {
-        if let Some(sig_card) = self.build_signature_help_overlay(workspace_rect, measurer) {
-            overlays.push(OverlayFrame::SignatureHelp(sig_card));
+        let max_bytes = self.session.config().max_lsp_bytes;
+        let max_line_bytes = self.session.config().max_lsp_line_bytes;
+
+        let Some(doc) = self.workspace.document(doc_id) else {
+            return;
+        };
+        let Some(path) = doc.path().map(Path::to_path_buf) else {
+            if let Some(d) = self.workspace.document_mut(doc_id) {
+                d.set_lsp_status(LspSyncStatus::NotApplicable);
+            }
+            return;
+        };
+        let Some(lang) = self.detect_language_id_for_path(&path) else {
+            if let Some(d) = self.workspace.document_mut(doc_id) {
+                d.set_lsp_status(LspSyncStatus::NotApplicable);
+            }
+            return;
+        };
+
+        let Some(doc) = self.workspace.document_mut(doc_id) else {
+            return;
+        };
+        if doc.exceeds_lsp_limits(max_bytes, max_line_bytes) {
+            doc.set_lsp_status(LspSyncStatus::OfflineLargeFile);
+            return;
         }
-        if let Some(hover_card) = self.build_hover_overlay(workspace_rect, measurer) {
-            overlays.push(OverlayFrame::Hover(hover_card));
+        if doc.lsp_status() == LspSyncStatus::Open {
+            return;
         }
-        if let Some(comp_card) = self.build_completion_overlay(workspace_rect, measurer) {
-            overlays.push(OverlayFrame::Completion(comp_card));
-        }
-        if let Some(rename_card) = self.build_rename_overlay(workspace_rect, measurer) {
-            overlays.push(OverlayFrame::Rename(rename_card));
-        }
+
+        doc.set_lsp_status(LspSyncStatus::Open);
+        let lsp_version = doc.lsp_version();
+        let snapshot = doc.snapshot();
+        effects.push(
+            RuntimeEffect::LspOpen {
+                doc_id,
+                path,
+                language_id: lang,
+                lsp_version,
+                snapshot,
+            }
+            .into(),
+        );
     }
 
-    /// Calcula o retângulo âncora `(x, y, line_height)` de `anchor_offset` dentro de `view_id`.
-    fn anchor_screen_rect(
+    pub(crate) fn on_document_edited_lsp_from_ring(
         &mut self,
-        view_id: ViewId,
-        anchor_offset: ByteOffset,
-        workspace_rect: Rect,
-        measurer: &dyn TextMeasurer,
-    ) -> Option<Rect> {
-        let (layouts, _) = self
-            .workspace
-            .layout_panes(workspace_rect, self.config.pane_divider_px);
-        let layout = layouts
-            .into_iter()
-            .find(|l| l.view_id() == Some(view_id))?;
-        let (_, content_rect) = self.split_pane_tab_bar_rect(layout.rect);
-        let doc_id = self.workspace.view(view_id)?.doc_id();
-        let total_lines = self.workspace.document(doc_id)?.buffer().line_count();
-        let cell_mode = self.is_cell_mode();
-        let (_, text_rect, _) = self.pane_sub_rects(content_rect, total_lines, measurer);
-        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
-        let view = self.workspace.view_mut(view_id)?;
-        let dp = view.buffer_to_display(anchor_offset, measurer).ok()?;
-        let x = (text_rect.x + (dp.x - view.scroll_x)).clamp(text_rect.x, text_rect.right());
-        let y = (text_rect.y + view.scroll.row_top_offset_px(u64::from(dp.logical_row), lh))
-            .clamp(text_rect.y, text_rect.bottom());
-        Some(Rect::new(x, y, 2.0, lh))
-    }
-
-    fn build_completion_overlay(
-        &mut self,
-        workspace_rect: Rect,
-        measurer: &dyn TextMeasurer,
-    ) -> Option<CompletionOverlayFrame> {
-        let session = self.completion_session.as_ref()?.clone();
-        let cell_mode = self.is_cell_mode();
-        if session.filtered.is_empty() || workspace_rect.width < if cell_mode { 30.0 } else { 180.0 } {
-            return None;
-        }
-        let anchor =
-            self.anchor_screen_rect(session.view_id, session.trigger_offset, workspace_rect, measurer)?;
-
-        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
-        let item_h = if cell_mode { 1.0 } else { (lh + 4.0).round() };
-        let pad = if cell_mode { 1.0 } else { 6.0 };
-        let visible_count = session
-            .filtered
-            .len()
-            .saturating_sub(session.scroll_offset)
-            .min(MAX_COMPLETION_VISIBLE_ROWS);
-
-        let selected_footer = session.selected_item().and_then(|(_, it)| {
-            it.detail
-                .as_deref()
-                .or(it.documentation.as_deref())
-                .and_then(|s| s.lines().next())
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| CompactString::new(truncate_chars(s.trim(), 72)))
-        });
-
-        let footer_h = if selected_footer.is_some() {
-            item_h + if cell_mode { 0.0 } else { 2.0 }
+        doc_id: DocumentId,
+        before_buf: &TextBuffer,
+        fallback_changeset: Option<&ChangeSet>,
+        single_or_seq_events: Option<&[TextEditEvent]>,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let cs_owned = if matches!(single_or_seq_events, Some([_])) || fallback_changeset.is_some()
+        {
+            None
         } else {
-            0.0
+            self.workspace
+                .document(doc_id)
+                .and_then(|d| d.lsp_revisions().latest())
+                .map(|e| e.changeset.clone())
         };
-        let panel_w = if cell_mode {
-            (workspace_rect.width - 2.0).clamp(24.0, 56.0).round()
-        } else {
-            (workspace_rect.width - 24.0).clamp(260.0, 460.0).round()
-        };
-        let panel_h = (pad * 2.0 + (visible_count as f32) * item_h + footer_h)
-            .min((workspace_rect.height - if cell_mode { 2.0 } else { 16.0 }).max(3.0));
-
-        let margin = if cell_mode { 1.0 } else { 8.0 };
-        let panel_x = anchor
-            .x
-            .min(workspace_rect.right() - panel_w - margin)
-            .max(workspace_rect.x + margin)
-            .round();
-        // Posiciona abaixo do cursor; se faltar espaço, posiciona acima.
-        let gap_y = if cell_mode { 0.0 } else { 2.0 };
-        let below_y = anchor.bottom() + gap_y;
-        let panel_y = if below_y + panel_h <= workspace_rect.bottom() {
-            below_y
-        } else {
-            (anchor.y - panel_h - gap_y).max(workspace_rect.y + if cell_mode { 0.0 } else { 4.0 })
-        }
-        .round();
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
-
-        let bg = self.theme.bg_or_fg(ThemeRole::OverlayBg);
-        let border = self.theme.style(ThemeRole::OverlayBorder).fg;
-        let sel_bg = self.theme.bg_or_fg(ThemeRole::OverlayItemSelectedBg);
-        let fg = self.theme.style(ThemeRole::EditorFg).fg;
-        let match_fg = self.theme.style(ThemeRole::OverlayMatchFg).fg;
-        let badge_fg = self.theme.style(ThemeRole::TabAccent).fg;
-        let detail_fg = self.theme.style(ThemeRole::TabInactiveFg).fg;
-
-        self.hit_layout.push_overlay(bounds, HitTarget::OverlayPanel);
-
-        let mut items = Vec::with_capacity(visible_count);
-        for row_i in 0..visible_count {
-            let f_idx = session.scroll_offset + row_i;
-            let Some(filtered) = session.filtered.get(f_idx) else {
-                break;
-            };
-            let Some(raw) = session.raw_items.get(filtered.item_index) else {
-                break;
-            };
-            let item_rect = Rect::new(
-                panel_x + pad,
-                panel_y + pad + (row_i as f32) * item_h,
-                panel_w - pad * 2.0,
-                item_h,
+        if let Some(cs) = fallback_changeset.or(cs_owned.as_ref()) {
+            self.on_document_edited_lsp(doc_id, before_buf, cs, single_or_seq_events, effects);
+        } else if let Some([single]) = single_or_seq_events {
+            let empty_cs = ChangeSet::identity(0);
+            self.on_document_edited_lsp(
+                doc_id,
+                before_buf,
+                &empty_cs,
+                Some(core::slice::from_ref(single)),
+                effects,
             );
-            self.hit_layout
-                .push_overlay(item_rect, HitTarget::CompletionItem(f_idx));
-            let is_selected = f_idx == session.selected_index;
-            let detail = raw
-                .label_description
-                .clone()
-                .or_else(|| raw.label_detail.clone())
-                .or_else(|| {
-                    raw.detail
-                        .as_deref()
-                        .map(|d| CompactString::new(truncate_chars(d, 28)))
-                });
-            items.push(CompletionItemVisual {
-                filtered_index: f_idx,
-                rect: item_rect,
-                label: raw.label.clone(),
-                kind_badge: CompactString::const_new(completion_kind_badge(raw.kind)),
-                detail,
-                match_indices: filtered.match_indices.clone(),
-                is_selected,
-                bg: is_selected.then_some(sel_bg),
-                fg,
-                match_fg,
-                badge_fg,
-                detail_fg,
-            });
         }
+    }
 
-        let footer_rect = selected_footer.as_ref().map(|_| {
-            Rect::new(
-                panel_x + pad,
-                panel_y + pad + (visible_count as f32) * item_h + 2.0,
-                panel_w - pad * 2.0,
-                item_h,
+    pub(crate) fn on_document_edited_lsp(
+        &mut self,
+        doc_id: DocumentId,
+        before_buf: &TextBuffer,
+        changeset: &ChangeSet,
+        single_or_seq_events: Option<&[TextEditEvent]>,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        if self.session.remove_format_in_flight(doc_id) {
+            effects.push(RuntimeEffect::CancelFormat { doc_id }.into());
+        }
+        self.cancel_lsp_requests_for_doc(doc_id, effects);
+
+        let max_bytes = self.session.config().max_lsp_bytes;
+        let max_line_bytes = self.session.config().max_lsp_line_bytes;
+
+        let (was_open, exceeds, lsp_version, path, snapshot) = {
+            let Some(doc) = self.workspace.document(doc_id) else {
+                return;
+            };
+            (
+                doc.lsp_status() == LspSyncStatus::Open,
+                doc.exceeds_lsp_limits(max_bytes, max_line_bytes),
+                doc.lsp_version(),
+                doc.path().map(Path::to_path_buf),
+                doc.snapshot(),
             )
-        });
-
-        Some(CompletionOverlayFrame {
-            bounds,
-            bg,
-            border_color: border,
-            items,
-            footer_detail: selected_footer,
-            footer_rect,
-            footer_fg: detail_fg,
-        })
-    }
-
-    fn build_hover_overlay(
-        &mut self,
-        workspace_rect: Rect,
-        measurer: &dyn TextMeasurer,
-    ) -> Option<HoverCardFrame> {
-        let hover = self.hover_card.as_ref()?.clone();
-        let cell_mode = self.is_cell_mode();
-        if hover.markdown.trim().is_empty() || workspace_rect.width < if cell_mode { 30.0 } else { 180.0 } {
-            return None;
-        }
-        let anchor =
-            self.anchor_screen_rect(hover.view_id, hover.anchor_offset, workspace_rect, measurer)?;
-
-        let formatted = format_hover_markdown(&hover.markdown);
-        if formatted.is_empty() {
-            return None;
-        }
-
-        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
-        let cell_w = if cell_mode { 1.0 } else { measurer.nominal_cell_width().max(7.0) };
-        let pad = if cell_mode { 1.0 } else { 8.0 };
-        let max_chars = formatted
-            .iter()
-            .map(|(text, _)| text.chars().count())
-            .max()
-            .unwrap_or(16)
-            .clamp(16, MAX_CARD_LINE_CHARS);
-        let panel_w = if cell_mode {
-            ((max_chars as f32) * cell_w + pad * 2.0)
-                .clamp(24.0, (workspace_rect.width - 2.0).max(24.0))
-                .round()
-        } else {
-            ((max_chars as f32) * cell_w + pad * 2.0 + 8.0)
-                .clamp(180.0, (workspace_rect.width - 24.0).min(560.0))
-                .round()
         };
-        let panel_h = (pad * 2.0 + (formatted.len() as f32) * lh)
-            .min((workspace_rect.height - if cell_mode { 2.0 } else { 16.0 }).max(3.0))
-            .round();
 
-        let panel_x = anchor
-            .x
-            .min(workspace_rect.right() - panel_w - 8.0)
-            .max(workspace_rect.x + 8.0)
-            .round();
-        // Prefere acima do símbolo (como IDEs modernas); cai abaixo se perto do topo.
-        let above_y = anchor.y - panel_h - 4.0;
-        let panel_y = if above_y >= workspace_rect.y + 4.0 {
-            above_y
-        } else {
-            (anchor.bottom() + 4.0).min((workspace_rect.bottom() - panel_h).max(workspace_rect.y))
-        }
-        .round();
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
-
-        let bg = self.theme.bg_or_fg(ThemeRole::OverlayBg);
-        let border = self.theme.style(ThemeRole::OverlayBorder).fg;
-        let code_bg = self.theme.bg_or_fg(ThemeRole::HoverCodeBg);
-        let fg = self.theme.style(ThemeRole::EditorFg).fg;
-        let code_fg = self.theme.style(ThemeRole::TabAccent).fg;
-
-        self.hit_layout.push_overlay(bounds, HitTarget::OverlayPanel);
-
-        let mut lines = Vec::with_capacity(formatted.len());
-        for (i, (text, is_code)) in formatted.into_iter().enumerate() {
-            let rect = Rect::new(
-                panel_x + pad,
-                panel_y + pad + (i as f32) * lh,
-                panel_w - pad * 2.0,
-                lh,
-            );
-            lines.push(HoverLineVisual {
-                text,
-                rect,
-                is_code,
-                fg: if is_code { code_fg } else { fg },
-            });
+        if !was_open {
+            return;
         }
 
-        Some(HoverCardFrame {
-            bounds,
-            bg,
-            border_color: border,
-            code_bg,
-            lines,
-        })
-    }
+        if exceeds {
+            self.lsp.remove_pending_changes_for_doc(doc_id, effects);
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.set_lsp_status(LspSyncStatus::OfflineLargeFile);
+            }
+            if let Some(p) = path {
+                effects.push(RuntimeEffect::LspClose { doc_id, path: p }.into());
+            }
+            return;
+        }
 
-    fn build_signature_help_overlay(
-        &mut self,
-        workspace_rect: Rect,
-        measurer: &dyn TextMeasurer,
-    ) -> Option<SignatureHelpCardFrame> {
-        let sig_state = self.signature_help.as_ref()?.clone();
-        let active_sig = sig_state
-            .data
-            .signatures
-            .get(sig_state.data.active_signature)
-            .or_else(|| sig_state.data.signatures.first())?;
-        let anchor = self.anchor_screen_rect(
-            sig_state.view_id,
-            sig_state.anchor_offset,
-            workspace_rect,
-            measurer,
-        )?;
-
-        let active_param_idx = active_sig
-            .active_parameter
-            .or(sig_state.data.active_parameter)
-            .map(|p| p as usize);
-        let active_param = active_param_idx.and_then(|i| active_sig.parameters.get(i));
-        let active_param_byte_range = active_param.and_then(|p| p.label_byte_range);
-        let doc_line = active_param
-            .and_then(|p| p.documentation.as_deref())
-            .or(active_sig.documentation.as_deref())
-            .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-            .map(|l| CompactString::new(truncate_chars(l.trim(), MAX_CARD_LINE_CHARS)));
-
-        let cell_mode = self.is_cell_mode();
-        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
-        let cell_w = if cell_mode { 1.0 } else { measurer.nominal_cell_width().max(7.0) };
-        let pad = if cell_mode { 1.0 } else { 8.0 };
-        let sig_label = CompactString::new(truncate_chars(&active_sig.label, MAX_CARD_LINE_CHARS));
-        let clamped_range = active_param_byte_range.filter(|&(a, b)| {
-            a < b && b <= sig_label.len() && sig_label.is_char_boundary(a) && sig_label.is_char_boundary(b)
-        });
-
-        let max_chars = sig_label
-            .chars()
-            .count()
-            .max(doc_line.as_ref().map_or(0, |d| d.chars().count()))
-            .clamp(16, MAX_CARD_LINE_CHARS);
-        let line_count = if doc_line.is_some() { 2 } else { 1 };
-        let panel_w = if cell_mode {
-            ((max_chars as f32) * cell_w + pad * 2.0)
-                .clamp(24.0, (workspace_rect.width - 2.0).max(24.0))
-                .round()
-        } else {
-            ((max_chars as f32) * cell_w + pad * 2.0 + 8.0)
-                .clamp(180.0, (workspace_rect.width - 24.0).min(580.0))
-                .round()
-        };
-        let panel_h = (pad * 2.0 + (line_count as f32) * lh).round();
-
-        let panel_x = anchor
-            .x
-            .min(workspace_rect.right() - panel_w - 8.0)
-            .max(workspace_rect.x + 8.0)
-            .round();
-        // SignatureHelp posiciona-se acima da linha para não colidir com o popup de Completion abaixo.
-        let panel_y = (anchor.y - panel_h - 4.0)
-            .max(workspace_rect.y + 4.0)
-            .round();
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
-
-        let bg = self.theme.bg_or_fg(ThemeRole::OverlayBg);
-        let border = self.theme.style(ThemeRole::OverlayBorder).fg;
-        let fg = self.theme.style(ThemeRole::EditorFg).fg;
-        let active_param_fg = self.theme.style(ThemeRole::SignatureActiveParamFg).fg;
-        let doc_fg = self.theme.style(ThemeRole::TabInactiveFg).fg;
-
-        self.hit_layout.push_overlay(bounds, HitTarget::OverlayPanel);
-
-        let signature_rect = Rect::new(panel_x + pad, panel_y + pad, panel_w - pad * 2.0, lh);
-        let doc_rect = doc_line
-            .as_ref()
-            .map(|_| Rect::new(panel_x + pad, panel_y + pad + lh, panel_w - pad * 2.0, lh));
-
-        Some(SignatureHelpCardFrame {
-            bounds,
-            bg,
-            border_color: border,
-            signature_label: sig_label,
-            signature_rect,
-            active_param_byte_range: clamped_range,
-            fg,
-            active_param_fg,
-            doc_line,
-            doc_rect,
-            doc_fg,
-        })
-    }
-
-    fn build_rename_overlay(
-        &mut self,
-        workspace_rect: Rect,
-        measurer: &dyn TextMeasurer,
-    ) -> Option<RenameOverlayFrame> {
-        let prompt = self.rename_prompt.as_ref()?.clone();
-        let anchor = self
-            .anchor_screen_rect(prompt.view_id, prompt.anchor_offset, workspace_rect, measurer)
-            .unwrap_or_else(|| Rect::new(workspace_rect.x + 80.0, workspace_rect.y + 60.0, 2.0, 20.0));
-
-        let cell_mode = self.is_cell_mode();
-        let lh = if cell_mode { 1.0 } else { self.config.line_height_px.max(16.0) };
-        let input_h = if cell_mode { 1.0 } else { (lh + 8.0).round() };
-        let pad = if cell_mode { 1.0 } else { 8.0 };
-        let panel_w = if cell_mode {
-            34.0f32.min((workspace_rect.width - 4.0).max(20.0))
-        } else {
-            300.0f32.min((workspace_rect.width - 16.0).max(160.0))
-        };
-        let panel_h = (pad * 2.0 + lh + if cell_mode { 0.0 } else { 4.0 } + input_h).round();
-        let panel_x = anchor
-            .x
-            .min(workspace_rect.right() - panel_w - 8.0)
-            .max(workspace_rect.x + 8.0)
-            .round();
-        let panel_y = (anchor.bottom() + 4.0)
-            .min((workspace_rect.bottom() - panel_h).max(workspace_rect.y + 4.0))
-            .round();
-        let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
-
-        let bg = self.theme.bg_or_fg(ThemeRole::OverlayBg);
-        let border = self.theme.style(ThemeRole::OverlayBorder).fg;
-        let active_border = self.theme.style(ThemeRole::TabAccent).fg;
-        let input_bg = self.theme.bg_or_fg(ThemeRole::OverlayInputBg);
-        let fg = self.theme.style(ThemeRole::EditorFg).fg;
-        let title_fg = self.theme.style(ThemeRole::TabInactiveFg).fg;
-
-        self.hit_layout
-            .push_overlay(workspace_rect, HitTarget::PickerBackdrop);
-        self.hit_layout.push_overlay(bounds, HitTarget::OverlayPanel);
-
-        let title_rect = Rect::new(panel_x + pad, panel_y + pad, panel_w - pad * 2.0, lh);
-        let input_box = Rect::new(
-            panel_x + pad,
-            title_rect.bottom() + 4.0,
-            panel_w - pad * 2.0,
-            input_h,
-        );
-        let input_visual = self.build_mini_input_visual(
-            &prompt.input,
-            input_box,
-            true,
-            input_bg,
-            active_border,
-            fg,
-            title_fg,
-            measurer,
-        );
-        self.hit_layout.push_overlay(
-            input_visual.box_rect,
-            HitTarget::RenameInput {
-                text_rect: input_visual.text_rect,
+        let payload = match single_or_seq_events {
+            Some([single]) => PendingLspPayload::Incremental(vec![single.clone()]),
+            _ => match extract_pre_edit_lsp_events(before_buf, changeset) {
+                Some(pre_events) => PendingLspPayload::Incremental(pre_events),
+                None => PendingLspPayload::FullSync,
             },
-        );
+        };
 
-        Some(RenameOverlayFrame {
-            bounds,
-            bg,
-            border_color: border,
-            title: CompactString::const_new("Rename Symbol (Enter / Esc)"),
-            title_rect,
-            title_fg,
-            input: input_visual,
-        })
+        self.lsp
+            .pending_changes
+            .entry(doc_id)
+            .or_default()
+            .push(PendingLspBatch {
+                lsp_version,
+                payload,
+                snapshot,
+            });
+
+        if !self.lsp.flush_scheduled {
+            self.lsp.flush_scheduled = true;
+            effects.push(
+                HostEffect::ScheduleLspFlush {
+                    active: true,
+                    delay_ms: LSP_FLUSH_DEBOUNCE_MS,
+                }
+                .into(),
+            );
+        }
+    }
+
+    pub(crate) fn on_document_full_replaced_lsp(
+        &mut self,
+        doc_id: DocumentId,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        self.cancel_lsp_requests_for_doc(doc_id, effects);
+        self.lsp.remove_pending_changes_for_doc(doc_id, effects);
+
+        let max_bytes = self.session.config().max_lsp_bytes;
+        let max_line_bytes = self.session.config().max_lsp_line_bytes;
+
+        let (prev_status, exceeds, lsp_version, path, snapshot) = {
+            let Some(doc) = self.workspace.document(doc_id) else {
+                return;
+            };
+            (
+                doc.lsp_status(),
+                doc.exceeds_lsp_limits(max_bytes, max_line_bytes),
+                doc.lsp_version(),
+                doc.path().map(Path::to_path_buf),
+                doc.snapshot(),
+            )
+        };
+
+        if prev_status == LspSyncStatus::Open {
+            if exceeds {
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.set_lsp_status(LspSyncStatus::OfflineLargeFile);
+                }
+                if let Some(p) = path {
+                    effects.push(RuntimeEffect::LspClose { doc_id, path: p }.into());
+                }
+            } else if let Some(p) = path {
+                let change = snapshot_to_full_lsp_change(&snapshot);
+                effects.push(
+                    RuntimeEffect::LspDidChange {
+                        doc_id,
+                        path: p,
+                        lsp_version,
+                        changes: vec![change],
+                        snapshot,
+                    }
+                    .into(),
+                );
+            }
+        } else if prev_status == LspSyncStatus::OfflineLargeFile && !exceeds {
+            self.maybe_open_document_lsp(doc_id, effects);
+        }
+    }
+
+    pub(crate) fn reevaluate_document_lsp_gate(
+        &mut self,
+        doc_id: DocumentId,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let max_bytes = self.session.config().max_lsp_bytes;
+        let max_line_bytes = self.session.config().max_lsp_line_bytes;
+
+        let Some((status, exceeds, path)) = self.workspace.document(doc_id).map(|d| {
+            (
+                d.lsp_status(),
+                d.exceeds_lsp_limits(max_bytes, max_line_bytes),
+                d.path().map(Path::to_path_buf),
+            )
+        }) else {
+            return;
+        };
+
+        if status == LspSyncStatus::Open && exceeds {
+            self.cancel_lsp_requests_for_doc(doc_id, effects);
+            self.lsp.remove_pending_changes_for_doc(doc_id, effects);
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.set_lsp_status(LspSyncStatus::OfflineLargeFile);
+            }
+            if let Some(p) = path {
+                effects.push(RuntimeEffect::LspClose { doc_id, path: p }.into());
+            }
+        } else if status == LspSyncStatus::OfflineLargeFile && !exceeds {
+            self.maybe_open_document_lsp(doc_id, effects);
+        }
+    }
+
+    /// Barreira causal: converte e emite imediatamente todos os `didChange` pendentes de `doc_id`.
+    pub fn flush_pending_lsp_changes(&mut self, doc_id: DocumentId, effects: &mut Vec<CoreEffect>) {
+        let Some(batches) = self.lsp.pending_changes.remove(&doc_id) else {
+            return;
+        };
+        if batches.is_empty() {
+            return;
+        }
+        let Some((path, encoding, is_open)) = self.workspace.document(doc_id).map(|doc| {
+            let path = doc.path().map(Path::to_path_buf);
+            let enc = path
+                .as_deref()
+                .and_then(detect_lsp_language_id)
+                .map_or(LspPositionEncoding::Utf16, |lang| {
+                    self.lsp_encoding_for_language(lang)
+                });
+            (path, enc, doc.lsp_status() == LspSyncStatus::Open)
+        }) else {
+            return;
+        };
+
+        if is_open && let Some(path) = path {
+            for batch in batches {
+                let changes = match batch.payload {
+                    PendingLspPayload::Incremental(events) => {
+                        text_edits_to_lsp_changes(&events, encoding)
+                    }
+                    PendingLspPayload::FullSync => {
+                        vec![snapshot_to_full_lsp_change(&batch.snapshot)]
+                    }
+                };
+                if !changes.is_empty() {
+                    effects.push(
+                        RuntimeEffect::LspDidChange {
+                            doc_id,
+                            path: path.clone(),
+                            lsp_version: batch.lsp_version,
+                            changes,
+                            snapshot: batch.snapshot,
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+
+        self.lsp.maybe_clear_flush_schedule(effects);
+    }
+
+    pub(crate) fn flush_all_pending_lsp_changes(&mut self, effects: &mut Vec<CoreEffect>) {
+        let doc_ids: Vec<DocumentId> = self.lsp.pending_changes.keys().copied().collect();
+        for doc_id in doc_ids {
+            self.flush_pending_lsp_changes(doc_id, effects);
+        }
+    }
+
+    pub(crate) fn cancel_active_doc_lsp_requests(&mut self, effects: &mut Vec<CoreEffect>) {
+        if let Some(doc_id) = self.workspace.active_document_id() {
+            self.cancel_lsp_requests_for_doc(doc_id, effects);
+        }
+    }
+
+    pub(crate) fn cancel_lsp_requests_for_doc(
+        &mut self,
+        doc_id: DocumentId,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let to_cancel: Vec<(LspRequestKind, u64)> = self
+            .lsp
+            .active_requests
+            .iter()
+            .filter_map(|(&(d, kind), req)| (d == doc_id).then_some((kind, req.generation)))
+            .collect();
+        for (kind, generation) in to_cancel {
+            self.lsp.active_requests.remove(&(doc_id, kind));
+            effects.push(
+                RuntimeEffect::LspCancel {
+                    doc_id,
+                    kind,
+                    generation,
+                }
+                .into(),
+            );
+        }
     }
 }
 
-/// Constrói um [`ChangeSet`] único para um conjunto de [`crate::lsp::LspTextEdit`] sobre `buf`,
-/// retornando `None` caso existam edições sobrepostas ou inválidas.
 fn build_document_edits_changeset(
     buf: &TextBuffer,
     edits: &[crate::lsp::LspTextEdit],
@@ -2331,7 +2273,7 @@ fn build_document_edits_changeset(
     ChangeSet::from_edits(buf.len(), cs_edits).ok()
 }
 
-fn extract_bounded_str(buf: &TextBuffer, range: Range<ByteOffset>) -> Option<String> {
+pub(crate) fn extract_bounded_str(buf: &TextBuffer, range: Range<ByteOffset>) -> Option<String> {
     if range.start >= range.end {
         return Some(String::new());
     }
@@ -2357,61 +2299,4 @@ fn paths_eq_loose(a: &Path, b: &Path) -> bool {
     {
         false
     }
-}
-
-fn completion_kind_badge(kind: Option<u8>) -> &'static str {
-    match kind {
-        Some(2) => "meth",
-        Some(3) => "fn",
-        Some(4) => "ctor",
-        Some(5) => "fld",
-        Some(6) => "var",
-        Some(7) => "cls",
-        Some(8) => "trt",
-        Some(9) => "mod",
-        Some(10) => "prop",
-        Some(12) => "val",
-        Some(13) => "enum",
-        Some(14) => "kw",
-        Some(15) => "snip",
-        Some(21) => "cst",
-        Some(22) => "strc",
-        Some(25) => "type",
-        _ => "sym",
-    }
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_owned();
-    }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-fn format_hover_markdown(markdown: &str) -> Vec<(CompactString, bool)> {
-    let mut out = Vec::new();
-    let mut in_code = false;
-    for raw_line in markdown.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if trimmed == "---" && out.is_empty() {
-            continue;
-        }
-        if out.len() >= MAX_HOVER_LINES {
-            break;
-        }
-        out.push((
-            CompactString::new(truncate_chars(raw_line, MAX_CARD_LINE_CHARS)),
-            in_code,
-        ));
-    }
-    while out.last().is_some_and(|(l, _)| l.trim().is_empty()) {
-        out.pop();
-    }
-    out
 }

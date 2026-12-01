@@ -207,11 +207,13 @@ mod tests {
         let promote_effect = effects
             .into_iter()
             .find_map(|e| match e {
-                koda_core::CoreEffect::PromoteUntitledBuffer {
-                    doc_id,
-                    doc_rev,
-                    snapshot,
-                } => Some((doc_id, doc_rev, snapshot)),
+                koda_core::CoreEffect::Runtime(
+                    koda_core::RuntimeEffect::PromoteUntitledBuffer {
+                        doc_id,
+                        doc_rev,
+                        snapshot,
+                    },
+                ) => Some((doc_id, doc_rev, snapshot)),
                 _ => None,
             })
             .expect("deve emitir PromoteUntitledBuffer ao ultrapassar 64 MiB");

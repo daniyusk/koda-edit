@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use koda_core::{
     Action, CoreEffect, DiagnosticSeverity, EditorCore, InputEvent, KeyStroke, LspRequestKind,
-    LspSyncStatus, Modifiers, NamedKey,
+    LspSyncStatus, Modifiers, NamedKey, RuntimeEffect,
 };
 use koda_render::{
     FontConfig, FontTextMeasurer, NullBackend, QUAD_FLAG_UNDERCURL, SceneBuilder, TextSystem,
@@ -30,9 +30,12 @@ fn test_waker(counter: Arc<AtomicUsize>) -> CoalescedWaker {
 
 fn forward_core_effects(pool: &WorkerHub, effects: Vec<CoreEffect>) {
     for eff in effects {
+        let CoreEffect::Runtime(eff) = eff else {
+            continue;
+        };
         match eff {
-            CoreEffect::OpenFile { path } => pool.submit(WorkerJob::OpenFile { path }),
-            CoreEffect::LspOpen {
+            RuntimeEffect::OpenFile { path } => pool.submit(WorkerJob::OpenFile { path }),
+            RuntimeEffect::LspOpen {
                 doc_id,
                 path,
                 language_id,
@@ -45,7 +48,7 @@ fn forward_core_effects(pool: &WorkerHub, effects: Vec<CoreEffect>) {
                 lsp_version,
                 snapshot,
             }),
-            CoreEffect::LspDidChange {
+            RuntimeEffect::LspDidChange {
                 doc_id,
                 lsp_version,
                 changes,
@@ -57,13 +60,13 @@ fn forward_core_effects(pool: &WorkerHub, effects: Vec<CoreEffect>) {
                 changes,
                 snapshot,
             }),
-            CoreEffect::LspDidSave { doc_id, .. } => {
+            RuntimeEffect::LspDidSave { doc_id, .. } => {
                 pool.submit(WorkerJob::LspDidSave { doc_id });
             }
-            CoreEffect::LspClose { doc_id, .. } => {
+            RuntimeEffect::LspClose { doc_id, .. } => {
                 pool.submit(WorkerJob::LspClose { doc_id });
             }
-            CoreEffect::LspRequest {
+            RuntimeEffect::LspRequest {
                 doc_id,
                 lsp_version,
                 generation,
@@ -77,7 +80,7 @@ fn forward_core_effects(pool: &WorkerHub, effects: Vec<CoreEffect>) {
                 kind,
                 payload,
             }),
-            CoreEffect::LspCancel {
+            RuntimeEffect::LspCancel {
                 doc_id,
                 kind,
                 generation,
@@ -86,7 +89,7 @@ fn forward_core_effects(pool: &WorkerHub, effects: Vec<CoreEffect>) {
                 kind,
                 generation,
             }),
-            CoreEffect::PrepareWorkspaceEdit {
+            RuntimeEffect::PrepareWorkspaceEdit {
                 tx_id,
                 encoding,
                 closed_edits,
@@ -97,10 +100,10 @@ fn forward_core_effects(pool: &WorkerHub, effects: Vec<CoreEffect>) {
                 closed_edits,
                 resource_ops,
             }),
-            CoreEffect::CommitWorkspaceEdit { tx_id } => {
+            RuntimeEffect::CommitWorkspaceEdit { tx_id } => {
                 pool.submit(WorkerJob::CommitWorkspaceEdit { tx_id });
             }
-            CoreEffect::AbortWorkspaceEdit { tx_id } => {
+            RuntimeEffect::AbortWorkspaceEdit { tx_id } => {
                 pool.submit(WorkerJob::AbortWorkspaceEdit { tx_id });
             }
             _ => {}
@@ -418,7 +421,7 @@ fn live_rust_analyzer_undercurls_typing_tracking_and_520mib_offline_gate() {
         },
         &measurer,
     );
-    assert!(!big_effs.iter().any(|e| matches!(e, CoreEffect::LspOpen { .. })));
+    assert!(!big_effs.iter().any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::LspOpen { .. }))));
     let big_doc_id = editor.workspace().active_document_id().expect("big doc");
     assert_eq!(
         editor

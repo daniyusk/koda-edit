@@ -2111,8 +2111,7 @@ fn insert_into_internal(
     let node = Arc::make_mut(node_arc);
     let count = node.child_count();
     let mut chosen = count - 1;
-    for idx in 0..count {
-        let span = node.child_byte_span[idx];
+    for (idx, &span) in node.child_byte_span.iter().enumerate().take(count) {
         if remaining < span || idx + 1 == count {
             chosen = idx;
             break;

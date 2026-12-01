@@ -13,13 +13,13 @@ workspace = true
 [dependencies]
 koda-core = { path = "../koda-core" }
 koda-text = { path = "../koda-text" }
-parking_lot = "0.12"
 vte = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["pty", "termios", "process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
+parking_lot = "0.12"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koda_runtime::WakeSignal;
+#[cfg(windows)]
 use termina::windows::InputReaderMode;
 use termina::{Event, EventReader, PlatformTerminal, PlatformWaker, Terminal};
 

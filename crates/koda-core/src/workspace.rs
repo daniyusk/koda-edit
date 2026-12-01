@@ -203,6 +203,12 @@ impl Workspace {
         &self.documents
     }
 
+    /// Referência mutável à arena de documentos.
+    #[inline]
+    pub fn documents_mut(&mut self) -> &mut Arena<DocumentId, Document> {
+        &mut self.documents
+    }
+
     /// Referência à arena de views.
     #[inline]
     pub const fn views(&self) -> &Arena<ViewId, View> {

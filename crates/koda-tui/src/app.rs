@@ -1087,6 +1087,32 @@ impl TuiApp {
                         open_sidebar,
                     });
                 }
+                CoreEffect::SpillHistoryRevision {
+                    doc_id,
+                    rev_id,
+                    spill_epoch,
+                    changes,
+                    inverse,
+                } => {
+                    self.workers.submit(WorkerJob::SpillHistoryRevision {
+                        doc_id,
+                        rev_id,
+                        spill_epoch,
+                        changes,
+                        inverse,
+                    });
+                }
+                CoreEffect::PromoteUntitledBuffer {
+                    doc_id,
+                    doc_rev,
+                    snapshot,
+                } => {
+                    self.workers.submit(WorkerJob::PromoteUntitledBuffer {
+                        doc_id,
+                        doc_rev,
+                        snapshot,
+                    });
+                }
             }
         }
     }
@@ -1584,6 +1610,43 @@ impl TuiApp {
                         self.needs_redraw = true;
                     }
                 },
+                WorkerEvent::HistoryRevisionSpilled {
+                    doc_id,
+                    rev_id,
+                    spill_epoch,
+                    changes,
+                    inverse,
+                } => {
+                    self.dispatch_core_event(InputEvent::HistoryRevisionSpilled {
+                        doc_id,
+                        rev_id,
+                        spill_epoch,
+                        changes,
+                        inverse,
+                    });
+                }
+                WorkerEvent::UntitledPromoted {
+                    doc_id,
+                    doc_rev,
+                    buffer,
+                } => {
+                    self.dispatch_core_event(InputEvent::UntitledPromoted {
+                        doc_id,
+                        doc_rev,
+                        buffer,
+                    });
+                }
+                WorkerEvent::HistorySpillFailed {
+                    doc_id,
+                    rev_id,
+                    message,
+                } => {
+                    eprintln!(
+                        "koda-tui: falha no spill do documento {:?}: {message}",
+                        doc_id
+                    );
+                    self.dispatch_core_event(InputEvent::HistorySpillFailed { doc_id, rev_id });
+                }
                 WorkerEvent::IoError {
                     operation,
                     path,

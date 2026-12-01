@@ -25,7 +25,10 @@ use crate::storage::loader::{
     open_reader_with_config, open_temp_file_with_config, pack_pieces_into_leaves,
 };
 use crate::storage::reader::{FileId, OsFileReader, PositionalReader};
-use crate::storage::{CacheStats, FileIndexState, TempFileGuard, TextChunk, Tier2Storage};
+use crate::storage::{
+    BackingStore, CacheStats, DEFAULT_CACHE_BUDGET_BYTES, FileIndexState, SpilledTextStream,
+    TempFileGuard, TextChunk, Tier2Storage, write_str_chunks_to_spill,
+};
 use crate::unicode::swar::{
     byte_prefix_lines_and_last_cols, count_utf16_units, find_nth_newline_start, line_content_end,
     utf16_offset_to_byte,
@@ -296,6 +299,36 @@ impl TextBuffer {
         open_reader_with_config(reader, config)
     }
 
+    /// Constrói um [`TextBuffer`] Tier 2 100% indexado a partir de um fluxo
+    /// gravado no [`BackingStore`] cifrado (frames de 64 KiB LZ4 + AEAD).
+    pub fn from_spill_stream(stream: SpilledTextStream) -> Self {
+        if stream.pieces.is_empty() {
+            return Self::new();
+        }
+        let storage = Arc::new(Tier2Storage::new_spill(DEFAULT_CACHE_BUDGET_BYTES));
+        let file_id = storage.register_reader(Arc::clone(&stream.reader) as _, None);
+        let pieces: Vec<FilePiece> = stream
+            .pieces
+            .iter()
+            .map(|p| FilePiece::indexed(file_id.0, p.virtual_offset, p.byte_len, p.summary))
+            .collect();
+        let total = pieces.len();
+        let (leaves, _) = pack_pieces_into_leaves(&pieces, total);
+        let root = build_root_from_leaves(leaves);
+        Self::from_tier2_parts(root, storage, None)
+    }
+
+    /// Serializa o conteúdo completo deste [`TextBuffer`] para frames de 64 KiB
+    /// cifrados no [`BackingStore`], retornando um novo [`TextBuffer`] Tier 2
+    /// 100% indexado (`inline_bytes == 0`) pronto para substituição atômica.
+    pub fn promote_to_spill(&self, store: &Arc<BackingStore>) -> io::Result<Self> {
+        if self.is_empty() {
+            return Ok(Self::new());
+        }
+        let stream = write_str_chunks_to_spill(store, self.try_chunks())?;
+        Ok(Self::from_spill_stream(stream))
+    }
+
     /// Constrói um [`TextBuffer`] Tier 1 em tempo linear $O(N)$ (*bottom-up*) a
     /// partir de uma fatia UTF-8, sem *splits* intermediários.
     #[expect(
@@ -561,7 +594,7 @@ impl TextBuffer {
             None
         };
         let src: &TextBuffer = snapshot_buf.as_ref().unwrap_or(self);
-        let (new_root, inverse) =
+        let bulk_out =
             apply_bulk_single_pass(src, changeset, build_inverse, max_inline_delete_bytes)?;
 
         if snapshot_buf.is_some() {
@@ -569,8 +602,9 @@ impl TextBuffer {
         } else {
             self.edited = true;
         }
-        self.root = new_root;
-        Ok(inverse)
+        self.storage = bulk_out.storage;
+        self.root = bulk_out.root;
+        Ok(bulk_out.inverse)
     }
 
     /// Calcula em $O(\log N)$ e com **zero I/O** os bytes efetivamente residentes
@@ -1078,7 +1112,7 @@ impl TextBuffer {
 
         let compatible_storage = match (&self.storage, &snapshot.storage) {
             (_, None) | (None, Some(_)) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || b.is_spill_storage(),
         };
 
         let prev_storage = self.storage.clone();
@@ -1088,7 +1122,7 @@ impl TextBuffer {
             }
             let snap_root = snapshot.active_root().as_root().clone();
             let snap_storage = snapshot.storage.as_deref();
-            if range.start == 0 && range.end == snapshot.len() {
+            let mid = if range.start == 0 && range.end == snapshot.len() {
                 snap_root
             } else {
                 let (_, rest) =
@@ -1105,6 +1139,15 @@ impl TextBuffer {
                             err
                         },
                     )?;
+                mid
+            };
+            if let (Some(dst), Some(src)) = (self.storage.as_deref(), snap_storage)
+                && dst.storage_id() != src.storage_id()
+            {
+                remap_root_file_ids(mid, src, dst).inspect_err(|_| {
+                    self.storage = prev_storage.clone();
+                })?
+            } else {
                 mid
             }
         } else {
@@ -1275,6 +1318,13 @@ impl TextBuffer {
                 format!("offset fora dos limites: {} > {total}", offset.0),
             ));
         }
+        if offset.0 == 0 {
+            return Ok(Point::ZERO);
+        }
+        if offset.0 == total && root.is_fully_indexed() {
+            let s = root.summary();
+            return Ok(Point::new(s.lines, s.last_line_bytes));
+        }
 
         let mut remaining = offset.0;
         let mut row = 0u32;
@@ -1328,7 +1378,10 @@ impl TextBuffer {
             } => {
                 let storage = self.require_storage()?;
                 for (i, piece) in pieces.iter().enumerate() {
-                    if remaining < piece.len() || i + 1 == pieces.len() {
+                    if remaining == 0 {
+                        return Ok(Point::new(row, col_byte));
+                    }
+                    if remaining < piece.len() {
                         let chunk = storage.read_piece_text(piece)?;
                         let text = chunk.as_str();
                         if !text.is_char_boundary(remaining) {
@@ -1375,6 +1428,13 @@ impl TextBuffer {
                 io::ErrorKind::InvalidInput,
                 format!("offset fora dos limites: {} > {total}", offset.0),
             ));
+        }
+        if offset.0 == 0 {
+            return Ok(Some(Point::ZERO));
+        }
+        if offset.0 == total && root.is_fully_indexed() {
+            let s = root.summary();
+            return Ok(Some(Point::new(s.lines, s.last_line_bytes)));
         }
 
         let mut remaining = offset.0;
@@ -1596,6 +1656,13 @@ impl TextBuffer {
                 format!("offset fora dos limites: {} > {total}", offset.0),
             ));
         }
+        if offset.0 == 0 {
+            return Ok(PointUtf16::ZERO);
+        }
+        if offset.0 == total && root.is_fully_indexed() {
+            let s = root.summary();
+            return Ok(PointUtf16::new(s.lines, s.last_line_utf16));
+        }
 
         let mut remaining = offset.0;
         let mut row = 0u32;
@@ -1654,7 +1721,10 @@ impl TextBuffer {
             } => {
                 let storage = self.require_storage()?;
                 for (i, piece) in pieces.iter().enumerate() {
-                    if remaining < piece.len() || i + 1 == pieces.len() {
+                    if remaining == 0 {
+                        return Ok(PointUtf16::new(row, col_utf16));
+                    }
+                    if remaining < piece.len() {
                         let chunk = storage.read_piece_text(piece)?;
                         let text = chunk.as_str();
                         if !text.is_char_boundary(remaining) {
@@ -5341,6 +5411,12 @@ fn estimate_tier2_touched_bytes_impl(
     total_touched
 }
 
+struct BulkPassOutput {
+    root: Root,
+    storage: Option<Arc<Tier2Storage>>,
+    inverse: Option<crate::edit::ChangeSet>,
+}
+
 /// Constrói o novo [`Root`] (e opcionalmente o `ChangeSet` inverso) em uma
 /// única passagem linear esquerda->direita, reutilizando folhas e peças Tier 2
 /// intocadas por `Arc::clone` sem I/O e reparando costuras `\r | \n` e ocupação.
@@ -5349,10 +5425,10 @@ fn apply_bulk_single_pass(
     changeset: &crate::edit::ChangeSet,
     build_inverse: bool,
     max_inline_delete_bytes: usize,
-) -> Result<(Root, Option<crate::edit::ChangeSet>), crate::edit::EditError> {
+) -> Result<BulkPassOutput, crate::edit::EditError> {
     use crate::edit::{ChangeSetBuilder, EditError, Operation};
 
-    let storage = src.storage.as_deref();
+    let mut dst_storage: Option<Arc<Tier2Storage>> = src.storage.clone();
     let mut out_leaves: Vec<Arc<LeafNode>> =
         Vec::with_capacity(changeset.len_after().div_ceil(MAX_INLINE_BYTES).min(65_536) + 4);
     let mut pending_inline = String::with_capacity(4 * MAX_INLINE_BYTES);
@@ -5384,7 +5460,12 @@ fn apply_bulk_single_pass(
                         }
                     }
                 }
-                push_bulk_inline(&mut out_leaves, &mut pending_inline, text.as_str(), storage)?;
+                push_bulk_inline(
+                    &mut out_leaves,
+                    &mut pending_inline,
+                    text.as_str(),
+                    dst_storage.as_deref(),
+                )?;
                 if let Some(ref mut inv) = inv_builder {
                     inv.delete(text.len());
                 }
@@ -5402,10 +5483,15 @@ fn apply_bulk_single_pass(
                         }
                     }
                 }
+                if dst_storage.is_none()
+                    && let Some(slice_storage) = slice.snapshot.buffer().storage.as_ref()
+                {
+                    dst_storage = Some(Arc::clone(slice_storage));
+                }
                 append_snapshot_slice_to_bulk(
                     slice.snapshot.buffer(),
                     slice.range.clone(),
-                    storage,
+                    dst_storage.as_deref(),
                     &mut out_leaves,
                     &mut pending_inline,
                 )?;
@@ -5430,7 +5516,12 @@ fn apply_bulk_single_pass(
                     if piece_idx == 0 && src_pos == chunk_start && rem >= leaf.len() {
                         let leaf_len = leaf.len();
                         let leaf_arc = cur.current_leaf_arc(&src.root);
-                        push_bulk_leaf(&mut out_leaves, &mut pending_inline, leaf_arc, storage)?;
+                        push_bulk_leaf(
+                            &mut out_leaves,
+                            &mut pending_inline,
+                            leaf_arc,
+                            dst_storage.as_deref(),
+                        )?;
                         src_pos += leaf_len;
                         rem -= leaf_len;
                         if !cur.step_to_next_leaf() {
@@ -5468,7 +5559,12 @@ fn apply_bulk_single_pass(
                         }
                         let new_leaf =
                             Arc::new(LeafNode::from_file_pieces(kept_pieces, kept_mask));
-                        push_bulk_leaf(&mut out_leaves, &mut pending_inline, new_leaf, storage)?;
+                        push_bulk_leaf(
+                            &mut out_leaves,
+                            &mut pending_inline,
+                            new_leaf,
+                            dst_storage.as_deref(),
+                        )?;
                         continue;
                     }
 
@@ -5495,7 +5591,7 @@ fn apply_bulk_single_pass(
                         &mut out_leaves,
                         &mut pending_inline,
                         &c_str[local_start..local_end],
-                        storage,
+                        dst_storage.as_deref(),
                     )?;
                     src_pos += take;
                     rem -= take;
@@ -5601,9 +5697,13 @@ fn apply_bulk_single_pass(
         }
     }
 
-    flush_bulk_inline(&mut out_leaves, &mut pending_inline, storage)?;
+    flush_bulk_inline(&mut out_leaves, &mut pending_inline, dst_storage.as_deref())?;
     let new_root = build_root_from_leaves(out_leaves);
-    Ok((new_root, inv_builder.map(ChangeSetBuilder::finish)))
+    Ok(BulkPassOutput {
+        root: new_root,
+        storage: dst_storage,
+        inverse: inv_builder.map(ChangeSetBuilder::finish),
+    })
 }
 
 fn root_inline_bytes_in_range(root: &Root, node_start: usize, q_start: usize, q_end: usize) -> usize {
@@ -5689,11 +5789,13 @@ fn append_snapshot_slice_to_bulk(
         });
     }
 
-    let can_reuse_tier2 = match (dst_storage, snapshot.storage.as_deref()) {
-        (_, None) => true,
-        (Some(a), Some(b)) => core::ptr::eq(a, b),
-        (None, Some(_)) => false,
+    let (can_reuse_tier2, needs_spill_remap) = match (dst_storage, snapshot.storage.as_deref()) {
+        (_, None) => (true, false),
+        (Some(a), Some(b)) if core::ptr::eq(a, b) => (true, false),
+        (Some(_), Some(b)) if b.is_spill_storage() => (true, true),
+        _ => (false, false),
     };
+    let src_storage = snapshot.storage.as_deref();
 
     let mut cursor = Some(snapshot.leaf_cursor_at(range.start));
     let mut pos = range.start;
@@ -5709,7 +5811,14 @@ fn append_snapshot_slice_to_bulk(
         if can_reuse_tier2 && piece_idx == 0 && pos == chunk_start && rem >= leaf.len() {
             let leaf_len = leaf.len();
             let leaf_arc = cur.current_leaf_arc(&snapshot.root);
-            push_bulk_leaf(out_leaves, pending_inline, leaf_arc, dst_storage)?;
+            let final_leaf = if needs_spill_remap
+                && let (Some(src), Some(dst)) = (src_storage, dst_storage)
+            {
+                remap_leaf_file_ids(leaf_arc, src, dst)?
+            } else {
+                leaf_arc
+            };
+            push_bulk_leaf(out_leaves, pending_inline, final_leaf, dst_storage)?;
             pos += leaf_len;
             rem -= leaf_len;
             if !cur.step_to_next_leaf() {
@@ -5731,7 +5840,12 @@ fn append_snapshot_slice_to_bulk(
             let mut kept_mask = 0u16;
             let mut idx_p = piece_idx;
             while idx_p < pieces.len() && rem >= pieces[idx_p].len() {
-                let p = pieces[idx_p];
+                let mut p = pieces[idx_p];
+                if needs_spill_remap
+                    && let (Some(src), Some(dst)) = (src_storage, dst_storage)
+                {
+                    p.file_id = dst.import_reader_from(src, FileId(p.file_id))?.0;
+                }
                 let dst_i = kept_pieces.len();
                 kept_pieces.push(p);
                 if (*indexed_mask & (1u16 << idx_p)) != 0 {
@@ -5781,6 +5895,89 @@ fn append_snapshot_slice_to_bulk(
     }
 
     Ok(())
+}
+
+fn remap_leaf_file_ids(
+    leaf: Arc<LeafNode>,
+    src: &Tier2Storage,
+    dst: &Tier2Storage,
+) -> io::Result<Arc<LeafNode>> {
+    match leaf.as_ref() {
+        LeafNode::Inline { .. } => Ok(leaf),
+        LeafNode::FilePieces {
+            summary,
+            indexed_mask,
+            pieces,
+        } => {
+            let mut mapped: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
+            let mut last_pair: Option<(u32, u32)> = None;
+            for &p in pieces {
+                let new_id = if let Some((s, d)) = last_pair
+                    && s == p.file_id
+                {
+                    d
+                } else {
+                    let d = dst.import_reader_from(src, FileId(p.file_id))?.0;
+                    last_pair = Some((p.file_id, d));
+                    d
+                };
+                mapped.push(FilePiece {
+                    file_id: new_id,
+                    ..p
+                });
+            }
+            Ok(Arc::new(LeafNode::FilePieces {
+                summary: *summary,
+                indexed_mask: *indexed_mask,
+                pieces: mapped,
+            }))
+        }
+    }
+}
+
+fn remap_root_file_ids(
+    root: Root,
+    src: &Tier2Storage,
+    dst: &Tier2Storage,
+) -> io::Result<Root> {
+    if src.storage_id() == dst.storage_id() {
+        return Ok(root);
+    }
+    let summary = root.summary();
+    if summary.inline_bytes == summary.bytes as u64 {
+        return Ok(root);
+    }
+    match root {
+        Root::Leaf(leaf) => Ok(Root::Leaf(remap_leaf_file_ids(leaf, src, dst)?)),
+        Root::Internal(node) => {
+            let children = match &node.children {
+                ChildArray::Leaf(leaves) => {
+                    let mut out = ArrayVec::new();
+                    for leaf in leaves {
+                        out.push(remap_leaf_file_ids(Arc::clone(leaf), src, dst)?);
+                    }
+                    ChildArray::Leaf(out)
+                }
+                ChildArray::Internal(nodes) => {
+                    let mut out = ArrayVec::new();
+                    for child in nodes {
+                        match remap_root_file_ids(Root::Internal(Arc::clone(child)), src, dst)? {
+                            Root::Internal(mapped_child) => out.push(mapped_child),
+                            Root::Leaf(_) => unreachable!("remapping preserva altura"),
+                        }
+                    }
+                    ChildArray::Internal(out)
+                }
+            };
+            Ok(Root::Internal(Arc::new(InternalNode {
+                height: node.height,
+                indexed_mask: node.indexed_mask,
+                summary: node.summary,
+                child_summaries: node.child_summaries.clone(),
+                children,
+            })))
+        }
+    }
 }
 
 fn append_leaf_with_seam_repair(

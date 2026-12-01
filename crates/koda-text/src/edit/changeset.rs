@@ -9,6 +9,7 @@ use compact_str::CompactString;
 
 use crate::layout::BufferSnapshot;
 use crate::marks::MarkTree;
+use crate::storage::{BackingStore, write_str_chunks_to_spill};
 use crate::tree::{ByteOffset, Point, PointUtf16, TextBuffer};
 
 use super::EditError;
@@ -77,6 +78,15 @@ impl SnapshotSlice {
             .buffer()
             .storage_arc()
             .map(|s| Arc::as_ptr(s) as usize)
+    }
+
+    /// Indica se esta fatia já é respaldada por um armazenamento de spill AEAD.
+    #[inline]
+    pub(crate) fn is_spill_backed(&self) -> bool {
+        self.snapshot
+            .buffer()
+            .storage_arc()
+            .is_some_and(|s| s.is_spill_storage())
     }
 
     /// Extrai o texto UTF-8 desta fatia em streaming de I/O posicional.
@@ -572,8 +582,8 @@ impl ChangeSet {
             .any(|op| matches!(op, Operation::InsertSlice(_)))
     }
 
-    /// Coleta em `out` os ponteiros opacos únicos de `Tier2Storage` retidos por
-    /// `InsertSlice` que difiram de `active_ptr`.
+    /// Coleta em `out` os ponteiros opacos únicos de `Tier2Storage` pré-save retidos
+    /// por `InsertSlice` que difiram de `active_ptr` (ignorando armazenamentos de spill AEAD).
     pub(crate) fn collect_presave_storage_ptrs(
         &self,
         active_ptr: Option<usize>,
@@ -581,6 +591,7 @@ impl ChangeSet {
     ) {
         for op in &self.ops {
             if let Operation::InsertSlice(slice) = op
+                && !slice.is_spill_backed()
                 && let Some(ptr) = slice.storage_ptr()
                 && Some(ptr) != active_ptr
                 && !out.contains(&ptr)
@@ -606,6 +617,9 @@ impl ChangeSet {
             let Operation::InsertSlice(slice) = op else {
                 continue;
             };
+            if slice.is_spill_backed() {
+                continue;
+            }
             let Some(ptr) = slice.storage_ptr() else {
                 continue;
             };
@@ -630,6 +644,62 @@ impl ChangeSet {
             }
         }
         all_detached
+    }
+
+    /// Indica se este [`ChangeSet`] contém payloads em RAM (ou pré-save) elegíveis
+    /// para transbordo para o [`BackingStore`].
+    #[must_use]
+    pub fn has_spillable_payloads(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            Operation::Insert(s) => s.is_heap_allocated(),
+            Operation::InsertSlice(slice) => {
+                slice.estimated_retained_bytes() > 0 || !slice.is_spill_backed()
+            }
+            Operation::Retain(_) | Operation::Delete(_) => false,
+        })
+    }
+
+    /// Transborda payloads residentes em RAM deste [`ChangeSet`] para frames de 64 KiB
+    /// cifrados no [`BackingStore`], retornando um [`ChangeSet`] equivalente cujas
+    /// inserções pesadas apontam diretamente para [`LeafNode::FilePieces`](crate::tree::node::LeafNode).
+    pub fn spill_to_store(&self, store: &Arc<BackingStore>) -> std::io::Result<Self> {
+        let mut builder = ChangeSetBuilder::with_capacity(self.ops.len());
+        for op in &self.ops {
+            match op {
+                Operation::Retain(n) => {
+                    builder.retain(*n);
+                }
+                Operation::Delete(n) => {
+                    builder.delete(*n);
+                }
+                Operation::Insert(s) => {
+                    if s.is_heap_allocated() {
+                        let stream = write_str_chunks_to_spill(store, [Ok(s.as_str())])?;
+                        let buf = TextBuffer::from_spill_stream(stream);
+                        let snap = Arc::new(BufferSnapshot::from_buffer(&buf, 0));
+                        builder.insert_slice(snap, 0..s.len());
+                    } else {
+                        builder.insert_compact(s.clone());
+                    }
+                }
+                Operation::InsertSlice(slice) => {
+                    if slice.estimated_retained_bytes() == 0 && slice.is_spill_backed() {
+                        builder.insert_slice(Arc::clone(&slice.snapshot), slice.range.clone());
+                    } else if slice.is_empty() {
+                        // Fatia vazia é no-op.
+                    } else {
+                        let chunks = slice.snapshot.buffer().try_chunks_in_range(
+                            ByteOffset(slice.range.start)..ByteOffset(slice.range.end),
+                        )?;
+                        let stream = write_str_chunks_to_spill(store, chunks)?;
+                        let buf = TextBuffer::from_spill_stream(stream);
+                        let snap = Arc::new(BufferSnapshot::from_buffer(&buf, 0));
+                        builder.insert_slice(snap, 0..slice.len());
+                    }
+                }
+            }
+        }
+        Ok(builder.finish())
     }
 
     /// Conta a quantidade de hunks (edições contíguas) contidos neste [`ChangeSet`].

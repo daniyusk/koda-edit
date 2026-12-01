@@ -198,6 +198,35 @@ pub enum InputEvent {
         /// Quantidade de ocorrências substituídas.
         replacement_count: usize,
     },
+    /// Conclusão assíncrona do transbordo de uma revisão fria do `History` para o `BackingStore`.
+    HistoryRevisionSpilled {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Identificador da revisão transbordada.
+        rev_id: koda_text::RevisionId,
+        /// Época validada contra coalescência concorrente.
+        spill_epoch: u64,
+        /// Transformação direta apontando para frames do `BackingStore`.
+        changes: ChangeSet,
+        /// Transformação inversa apontando para frames do `BackingStore`.
+        inverse: ChangeSet,
+    },
+    /// Conclusão assíncrona da promoção Tier 2 cifrada de um buffer `[untitled] > 64 MiB`.
+    UntitledPromoted {
+        /// Documento `[untitled]` promovido.
+        doc_id: DocumentId,
+        /// Revisão base capturada antes da serialização em background.
+        doc_rev: u64,
+        /// Novo buffer Tier 2 respaldado pelo `BackingStore` cifrado.
+        buffer: TextBuffer,
+    },
+    /// Falha recuperável no transbordo de histórico ou promoção `[untitled]`.
+    HistorySpillFailed {
+        /// Documento afetado.
+        doc_id: DocumentId,
+        /// Revisão que falhou (`None` quando a falha foi de promoção `[untitled]`).
+        rev_id: Option<koda_text::RevisionId>,
+    },
     /// Resultados filtrados (estágio 1 + estágio 2 `frizbee`) para Command Palette / Quick Open.
     PickerResults {
         /// Geração da consulta do picker.

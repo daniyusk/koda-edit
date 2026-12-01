@@ -16,6 +16,7 @@ mod lsp_worker;
 mod picker;
 mod plugin_worker;
 mod search_worker;
+mod spill_worker;
 mod syntax_worker;
 mod workspace_edit_worker;
 
@@ -58,6 +59,7 @@ use lsp_worker::{LspJob, run_lsp_bridge};
 use picker::{PickerJob, run_picker_worker};
 use plugin_worker::{PluginInvokeTask, PluginJob, run_plugin_worker};
 use search_worker::{SearchJob, run_search_worker};
+use spill_worker::{SpillJob, run_spill_worker};
 use syntax_worker::{SyntaxJob, run_syntax_worker};
 use workspace_edit_worker::{WorkspaceEditJob, run_workspace_edit_worker};
 
@@ -538,6 +540,28 @@ pub enum WorkerJob {
         /// Sessão encerrada.
         term_id: TermId,
     },
+    /// Transborda uma revisão fria do `History` para o `BackingStore` AEAD em background.
+    SpillHistoryRevision {
+        /// Documento dono da revisão.
+        doc_id: DocumentId,
+        /// Identificador da revisão no `History`.
+        rev_id: koda_text::RevisionId,
+        /// Época monotônica para proteger contra coalescência concorrente.
+        spill_epoch: u64,
+        /// Transformação direta.
+        changes: ChangeSet,
+        /// Transformação inversa.
+        inverse: ChangeSet,
+    },
+    /// Promove um buffer `[untitled] > 64 MiB` para armazenamento Tier 2 cifrado.
+    PromoteUntitledBuffer {
+        /// Documento `[untitled]` alvo.
+        doc_id: DocumentId,
+        /// Revisão base capturada no instante do snapshot.
+        doc_rev: u64,
+        /// Snapshot CoW `O(1)`.
+        snapshot: BufferSnapshot,
+    },
 }
 
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
@@ -886,6 +910,37 @@ pub enum WorkerEvent {
     },
     /// Resultado assíncrono de colagem externa do clipboard.
     ClipboardPasteReady(crate::ClipboardPasteResult),
+    /// Conclusão do transbordo de revisão fria do `History` para o `BackingStore`.
+    HistoryRevisionSpilled {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão transbordada.
+        rev_id: koda_text::RevisionId,
+        /// Época validada contra coalescência concorrente.
+        spill_epoch: u64,
+        /// Transformação direta apontando para frames do `BackingStore`.
+        changes: ChangeSet,
+        /// Transformação inversa apontando para frames do `BackingStore`.
+        inverse: ChangeSet,
+    },
+    /// Conclusão da promoção Tier 2 cifrada de um buffer `[untitled] > 64 MiB`.
+    UntitledPromoted {
+        /// Documento `[untitled]` promovido.
+        doc_id: DocumentId,
+        /// Revisão base capturada antes da promoção.
+        doc_rev: u64,
+        /// Novo buffer Tier 2 respaldado pelo `BackingStore`.
+        buffer: TextBuffer,
+    },
+    /// Falha recuperável no worker de spill (`History` ou promoção `[untitled]`).
+    HistorySpillFailed {
+        /// Documento afetado.
+        doc_id: DocumentId,
+        /// Revisão que falhou (`None` para promoção `[untitled]`).
+        rev_id: Option<koda_text::RevisionId>,
+        /// Mensagem descritiva do erro.
+        message: String,
+    },
     /// Erro de I/O ou watcher reportado de forma segura sem `panic`.
     IoError {
         /// Operação que falhou (`"open"`, `"reload"`, `"save"`, `"watch"`).
@@ -1028,6 +1083,7 @@ pub struct WorkerHub {
     git_slot: Mutex<GitLazyState>,
     file_tree_slot: Mutex<LazyWorkerSlot<FileTreeJob>>,
     term_slot: Mutex<LazyWorkerSlot<TermJob>>,
+    spill_slot: Mutex<LazyWorkerSlot<SpillJob>>,
     watch_ft_tx: SharedLazyTx<FileTreeJob>,
     watch_git_tx: SharedLazyTx<GitJob>,
     active_search_gen: Arc<AtomicU64>,
@@ -1105,6 +1161,7 @@ impl WorkerHub {
             git_slot: Mutex::new(GitLazyState::default()),
             file_tree_slot: Mutex::new(LazyWorkerSlot::default()),
             term_slot: Mutex::new(LazyWorkerSlot::default()),
+            spill_slot: Mutex::new(LazyWorkerSlot::default()),
             watch_ft_tx,
             watch_git_tx,
             active_search_gen,
@@ -1153,7 +1210,31 @@ impl WorkerHub {
         if self.term_slot.lock().is_ok_and(|g| g.is_spawned()) {
             count += 1;
         }
+        if self.spill_slot.lock().is_ok_and(|g| g.is_spawned()) {
+            count += 1;
+        }
         count
+    }
+
+    fn send_spill(&self, job: SpillJob) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut slot) = self.spill_slot.lock() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        if let Some(tx) = slot.ensure_spawned(|| {
+            let (tx, rx) = unbounded::<SpillJob>();
+            let handle = thread::Builder::new()
+                .name("koda-spill-worker".to_owned())
+                .spawn(move || run_spill_worker(rx, event_tx, wake))
+                .ok();
+            (tx, handle)
+        }) {
+            let _ = tx.send(job);
+        }
     }
 
     fn send_term(&self, job: TermJob, spawn_if_needed: bool) {
@@ -2050,6 +2131,32 @@ impl WorkerHub {
             WorkerJob::TermClose { term_id } => {
                 self.send_term(TermJob::Close { term_id }, false);
             }
+            WorkerJob::SpillHistoryRevision {
+                doc_id,
+                rev_id,
+                spill_epoch,
+                changes,
+                inverse,
+            } => {
+                self.send_spill(SpillJob::SpillHistoryRevision {
+                    doc_id,
+                    rev_id,
+                    spill_epoch,
+                    changes,
+                    inverse,
+                });
+            }
+            WorkerJob::PromoteUntitledBuffer {
+                doc_id,
+                doc_rev,
+                snapshot,
+            } => {
+                self.send_spill(SpillJob::PromoteUntitled {
+                    doc_id,
+                    doc_rev,
+                    snapshot,
+                });
+            }
             other => {
                 if let Some(ref tx) = self.io_tx {
                     let _ = tx.send(other);
@@ -2157,6 +2264,12 @@ impl WorkerHub {
             }
             s.handle.take()
         });
+        let spill_handle = self.spill_slot.lock().ok().and_then(|mut s| {
+            if let Some(tx) = s.tx.take() {
+                let _ = tx.send(SpillJob::Shutdown);
+            }
+            s.handle.take()
+        });
 
         for handle in self.io_threads.drain(..) {
             let _ = handle.join();
@@ -2175,6 +2288,7 @@ impl WorkerHub {
             git_handle,
             file_tree_handle,
             term_handle,
+            spill_handle,
         ]
         .into_iter()
         .flatten()

@@ -92,6 +92,8 @@ pub struct Revision {
     retained_bytes: usize,
     /// Estado de residência em RAM vs. elegibilidade para transbordo em disco.
     spill_state: SpillState,
+    /// Época monotônica incrementada em coalescência para invalidar spills em voo.
+    spill_epoch: u64,
 }
 
 impl Revision {
@@ -138,7 +140,22 @@ pub struct History {
     dynamic_budget: bool,
     total_retained_bytes: usize,
     pending_spill: Vec<RevisionId>,
+    spill_in_flight: HashSet<RevisionId>,
     max_inline_delete_bytes: usize,
+}
+
+/// Pacote de trabalho extraído de [`History`] para transbordo assíncrono em
+/// background para o [`BackingStore`](crate::storage::BackingStore).
+#[derive(Debug, Clone)]
+pub struct PendingSpillRevision {
+    /// Identificador da revisão a transbordar.
+    pub rev_id: RevisionId,
+    /// Época monotônica da revisão (protege contra coalescência concorrente).
+    pub spill_epoch: u64,
+    /// Transformação direta a transbordar.
+    pub changes: ChangeSet,
+    /// Transformação inversa a transbordar.
+    pub inverse: ChangeSet,
 }
 
 impl Default for History {
@@ -190,6 +207,7 @@ impl History {
             kind: EditKind::Other,
             retained_bytes: 0,
             spill_state: SpillState::InRam,
+            spill_epoch: 0,
         };
         let mut revisions = VecDeque::with_capacity(8);
         revisions.push_back(Some(root));
@@ -207,6 +225,7 @@ impl History {
             dynamic_budget: memory_budget_bytes >= DEFAULT_HISTORY_RAM_BUDGET,
             total_retained_bytes: 0,
             pending_spill: Vec::new(),
+            spill_in_flight: HashSet::new(),
             max_inline_delete_bytes: MAX_UNDO_INLINE_DELETE_BYTES,
         }
     }
@@ -404,6 +423,7 @@ impl History {
                 cur.selection_after = selection_after;
                 cur.timestamp = timestamp;
                 cur.spill_state = SpillState::InRam;
+                cur.spill_epoch = cur.spill_epoch.wrapping_add(1);
                 let new_b = compute_revision_retained_bytes(
                     &cur.changes,
                     &cur.inverse,
@@ -414,6 +434,7 @@ impl History {
                 (old_b, new_b)
             };
             self.pending_spill.retain(|&id| id != cur_id);
+            self.spill_in_flight.remove(&cur_id);
             self.total_retained_bytes = self
                 .total_retained_bytes
                 .saturating_sub(old_bytes)
@@ -445,6 +466,7 @@ impl History {
             kind,
             retained_bytes,
             spill_state: SpillState::InRam,
+            spill_epoch: 0,
         }));
         self.live_count += 1;
         self.total_retained_bytes = self.total_retained_bytes.saturating_add(retained_bytes);
@@ -853,6 +875,107 @@ impl History {
                 self.pending_spill.push(id);
             }
         }
+    }
+
+    /// Indica se há revisões em [`SpillState::PendingSpill`] ainda não despachadas
+    /// para o worker de spill em background.
+    #[inline]
+    pub fn has_unspilled_pending(&self) -> bool {
+        self.pending_spill
+            .iter()
+            .any(|id| !self.spill_in_flight.contains(id))
+    }
+
+    /// Extrai até `max_revs` revisões frias elegíveis para transbordo assíncrono,
+    /// marcando-as em voo para evitar despacho duplicado entre eventos.
+    pub fn next_pending_spill_batch(&mut self, max_revs: usize) -> Vec<PendingSpillRevision> {
+        if max_revs == 0 || self.pending_spill.is_empty() {
+            return Vec::new();
+        }
+        let mut batch = Vec::new();
+        let mut non_spillable = Vec::new();
+
+        for &id in &self.pending_spill {
+            if batch.len() >= max_revs {
+                break;
+            }
+            if self.spill_in_flight.contains(&id) {
+                continue;
+            }
+            let Some(rev) = self.revision(id) else {
+                non_spillable.push(id);
+                continue;
+            };
+            if rev.spill_state != SpillState::PendingSpill {
+                non_spillable.push(id);
+                continue;
+            }
+            if rev.changes.has_spillable_payloads() || rev.inverse.has_spillable_payloads() {
+                batch.push(PendingSpillRevision {
+                    rev_id: id,
+                    spill_epoch: rev.spill_epoch,
+                    changes: rev.changes.clone(),
+                    inverse: rev.inverse.clone(),
+                });
+                self.spill_in_flight.insert(id);
+            } else {
+                non_spillable.push(id);
+            }
+        }
+
+        if !non_spillable.is_empty() {
+            for id in &non_spillable {
+                if let Some(rev) = self.revision_mut(*id)
+                    && rev.spill_state == SpillState::PendingSpill
+                {
+                    rev.spill_state = SpillState::Spilled;
+                }
+            }
+            self.pending_spill.retain(|id| !non_spillable.contains(id));
+        }
+
+        batch
+    }
+
+    /// Aplica o resultado do worker de spill sobre `rev_id`, substituindo os
+    /// payloads em RAM por referências de frames do `BackingStore` se `spill_epoch`
+    /// ainda coincidir.
+    pub fn complete_spilled_revision(
+        &mut self,
+        rev_id: RevisionId,
+        spill_epoch: u64,
+        changes: ChangeSet,
+        inverse: ChangeSet,
+    ) -> bool {
+        self.spill_in_flight.remove(&rev_id);
+        let Some(rev) = self.revision_mut(rev_id) else {
+            return false;
+        };
+        if rev.spill_epoch != spill_epoch || rev.spill_state != SpillState::PendingSpill {
+            return false;
+        }
+        let old_bytes = rev.retained_bytes;
+        rev.changes = changes;
+        rev.inverse = inverse;
+        let new_bytes = compute_revision_retained_bytes(
+            &rev.changes,
+            &rev.inverse,
+            &rev.selection_before,
+            &rev.selection_after,
+        );
+        rev.retained_bytes = new_bytes;
+        rev.spill_state = SpillState::Spilled;
+        self.pending_spill.retain(|&id| id != rev_id);
+        self.total_retained_bytes = self
+            .total_retained_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        true
+    }
+
+    /// Libera a marcação em voo de `rev_id` após falha recuperável no worker de spill.
+    pub fn fail_spilled_revision(&mut self, rev_id: RevisionId) {
+        self.spill_in_flight.remove(&rev_id);
     }
 }
 
@@ -1269,5 +1392,90 @@ mod tests {
         history.undo(&mut g2).unwrap().expect("undo rev 2");
         history.undo(&mut g2).unwrap().expect("undo rev 1");
         assert_eq!(g2.len(), full.len());
+    }
+
+    #[test]
+    fn sub_millisecond_undo_of_over_128mib_spilled_revision_reintroduces_file_pieces() {
+        use crate::storage::BackingStore;
+
+        // 1. Cria buffer Tier 1 de ~130 MiB (> 128 MiB).
+        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+        let repeat_count = (130 * 1024 * 1024) / line.len();
+        let big = line.repeat(repeat_count);
+        let original_len = big.len();
+        assert!(original_len > 128 * 1024 * 1024);
+
+        let mut buf = TextBuffer::from_str(&big);
+        drop(big);
+
+        let mut sel = SelectionSet::single(crate::edit::Range::new(
+            ByteOffset::ZERO,
+            ByteOffset(original_len),
+        ));
+        let mut history = History::new(sel.clone());
+        history.update_doc_inline_bytes(buf.summary().inline_bytes);
+
+        // 2. Deleta > 128 MiB deixando apenas "tail"; excede orçamento de 64 MiB -> PendingSpill.
+        let tx = Transaction::replace_selection(&buf, &sel, "tail").expect("tx");
+        tx.apply(&mut buf, &mut sel, Some(&mut history)).expect("apply");
+        assert_eq!(buf.to_string(), "tail");
+        assert!(history.has_unspilled_pending());
+
+        // 3. Simula spill worker gravando no BackingStore AEAD em frames de 64 KiB.
+        let store = Arc::new(BackingStore::new().expect("BackingStore::new"));
+        let jobs = history.next_pending_spill_batch(8);
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        let spilled_chg = job.changes.spill_to_store(&store).expect("spill changes");
+        let spilled_inv = job.inverse.spill_to_store(&store).expect("spill inverse");
+        assert!(history.complete_spilled_revision(
+            job.rev_id,
+            job.spill_epoch,
+            spilled_chg,
+            spilled_inv
+        ));
+        let rev = history.revision(job.rev_id).expect("rev");
+        assert_eq!(rev.spill_state(), SpillState::Spilled);
+        assert!(
+            rev.retained_bytes() < 4096,
+            "revisão despejada deve reter < 4 KiB em RAM, reteve {} B",
+            rev.retained_bytes()
+        );
+
+        // 4. Ctrl+Z reintroduz diretamente como LeafNode::FilePieces apontando para BackingStore.
+        let t0 = Instant::now();
+        history.undo(&mut buf).expect("undo").expect("outcome");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(buf.len(), original_len);
+        assert_eq!(buf.summary().inline_bytes, 0);
+        let (inline_leaves, file_pieces) = buf.tier_counts();
+        assert_eq!(inline_leaves, 0);
+        assert!(file_pieces > 1000);
+        assert_eq!(
+            buf.storage_arc().expect("spill storage").cache_stats().misses,
+            0,
+            "Undo não deve descomprimir frames durante a restauração na B+ Tree"
+        );
+        // Em debug no Windows pode variar um pouco, mas sem descompressão de 130 MiB
+        // deve ser muito abaixo de qualquer leitura integral (< 50 ms em debug, < 1 ms release).
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "Undo demorou {elapsed:?} (deveria ser sub-milissegundo sem descompressão)"
+        );
+
+        // 5. Leitura pontual decodifica sob demanda apenas o frame alcançado.
+        let mut head = String::new();
+        for chunk in buf
+            .try_chunks_in_range(ByteOffset::ZERO..ByteOffset(line.len()))
+            .expect("chunks in range")
+        {
+            head.push_str(chunk.expect("chunk").as_str());
+        }
+        assert_eq!(head, line);
+        assert_eq!(
+            buf.storage_arc().expect("spill storage").cache_stats().misses,
+            1
+        );
     }
 }

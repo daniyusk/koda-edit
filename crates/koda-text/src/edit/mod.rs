@@ -23,7 +23,7 @@ pub use changeset::{
 };
 pub use history::{
     DEFAULT_COALESCE_WINDOW, DEFAULT_HISTORY_BUDGET_BYTES, DEFAULT_HISTORY_RAM_BUDGET, EditKind,
-    History, Revision, RevisionId, SpillState, UndoRedoOutcome,
+    History, PendingSpillRevision, Revision, RevisionId, SpillState, UndoRedoOutcome,
 };
 pub use selection::{Direction, Range, SelectionSet};
 pub use transaction::{Transaction, TransactionResult};

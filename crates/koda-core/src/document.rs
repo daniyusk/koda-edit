@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use compact_str::CompactString;
 use koda_text::{
     BufferSnapshot, BulkApplyResult, ChangeSet, EditError, FoldCandidate, FoldSnapshot, History,
-    IndexingProgress, InlayMap, MARK_LAYER_SNIPPET_TABSTOPS, MarkError, MarkTree, PluginId,
-    RevisionId, SelectionSet, TextBuffer, Transaction, TransactionResult, UndoRedoOutcome,
-    apply_bulk_changeset,
+    IndexingProgress, InlayMap, MARK_LAYER_SNIPPET_TABSTOPS, MarkError, MarkTree,
+    PendingSpillRevision, PluginId, RevisionId, SelectionSet, TIER2_THRESHOLD_BYTES, TextBuffer,
+    Transaction, TransactionResult, UndoRedoOutcome, apply_bulk_changeset,
 };
 
 use crate::arena::DocumentId;
@@ -127,6 +127,8 @@ pub struct Document {
     modified: bool,
     saved_history_rev: Option<RevisionId>,
     pending_saves: Vec<(u64, RevisionId)>,
+    untitled_promotion_in_flight: Option<u64>,
+    pending_untitled_promotions: Vec<(u64, RevisionId)>,
     indexing_state: Tier2IndexingState,
     syntax_mode: SyntaxMode,
     git_hunks: Option<GitHunkIndex>,
@@ -165,6 +167,8 @@ impl Document {
             modified: false,
             saved_history_rev: Some(RevisionId::ROOT),
             pending_saves: Vec::new(),
+            untitled_promotion_in_flight: None,
+            pending_untitled_promotions: Vec::new(),
             indexing_state,
             syntax_mode: SyntaxMode::Plain,
             git_hunks: None,
@@ -559,7 +563,12 @@ impl Document {
 
     /// Atualiza o caminho em disco associado ao documento.
     #[inline]
+    /// Atualiza o caminho em disco associado ao documento (ex.: `Save As`).
     pub fn set_path(&mut self, path: Option<PathBuf>) {
+        if path.is_some() {
+            self.untitled_promotion_in_flight = None;
+            self.pending_untitled_promotions.clear();
+        }
         self.path = path;
     }
 
@@ -910,6 +919,8 @@ impl Document {
         self.lsp_version = self.lsp_version.saturating_add(1);
         self.saved_history_rev = Some(RevisionId::ROOT);
         self.pending_saves.clear();
+        self.untitled_promotion_in_flight = None;
+        self.pending_untitled_promotions.clear();
         self.modified = false;
         self.git_hunks = None;
         self.inline_blame = None;
@@ -975,6 +986,8 @@ impl Document {
         self.lsp_version = self.lsp_version.saturating_add(1);
         self.saved_history_rev = None;
         self.pending_saves.clear();
+        self.untitled_promotion_in_flight = None;
+        self.pending_untitled_promotions.clear();
         self.modified = true;
         self.git_hunks = None;
         self.inline_blame = None;
@@ -1025,6 +1038,125 @@ impl Document {
     #[inline]
     fn refresh_modified_from_history(&mut self) {
         self.modified = self.saved_history_rev != Some(self.history.current_revision());
+    }
+
+    /// Indica se este documento `[untitled]` excedeu `TIER2_THRESHOLD_BYTES` (64 MiB)
+    /// de `inline_bytes` e deve ser promovido em background para Tier 2 cifrado.
+    #[inline]
+    #[must_use]
+    pub fn needs_untitled_promotion(&self) -> bool {
+        self.path.is_none()
+            && self.untitled_promotion_in_flight.is_none()
+            && self.buffer.summary().inline_bytes > TIER2_THRESHOLD_BYTES as u64
+    }
+
+    /// Captura snapshot CoW `O(1)` e registra a revisão atual para promoção
+    /// assíncrona de `[untitled] > 64 MiB` com rebase seguro de edições concorrentes.
+    pub fn begin_untitled_promotion(&mut self) -> (BufferSnapshot, u64) {
+        self.history.break_coalesce();
+        let rev = self.revision;
+        let hist_rev = self.history.current_revision();
+        if self.pending_untitled_promotions.len() >= 16 {
+            let excess = self.pending_untitled_promotions.len() - 15;
+            self.pending_untitled_promotions.drain(..excess);
+        }
+        self.untitled_promotion_in_flight = Some(rev);
+        self.pending_untitled_promotions.push((rev, hist_rev));
+        (self.snapshot(), rev)
+    }
+
+    /// Conclui a promoção Tier 2 cifrada de `[untitled]`, reaplicando eventuais
+    /// edições concorrentes ocorridas durante o trabalho em background.
+    pub fn apply_untitled_promoted(&mut self, promoted_rev: u64, mut promoted_buffer: TextBuffer) -> bool {
+        self.untitled_promotion_in_flight = None;
+        let from_hrev = self
+            .pending_untitled_promotions
+            .iter()
+            .rposition(|&(r, _)| r == promoted_rev)
+            .map(|idx| {
+                let (_, hrev) = self.pending_untitled_promotions[idx];
+                self.pending_untitled_promotions.drain(..=idx);
+                hrev
+            })
+            .or_else(|| (self.revision == promoted_rev).then(|| self.history.current_revision()));
+
+        if self.path.is_some() {
+            return false;
+        }
+
+        let rebased_ok = if self.revision == promoted_rev {
+            promoted_buffer
+                .summary()
+                .same_text_metrics(&self.buffer.summary())
+        } else if let Some(from_hrev) = from_hrev {
+            let cur_hrev = self.history.current_revision();
+            match self.history.path_changes_between(from_hrev, cur_hrev) {
+                Ok(changesets) => {
+                    let mut ok = true;
+                    for cs in changesets {
+                        if cs.apply(&mut promoted_buffer).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok && promoted_buffer
+                        .summary()
+                        .same_text_metrics(&self.buffer.summary())
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
+        if rebased_ok {
+            self.buffer = promoted_buffer;
+            self.indexing_state = Tier2IndexingState::from_buffer(&self.buffer);
+            self.history
+                .update_doc_inline_bytes(self.buffer.summary().inline_bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Libera o estado em voo caso a promoção de `[untitled]` falhe no worker.
+    pub fn fail_untitled_promotion(&mut self) {
+        self.untitled_promotion_in_flight = None;
+    }
+
+    /// Indica se o [`History`] deste documento possui revisões frias aguardando spill.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_history_spill(&self) -> bool {
+        self.history.has_unspilled_pending()
+    }
+
+    /// Ajusta o orçamento de RAM retida pelo [`History`] (útil para testes e tuning).
+    pub fn set_history_memory_budget_bytes(&mut self, budget_bytes: usize) {
+        self.history.set_memory_budget_bytes(budget_bytes);
+    }
+
+    /// Extrai lote de revisões frias elegíveis para transbordo assíncrono em disco.
+    pub fn take_pending_history_spill_jobs(&mut self, max_revs: usize) -> Vec<PendingSpillRevision> {
+        self.history.next_pending_spill_batch(max_revs)
+    }
+
+    /// Aplica o resultado do transbordo assíncrono de uma revisão do [`History`].
+    pub fn apply_spilled_history_revision(
+        &mut self,
+        rev_id: RevisionId,
+        spill_epoch: u64,
+        changes: ChangeSet,
+        inverse: ChangeSet,
+    ) -> bool {
+        self.history
+            .complete_spilled_revision(rev_id, spill_epoch, changes, inverse)
+    }
+
+    /// Libera marcação em voo após erro recuperável no spill da revisão `rev_id`.
+    pub fn fail_spilled_history_revision(&mut self, rev_id: RevisionId) {
+        self.history.fail_spilled_revision(rev_id);
     }
 }
 

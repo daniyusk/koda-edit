@@ -13,8 +13,10 @@ pub mod spill;
 
 use core::fmt;
 use core::ops::{Deref, Range};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::tree::node::FilePiece;
@@ -316,6 +318,8 @@ impl Drop for TempFileGuard {
     }
 }
 
+static NEXT_STORAGE_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 struct RegisteredFile {
     reader: Arc<dyn PositionalReader>,
@@ -326,8 +330,11 @@ struct RegisteredFile {
 /// [`LruPageCache`] limitado em bytes e tabela compartilhada de indexação.
 #[derive(Debug)]
 pub struct Tier2Storage {
+    storage_id: u64,
+    is_spill_storage: bool,
     cache: LruPageCache,
     files: RwLock<Vec<RegisteredFile>>,
+    imported_files: RwLock<HashMap<(u64, u32), FileId>>,
     /// IMPORTANTE: deve ser o último campo para que `files` feche os handles `File`
     /// antes da execução de [`TempFileGuard::drop`] (obrigatório no Windows).
     temp_guard: OnceLock<TempFileGuard>,
@@ -343,10 +350,37 @@ impl Tier2Storage {
     /// Cria um [`Tier2Storage`] com o orçamento especificado para o [`LruPageCache`].
     pub fn new(cache_budget_bytes: usize) -> Self {
         Self {
+            storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
+            is_spill_storage: false,
             cache: LruPageCache::new(cache_budget_bytes),
             files: RwLock::new(Vec::new()),
+            imported_files: RwLock::new(HashMap::new()),
             temp_guard: OnceLock::new(),
         }
+    }
+
+    /// Cria um [`Tier2Storage`] dedicado a fluxos cifrados do [`BackingStore`].
+    pub fn new_spill(cache_budget_bytes: usize) -> Self {
+        Self {
+            storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
+            is_spill_storage: true,
+            cache: LruPageCache::new(cache_budget_bytes),
+            files: RwLock::new(Vec::new()),
+            imported_files: RwLock::new(HashMap::new()),
+            temp_guard: OnceLock::new(),
+        }
+    }
+
+    /// Identificador monotônico único desta instância de [`Tier2Storage`].
+    #[inline]
+    pub const fn storage_id(&self) -> u64 {
+        self.storage_id
+    }
+
+    /// Indica se este armazenamento foi criado para respaldar fluxos de spill AEAD.
+    #[inline]
+    pub const fn is_spill_storage(&self) -> bool {
+        self.is_spill_storage
     }
 
     /// Anexa uma [`TempFileGuard`] RAII para remover automaticamente o arquivo
@@ -396,6 +430,50 @@ impl Tier2Storage {
             index_state,
         });
         id
+    }
+
+    /// Importa um leitor de spill de `src` para este [`Tier2Storage`], mantendo
+    /// mapeamento estável `(src.storage_id, src_file_id) -> local_file_id` para
+    /// preservar o `LruPageCache` quente em Undo/Redo repetidos.
+    pub(crate) fn import_reader_from(
+        &self,
+        src: &Tier2Storage,
+        src_file_id: FileId,
+    ) -> io::Result<FileId> {
+        if self.storage_id == src.storage_id {
+            return Ok(src_file_id);
+        }
+        let key = (src.storage_id, src_file_id.0);
+        if let Some(&existing) = self
+            .imported_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(existing);
+        }
+
+        let (reader, index_state) = {
+            let guard = src.files.read().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get(src_file_id.0 as usize).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("FileId({}) não registrado no Tier2Storage de origem", src_file_id.0),
+                )
+            })?;
+            (Arc::clone(&entry.reader), entry.index_state.clone())
+        };
+
+        let mut imported = self
+            .imported_files
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&existing) = imported.get(&key) {
+            return Ok(existing);
+        }
+        let local_id = self.register_reader(reader, index_state);
+        imported.insert(key, local_id);
+        Ok(local_id)
     }
 
     /// Obtém o leitor posicional registrado para `file_id` (sem tocar no [`LruPageCache`]).

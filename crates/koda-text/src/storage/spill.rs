@@ -592,15 +592,16 @@ pub struct SpilledTextStream {
     pub pieces: Vec<SpillPieceTemplate>,
 }
 
-/// Grava um fluxo de fatias `&str` UTF-8 no [`BackingStore`] em frames de 64 KiB,
-/// particionando peças em fronteiras UTF-8 / não-`\r\n` e pré-calculando
+/// Grava um fluxo de fatias UTF-8 (`AsRef<str>`) no [`BackingStore`] em frames de
+/// 64 KiB, particionando peças em fronteiras UTF-8 / não-`\r\n` e pré-calculando
 /// [`PieceSummary`] em passagem única sem alocação contígua do texto inteiro.
-pub fn write_str_chunks_to_spill<'a, I>(
+pub fn write_str_chunks_to_spill<I, S>(
     store: &Arc<BackingStore>,
     chunks: I,
 ) -> io::Result<SpilledTextStream>
 where
-    I: IntoIterator<Item = io::Result<&'a str>>,
+    I: IntoIterator<Item = io::Result<S>>,
+    S: AsRef<str>,
 {
     let mut frame_buf = Vec::with_capacity(SPILL_FRAME_SIZE_BYTES);
     let mut frames = Vec::new();
@@ -611,10 +612,11 @@ where
 
     for chunk_res in chunks {
         let chunk = chunk_res?;
-        if chunk.is_empty() {
+        let s = chunk.as_ref();
+        if s.is_empty() {
             continue;
         }
-        let mut bytes = chunk.as_bytes();
+        let mut bytes = s.as_bytes();
         while !bytes.is_empty() {
             // 1. Alimenta `frame_buf` até 64 KiB e despeja frames completos no BackingStore.
             let frame_space = SPILL_FRAME_SIZE_BYTES - frame_buf.len();

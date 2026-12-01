@@ -1359,6 +1359,43 @@ impl EditorCore {
                     )));
                 }
             }
+            InputEvent::HistoryRevisionSpilled {
+                doc_id,
+                rev_id,
+                spill_epoch,
+                changes,
+                inverse,
+            } => {
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    let _ = doc.apply_spilled_history_revision(
+                        rev_id,
+                        spill_epoch,
+                        changes,
+                        inverse,
+                    );
+                }
+            }
+            InputEvent::UntitledPromoted {
+                doc_id,
+                doc_rev,
+                buffer,
+            } => {
+                let promoted = self
+                    .workspace
+                    .document_mut(doc_id)
+                    .is_some_and(|doc| doc.apply_untitled_promoted(doc_rev, buffer));
+                if promoted {
+                    self.workspace.refresh_views_for_indexing(doc_id);
+                }
+            }
+            InputEvent::HistorySpillFailed { doc_id, rev_id } => {
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    match rev_id {
+                        Some(id) => doc.fail_spilled_history_revision(id),
+                        None => doc.fail_untitled_promotion(),
+                    }
+                }
+            }
             InputEvent::PickerResults {
                 generation,
                 kind,
@@ -1776,8 +1813,33 @@ impl EditorCore {
             self.maybe_request_inline_blame(&mut effects);
         }
         self.drain_pending_terminal_resizes(&mut effects);
+        self.emit_pending_spill_and_promotion_effects(&mut effects);
 
         effects
+    }
+
+    fn emit_pending_spill_and_promotion_effects(&mut self, effects: &mut Vec<CoreEffect>) {
+        for (doc_id, doc) in self.workspace.documents_mut().iter_mut() {
+            if doc.needs_untitled_promotion() {
+                let (snapshot, doc_rev) = doc.begin_untitled_promotion();
+                effects.push(CoreEffect::PromoteUntitledBuffer {
+                    doc_id,
+                    doc_rev,
+                    snapshot,
+                });
+            }
+            if doc.has_pending_history_spill() {
+                for job in doc.take_pending_history_spill_jobs(8) {
+                    effects.push(CoreEffect::SpillHistoryRevision {
+                        doc_id,
+                        rev_id: job.rev_id,
+                        spill_epoch: job.spill_epoch,
+                        changes: job.changes,
+                        inverse: job.inverse,
+                    });
+                }
+            }
+        }
     }
 
     /// Sincroniza na raiz local o progresso publicado pelos indexadores Tier 2

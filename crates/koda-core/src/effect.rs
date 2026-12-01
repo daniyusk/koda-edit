@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use koda_text::{BufferSnapshot, PluginId, PluginMarkSpec, TextEditEvent};
+use koda_text::{BufferSnapshot, ChangeSet, PluginId, PluginMarkSpec, RevisionId, TextEditEvent};
 
 /// Limiar em bytes até o qual cópias para o clipboard são materializadas inline
 /// em [`CompactString`] sem reter um [`BufferSnapshot`] (`4 KiB`).
@@ -814,5 +814,29 @@ pub enum CoreEffect {
         path: PathBuf,
         /// Indica se o `SidebarDock` deve permanecer/ficar visível.
         open_sidebar: bool,
+    },
+    /// Solicita ao worker de spill transbordar payloads frios de uma revisão do
+    /// `History` para o `BackingStore` AEAD em frames de 64 KiB.
+    SpillHistoryRevision {
+        /// Documento dono da revisão.
+        doc_id: DocumentId,
+        /// Identificador da revisão no `History`.
+        rev_id: RevisionId,
+        /// Época monotônica para descartar resultados após coalescência concorrente.
+        spill_epoch: u64,
+        /// Transformação direta a transbordar.
+        changes: ChangeSet,
+        /// Transformação inversa a transbordar.
+        inverse: ChangeSet,
+    },
+    /// Solicita ao worker de spill promover um buffer `[untitled] > 64 MiB` para
+    /// arquivo temporário Tier 2 cifrado no `BackingStore`.
+    PromoteUntitledBuffer {
+        /// Documento `[untitled]` a promover.
+        doc_id: DocumentId,
+        /// Revisão monotônica no instante da captura do snapshot.
+        doc_rev: u64,
+        /// Snapshot CoW `O(1)` do conteúdo a gravar.
+        snapshot: BufferSnapshot,
     },
 }

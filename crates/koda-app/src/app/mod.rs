@@ -983,6 +983,32 @@ impl KodaApp {
                         open_sidebar,
                     });
                 }
+                CoreEffect::SpillHistoryRevision {
+                    doc_id,
+                    rev_id,
+                    spill_epoch,
+                    changes,
+                    inverse,
+                } => {
+                    self.workers.submit(WorkerJob::SpillHistoryRevision {
+                        doc_id,
+                        rev_id,
+                        spill_epoch,
+                        changes,
+                        inverse,
+                    });
+                }
+                CoreEffect::PromoteUntitledBuffer {
+                    doc_id,
+                    doc_rev,
+                    snapshot,
+                } => {
+                    self.workers.submit(WorkerJob::PromoteUntitledBuffer {
+                        doc_id,
+                        doc_rev,
+                        snapshot,
+                    });
+                }
             }
         }
     }
@@ -1576,6 +1602,49 @@ impl KodaApp {
                         self.dirty |= DirtyFlags::CONTENT;
                     }
                 },
+                WorkerEvent::HistoryRevisionSpilled {
+                    doc_id,
+                    rev_id,
+                    spill_epoch,
+                    changes,
+                    inverse,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::HistoryRevisionSpilled {
+                            doc_id,
+                            rev_id,
+                            spill_epoch,
+                            changes,
+                            inverse,
+                        },
+                        DirtyFlags::empty(),
+                    );
+                }
+                WorkerEvent::UntitledPromoted {
+                    doc_id,
+                    doc_rev,
+                    buffer,
+                } => {
+                    self.dispatch_core_event(
+                        InputEvent::UntitledPromoted {
+                            doc_id,
+                            doc_rev,
+                            buffer,
+                        },
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+                    );
+                }
+                WorkerEvent::HistorySpillFailed {
+                    doc_id,
+                    rev_id,
+                    message,
+                } => {
+                    eprintln!("koda: falha no spill do documento {:?}: {message}", doc_id);
+                    self.dispatch_core_event(
+                        InputEvent::HistorySpillFailed { doc_id, rev_id },
+                        DirtyFlags::empty(),
+                    );
+                }
                 WorkerEvent::IoError {
                     operation,
                     path,

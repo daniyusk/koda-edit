@@ -42,6 +42,10 @@ pub const DEFAULT_WORKER_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Tamanho do buffer reutilizável para abertura Tier 1 em streaming (2 MiB).
 const TIER1_STREAM_BUF_BYTES: usize = 2 * 1024 * 1024;
 
+/// Callback notificador chamado pelo [`BackgroundIndexer`] a cada lote publicado
+/// e na conclusão da indexação em background (modelo *push* sem polling).
+pub type IndexingNotifier = Arc<dyn Fn() + Send + Sync>;
+
 /// Configurações de abertura Dual-Tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenConfig {
@@ -299,11 +303,21 @@ pub fn open_temp_file_with_config(
     guard: TempFileGuard,
     config: OpenConfig,
 ) -> io::Result<TextBuffer> {
+    open_temp_file_with_notifier(guard, config, None)
+}
+
+/// Variante de [`open_temp_file_with_config`] que anexa um [`IndexingNotifier`]
+/// para notificações *push* de progresso e conclusão do indexador Tier 2.
+pub fn open_temp_file_with_notifier(
+    guard: TempFileGuard,
+    config: OpenConfig,
+    notifier: Option<IndexingNotifier>,
+) -> io::Result<TextBuffer> {
     let path = guard
         .path()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TempFileGuard já desarmada"))?
         .to_path_buf();
-    let buffer = open_file_with_config(&path, config)?;
+    let buffer = open_file_with_notifier(&path, config, notifier)?;
     if let Some(storage) = buffer.storage() {
         storage.attach_temp_guard(guard);
     } else {
@@ -319,8 +333,18 @@ pub fn open_file(path: impl AsRef<Path>) -> io::Result<TextBuffer> {
 
 /// Abre um arquivo do sistema de arquivos com [`OpenConfig`] customizada.
 pub fn open_file_with_config(path: impl AsRef<Path>, config: OpenConfig) -> io::Result<TextBuffer> {
+    open_file_with_notifier(path, config, None)
+}
+
+/// Abre um arquivo do sistema de arquivos com [`OpenConfig`] e [`IndexingNotifier`]
+/// opcional para notificações *push* de progresso e conclusão do indexador Tier 2.
+pub fn open_file_with_notifier(
+    path: impl AsRef<Path>,
+    config: OpenConfig,
+    notifier: Option<IndexingNotifier>,
+) -> io::Result<TextBuffer> {
     let reader = Arc::new(OsFileReader::open(path)?);
-    open_reader_with_config(reader, config)
+    open_reader_with_notifier(reader, config, notifier)
 }
 
 /// Abre qualquer [`PositionalReader`] aplicando a arquitetura Dual-Tier:
@@ -331,6 +355,16 @@ pub fn open_file_with_config(path: impl AsRef<Path>, config: OpenConfig) -> io::
 pub fn open_reader_with_config(
     reader: Arc<dyn PositionalReader>,
     config: OpenConfig,
+) -> io::Result<TextBuffer> {
+    open_reader_with_notifier(reader, config, None)
+}
+
+/// Variante de [`open_reader_with_config`] com [`IndexingNotifier`] opcional para
+/// emissão *push* de progresso e conclusão do indexador em background.
+pub fn open_reader_with_notifier(
+    reader: Arc<dyn PositionalReader>,
+    config: OpenConfig,
+    notifier: Option<IndexingNotifier>,
 ) -> io::Result<TextBuffer> {
     let file_len = reader.byte_len()?;
 
@@ -423,6 +457,7 @@ pub fn open_reader_with_config(
                 leaves_meta,
                 sync_indexed_count,
                 batch_budget,
+                notifier,
             );
         });
 
@@ -674,6 +709,7 @@ fn run_background_indexer(
     leaves_meta: Vec<InitialLeafMeta>,
     sync_indexed_count: usize,
     batch_budget: usize,
+    notifier: Option<IndexingNotifier>,
 ) {
     let result = background_index_loop(
         &shared,
@@ -685,6 +721,7 @@ fn run_background_indexer(
         &leaves_meta,
         sync_indexed_count,
         batch_budget,
+        notifier.as_ref(),
     );
 
     // Libera explicitamente `reader` ANTES de `storage_keepalive` para que, se o
@@ -697,15 +734,23 @@ fn run_background_indexer(
     drop(reader);
     drop(storage_keepalive);
 
-    let mut done = shared
-        .done_state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Err(err) = result {
-        done.error = Some(err);
+    {
+        let mut done = shared
+            .done_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = result {
+            done.error = Some(err);
+        }
+        done.finished = true;
+        shared.done_condvar.notify_all();
     }
-    done.finished = true;
-    shared.done_condvar.notify_all();
+
+    if !shared.cancelled.load(Ordering::Acquire)
+        && let Some(notify) = notifier
+    {
+        notify();
+    }
 }
 
 #[expect(
@@ -722,6 +767,7 @@ fn background_index_loop(
     leaves_meta: &[InitialLeafMeta],
     sync_indexed_count: usize,
     batch_budget: usize,
+    notifier: Option<&IndexingNotifier>,
 ) -> io::Result<()> {
     // Encontra a primeira folha que ainda possui alguma peça não indexada.
     let mut leaf_idx = leaves_meta
@@ -847,6 +893,11 @@ fn background_index_loop(
         shared
             .indexed_pieces
             .store(indexed_so_far, Ordering::Release);
+        if !shared.cancelled.load(Ordering::Acquire)
+            && let Some(notify) = notifier
+        {
+            notify();
+        }
 
         leaf_idx = batch_leaf_end;
     }

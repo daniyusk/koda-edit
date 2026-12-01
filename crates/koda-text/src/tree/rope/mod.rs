@@ -30,8 +30,10 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::storage::loader::{
-    BackgroundIndexer, IndexingObserver, IndexingProgress, OpenConfig, open_file_with_config,
-    open_reader_with_config, open_temp_file_with_config, pack_pieces_into_leaves,
+    BackgroundIndexer, IndexingNotifier, IndexingObserver, IndexingProgress, OpenConfig,
+    open_file_with_config, open_file_with_notifier, open_reader_with_config,
+    open_reader_with_notifier, open_temp_file_with_config, open_temp_file_with_notifier,
+    pack_pieces_into_leaves,
 };
 use crate::storage::reader::PositionalReader;
 use crate::storage::{
@@ -278,6 +280,16 @@ impl TextBuffer {
         open_file_with_config(path, config)
     }
 
+    /// Abre um arquivo do disco com [`OpenConfig`] e [`IndexingNotifier`] opcional
+    /// para notificações *push* de progresso e conclusão do indexador Tier 2.
+    pub fn open_file_with_notifier(
+        path: impl AsRef<Path>,
+        config: OpenConfig,
+        notifier: Option<IndexingNotifier>,
+    ) -> io::Result<Self> {
+        open_file_with_notifier(path, config, notifier)
+    }
+
     /// Abre um arquivo temporário gerenciado por [`TempFileGuard`] usando configuração padrão.
     pub fn open_temp_file(guard: TempFileGuard) -> io::Result<Self> {
         open_temp_file_with_config(guard, OpenConfig::default())
@@ -291,6 +303,16 @@ impl TextBuffer {
         open_temp_file_with_config(guard, config)
     }
 
+    /// Abre um arquivo temporário gerenciado por [`TempFileGuard`] com [`OpenConfig`] e
+    /// [`IndexingNotifier`] opcional para notificações *push* do indexador Tier 2.
+    pub fn open_temp_file_with_notifier(
+        guard: TempFileGuard,
+        config: OpenConfig,
+        notifier: Option<IndexingNotifier>,
+    ) -> io::Result<Self> {
+        open_temp_file_with_notifier(guard, config, notifier)
+    }
+
     /// Abre qualquer [`PositionalReader`] (arquivo em disco, `MemoryReader` ou mock)
     /// com [`OpenConfig`] customizada.
     pub fn open_reader(
@@ -298,6 +320,16 @@ impl TextBuffer {
         config: OpenConfig,
     ) -> io::Result<Self> {
         open_reader_with_config(reader, config)
+    }
+
+    /// Abre qualquer [`PositionalReader`] com [`OpenConfig`] e [`IndexingNotifier`]
+    /// opcional para notificações *push* do indexador Tier 2.
+    pub fn open_reader_with_notifier(
+        reader: Arc<dyn PositionalReader>,
+        config: OpenConfig,
+        notifier: Option<IndexingNotifier>,
+    ) -> io::Result<Self> {
+        open_reader_with_notifier(reader, config, notifier)
     }
 
     /// Constrói um [`TextBuffer`] Tier 2 100% indexado a partir de um fluxo

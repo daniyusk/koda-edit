@@ -16,7 +16,7 @@ use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
 use koda_core::DocumentId;
 use koda_text::{
-    BufferSnapshot, ByteOffset, MatchSpan, SearchCancel, SearchOptions, SearchQuery,
+    BufferSnapshot, ByteOffset, MatchSpan, OpenConfig, SearchCancel, SearchOptions, SearchQuery,
     TempFileGuard, TextBuffer, build_replace_all_changeset, stream_replace_all_to_writer,
 };
 
@@ -25,6 +25,7 @@ static REPLACE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::CoalescedWaker;
 use crate::workers::WorkerEvent;
+use crate::workers::io_worker::make_indexing_notifier;
 
 /// Tamanho da janela de streaming para envio progressivo de matches em arquivos grandes (16 MiB).
 const STREAM_SEARCH_WINDOW_BYTES: usize = 16 * 1024 * 1024;
@@ -444,7 +445,11 @@ fn execute_replace_all(
             // `temp_guard` apaga automaticamente o arquivo ao sair de escopo.
             drop(temp_guard);
         }
-        Ok(replacement_count) => match TextBuffer::open_temp_file(temp_guard) {
+        Ok(replacement_count) => match TextBuffer::open_temp_file_with_notifier(
+            temp_guard,
+            OpenConfig::default(),
+            Some(make_indexing_notifier(event_tx.clone(), wake.clone())),
+        ) {
             Ok(new_buffer) => {
                 let _ = event_tx.send(WorkerEvent::ReplaceAllStreamed {
                     generation,

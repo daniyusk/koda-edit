@@ -1,0 +1,222 @@
+//! Workers de I/O síncrono (`open`, `reload`, `save`, `config.toml`, *Workspace Trust*)
+//! e emissão *push* de progresso de indexação Tier 2 via [`IndexingNotifier`].
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use compact_str::CompactString;
+use crossbeam_channel::{Receiver, Sender};
+use koda_core::{
+    ConfigDiagnostic, DocumentId, GitHeadInfo, TrustState, parse_editor_config_toml,
+};
+use koda_plugin::{DeclarativeCatalog, WorkspaceTrustState, WorkspaceTrustStore};
+use koda_text::{IndexingNotifier, OpenConfig, TextBuffer};
+
+use crate::CoalescedWaker;
+
+use super::protocol::{WorkerEvent, WorkerJob};
+use super::watcher_worker::{SelfSaveMap, record_self_save};
+
+/// Constrói um [`IndexingNotifier`] ligado ao canal de eventos e ao [`CoalescedWaker`]
+/// para acordar a UI diretamente a cada lote/conclusão do `BackgroundIndexer` sem polling.
+pub(super) fn make_indexing_notifier(
+    event_tx: Sender<WorkerEvent>,
+    wake: CoalescedWaker,
+) -> IndexingNotifier {
+    Arc::new(move || {
+        if event_tx.send(WorkerEvent::IndexingUpdated).is_ok() {
+            wake.wake();
+        }
+    })
+}
+
+pub(super) fn run_io_worker(
+    rx: Receiver<WorkerJob>,
+    event_tx: Sender<WorkerEvent>,
+    wake: CoalescedWaker,
+    self_saves: SelfSaveMap,
+) {
+    while let Ok(job) = rx.recv() {
+        match job {
+            WorkerJob::OpenFile { path } => {
+                handle_open_file(path, None, &event_tx, &wake);
+            }
+            WorkerJob::ReloadFile { doc_id, path } => {
+                handle_open_file(path, Some(doc_id), &event_tx, &wake);
+            }
+            WorkerJob::SaveSnapshot {
+                doc_id,
+                path,
+                snapshot,
+                rev,
+            } => {
+                record_self_save(&self_saves, &path);
+                match snapshot
+                    .buffer()
+                    .save_to_file_reindexed(&path, OpenConfig::default())
+                {
+                    Ok(rebound_buffer) => {
+                        record_self_save(&self_saves, &path);
+                        let _ = event_tx.send(WorkerEvent::SaveCompleted {
+                            doc_id,
+                            rev,
+                            rebound_buffer,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(WorkerEvent::IoError {
+                            operation: "save",
+                            path,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                wake.wake();
+            }
+            WorkerJob::LoadConfig { path } => {
+                load_and_emit_config(&path, &event_tx, &wake);
+            }
+            WorkerJob::EvaluateWorkspaceTrust { workspace_root } => {
+                evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);
+            }
+            WorkerJob::TrustWorkspace { workspace_root } => {
+                let store = WorkspaceTrustStore::new();
+                if let Err(err) = store.trust_workspace(&workspace_root) {
+                    let _ = event_tx.send(WorkerEvent::IoError {
+                        operation: "workspace-trust",
+                        path: workspace_root.clone(),
+                        message: err.to_string(),
+                    });
+                }
+                evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);
+            }
+            WorkerJob::UntrustWorkspace { workspace_root } => {
+                let store = WorkspaceTrustStore::new();
+                if let Err(err) = store.untrust_workspace(&workspace_root) {
+                    let _ = event_tx.send(WorkerEvent::IoError {
+                        operation: "workspace-untrust",
+                        path: workspace_root.clone(),
+                        message: err.to_string(),
+                    });
+                }
+                evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);
+            }
+            WorkerJob::SetWorkspaceRoot { root } => {
+                let head = read_passive_git_head(&root);
+                let _ = event_tx.send(WorkerEvent::GitHeadUpdated { head });
+                wake.wake();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "git")]
+pub(super) fn read_passive_git_head(root: &Path) -> Option<GitHeadInfo> {
+    let repo = koda_git::discover_git_root(root).ok().flatten()?;
+    let head = koda_git::read_head_passive(&repo).ok()?;
+    Some(match head {
+        koda_git::GitHeadInfo::Branch(name) => GitHeadInfo::Branch(CompactString::new(name)),
+        koda_git::GitHeadInfo::Detached { short_oid, .. } => {
+            GitHeadInfo::Detached(CompactString::new(short_oid))
+        }
+    })
+}
+
+#[cfg(not(feature = "git"))]
+pub(super) fn read_passive_git_head(_root: &Path) -> Option<GitHeadInfo> {
+    None
+}
+
+fn map_trust_state(state: WorkspaceTrustState) -> TrustState {
+    match state {
+        WorkspaceTrustState::Restricted => TrustState::Restricted,
+        WorkspaceTrustState::Trusted => TrustState::Trusted,
+        WorkspaceTrustState::StaleConfig => TrustState::StaleConfig,
+    }
+}
+
+pub(super) fn evaluate_trust_and_emit(
+    workspace_root: &Path,
+    event_tx: &Sender<WorkerEvent>,
+    wake: &CoalescedWaker,
+) {
+    let store = WorkspaceTrustStore::new();
+    let eval = store.evaluate(workspace_root);
+    let catalog = DeclarativeCatalog::load_layered(Some(&eval.canonical_root), eval.state);
+    let _ = event_tx.send(WorkerEvent::WorkspaceTrustAndCatalog {
+        workspace_root: eval.canonical_root,
+        trust_state: map_trust_state(eval.state),
+        catalog: Box::new(catalog),
+    });
+    wake.wake();
+}
+
+pub(super) fn load_and_emit_config(
+    path: &Path,
+    event_tx: &Sender<WorkerEvent>,
+    wake: &CoalescedWaker,
+) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return;
+            }
+            let _ = event_tx.send(WorkerEvent::ConfigError {
+                path: path.to_path_buf(),
+                diagnostics: vec![ConfigDiagnostic {
+                    line: 1,
+                    col: 1,
+                    message: CompactString::new(format!("I/O error: {err}")),
+                }],
+            });
+            wake.wake();
+            return;
+        }
+    };
+
+    let outcome = parse_editor_config_toml(&raw);
+    match outcome.config {
+        Some(config) => {
+            let _ = event_tx.send(WorkerEvent::ConfigReloaded { config });
+        }
+        None => {
+            let _ = event_tx.send(WorkerEvent::ConfigError {
+                path: path.to_path_buf(),
+                diagnostics: outcome.diagnostics,
+            });
+        }
+    }
+    wake.wake();
+}
+
+fn handle_open_file(
+    path: PathBuf,
+    reload_doc: Option<DocumentId>,
+    event_tx: &Sender<WorkerEvent>,
+    wake: &CoalescedWaker,
+) {
+    let notifier = make_indexing_notifier(event_tx.clone(), wake.clone());
+    match TextBuffer::open_file_with_notifier(&path, OpenConfig::default(), Some(notifier)) {
+        Ok(buffer) => {
+            let event = match reload_doc {
+                Some(doc_id) => WorkerEvent::FileReloaded { doc_id, buffer },
+                None => WorkerEvent::FileLoaded {
+                    path: path.clone(),
+                    buffer,
+                },
+            };
+            let _ = event_tx.send(event);
+            wake.wake();
+        }
+        Err(err) => {
+            let _ = event_tx.send(WorkerEvent::IoError {
+                operation: if reload_doc.is_some() { "reload" } else { "open" },
+                path,
+                message: err.to_string(),
+            });
+            wake.wake();
+        }
+    }
+}

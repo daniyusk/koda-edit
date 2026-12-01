@@ -24,8 +24,8 @@ use crate::tree::summary::PieceSummary;
 
 pub use cache::{CacheStats, DEFAULT_CACHE_BUDGET_BYTES, LruPageCache, PAGE_SIZE_BYTES, PageKey};
 pub use loader::{
-    DEFAULT_SYNC_PREFIX_BYTES, DEFAULT_WORKER_BATCH_BYTES, IndexingObserver, IndexingProgress,
-    OpenConfig,
+    DEFAULT_SYNC_PREFIX_BYTES, DEFAULT_WORKER_BATCH_BYTES, IndexingNotifier, IndexingObserver,
+    IndexingProgress, OpenConfig,
 };
 pub use reader::{FileId, MemoryReader, OsFileReader, PositionalReader};
 pub use spill::{

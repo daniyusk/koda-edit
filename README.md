@@ -1,77 +1,98 @@
 # koda-edit
 
-Um editor de texto e código open-source, extremamente leve, modular e *privacy-first*, construído em Rust sobre uma *Text Engine* headless de alta performance (**`koda-text`**).
+Um editor de texto e código open-source, extremamente leve, modular e *privacy-first*, construído em Rust sobre uma *Text Engine* headless de alta performance (**`koda-text`**), com frontends nativos GPU (**`koda`**) e Terminal (**`koda-tui`**).
+
+---
+
+## Linha de Base Validada
+
+- **Peak Working Set:** **11,86 MiB** sobre **30 milhões de linhas (`915,53 MiB`)**;
+- **Abertura Tier 2:** **1,91 ms** (I/O posicional sob demanda + indexação incremental em background);
+- **Renderização GPU e TUI:** **0 alocações por frame** em regime permanente (`dhat_render_frame_zero_alloc` e `dhat_terminal_160x50_zero_alloc`);
+- **Pipeline GPU enxuto:** exatamente **2 draw calls instanciados por frame** (`QuadInstance` 32 B + `GlyphInstance` 32 B) sem MSAA intermediário;
+- **Núcleo 100% síncrono e headless:** zero `tokio`/`smol`, zero `serde` no core e zero `Box<dyn Trait>` no hot-path.
 
 ---
 
 ## Filosofia
 
-- **Headless Engine First:** o núcleo de manipulação de texto (`koda-text`) é projetado como uma biblioteca/framework independente, com zero dependências de UI, GPU ou sistema de janelas.
-- **Leveza e previsibilidade:** foco em localidade de cache, complexidade assintótica rigorosa ($O(\log N)$ para edição e $O(\log N + W_{\text{viewport}})$ para layout 2D) e controle explícito de alocações.
-- **Segurança de memória sem atalhos:** Rust idiomático, zero `mmap` exposto como `&[u8]` no core e invariantes críticos verificados em tempo de compilação.
-- **Privacy-First:** 100% local, zero telemetria, zero conexões de rede ocultas.
+- **Headless Engine First:** `koda-text` e `koda-core` são completamente desacoplados de UI, GPU, janelas, TUI, LSP, Git, plugins e I/O de disco.
+- **Leveza e previsibilidade:** localidade de cache, complexidade assintótica rigorosa ($O(\log N)$ para edição, $O(\log N + W_{\text{viewport}})$ para layout 2D e $O(\log S + V_{\text{rows}})$ no render multi-cursor) e controle explícito de alocações.
+- **Segurança de memória sem atalhos:** zero `mmap` exposto como `&[u8]` no core, invariantes críticos validados por `const _: () = assert!(...)`, *Workspace Trust* fail-closed e spill criptografado AEAD com chave efêmera em RAM.
+- **Privacy-First:** 100% local, zero telemetria, zero chamadas de rede silenciosas e crash recovery WAL estritamente opt-in (`recovery.mode = "off"` por padrão).
 
 ---
 
-## Arquitetura do Workspace
+## Arquitetura do Workspace (12 Crates)
 
 ```text
 koda-edit/
-├── Cargo.toml                 # Workspace root (resolver = "2", perfis release e bench)
+├── Cargo.toml                 # Workspace root (resolver = "3", Rust 1.90+, edition 2024)
 ├── AGENTS.md                  # Governança arquitetural, invariantes e anti-patterns
-├── README.md                  # Visão geral e roadmap
+├── README.md                  # Visão geral e mapa arquitetural
 ├── LICENSE                    # MIT
 ├── crates/
-│   └── koda-text/             # Text Engine headless (núcleo reutilizável)
-│       ├── Cargo.toml
-│       ├── src/
-│       │   ├── lib.rs
-│       │   ├── tree/          # B+ Tree Dual-Tier, TextSummary (40 B), nós separados
-│       │   ├── storage/       # Tier 1 RAM, Tier 2 I/O posicional + LRU Page Cache
-│       │   ├── unicode/       # Kernels SWAR/SIMD e cursor de grapheme clusters
-│       │   ├── edit/          # SelectionSet, Transaction, ChangeSet, History, TextEditEvent
-│       │   └── layout/        # DisplayMap, TabMap, WrapMap, Viewport2D, TextMeasurer
-│       └── benches/           # Suíte de benchmarks (divan, hdrhistogram, dhat)
+│   ├── koda-process/          # Supervisão de processos (Unix PGID / Win Job Object), stderr drain, opt: jsonrpc stdio
+│   ├── koda-text/             # Text Engine headless: B+ Tree Dual-Tier, TextSummary (48 B), FilePiece (56 B),
+│   │                          # MarkTree (SpanEntry 16 B), FoldMap (MergedFold 48 B), History CoW + Spill AEAD, DisplayMap
+│   ├── koda-syntax/           # Highlight e folds incrementais via Tree-sitter >= 0.27.2 + libloading (guarda 6 camadas)
+│   ├── koda-lsp/              # Cliente LSP 3.17/3.18 headless sobre koda-process/jsonrpc e koda_lsp::Uri (sem crate url)
+│   ├── koda-plugin/           # Extensões declarativas (toml-spanner), Wasm sandboxed (wasmi 2.0.3), stdio, CapabilityGuard, imara-diff
+│   ├── koda-git/              # Integração Git fail-closed sobre koda-process + GitHunkIndex (16 B) + blame LRU efêmero
+│   ├── koda-core/             # Orquestrador síncrono headless: 6 sub-controladores + FrameScratch, chrome_layout, ScreenCell (24 B)
+│   ├── koda-term/             # Emulador VT (vte 0.15.0) + PTY nativo (rustix / Windows ConPTY) atrás de TermEngine
+│   ├── koda-runtime/          # Workers OS + SessionDriver<H: UiHost> monomorfizado + ClipboardPort reativa + TrashAdapter/PluginEngineFactory
+│   ├── koda-render/           # Backend GPU wgpu (2 draw calls + SDF) e pilha tipográfica sob demanda (fontique/harfrust/skrifa/zeno/etagere)
+│   ├── koda-app/              # Executável Desktop (`koda`): winit, clipboard nativo (Win32/Wayland+X11/macOS), trash e wasmi
+│   └── koda-tui/              # Executável Terminal (`koda-tui`): termina 0.4.0, CellGrid 24 B, OSC 5522/52 (sem trash/wasmi/wgpu)
 └── docs/
-    └── architecture/
-        └── ADR-001-text-engine-core.md
+    ├── architecture/          # ADRs (ADR-001 a ADR-012)
+    ├── audits/                # Auditorias arquiteturais e planos de refatoração
+    └── benchmarks/            # Relatórios de linha de base por fase
 ```
 
-Crates futuros (`koda-render`, `koda-lsp`, `koda-app`) serão adicionados ao workspace consumindo `koda-text` sem acoplamento reverso.
+---
+
+## Garantias Técnicas e Contratos de Compilação
+
+- **Orçamento de memória verificado em tempo de compilação (64-bit):**
+  - `PieceSummary` = **40 B**, `TextSummary` = **48 B** (com `inline_bytes: u64`), `FilePiece` = **56 B**, `InternalNode` = **984 B** (`<= 1024 B`), `LeafNode` `<= 1088 B`;
+  - `SpanEntry` = **16 B** (`MarkTree` com `MarkId` geracional e `PluginLayerAllocator` nos bits `8..=31`);
+  - `MergedFold` = **48 B**, `GitHunk` = **16 B**, `TreeNode` = **48 B**, `ScreenCell` = **24 B** (`Copy`);
+  - `QuadInstance` = **32 B** e `GlyphInstance` = **32 B**.
+- **Histórico ilimitado e resiliência de dados:** `DeletedPayload::Inline` até `64 KiB` / `SnapshotSlice` compartilhando 1 `Arc<BufferSnapshot>` por revisão, `apply_bulk_single_pass` automático (`H > 16`), spill criptografado (`lz4_flex >= 0.14.2` + `XChaCha20-Poly1305`, frames de `64 KiB`, proteção anti-`tmpfs`), promoção Tier 2 de `[untitled] > 64 MiB`, rebind imutável de `Arc<Tier2Storage>` e Crash-Recovery WAL opt-in (`off | keychain | local_0600`).
+- **Clipboard em Duas Camadas:** captura e colagem interna $O(1)$ zero-copy (`ClipboardPayload::SnapshotSlice`) + provedores nativos preguiçosos/streaming por plataforma (`WM_RENDERFORMAT`, Wayland `ext-data-control-v1`/`wlr-data-control`, X11 `INCR`, macOS `NSPasteboardItemDataProvider`) e `DECRQM 5522` / OSC 5522 / OSC 52 no terminal.
 
 ---
 
-## Garantias Técnicas do `koda-text`
+## Documentação Arquitetural (ADRs)
 
-- **Coordenada canônica:** `ByteOffset(usize)` em UTF-8 válido.
-- **B+ Tree Dual-Tier:** `Arc<InternalNode>` e `Arc<LeafNode>` separados (sem *enum bloat*), com integridade garantida de sequências UTF-8 multibyte e pares CRLF (`\r\n`) nas fronteiras de folhas.
-- **Tier 2 seguro:** leitura sob demanda de arquivos grandes via I/O posicional (`read_at`/`seek_read`) + LRU Page Cache.
-- **Orçamento de cache validado em compilação:** `TextSummary` = **40 B** e `FilePiece` = **56 B**.
-- **Virtualização 2D:** projeção visual (`DisplayMap` / `Viewport2D`) sem materialização horizontal ilimitada.
-- **Concorrência e histórico:** snapshots CoW (`Arc`) efêmeros em $O(1)$ e Undo/Redo via `ChangeSet` invertível em árvore de revisões.
+- [ADR-001](docs/architecture/ADR-001-text-engine-core.md) — Núcleo da Text Engine (`koda-text`)
+- [ADR-002](docs/architecture/ADR-002-core-and-gpu-render.md) — Núcleo Headless (`koda-core`) e Renderização GPU (`koda-render`)
+- [ADR-003](docs/architecture/ADR-003-marks-search-syntax.md) — `MarkTree`, Busca Dual-Tier e `koda-syntax`
+- [ADR-004](docs/architecture/ADR-004-lsp-client-and-intelligence.md) — Cliente LSP (`koda-lsp`) e Inteligência de Código
+- [ADR-005](docs/architecture/ADR-005-plugin-ecosystem-and-formatting.md) — Ecossistema de Plugins (`koda-plugin`) e Formatação
+- [ADR-006](docs/architecture/ADR-006-git-folding-filetree.md) — Integração Git (`koda-git`), `FoldMap` e Explorador Virtualizado
+- [ADR-007](docs/architecture/ADR-007-lean-uri-and-dependency-hygiene.md) — `koda_lsp::Uri` e Higiene de Dependências
+- [ADR-008](docs/architecture/ADR-008-tui-and-shared-runtime.md) — Runtime Compartilhado (`koda-runtime`) e Frontend TUI (`koda-tui`)
+- [ADR-009](docs/architecture/ADR-009-integrated-terminal-packaging-ci.md) — Terminal Integrado (`koda-term`), Empacotamento e Crash Reporter
+- [ADR-010](docs/architecture/ADR-010-cow-history-aead-spill-and-wal.md) — Histórico CoW Ilimitado, Spill AEAD, Promoção `[untitled]` e WAL Opt-in
+- [ADR-011](docs/architecture/ADR-011-two-tier-clipboard-and-delayed-rendering.md) — Clipboard em Duas Camadas, Delayed Rendering e Streaming
+- [ADR-012](docs/architecture/ADR-012-modular-decomposition-and-session-driver.md) — Decomposição Modular, `SessionDriver<H: UiHost>`, `koda-process` e Blindagem Cargo
 
-Consulte [ADR-001-text-engine-core.md](docs/architecture/ADR-001-text-engine-core.md) e [AGENTS.md](AGENTS.md) para os detalhes arquiteturais completos.
-
----
-
-## Roadmap
-
-1. **Fase 0 — Fundação (atual):** inicialização do repositório, workspace Cargo, governança (`AGENTS.md`), ADRs e curadoria de skills.
-2. **Fase 1 — `koda-text` Storage, Unicode & Tree:** `TextSummary`, kernels SWAR/SIMD, B+ Tree Dual-Tier (Tier 1 + Tier 2 com LRU Page Cache) e testes baseados em propriedades.
-3. **Fase 2 — Edição, Histórico e Virtualização 2D:** `SelectionSet`, `Transaction`, `ChangeSet`, `History`, `TextEditEvent`, `DisplayMap` e `TextMeasurer`.
-4. **Fase 3 — Benchmarks e Profiling:** suíte com `divan`, `hdrhistogram` (latências p99/p99.9) e `dhat` (alocações).
-5. **Fase 4 — Ecossistema do Editor:** `koda-lsp`, `koda-render` e `koda-app` sobre a API estável do `koda-text`.
+Consulte [AGENTS.md](AGENTS.md) para a governança obrigatória completa.
 
 ---
 
-## Desenvolvimento
+## Desenvolvimento e Validação
 
-Requisitos: Rust `1.85+` (edition `2024`).
+Requisitos: Rust `1.90+` (edition `2024`).
 
 ```bash
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo tree -p koda-tui
 ```
 
 ---

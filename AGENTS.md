@@ -7,22 +7,23 @@ Este arquivo define as regras obrigatórias para qualquer engenheiro humano ou a
 ## 1. Princípios de Engenharia
 
 - **DRY com discernimento:** extraia lógica duplicada real, mas não crie abstrações genéricas antes da necessidade concreta.
-- **Funções pequenas e coesas:** cada função deve fazer uma única coisa bem definida, com fluxo claro e sem efeitos colaterais ocultos.
-- **Módulos profundos, zero abstrações prematuras:** esconda complexidade atrás de interfaces simples e estáveis; evite *traits*, camadas de indireção ou *crates* vazios sem consumidor real.
-- **Zero dependências desnecessárias:** cada nova dependência no `Cargo.toml` deve justificar seu custo de compilação, superfície de segurança e tamanho binário. Prefira `core`/`std` quando suficiente.
+- **Funções pequenas, arquivos coesos e SRP estrito:** cada função deve fazer uma única coisa bem definida, com fluxo claro e sem efeitos colaterais ocultos. Módulos novos ou refatorados devem ter como meta **<= 300–400 linhas** por arquivo; god-objects concentrando múltiplos domínios são proibidos.
+- **Módulos profundos, zero abstrações prematuras:** esconda complexidade atrás de interfaces simples e estáveis; evite *traits*, camadas de indireção ou *crates* vazios sem consumidor real. Proibido `Box<dyn Trait>` no hot-path (`koda-core`, loop principal de `SessionDriver`, renderização).
+- **Zero dependências desnecessárias:** cada nova dependência no `Cargo.toml` deve justificar seu custo de compilação, superfície de segurança e tamanho binário. Prefira `core`/`std` quando suficiente. O workspace raiz deve manter `resolver = "3"`.
 - **Privacy-first por construção:** zero telemetria, zero chamadas de rede silenciosas, zero coleta de métricas externas.
 - **Separação estrita de camadas (sem acoplamento reverso):**
-  - `crates/koda-text` é uma *Text Engine* puramente headless (incluindo `MarkTree` e `FoldMap` no `DisplayMap`). Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional, LSP, Git ou runtimes de plugins (`wasmi`/`wasmtime`) dentro de `koda-text`.
+  - `crates/koda-process` é a infraestrutura mínima compartilhada de supervisão de processos filhos (Unix `process_group(0)` / Windows `Job Object`), drenagem limitada de `stderr` e, atrás da feature opcional `jsonrpc`, framing `Content-Length` JSON-RPC 2.0 sobre `stdio`. Nunca introduza dependências de UI, GPU, `koda-text`, `koda-core` ou runtimes async dentro de `koda-process`.
+  - `crates/koda-text` é uma *Text Engine* puramente headless (incluindo `MarkTree`, `FoldMap` no `DisplayMap`, `History` CoW e `BackingStore` criptografado de spill). Nunca introduza dependências de UI, sistema de janelas, GPU, fontes de sistema operacional, LSP, Git ou runtimes de plugins (`wasmi`/`wasmtime`) dentro de `koda-text`.
   - `crates/koda-syntax` é o motor headless de análise e destaque sintático incremental construído exclusivamente sobre `koda-text`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async dentro de `koda-syntax`.
-  - `crates/koda-lsp` é o cliente headless do protocolo LSP 3.17/3.18 construído sobre `koda-text`, operando sobre `std::thread` dedicadas e `crossbeam-channel`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async (`tokio`/`smol`) dentro de `koda-lsp`.
-  - `crates/koda-plugin` é o ecossistema headless de extensões declarativas (`plugin.toml` via `toml-spanner` sem `serde`), plugins programáveis sandboxed (`wasmi 2.0.3` com ABI `koda_env` ou *out-of-process* persistente via `stdio`), *Workspace Trust* fail-closed, `CapabilityGuard` e pipeline de formatação (`imara-diff 0.2.0`), construído sobre `koda-text` (e reutilizando supervisão/isolamento de processos da Fase 4). Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app`, `wasmi_wasi`, `wasmtime` ou runtimes async (`tokio`/`smol`) dentro de `koda-plugin`.
-  - `crates/koda-git` é o subsistema headless de integração Git segura (*fail-closed* em modo restrito, execução endurecida de `git` em modo confiável, `GitHunkIndex` dedicado via `imara-diff` e cache LRU efêmero de blame), construído exclusivamente sobre `koda-text` e `imara-diff` em workers `std::thread`. Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app`, `libgit2`/`git2`, `gix` ou runtimes async (`tokio`/`smol`) dentro de `koda-git`.
-  - `crates/koda-core` é um orquestrador puramente headless construído sobre `koda-text` (e consumidor opcional de contratos de `koda-syntax`). Nunca introduza dependências de janela, renderização, tipografia, TUI (`termina`/`crossterm`/`ratatui`/`termwiz`), `koda-runtime`, `koda-term`, `koda-lsp`, `koda-plugin`, `koda-git`, `wasmi`, `wasmtime`, `imara-diff`, `vte`, `serde_json`, `url`, `notify`, `ignore`, `trash` ou runtimes async dentro de `koda-core`.
+  - `crates/koda-lsp` é o cliente headless do protocolo LSP 3.17/3.18 construído sobre `koda-text` e `koda-process` (`jsonrpc`), operando sobre `std::thread` dedicadas e `crossbeam-channel` (sem código `unsafe` próprio após extração de `koda-process`). Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app` ou runtimes async (`tokio`/`smol`) dentro de `koda-lsp`.
+  - `crates/koda-plugin` é o ecossistema headless de extensões declarativas (`plugin.toml` via `toml-spanner` sem `serde`), plugins programáveis sandboxed (`wasmi 2.0.3` com ABI `koda_env` ou *out-of-process* persistente via `koda-process/jsonrpc`), *Workspace Trust* fail-closed, `CapabilityGuard` e pipeline de formatação (`imara-diff 0.2.0`), construído sobre `koda-text` e `koda-process` (sem depender de `koda-lsp`). Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app`, `wasmi_wasi`, `wasmtime` ou runtimes async (`tokio`/`smol`) dentro de `koda-plugin`.
+  - `crates/koda-git` é o subsistema headless de integração Git segura (*fail-closed* em modo restrito, execução endurecida de `git` em modo confiável, `GitHunkIndex` dedicado via `imara-diff` e cache LRU efêmero de blame), construído exclusivamente sobre `koda-text`, `koda-process` e `imara-diff` em workers `std::thread` (sem código `unsafe` próprio). Nunca introduza dependências de UI, janela, GPU, `koda-core`, `koda-render`, `koda-app`, `libgit2`/`git2`, `gix` ou runtimes async (`tokio`/`smol`) dentro de `koda-git`.
+  - `crates/koda-core` é um orquestrador puramente síncrono e headless construído sobre `koda-text`, estruturado internamente em **6 sub-controladores por valor** (`Workspace`, `InputController`, `FindSession`, `OverlayStack`, `LspCoordinator`, `DockState`) + `FrameScratch` reciclável + `chrome_layout` puro (compartilhado entre `koda-render` e `koda-tui`). Nunca introduza dependências de janela, renderização, tipografia, TUI (`termina`/`crossterm`/`ratatui`/`termwiz`), `koda-runtime`, `koda-term`, `koda-lsp`, `koda-plugin`, `koda-git`, `koda-process`, `wasmi`, `wasmtime`, `imara-diff`, `vte`, `serde_json`, `url`, `notify`, `ignore`, `trash` ou runtimes async dentro de `koda-core`.
   - `crates/koda-term` é o subsistema headless de emulação de terminal integrado e PTY nativo (`vte 0.15.0`, `rustix` no Unix e `windows-sys` ConPTY no Windows, atrás da trait `TermEngine`), construído exclusivamente sobre `koda-core` (`ScreenCell`/`PackedColor`) e `koda-text`. Nunca introduza dependências de UI, janela, GPU, `koda-runtime`, `koda-render`, `koda-app`, `koda-tui`, `portable-pty`, `alacritty_terminal` ou runtimes async dentro de `koda-term`.
-  - `crates/koda-runtime` é o orquestrador headless compartilhado dos workers OS (`io`, `watcher`, `search`, `syntax`, `picker`, `lsp`, `ws-edit`, `format`, `plugin`, `git`, `file-tree` e suporte a sessões PTY), desacoplado de qualquer UI via `WakeSignal` (`CoalescedWaker` com `AtomicBool`) e `ClipboardPort`. Nunca introduza dependências de `winit`, `wgpu`, `koda-render`, `termina` ou runtimes async dentro de `koda-runtime`.
-  - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, traduzindo `koda_core::RenderFrame` em instâncias GPU sem conhecer o loop de eventos (`ApplicationHandler`) nem mutar o estado de sessão de `koda-core`.
-  - `crates/koda-app` é a casca fina executável desktop (`bin koda`) que conecta o loop `winit` ao `koda-core`, ao `koda-render` e ao `koda-runtime` (com clipboard nativo `arboard` e `desktop-trash`/`wasm-plugins` habilitados por padrão).
-  - `crates/koda-tui` é a casca fina executável terminal nativa (`bin koda-tui`) que conecta o backend TTY (`termina 0.4.0` atrás de `TtyBackend`), o renderizador em células (`ScreenCell` 24 B de `koda-core::cell`) e o `koda-runtime` (com `wasm-plugins` e `desktop-trash` desabilitados por padrão) ao `koda-core`.
+  - `crates/koda-runtime` é o orquestrador headless compartilhado dos workers OS (`io`, `watcher`, `search`, `syntax`, `picker`, `lsp`, `ws-edit`, `format`, `plugin`, `git`, `file-tree`, `spill`/`wal` e suporte a sessões PTY) e do `SessionDriver<H: UiHost>` monomorfizado, desacoplado de qualquer UI via `WakeSignal` (`CoalescedWaker` com `AtomicBool`), `ClipboardPort` reativa e inversão de dependências (`TrashAdapter`, `PluginEngineFactory`), com subsistemas opcionais via `dep:` (`lsp`, `git`, `syntax`, `term`). Nunca introduza dependências de `winit`, `wgpu`, `koda-render`, `termina`, `trash`, `wasmi` ou runtimes async dentro de `koda-runtime`.
+  - `crates/koda-render` isola a renderização GPU e a pilha tipográfica atrás de `SurfaceBackend`, traduzindo `koda_core::RenderFrame` e `koda_core::chrome_layout` em exatamente 2 draw calls GPU sem conhecer o loop de eventos (`ApplicationHandler`) nem mutar o estado de sessão de `koda-core`.
+  - `crates/koda-app` é a casca fina executável desktop (`bin koda`) que implementa `UiHost`, provedores nativos de clipboard (`windows-sys 0.61` / `wayland-client`+`x11rb` / `objc2-app-kit` atrás de `ClipboardPort`), `TrashAdapter` (`trash`) e `PluginEngineFactory` (`wasmi`), conectando o loop `winit` ao `SessionDriver`, ao `koda-core` e ao `koda-render`.
+  - `crates/koda-tui` é a casca fina executável terminal nativa (`bin koda-tui`) que implementa `UiHost`, backend TTY (`termina 0.4.0` atrás de `TtyBackend`), renderizador em células (`ScreenCell` 24 B de `koda-core::cell` consumindo `koda_core::chrome_layout`) e clipboard híbrido (nativo local / `DECRQM 5522` + OSC 5522 / OSC 52 sobre SSH), conectando-se ao `SessionDriver` sem `trash`, `wasmi` ou `wgpu` por padrão.
 
 ---
 
@@ -51,17 +52,21 @@ Qualquer alteração que quebre um dos 7 invariantes abaixo deve ser rejeitada i
    - Nunca materialize, aloque ou meça uma linha lógica inteira sem limite horizontal (ex.: linhas minificadas de dezenas de megabytes não podem degradar memória ou latência).
    - Toda consulta de layout, wrapping e renderização em `layout/` deve ser limitada à janela visível (`Viewport2D`) com complexidade `O(log N + W_viewport)`.
 
-6. **Snapshots CoW (`Arc`) vs. Histórico Invertível (`ChangeSet`):**
-   - Snapshots *Copy-on-Write* via `Arc` existem **exclusivamente** para concorrência efêmera $O(1)$ (ex.: leitura em background para renderização, busca ou indexação enquanto a thread principal edita).
-   - Undo/Redo **não** deve reter árvores inteiras de snapshots; deve usar `ChangeSet` invertível armazenado em uma árvore de revisões em `edit/`.
+6. **Snapshots CoW (`Arc`) vs. Histórico Invertível (`ChangeSet` + Spill):**
+   - Snapshots *Copy-on-Write* via `Arc` existem para concorrência efêmera $O(1)$ (renderização, busca, indexação) e para `DeletedPayload::SnapshotSlice` em deleções `> 64 KiB` (compartilhando **um único `Arc<BufferSnapshot>` por revisão** e contabilizando exclusivamente `inline_bytes` exclusivos).
+   - Undo/Redo usa `ChangeSet` invertível armazenado em uma árvore de revisões em `edit/` (`DeletedPayload::Inline` até `64 KiB`), delegando `ChangeSet::apply` automaticamente para `apply_bulk_single_pass` quando `H > 16`.
+   - O orçamento de RAM do histórico (`DEFAULT_HISTORY_RAM_BUDGET = 64 MiB` ou `max(64 MiB, 1.5 * doc_inline_bytes)`) **nunca** descarta silenciosamente `current.parent`; ao exceder o teto, revisões frias transbordam assincronamente para o `BackingStore` criptografado (conforme [ADR-010](docs/architecture/ADR-010-cow-history-aead-spill-and-wal.md)).
 
 7. **Asserções de tamanho em tempo de compilação obrigatórias:**
-   - O orçamento de memória e alinhamento em cache das estruturas centrais é contrato de compilação obrigatório em plataformas de 64 bits:
+   - O orçamento de memória e alinhamento em cache das estruturas centrais é contrato de compilação obrigatório em plataformas de 64 bits (emendado por [ADR-010](docs/architecture/ADR-010-cow-history-aead-spill-and-wal.md) para incluir `inline_bytes: u64` em `TextSummary`, preservando `FilePiece == 56 B` via `PieceSummary` de 40 B):
      ```rust
-     const _: () = assert!(core::mem::size_of::<TextSummary>() == 40);
+     const _: () = assert!(core::mem::size_of::<PieceSummary>() == 40);
+     const _: () = assert!(core::mem::size_of::<TextSummary>() == 48);
      const _: () = assert!(core::mem::size_of::<FilePiece>() == 56);
+     const _: () = assert!(core::mem::size_of::<InternalNode>() <= 1024);
+     const _: () = assert!(core::mem::size_of::<LeafNode>() <= 1088);
      ```
-   - Qualquer alteração que aumente o tamanho dessas structs falha o build e exige ADR explícito antes de ser considerada.
+   - `TextBuffer::eq` deve comparar métricas de texto ignorando `inline_bytes`. Qualquer alteração que aumente o tamanho dessas structs falha o build e exige ADR explícito antes de ser considerada.
 
 ---
 
@@ -277,9 +282,10 @@ Qualquer alteração na Fase 6A que quebre um dos 4 invariantes abaixo deve ser 
 
 Qualquer alteração na Fase 6B que quebre um dos 5 invariantes abaixo deve ser rejeitada imediatamente:
 
-1. **Fronteira `koda-runtime`:**
-   - Todos os 11 workers OS (`io`, `watcher`, `search`, `syntax`, `picker`, `lsp`, `ws-edit`, `format`, `plugin`, `git`, `file-tree`) vivem em `crates/koda-runtime`, desacoplados da UI via `WakeSignal` (`CoalescedWaker` com `AtomicBool`) e `ClipboardPort`.
-   - As features `wasm-plugins` (`wasmi`) e `desktop-trash` (`trash`) devem permanecer desabilitadas por padrão no `koda-tui`.
+1. **Fronteira `koda-runtime` e Inversão de Dependências:**
+   - Todos os workers OS (`io`, `watcher`, `search`, `syntax`, `picker`, `lsp`, `ws-edit`, `format`, `plugin`, `git`, `file-tree`, `spill`/`wal`) e o orquestrador monomorfizado `SessionDriver<H: UiHost>` vivem em `crates/koda-runtime`, desacoplados da UI via `WakeSignal` (`CoalescedWaker` com `AtomicBool`) e `ClipboardPort` reativa.
+   - `koda-runtime` **jamais** pode depender de `trash` ou `wasmi`; expõe exclusivamente as traits de inversão `TrashAdapter` e `PluginEngineFactory` (implementadas em `koda-app`).
+   - Subsistemas pesados em `koda-runtime` (`lsp`, `git`, `syntax`, `term`) são habilitados via features opcionais `dep:`. O binário padrão `koda-tui` jamais pode puxar `trash`, `wasmi` ou `wgpu` em `cargo tree -p koda-tui`.
 
 2. **Backend TTY e Probing Seguro:**
    - Encapsular `termina 0.4.0` atrás da trait `TtyBackend` (estritamente proibido `crossterm`, `ratatui` e `termwiz`).
@@ -301,7 +307,7 @@ Qualquer alteração na Fase 6B que quebre um dos 5 invariantes abaixo deve ser 
      ```
    - Garantir limpeza de células `CONTINUATION` em wide chars, largura `1` em `U+FF9E`/`U+FF9F`, teto de 2 células por grafema e `CUP` forçado após `COMPLEX_GRAPHEME`.
    - Emitir undercurls no formato exato `CSI 4:3 m` + `CSI 58:2::R:G:B m` (com fallback `CSI 4 m`).
-   - Usar OSC 52 apenas para escrita (teto `74_984` B + passthrough `tmux` configurável), usando Bracketed Paste (`2004`) com timeout para colagem.
+   - Eliminar retenção de `16 MiB` em `Osc52Clipboard::last_copied` (colagem interna atendida pela Camada 1 zero-copy); usar clipboard nativo em sessão local (sem SSH), sondar `DECRQM CSI ? 5522 $ p` sobre SSH (chunking OSC 5522 com teto `4–8 MiB`) com fallback OSC 52 (`tui.osc52_max_bytes = 74_984`, modo puro sob `tmux` quando `set-clipboard on`) e Bracketed Paste (`2004`) com timeout para colagem externa.
 
 ---
 
@@ -333,21 +339,68 @@ Qualquer alteração na Fase 6C que quebre um dos 5 invariantes abaixo deve ser 
 
 ---
 
-## 10. Disciplina de `unsafe` e Qualidade de Código
+## 10. Invariantes Inegociáveis da Fase 7 (Escala Extrema, Histórico/Spill/WAL, Clipboard em Duas Camadas e Modularidade SRP/DRY)
+
+Qualquer alteração na Fase 7 que quebre um dos 6 invariantes abaixo deve ser rejeitada imediatamente (detalhes em [ADR-010](docs/architecture/ADR-010-cow-history-aead-spill-and-wal.md), [ADR-011](docs/architecture/ADR-011-two-tier-clipboard-and-delayed-rendering.md) e [ADR-012](docs/architecture/ADR-012-modular-decomposition-and-session-driver.md)):
+
+1. **Histórico CoW Ilimitado, Spill AEAD e Proteção de Dados (`ADR-010`):**
+   - `DeletedPayload::Inline(CompactString)` limita-se a **`<= 64 KiB`**; acima disso, `DeletedPayload::SnapshotSlice` compartilha **um único `Arc<BufferSnapshot>` por revisão** e contabiliza apenas `inline_bytes` exclusivos.
+   - `ChangeSet::apply` delega automaticamente para `apply_bulk_single_pass` quando `H > 16` hunks; proibidos clones redundantes de `ChangeSet` em `Document::undo`/`redo` e `EditorCore::apply_undo_redo`.
+   - O orçamento de RAM do `History` (`DEFAULT_HISTORY_RAM_BUDGET = 64 MiB` ou dinâmico `max(64 MiB, 1.5 * doc_inline_bytes)`) **jamais** pode descartar silenciosamente `current.parent`: revisões frias transbordam assincronamente para o `BackingStore`.
+   - `BackingStore` usa frames independentes de `64 KiB` com cabeçalho de **36 bytes** (`magic/flags 4 B + frame_id: u64 8 B + raw_len: u32 4 B + comp_len: u32 4 B + tag AEAD 16 B`), compressão **`lz4_flex >= 0.14.2`** (*early abort* `> 87,5%` → flag `RAW`) e criptografia **`XChaCha20-Poly1305`** com chave de 256 bits e `session_salt` efêmeros exclusivamente em RAM.
+   - Criação de arquivo de spill segura pelo kernel: Linux `O_TMPFILE | O_RDWR` (`0o600`, validando `statfs` `f_type != TMPFS_MAGIC` para nunca despejar em `tmpfs`) com fallback `O_CREAT | O_EXCL | O_RDWR` (`0o600`) + `unlink()`; macOS `O_CREAT | O_EXCL | O_RDWR` (`0o600`) + `unlink()`; Windows `CreateFileW` (`FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE`, `dwShareMode = 0`).
+   - `Ctrl+Z` sobre revisão despejada reintroduz fatias diretamente como `LeafNode::FilePieces` decodificadas sob demanda pelo `LruPageCache` (16–32 MiB), garantindo Undo sub-milissegundo sem descompressão integral.
+
+2. **Promoção `[untitled]`, Crash-Recovery WAL Opt-in, `MarkTree` Undo e Rebind Imutável (`ADR-010`):**
+   - Buffers `[untitled]` acima de **`64 MiB`** de `inline_bytes` promovem automaticamente em background para arquivo temporário Tier 2 cifrado.
+   - Crash-Recovery WAL é separado do spill efêmero, estritamente configurável por `recovery.mode = "off" | "keychain" | "local_0600"` (`"off"` por padrão), com flush em lote coalescido a cada **1–2 s** no worker (**proibido `fsync` por tecla**) e validação Tier 2 por `(file_len, mtime_ns, inode/file_id)` + pré-hash **`BLAKE3`** dos primeiros e últimos `64 KiB`.
+   - Undo na `MarkTree` registra apenas `SpanEntry` afetados por `splice` em contêiner inline de capacidade 4 nas camadas persistentes (`6` Fold, `7` Bookmark, `8..=31` plugins opt-in), com `MarkId` geracional (`index: u32, gen: u32`) preservando `size_of::<SpanEntry>() == 16` e `size_of::<MergedFold>() == 48`.
+   - Cada `Tier2Storage` é imutável (`Arc<Tier2Storage>`): salvamento atômico constrói geração `G+1` já 100% indexada em passagem única; `History`/snapshots mantêm no máximo **1 geração pré-save viva** por documento (com fallback de fechamento temporário no Windows para FAT32/exFAT/SMB); temporários (incluindo `ReplaceAllStreamed`) usam guarda RAII acoplado ao `Arc<Tier2Storage>` (proibido vetor global `owned_temp_files`).
+
+3. **Área de Transferência em Duas Camadas e `ClipboardPort` Reativa (`ADR-011`):**
+   - **Camada 1 (`koda-core`):** proibido corte silencioso de `16 MiB`; captura `O(1)` via `ClipboardPayload::SnapshotSlice { snapshot, ranges, total_bytes, os_seq_token }` (`Inline(CompactString)` `<= 4 KiB`), checagem externa `O(1)` no `Ctrl+V` (`GetClipboardSequenceNumber` / `NSPasteboard.changeCount` / `cancelled` ou `SelectionClear`) e colagem via `apply_bulk_single_pass` sem alocar `String`.
+   - **Camada 2 (`ClipboardPort` reativa):** substituir o caminho de texto do `arboard` por provedores nativos fora da UI thread — Windows (`windows-sys 0.61`, `HWND_MESSAGE`, imediato `<= 256 KiB`, `WM_RENDERFORMAT` com `GlobalAlloc` único via `utf16_units`, teto `128 MiB`, flags `ExcludeClipboardContentFromMonitorProcessing`/`CanIncludeInClipboardHistory = 0`/`CanUploadToCloudClipboard = 0`, guarda dupla `GetClipboardOwner()` no `WM_RENDERALLFORMATS` `<= 16 MiB`), Linux (`wayland-client` `ext-data-control-v1`/`wlr-data-control`/`wl_data_device` streaming `64 KiB` bypass LRU + `x-kde-passwordMangagerHint`; `x11rb` direto `<= 256 KiB` / `INCR` `256 KiB`), macOS (`objc2-app-kit` `NSPasteboardItemDataProvider` + `CurrentHostOnly` + `TransientType` + `clearContents()` antes de `terminate:`), e TUI (sem `last_copied`, nativo local, `DECRQM 5522` + OSC 5522 `4–8 MiB` / fallback OSC 52 `74_984` B + aviso na status bar).
+
+4. **Decomposição Modular (SRP/DRY) e `SessionDriver<H: UiHost>` (`ADR-012`):**
+   - `EditorCore` encapsulado em **6 sub-controladores por valor** (`Workspace`, `InputController`, `FindSession`, `OverlayStack`, `LspCoordinator`, `DockState`) + `FrameScratch` via *split borrows*, mantendo `EditorCore::dispatch` como roteador enxuto (~120 linhas) e **0 alocações/frame** em `build_render_frame_into`.
+   - `CoreEffect` particionado em `CoreEffect::Runtime(RuntimeEffect)` / `CoreEffect::Host(HostEffect)` e orquestrado por `koda_runtime::SessionDriver<H: UiHost>` monomorfizado (**zero `Box<dyn Trait>`** no hot-path), eliminando duplicação de despacho/drenagem entre `koda-app` e `koda-tui`.
+   - `koda_core::chrome_layout` puro e sem alocações como fonte única de geometria e `HitLayout` para `koda-render` (2 draw calls) e `koda-tui` (`CellGrid`).
+   - `crates/koda-process` unificando isolamento de grupos de processo, drenagem de `stderr` e (via feature `jsonrpc`) transporte stdio JSON-RPC entre `koda-lsp`, `koda-plugin` e `koda-git`, removendo a dependência `koda-plugin -> koda-lsp`.
+   - Fatiamento de `rope.rs` e `workers/` abaixo da meta de **300–400 linhas/arquivo** e substituição das threads `koda-index-monitor` (`thread::sleep(50 ms)`) por notificação direta do `BackgroundIndexer` via `CoalescedWaker`.
+
+5. **Blindagem Cargo (`ADR-012`):**
+   - `resolver = "3"` no `Cargo.toml` raiz.
+   - `koda-runtime` jamais depende de `trash` ou `wasmi` (inversão via `TrashAdapter` e `PluginEngineFactory` implementadas em `koda-app`), e subsistemas pesados (`lsp`, `git`, `syntax`, `term`) são opcionais via `dep:`.
+
+6. **Integridade de Execução, Render $O(\log S + V_{\text{rows}})$ e Unicode Seguro:**
+   - `TextBuffer::try_remove` e `TextBuffer::try_insert` devem preservar backup `Arc` de `self.root` e restaurá-lo em todo ramo `Err`.
+   - `build_pane_frame` deve projetar seleções e cursores em $O(\log S + V_{\text{rows}})$ com `partition_point` (sobre `sel.to() <= vp_start`) e cursores monotônicos, reutilizando `vrow.line_range` sem varreduras quadráticas.
+   - `try_prev_grapheme_boundary` deve impor `MAX_CROSS_CHUNK_SCAN_BYTES = 4096` com alinhamento seguro UTF-8; navegação e seleção de palavras devem operar sobre fronteiras de grafemas UAX #29 em `unicode/word.rs` (preservando `\r\n` e `MAX_LOCAL_QUERY_BYTES = 512`).
+
+---
+
+## 11. Disciplina de `unsafe` e Qualidade de Código
 
 - `unsafe_op_in_unsafe_fn` e `clippy::undocumented_unsafe_blocks` estão configurados como **`deny`** no workspace.
-- Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/`, wrappers de I/O posicional, carregamento FFI via `libloading` em `koda-syntax`, isolamento de processos filho via `process_group`/Job Object em `koda-lsp`, primitivas PTY/ConPTY em `koda-term` ou handlers de crash em `sigaction`/`SetUnhandledExceptionFilter`) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
+- Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/`, wrappers de I/O posicional e `statfs`/`O_TMPFILE`/`CreateFileW` em `koda-text`, carregamento FFI via `libloading` em `koda-syntax`, isolamento de processos filho via `process_group`/Job Object exclusivamente em `koda-process`, primitivas PTY/ConPTY em `koda-term`, provedores nativos de clipboard Win32/macOS isolados no módulo de clipboard, ou handlers de crash em `sigaction`/`SetUnhandledExceptionFilter`) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
+- Após extração de `koda-process`, `koda-lsp`, `koda-plugin` e `koda-git` devem manter `#![forbid(unsafe_code)]`.
 - Evite `.clone()` gratuito em caminhos quentes; prefira empréstimo (`&T`, `&str`, `&[u8]`) e pré-alocação quando o tamanho for conhecido.
 - Toda API pública do workspace deve possuir documentação (`missing_docs = "warn"`).
 
 ---
 
-## 11. Anti-Patterns Proibidos
+## 12. Anti-Patterns Proibidos
 
 - `enum Node { Internal(InternalNode), Leaf(LeafNode) }` — viola o Invariante 2 de `koda-text`.
 - `memmap2` ou `mmap` retornando `&[u8]` no core — viola o Invariante 3 de `koda-text`.
 - `line_to_string()` / `collect::<String>()` sobre uma linha lógica sem recorte de viewport — viola o Invariante 5 de `koda-text`.
-- `Vec<Arc<Rope>>` como pilha de Undo/Redo — viola o Invariante 6 de `koda-text`.
+- `Vec<Arc<Rope>>` como pilha de Undo/Redo ou descarte silencioso de `current.parent` no `History` — viola o Invariante 6 de `koda-text` e o Invariante 1 da Fase 7.
+- Comparar `inline_bytes` em `TextBuffer::eq`, aumentar `FilePiece` acima de 56 B ou `TextSummary` acima de 48 B sem ADR — viola o Invariante 7 de `koda-text`.
+- Despejar arquivos de spill em `tmpfs` (RAM) sem checar `statfs` no Linux, gravar texto em claro no spill, executar `fsync` por tecla no Crash-Recovery WAL ou habilitar WAL em disco sem opt-in (`recovery.mode = "off"` padrão) — viola os Invariantes 1 e 2 da Fase 7.
+- Acumular caminhos temporários em vetor global `owned_temp_files` em vez de guarda RAII acoplado ao `Arc<Tier2Storage>`, ou deixar `self.root` como `empty_leaf()` em erro de `try_remove`/`try_insert` — viola os Invariantes 2 e 6 da Fase 7.
+- Cortar silenciosamente cópias/recortes acima de `16 MiB`, bloquear a UI thread com `arboard` síncrono no caminho de texto, reter `16 MiB` em `Osc52Clipboard::last_copied`, omitir flags de exclusão de histórico/cloud em payloads grandes ou omitir `clearContents()` antes de `terminate:` no macOS — viola o Invariante 3 da Fase 7.
+- Reintroduzir varreduras $O(V_{\text{rows}} \cdot S)$ ou $O(S \cdot V_{\text{rows}})$ em `build_pane_frame`, retrocesso ilimitado em `try_prev_grapheme_boundary` ou classificação de palavras por `char` quebrando grafemas/CRLF — viola o Invariante 6 da Fase 7.
+- Manter god-objects (`EditorCore` monolítico), duplicar despacho `CoreEffect`/`WorkerEvent` entre `koda-app` e `koda-tui`, duplicar layout de chrome fora de `koda_core::chrome_layout`, usar `Box<dyn Trait>` no hot-path, usar `thread::sleep(50 ms)` em monitor de indexação, acoplar `koda-plugin` a `koda-lsp` após extração de `koda-process`, ou adicionar `trash`/`wasmi` em `koda-runtime` — viola os Invariantes 4 e 5 da Fase 7.
 - Dependências de `winit`, `wgpu`, `tokio`, GUI toolkits, protocolos LSP ou runtimes de plugins dentro de `crates/koda-text` — viola o desacoplamento headless.
 - Dependências de `winit`, `wgpu`, `skrifa`, `crossterm`, `tokio` ou `async-std` dentro de `crates/koda-core` — viola o Invariante 1 da Fase 2.
 - Inicializar `wgpu` sem `MemoryHints::Manual` (4–8 MiB), com `desired_maximum_frame_latency > 1` ou com features `gles`/`webgpu` no build desktop padrão — viola o Invariante 2 da Fase 2.
@@ -390,7 +443,7 @@ Qualquer alteração na Fase 6C que quebre um dos 5 invariantes abaixo deve ser 
 
 ---
 
-## 12. Skills e Validação Obrigatória
+## 13. Skills e Validação Obrigatória
 
 Consulte as skills instaladas em `.agents/skills/` para diretrizes idiomáticas de Rust, performance, segurança de memória, revisão de código, Clean Code, filosofia de design de software e SOLID.
 
@@ -400,4 +453,11 @@ Antes de concluir qualquer alteração ou commit, execute e garanta zero erros e
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo tree -p koda-tui
 ```
+
+Valide também os guardas de regressão em marcos que alterem `koda-text`, `koda-core`, `koda-runtime` ou `koda-tui`:
+- `cargo test -p koda-core --test dhat_render_frame_zero_alloc` (0 alocações/frame);
+- `cargo test -p koda-core --test dhat_terminal_160x50_zero_alloc` (0 alocações/frame);
+- `cargo test -p koda-tui --test tui_30m_e2e` e `memory_30m_terminal_guard` (`Peak Working Set <= 16 MiB` sobre 30M linhas);
+- `cargo test -p koda-text --test dhat_undo_30m -- --ignored` e `dhat_etapa3_targets -- --ignored`.

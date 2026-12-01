@@ -634,7 +634,7 @@ impl DocumentFoldState {
         inlay_map: &InlayMap,
         fold_id: u32,
     ) -> io::Result<Option<ByteOffset>> {
-        let Ok(target_id) = MarkId::try_new(fold_id) else {
+        let Some(target_id) = marks.resolve_index(fold_id) else {
             return Ok(None);
         };
         let mut spans: Vec<ResolvedSpan> = Vec::new();

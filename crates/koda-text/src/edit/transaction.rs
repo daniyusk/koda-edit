@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use compact_str::CompactString;
 
-use crate::marks::MarkTree;
+use crate::marks::{MarkTree, MarkUndoDelta};
 use crate::tree::{ByteOffset, TextBuffer};
 use crate::unicode::{try_next_grapheme_boundary, try_prev_grapheme_boundary};
 
@@ -313,18 +313,21 @@ impl Transaction {
             return Err(err);
         }
 
-        if let Some(mark_tree) = marks {
-            mark_tree.apply_changeset(&self.changes);
-        }
+        let mark_undo = if let Some(mark_tree) = marks {
+            mark_tree.apply_changeset_with_undo(&self.changes)
+        } else {
+            MarkUndoDelta::new()
+        };
 
         let revision = if let (Some(hist), Some(inv)) = (history, inverse) {
             hist.update_doc_inline_bytes(buffer.summary().inline_bytes);
-            Some(hist.commit_at(
+            Some(hist.commit_with_marks_at(
                 self.changes,
                 inv,
                 selection_before,
                 next_selection.clone(),
                 self.kind,
+                mark_undo,
                 timestamp,
             )?)
         } else {

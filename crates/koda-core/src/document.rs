@@ -758,6 +758,7 @@ impl Document {
             self.lsp_version = self.lsp_version.saturating_add(1);
             if let Some(rev) = self.history.revision(undone_rev_id) {
                 self.marks.apply_changeset(&rev.inverse);
+                self.marks.restore_saved_marks(&rev.mark_undo);
                 let inlay_map = self.ephemeral_inlay_map();
                 let _ = self
                     .folds
@@ -1334,5 +1335,143 @@ mod tests {
 
         drop(arena);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_undo_redo_restores_collapsed_folds_bookmarks_and_resolves_unfold_by_id() {
+        use std::collections::HashMap;
+        use koda_text::{Bias, MARK_BOOKMARK_LAYER_MASK, MARK_LAYER_BOOKMARKS, SelectionRange as EditRange};
+
+        let mut arena: Arena<DocumentId, Document> = Arena::new();
+        let doc_id = arena.insert_with(|id| {
+            Document::from_text(
+                id,
+                "fn alpha() {\n    let a = 1;\n    let b = 2;\n}\nfn beta() {}\n",
+                None,
+            )
+        });
+        let doc = arena.get_mut(doc_id).expect("doc");
+        let mut sel = SelectionSet::point(ByteOffset::ZERO);
+
+        // 1. Dobra a função `alpha` (linha 0) e verifica `unfold_by_id` via `MarkTree::resolve_index`.
+        assert!(doc.toggle_fold_at_row(0));
+        assert!(doc.folds().has_active_folds());
+        let fold_slot_id = doc.fold_snapshot().merged_folds()[0].outermost_fold_id;
+        assert!(doc.unfold_by_id(fold_slot_id).is_some());
+        assert!(!doc.folds().has_active_folds());
+        // Slot liberado: segunda chamada com mesmo `fold_slot_id` retorna `None` em O(1).
+        assert!(doc.unfold_by_id(fold_slot_id).is_none());
+
+        // 2. Re-dobra `alpha` e cria um Bookmark exatamente dentro do corpo dobrado + um após.
+        assert!(doc.toggle_fold_at_row(0));
+        assert!(doc.folds().has_active_folds());
+        let fold_range = doc.fold_snapshot().merged_folds()[0];
+        assert_eq!(fold_range.inlay_start_row, 0);
+
+        let bm_inside = doc
+            .marks_mut()
+            .insert(17..26, MARK_LAYER_BOOKMARKS, Bias::Left, Bias::Right)
+            .unwrap();
+        let bm_manual_rm = doc
+            .marks_mut()
+            .insert(27..35, MARK_LAYER_BOOKMARKS, Bias::Right, Bias::Left)
+            .unwrap();
+
+        // 3. Deleta apenas a segunda linha dentro da dobra (ou apaga na fronteira causando colapso
+        //    para uma linha lógica via `prune_collapsed_folds` mantendo-a fora de `auto_unfold`).
+        //    Aqui apagamos o bloco inteiro incluindo a linha 0 via Transaction para colapsar os bookmarks
+        //    e testamos também um fold cuja borda final é colapsada.
+        let tx = Transaction::replace_selection(
+            doc.buffer(),
+            &SelectionSet::single(EditRange::new(ByteOffset(15), ByteOffset(42))),
+            "",
+        )
+        .unwrap();
+        doc.apply_transaction(tx, &mut sel).unwrap();
+        assert!(!doc.folds().has_active_folds());
+
+        // Remove manualmente `bm_manual_rm` antes do Ctrl+Z.
+        assert!(doc.marks_mut().remove(bm_manual_rm));
+
+        // 4. Ctrl+Z restaura texto e `bm_inside`, ignorando `bm_manual_rm` removido manualmente.
+        doc.undo(&mut sel).unwrap().expect("undo");
+        let mut bm_spans = Vec::new();
+        doc.marks()
+            .query_overlapping(0..doc.buffer().len(), MARK_BOOKMARK_LAYER_MASK, &mut bm_spans);
+        assert_eq!(bm_spans.len(), 1);
+        assert_eq!(bm_spans[0].id, bm_inside);
+        assert_eq!(bm_spans[0].byte_range(), 17..26);
+
+        // 5. Testa restauração de Fold colapsado via `prune_collapsed_folds` (sem auto_unfold prévio):
+        //    dobra `alpha`, deleta a quebra de linha imediatamente após `}` (sem tocar o interior
+        //    da dobra? não — apaga do `{` até `\n` interno? Vamos simular edição na fronteira
+        //    que torna start_row == end_row sem tocar strict interior).
+        //    Na verdade, se o fold começa no final da linha 0 (`12..42`) e apagamos exatamente
+        //    a quebra `\n` em `42..43`, não afeta se continuar multilinha; se criarmos uma dobra
+        //    de 2 linhas (`start_row=0, end_row=1`, ex. `12..27`) e apagarmos `12..27` via
+        //    `apply_with_marks` direto ou fronteira, `prune_collapsed_folds` desativa sem remover da SlotTable!
+        doc.unfold_all();
+        let fold_id = koda_text::insert_fold(
+            &mut doc.marks,
+            &mut HashMap::new(),
+            &doc.buffer,
+            ByteOffset(12)..ByteOffset(27),
+            " … ",
+            koda_text::FoldOrigin::User,
+        )
+        .unwrap();
+        // Edição na fronteira exata `12..13` não aciona `auto_unfold` se `start==12`? `auto_unfold`
+        // checa `span.start < del_end && del_start < span.end`; ao deletar `27..44` (fora do fold)
+        // não colapsa; ao aplicar `Transaction` no `MarkTree` diretamente para simular colapso de fold:
+        let delta_tx = Transaction::replace_selection(
+            doc.buffer(),
+            &SelectionSet::single(EditRange::new(ByteOffset(12), ByteOffset(27))),
+            "",
+        )
+        .unwrap();
+        // Sem auto_unfold, `prune_collapsed_folds` desativa a dobra colapsada mantendo-a no SlotTable:
+        delta_tx
+            .apply_with_marks(
+                &mut doc.buffer,
+                &mut sel,
+                Some(&mut doc.history),
+                Some(&mut doc.marks),
+            )
+            .unwrap();
+        let _ = koda_text::prune_collapsed_folds(
+            &mut doc.marks,
+            &mut HashMap::new(),
+            &doc.buffer,
+        )
+        .unwrap();
+        let mut active_folds = Vec::new();
+        doc.marks().query_overlapping(
+            0..doc.buffer().len(),
+            koda_text::MARK_FOLD_LAYER_MASK,
+            &mut active_folds,
+        );
+        assert!(active_folds.is_empty(), "dobra colapsada foi desativada");
+
+        // `doc.undo` restaura a dobra ativa na faixa original `12..27`!
+        doc.undo(&mut sel).unwrap().expect("undo collapsed fold");
+        active_folds.clear();
+        doc.marks().query_overlapping(
+            0..doc.buffer().len(),
+            koda_text::MARK_FOLD_LAYER_MASK,
+            &mut active_folds,
+        );
+        assert_eq!(active_folds.len(), 1);
+        assert_eq!(active_folds[0].id, fold_id);
+        assert_eq!(active_folds[0].byte_range(), 12..27);
+
+        // `doc.redo` colapsa novamente de forma determinística.
+        doc.redo(&mut sel).unwrap().expect("redo collapsed fold");
+        active_folds.clear();
+        doc.marks().query_overlapping(
+            0..doc.buffer().len(),
+            koda_text::MARK_FOLD_LAYER_MASK,
+            &mut active_folds,
+        );
+        assert!(active_folds.is_empty());
     }
 }

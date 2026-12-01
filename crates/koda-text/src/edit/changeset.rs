@@ -8,7 +8,7 @@ use std::time::Instant;
 use compact_str::CompactString;
 
 use crate::layout::BufferSnapshot;
-use crate::marks::MarkTree;
+use crate::marks::{MarkTree, MarkUndoDelta};
 use crate::storage::{BackingStore, write_str_chunks_to_spill};
 use crate::tree::{ByteOffset, Point, PointUtf16, TextBuffer};
 
@@ -1296,17 +1296,24 @@ pub fn apply_bulk_changeset_at(
         }
     };
 
+    let mark_undo = if let Some(mark_tree) = marks {
+        mark_tree.apply_changeset_with_undo(changeset)
+    } else {
+        MarkUndoDelta::new()
+    };
+
     let revision = if let (Some(hist), Some(inv)) = (history, inverse) {
         hist.break_coalesce();
         hist.update_doc_inline_bytes(buffer.summary().inline_bytes);
         let sel_before = selection_before.unwrap_or_default();
         let sel_after = next_selection.clone().unwrap_or_else(|| sel_before.clone());
-        match hist.commit_at(
+        match hist.commit_with_marks_at(
             changeset.clone(),
             inv,
             sel_before,
             sel_after,
             EditKind::Other,
+            mark_undo,
             timestamp,
         ) {
             Ok(rev) => {
@@ -1324,10 +1331,6 @@ pub fn apply_bulk_changeset_at(
 
     if let (Some(sel_mut), Some(next_sel)) = (selection, next_selection) {
         *sel_mut = next_sel;
-    }
-
-    if let Some(mark_tree) = marks {
-        mark_tree.apply_changeset(changeset);
     }
 
     Ok(BulkApplyResult {

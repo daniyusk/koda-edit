@@ -272,8 +272,15 @@ proptest! {
             }
         }
 
-        // 3. Testa pontos interiores aos placeholders (deve reportar `outermost_fold_id`).
+        // 3. Testa pontos interiores aos placeholders (deve reportar `outermost_fold_id`)
+        //    e valida `MarkTree::resolve_index` na `SlotTable`.
         for mf in snap.merged_folds() {
+            let resolved = marks
+                .resolve_index(mf.outermost_fold_id)
+                .expect("outermost_fold_id deve resolver para MarkId vivo na SlotTable");
+            prop_assert_eq!(resolved.index(), mf.outermost_fold_id);
+            prop_assert!(marks.is_alive(resolved));
+
             if mf.placeholder_bytes > 1 {
                 let mid = FoldPoint::new(
                     mf.fold_start_row,

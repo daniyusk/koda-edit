@@ -397,4 +397,88 @@ proptest! {
         tree.debug_verify_invariants();
         assert_query_eq(&tree, &oracle, 0, 10_000_000, MARK_ALL_LAYERS);
     }
+
+    /// Valida `MarkId` geracional (`resolve_index` / anti-ABA), `splice_with_undo`
+    /// seletivo apenas em camadas persistentes (`6`, `7`, `8..=31` opt-in) e
+    /// `restore_saved_marks` ignorando marcas removidas manualmente antes do `Ctrl+Z`.
+    #[test]
+    fn mark_tree_generational_undo_and_manual_removal_proptest(
+        specs in prop::collection::vec(
+            (0usize..300, 1usize..60, 0u8..12, bias_strategy(), bias_strategy(), any::<bool>()),
+            10..50
+        ),
+        edit_start in 0usize..250,
+        del_len in 1usize..120,
+        ins_len in 0usize..40,
+        remove_mask in prop::collection::vec(any::<bool>(), 50),
+    ) {
+        let mut tree = MarkTree::new();
+        // Camada 8 opt-in, camadas 9..=11 sem opt-in, camadas 0..=5 derivadas.
+        tree.set_layer_undo_opt_in(8, true).unwrap();
+
+        let mut inserted = Vec::new();
+        for (idx, (start, len, layer, sb, eb, _)) in specs.into_iter().enumerate() {
+            let id = tree.insert(start..start + len, layer, sb, eb).unwrap();
+            prop_assert_eq!(tree.resolve_index(id.index()), Some(id));
+            inserted.push((idx, id, start..start + len, layer));
+        }
+
+        let delta = tree.splice_with_undo(edit_start, del_len, ins_len);
+        // Nenhuma camada derivada (0..=5) nem camada de plugin sem opt-in (9..=11) no delta.
+        for saved in delta.iter() {
+            prop_assert!(
+                saved.layer_id == 6 || saved.layer_id == 7 || saved.layer_id == 8,
+                "camada não persistente {} vazou para MarkUndoDelta",
+                saved.layer_id
+            );
+        }
+
+        // Remove manualmente um subconjunto aleatório de marcas antes do Ctrl+Z
+        // (e reutiliza slots para validar proteção geracional anti-ABA).
+        let mut manually_removed = std::collections::HashSet::new();
+        let mut reused_ids = Vec::new();
+        for (i, (_, id, _, _)) in inserted.iter().enumerate() {
+            if remove_mask.get(i).copied().unwrap_or(false) {
+                prop_assert!(tree.remove(*id));
+                prop_assert!(!tree.is_alive(*id));
+                prop_assert_eq!(tree.resolve_index(id.index()), None);
+                manually_removed.insert(*id);
+
+                let new_id = tree.insert(5000..5005, 7, Bias::Left, Bias::Right).unwrap();
+                prop_assert_ne!(new_id, *id);
+                reused_ids.push(new_id);
+            }
+        }
+
+        // Aplica splice inverso e restaura delta.
+        tree.splice(edit_start, ins_len, del_len);
+        let _ = tree.restore_saved_marks(&delta);
+        tree.debug_verify_invariants();
+
+        let mut all_after = Vec::new();
+        tree.query_overlapping(0..10_000, MARK_ALL_LAYERS, &mut all_after);
+
+        for (_, id, orig_range, layer) in &inserted {
+            let found = all_after.iter().find(|s| s.id == *id);
+            if manually_removed.contains(id) {
+                prop_assert!(found.is_none(), "marca removida manualmente {:?} ressuscitou", id);
+            } else if *layer == 6 || *layer == 7 || *layer == 8 {
+                let touched = orig_range.end >= edit_start && orig_range.start <= edit_start + del_len;
+                if touched {
+                    prop_assert_eq!(
+                        found.map(ResolvedSpan::byte_range),
+                        Some(orig_range.clone()),
+                        "marca persistente tocada deveria ter retornado exatamente à faixa original"
+                    );
+                }
+            }
+        }
+
+        let shifted_start = 5000usize - ins_len + del_len;
+        let shifted_end = 5005usize - ins_len + del_len;
+        for new_id in reused_ids {
+            let found = all_after.iter().find(|s| s.id == new_id);
+            prop_assert_eq!(found.map(ResolvedSpan::byte_range), Some(shifted_start..shifted_end));
+        }
+    }
 }

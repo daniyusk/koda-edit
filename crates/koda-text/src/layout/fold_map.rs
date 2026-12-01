@@ -75,7 +75,8 @@ pub struct MergedFold {
     pub placeholder_bytes: u16,
     /// Largura aproximada em colunas/grafemas do placeholder renderizado.
     pub placeholder_cols: u16,
-    /// Identificador bruto (`MarkId::raw()`) da dobra mais externa mesclada neste intervalo.
+    /// Índice de slot de 24 bits (`MarkId::index()`) da dobra mais externa mesclada neste intervalo,
+    /// resolvido via `MarkTree::resolve_index`.
     pub outermost_fold_id: u32,
 }
 
@@ -367,16 +368,18 @@ pub fn auto_unfold_for_changeset(
     to_remove
 }
 
-/// Remove da camada autoritativa `6` todas as dobras que se tornaram vazias
+/// Desativa na camada autoritativa `6` todas as dobras que se tornaram vazias
 /// (`start >= end`) ou que nasceram multilinha e foram colapsadas a uma única
 /// linha lógica (`start_row == end_row`) após um [`ChangeSet`].
+///
+/// Mantém a entrada inativa na [`MarkTree`] e sua geração viva na `SlotTable` para
+/// permitir restauração determinística pelo `Ctrl+Z` (`MarkUndoDelta`).
 pub fn prune_collapsed_folds(
     marks: &mut MarkTree,
     meta: &mut FoldMetaMap,
     buffer: &TextBuffer,
 ) -> io::Result<Vec<MarkId>> {
     if (marks.layer_mask() & MARK_FOLD_LAYER_MASK) == 0 {
-        meta.clear();
         return Ok(Vec::new());
     }
 
@@ -398,8 +401,7 @@ pub fn prune_collapsed_folds(
             }
         }
         if should_prune {
-            marks.remove(span.id);
-            meta.remove(&span.id);
+            marks.set_active(span.id, false);
             removed.push(span.id);
         }
     }
@@ -675,7 +677,7 @@ impl FoldSnapshot {
                 fold_start_col,
                 placeholder_bytes,
                 placeholder_cols,
-                outermost_fold_id: outermost_id.raw(),
+                outermost_fold_id: outermost_id.index(),
             });
             buf_ranges.push(start_off..end_off);
             placeholders.push(placeholder_str);

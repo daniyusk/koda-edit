@@ -13,6 +13,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::marks::MarkUndoDelta;
 use crate::storage::Tier2Storage;
 use crate::tree::TextBuffer;
 
@@ -88,6 +89,8 @@ pub struct Revision {
     pub selection_after: SelectionSet,
     /// Tipo semântico da edição para coalescência.
     pub kind: EditKind,
+    /// Delta compacto (inline-4) das marcas persistentes afetadas nesta revisão.
+    pub mark_undo: MarkUndoDelta,
     /// Memória estimada (bytes) retida por esta revisão no orçamento de [`History`].
     retained_bytes: usize,
     /// Estado de residência em RAM vs. elegibilidade para transbordo em disco.
@@ -205,6 +208,7 @@ impl History {
             selection_before: initial_selection.clone(),
             selection_after: initial_selection,
             kind: EditKind::Other,
+            mark_undo: MarkUndoDelta::new(),
             retained_bytes: 0,
             spill_state: SpillState::InRam,
             spill_epoch: 0,
@@ -372,12 +376,13 @@ impl History {
         selection_after: SelectionSet,
         kind: EditKind,
     ) -> Result<RevisionId, EditError> {
-        self.commit_at(
+        self.commit_with_marks_at(
             changes,
             inverse,
             selection_before,
             selection_after,
             kind,
+            MarkUndoDelta::new(),
             Instant::now(),
         )
     }
@@ -396,11 +401,36 @@ impl History {
         kind: EditKind,
         timestamp: Instant,
     ) -> Result<RevisionId, EditError> {
+        self.commit_with_marks_at(
+            changes,
+            inverse,
+            selection_before,
+            selection_after,
+            kind,
+            MarkUndoDelta::new(),
+            timestamp,
+        )
+    }
+
+    /// Registra uma transição anexando o [`MarkUndoDelta`] das camadas persistentes
+    /// (`6` Fold, `7` Bookmark e `8..=31` plugins opt-in).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with_marks_at(
+        &mut self,
+        changes: ChangeSet,
+        inverse: ChangeSet,
+        selection_before: SelectionSet,
+        selection_after: SelectionSet,
+        kind: EditKind,
+        mark_undo: MarkUndoDelta,
+        timestamp: Instant,
+    ) -> Result<RevisionId, EditError> {
         if self.can_coalesce_with_current(
             &changes,
             &inverse,
             &selection_before,
             kind,
+            !mark_undo.is_empty(),
             timestamp,
         ) {
             let cur_id = self.current;
@@ -429,6 +459,7 @@ impl History {
                     &cur.inverse,
                     &cur.selection_before,
                     &cur.selection_after,
+                    &cur.mark_undo,
                 );
                 cur.retained_bytes = new_b;
                 (old_b, new_b)
@@ -451,6 +482,7 @@ impl History {
             &inverse,
             &selection_before,
             &selection_after,
+            &mark_undo,
         );
 
         self.revisions.push_back(Some(Revision {
@@ -464,6 +496,7 @@ impl History {
             selection_before,
             selection_after,
             kind,
+            mark_undo,
             retained_bytes,
             spill_state: SpillState::InRam,
             spill_epoch: 0,
@@ -640,16 +673,21 @@ impl History {
         new_inverse: &ChangeSet,
         new_selection_before: &SelectionSet,
         kind: EditKind,
+        has_mark_undo: bool,
         timestamp: Instant,
     ) -> bool {
-        if self.coalesce_barrier || self.current == self.root || self.coalesce_window.is_zero() {
+        if self.coalesce_barrier
+            || self.current == self.root
+            || self.coalesce_window.is_zero()
+            || has_mark_undo
+        {
             return false;
         }
 
         let Some(prev) = self.revision(self.current) else {
             return false;
         };
-        if !prev.children.is_empty() || prev.kind != kind {
+        if !prev.children.is_empty() || prev.kind != kind || !prev.mark_undo.is_empty() {
             return false;
         }
         if prev.inverse.has_snapshot_slices() || new_inverse.has_snapshot_slices() {
@@ -847,6 +885,7 @@ impl History {
                 &rev.inverse,
                 &rev.selection_before,
                 &rev.selection_after,
+                &rev.mark_undo,
             );
             if rev.spill_state == SpillState::InRam {
                 new_total = new_total.saturating_add(rev.retained_bytes);
@@ -962,6 +1001,7 @@ impl History {
             &rev.inverse,
             &rev.selection_before,
             &rev.selection_after,
+            &rev.mark_undo,
         );
         rev.retained_bytes = new_bytes;
         rev.spill_state = SpillState::Spilled;
@@ -985,6 +1025,7 @@ fn compute_revision_retained_bytes(
     inverse: &ChangeSet,
     selection_before: &SelectionSet,
     selection_after: &SelectionSet,
+    mark_undo: &MarkUndoDelta,
 ) -> usize {
     let sel_bytes = (selection_before.ranges().len() + selection_after.ranges().len())
         .saturating_mul(core::mem::size_of::<SelectionRange>());
@@ -992,6 +1033,7 @@ fn compute_revision_retained_bytes(
         .saturating_add(changes.estimated_retained_bytes())
         .saturating_add(inverse.estimated_retained_bytes())
         .saturating_add(sel_bytes)
+        .saturating_add(mark_undo.estimated_heap_bytes())
 }
 
 #[cfg(test)]

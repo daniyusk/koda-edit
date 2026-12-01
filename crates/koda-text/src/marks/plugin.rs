@@ -6,7 +6,7 @@
 //! da Fase 5 — `AGENTS.md` / `ADR-005`).
 
 use core::ops::Range;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use compact_str::CompactString;
 
@@ -122,6 +122,7 @@ pub struct PluginLayerAllocator {
     slot_owners: [Option<PluginId>; MARK_PLUGIN_LAYER_COUNT],
     slot_shared_count: [u16; MARK_PLUGIN_LAYER_COUNT],
     assignments: HashMap<PluginId, PluginLayerSlot>,
+    undo_opt_in: HashSet<PluginId>,
     next_generation: u32,
 }
 
@@ -162,6 +163,51 @@ impl PluginLayerAllocator {
     #[must_use]
     pub fn has_shared_slots(&self) -> bool {
         self.slot_shared_count.iter().any(|&c| c > 0)
+    }
+
+    /// Configura se o plugin `plugin_id` participa do Undo/Redo da `MarkTree`
+    /// (*opt-in* explícito para camadas `8..=31`).
+    #[inline]
+    pub fn set_undo_opt_in(&mut self, plugin_id: PluginId, opt_in: bool) {
+        if plugin_id.is_core() {
+            return;
+        }
+        if opt_in {
+            self.undo_opt_in.insert(plugin_id);
+        } else {
+            self.undo_opt_in.remove(&plugin_id);
+        }
+    }
+
+    /// Indica se o plugin `plugin_id` optou por preservar suas marcas no Undo/Redo.
+    #[inline]
+    #[must_use]
+    pub fn is_undo_opt_in(&self, plugin_id: PluginId) -> bool {
+        self.undo_opt_in.contains(&plugin_id)
+    }
+
+    /// Máscara de bits em `8..=31` das camadas que contêm ao menos um plugin opt-in.
+    #[inline]
+    #[must_use]
+    pub fn undo_opt_in_layer_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (&pid, &slot) in &self.assignments {
+            if self.undo_opt_in.contains(&pid) {
+                mask |= slot.layer_bit();
+            }
+        }
+        mask
+    }
+
+    /// Indica se o bit `layer_id` está atualmente compartilhado por mais de um plugin.
+    #[inline]
+    #[must_use]
+    pub fn is_layer_shared(&self, layer_id: u8) -> bool {
+        if layer_id < MARK_PLUGIN_LAYER_START {
+            return false;
+        }
+        let idx = (layer_id - MARK_PLUGIN_LAYER_START) as usize;
+        idx < MARK_PLUGIN_LAYER_COUNT && self.slot_shared_count[idx] > 0
     }
 
     /// Aloca (ou reutiliza) um [`PluginLayerSlot`] em `8..=31` para `plugin_id`.

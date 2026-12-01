@@ -200,6 +200,33 @@ impl ClipboardPayload {
         }
     }
 
+    /// Calcula o número exato de unidades de código UTF-16 produzidas ao serializar
+    /// este payload (sem incluir terminador NUL), aproveitando [`koda_text::TextSummary::utf16_units`]
+    /// em $O(1)$ / $O(\log N)$ e contornando o `LruPageCache`.
+    pub fn utf16_units_bypass_lru(&self) -> io::Result<usize> {
+        match self {
+            Self::Inline(s) => Ok(s.encode_utf16().count()),
+            Self::SnapshotSlice {
+                snapshot, ranges, ..
+            } => {
+                let mut total = ranges.len().saturating_sub(1); // '\n' entre multi-seleções
+                for range in ranges.iter() {
+                    total = total
+                        .checked_add(
+                            snapshot.utf16_units_in_range_bypass_lru(range.start, range.end)?,
+                        )
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "contagem UTF-16 excede usize",
+                            )
+                        })?;
+                }
+                Ok(total)
+            }
+        }
+    }
+
     /// Transmite o conteúdo UTF-8 em blocos limitados sem poluir o `LruPageCache` no Tier 2.
     ///
     /// `chunk_buf` deve possuir ao menos `4` bytes para acomodar qualquer ponto de código UTF-8.

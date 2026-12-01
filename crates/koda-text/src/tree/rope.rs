@@ -27,7 +27,8 @@ use crate::storage::loader::{
 use crate::storage::reader::{FileId, OsFileReader, PositionalReader};
 use crate::storage::{CacheStats, FileIndexState, TempFileGuard, TextChunk, Tier2Storage};
 use crate::unicode::swar::{
-    byte_prefix_lines_and_last_cols, find_nth_newline_start, line_content_end, utf16_offset_to_byte,
+    byte_prefix_lines_and_last_cols, count_utf16_units, find_nth_newline_start, line_content_end,
+    utf16_offset_to_byte,
 };
 
 use super::node::{
@@ -762,6 +763,130 @@ impl TextBuffer {
                 io::ErrorKind::InvalidData,
                 format!("conteúdo de arquivo Tier 2 contém UTF-8 inválido: {err}"),
             )),
+        }
+    }
+
+    /// Calcula o número exato de unidades de código UTF-16 no intervalo UTF-8
+    /// `start..end`, utilizando [`TextSummary::utf16_units`] em $O(1)$ / $O(\log N)$
+    /// para subárvores já indexadas e leitura posicional direta (bypass de
+    /// [`LruPageCache`](crate::storage::LruPageCache)) apenas nas bordas ou peças
+    /// Tier 2 ainda não indexadas.
+    pub fn try_utf16_units_in_range(&self, start: usize, end: usize) -> io::Result<usize> {
+        let total = self.len();
+        if start > end || end > total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("intervalo UTF-8 inválido: {start}..{end} (total={total})"),
+            ));
+        }
+        if start == end {
+            return Ok(0);
+        }
+        if start == 0 && end == total && self.is_fully_indexed() {
+            return Ok(self.summary().utf16_units);
+        }
+        let end_units = self.try_utf16_units_prefix_bypass_lru(end)?;
+        let start_units = self.try_utf16_units_prefix_bypass_lru(start)?;
+        Ok(end_units.saturating_sub(start_units))
+    }
+
+    fn try_utf16_units_prefix_bypass_lru(&self, offset: usize) -> io::Result<usize> {
+        if offset == 0 {
+            return Ok(0);
+        }
+        let root_ref = self.active_root();
+        let root = root_ref.as_root();
+        if offset == root.summary().bytes && root.is_fully_indexed() {
+            return Ok(root.summary().utf16_units);
+        }
+
+        let mut acc = 0usize;
+        let mut remaining = offset;
+        let leaf = match root {
+            Root::Leaf(leaf) => leaf.as_ref(),
+            Root::Internal(internal) => {
+                let mut cur = internal.as_ref();
+                loop {
+                    let mut chosen = cur.len() - 1;
+                    for (idx, s) in cur.child_summaries.iter().enumerate() {
+                        if remaining < s.bytes || idx + 1 == cur.len() {
+                            chosen = idx;
+                            break;
+                        }
+                        remaining -= s.bytes;
+                        if cur.child_is_fully_indexed(idx) {
+                            acc += s.utf16_units;
+                        } else {
+                            let storage = self.require_storage()?;
+                            acc += sum_child_utf16_bypass_lru(&cur.children, idx, storage)?;
+                        }
+                    }
+                    match &cur.children {
+                        ChildArray::Internal(nodes) => cur = nodes[chosen].as_ref(),
+                        ChildArray::Leaf(leaves) => break leaves[chosen].as_ref(),
+                    }
+                }
+            }
+        };
+
+        match leaf {
+            LeafNode::Inline { .. } => {
+                let text = leaf.as_inline_str().expect("variante Inline");
+                if !text.is_char_boundary(remaining) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("offset {offset} não é uma fronteira UTF-8 válida"),
+                    ));
+                }
+                acc += count_utf16_units(&text.as_bytes()[..remaining]);
+                Ok(acc)
+            }
+            LeafNode::FilePieces {
+                indexed_mask,
+                pieces,
+                ..
+            } => {
+                let storage = self.require_storage()?;
+                for (i, piece) in pieces.iter().enumerate() {
+                    if remaining < piece.len() || i + 1 == pieces.len() {
+                        if remaining == 0 {
+                            return Ok(acc);
+                        }
+                        if remaining == piece.len() && (indexed_mask & (1u16 << i)) != 0 {
+                            return Ok(acc + piece.text_summary().utf16_units);
+                        }
+                        if remaining == piece.len()
+                            && let Some(cached) = storage.lookup_cached_piece_summary(piece)
+                        {
+                            return Ok(acc + cached.utf16_units);
+                        }
+                        let reader = storage.get_reader(FileId(piece.file_id))?;
+                        if remaining < piece.len() {
+                            let mut next_b = [0u8; 1];
+                            reader.read_exact_at(piece.file_offset + remaining as u64, &mut next_b)?;
+                            if (next_b[0] & 0xC0) == 0x80 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!("offset {offset} não é uma fronteira UTF-8 válida"),
+                                ));
+                            }
+                        }
+                        let mut scratch = vec![0u8; remaining];
+                        reader.read_exact_at(piece.file_offset, &mut scratch)?;
+                        acc += count_utf16_units(&scratch);
+                        return Ok(acc);
+                    }
+                    remaining -= piece.len();
+                    if (indexed_mask & (1u16 << i)) != 0 {
+                        acc += piece.text_summary().utf16_units;
+                    } else if let Some(cached) = storage.lookup_cached_piece_summary(piece) {
+                        acc += cached.utf16_units;
+                    } else {
+                        acc += sum_piece_utf16_bypass_lru(piece, storage)?;
+                    }
+                }
+                Ok(acc)
+            }
         }
     }
 
@@ -3029,6 +3154,69 @@ fn resolve_all_unindexed_in_internal(
         node.refresh_child_summary(idx);
     }
     Ok(())
+}
+
+fn sum_piece_utf16_bypass_lru(piece: &FilePiece, storage: &Tier2Storage) -> io::Result<usize> {
+    if piece.is_empty() {
+        return Ok(0);
+    }
+    if let Some(cached) = storage.lookup_cached_piece_summary(piece) {
+        return Ok(cached.utf16_units);
+    }
+    let reader = storage.get_reader(FileId(piece.file_id))?;
+    let mut buf = vec![0u8; piece.len()];
+    reader.read_exact_at(piece.file_offset, &mut buf)?;
+    Ok(count_utf16_units(&buf))
+}
+
+fn sum_leaf_utf16_bypass_lru(leaf: &LeafNode, storage: &Tier2Storage) -> io::Result<usize> {
+    if leaf.is_fully_indexed() {
+        return Ok(leaf.summary().utf16_units);
+    }
+    match leaf {
+        LeafNode::Inline { summary, .. } => Ok(summary.utf16_units),
+        LeafNode::FilePieces {
+            indexed_mask,
+            pieces,
+            ..
+        } => {
+            let mut total = 0usize;
+            for (i, piece) in pieces.iter().enumerate() {
+                if (indexed_mask & (1u16 << i)) != 0 {
+                    total += piece.text_summary().utf16_units;
+                } else {
+                    total += sum_piece_utf16_bypass_lru(piece, storage)?;
+                }
+            }
+            Ok(total)
+        }
+    }
+}
+
+fn sum_internal_utf16_bypass_lru(node: &InternalNode, storage: &Tier2Storage) -> io::Result<usize> {
+    if node.is_fully_indexed() {
+        return Ok(node.summary.utf16_units);
+    }
+    let mut total = 0usize;
+    for (i, s) in node.child_summaries.iter().enumerate() {
+        if node.child_is_fully_indexed(i) {
+            total += s.utf16_units;
+        } else {
+            total += sum_child_utf16_bypass_lru(&node.children, i, storage)?;
+        }
+    }
+    Ok(total)
+}
+
+fn sum_child_utf16_bypass_lru(
+    children: &ChildArray,
+    idx: usize,
+    storage: &Tier2Storage,
+) -> io::Result<usize> {
+    match children {
+        ChildArray::Leaf(leaves) => sum_leaf_utf16_bypass_lru(&leaves[idx], storage),
+        ChildArray::Internal(nodes) => sum_internal_utf16_bypass_lru(&nodes[idx], storage),
+    }
 }
 
 fn resolve_child_summary(

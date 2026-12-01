@@ -8,7 +8,7 @@
 //! Consulte `AGENTS.md` e `docs/architecture/ADR-002-core-and-gpu-render.md`
 //! para os invariantes arquiteturais obrigatórios da Fase 2.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod app;
 mod clipboard;

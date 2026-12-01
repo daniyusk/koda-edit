@@ -90,6 +90,13 @@ impl BufferSnapshot {
         self.buffer.read_range_bypass_lru(start_byte, dst)
     }
 
+    /// Calcula o número exato de unidades de código UTF-16 no intervalo `start..end`
+    /// usando [`TextSummary::utf16_units`] e bypass do `LruPageCache` em Tier 2.
+    #[inline]
+    pub fn utf16_units_in_range_bypass_lru(&self, start: usize, end: usize) -> io::Result<usize> {
+        self.buffer.try_utf16_units_in_range(start, end)
+    }
+
     /// Verifica se `offset` é uma fronteira válida UTF-8 e não divide um par `\r\n`.
     #[inline]
     pub fn try_is_valid_edit_boundary(&self, offset: ByteOffset) -> io::Result<bool> {

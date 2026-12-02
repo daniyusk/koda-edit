@@ -57,7 +57,7 @@ jobs:
             ext: dylib
             cc: clang
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-15-intel
             ext: dylib
             cc: clang
     runs-on: ${{ matrix.os }}
@@ -135,7 +135,7 @@ jobs:
             max_koda_mb: 38
             max_tui_mb: 24
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-15-intel
             family: macos
             max_koda_mb: 38
             max_tui_mb: 24

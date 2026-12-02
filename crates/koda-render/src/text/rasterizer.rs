@@ -261,7 +261,7 @@ impl GlyphRasterizer {
 
             let pixel_count = (placement.width as usize) * (placement.height as usize);
             let mut packed_rgb = Vec::with_capacity(pixel_count * 3);
-            for chunk in self.subpixel_rgba_scratch.chunks_exact(4) {
+            for chunk in self.subpixel_rgba_scratch.as_chunks::<4>().0 {
                 packed_rgb.push(chunk[0]);
                 packed_rgb.push(chunk[1]);
                 packed_rgb.push(chunk[2]);

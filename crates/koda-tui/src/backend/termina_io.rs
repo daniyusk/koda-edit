@@ -268,6 +268,7 @@ fn wait_stdout_writable() -> io::Result<()> {
 
 /// Drena bytes brutos de sondagem do terminal até `deadline` usando um leitor local
 /// sem reter estado no loop principal.
+#[cfg(not(unix))]
 pub(crate) fn probe_read_with_backend(
     backend: &mut dyn TtyBackend,
     deadline: Instant,

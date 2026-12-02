@@ -1490,7 +1490,7 @@ fn decode_hex_32(hex: &str) -> io::Result<[u8; 32]> {
         ));
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = core::str::from_utf8(chunk)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "hex inválido"))?;
         out[i] = u8::from_str_radix(s, 16)

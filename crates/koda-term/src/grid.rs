@@ -654,9 +654,7 @@ impl TermGrid {
 
     /// Limpa todas as faixas de dano após sincronizar a UI.
     pub fn clear_damage(&mut self) {
-        for d in &mut self.damage {
-            *d = LineDamageBounds::CLEAN;
-        }
+        self.damage.fill(LineDamageBounds::CLEAN);
     }
 
     /// Drena bytes de respostas automáticas (`DA1`, `DA2`, `DSR 6n`, `Kitty ?u`) para envio ao PTY.
@@ -1336,9 +1334,7 @@ impl TermGrid {
             if end > 0 && end <= cols {
                 r.clear_orphan_at(end - 1);
             }
-            for c in start..end {
-                r.cells[c] = fill;
-            }
+            r.cells[start..end].fill(fill);
             if mode == 2 || mode == 0 {
                 r.wrapped = false;
             }
@@ -1403,9 +1399,7 @@ impl TermGrid {
             if end > 0 && end <= r.cells.len() {
                 r.clear_orphan_at(end - 1);
             }
-            for c in start..end {
-                r.cells[c] = fill;
-            }
+            r.cells[start..end].fill(fill);
         }
         self.mark_row_dirty(row, start as u16, end as u16);
         self.last_written_cell = None;

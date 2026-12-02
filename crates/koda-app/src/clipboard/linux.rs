@@ -320,7 +320,7 @@ impl IncrTransferState {
 mod os {
     use std::collections::HashMap;
     use std::fs::File;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -345,7 +345,7 @@ mod os {
         wl_registry::{Event as RegistryEvent, WlRegistry},
         wl_seat::WlSeat,
     };
-    use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+    use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
     use wayland_protocols::ext::data_control::v1::client::{
         ext_data_control_device_v1::{Event as ExtDeviceEvent, ExtDataControlDeviceV1},
         ext_data_control_manager_v1::ExtDataControlManagerV1,

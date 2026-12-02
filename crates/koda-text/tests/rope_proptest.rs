@@ -449,7 +449,7 @@ proptest! {
             prop_assert_eq!(buf.point_utf16_to_byte(p16), naive_point_utf16_to_byte(&s, p16));
         }
 
-        for pair in sample_fracs.chunks_exact(2) {
+        for pair in sample_fracs.as_chunks::<2>().0 {
             let p1 = frac_to_offset(&s, pair[0]);
             let p2 = frac_to_offset(&s, pair[1]);
             let (start, end) = if p1 <= p2 { (p1, p2) } else { (p2, p1) };

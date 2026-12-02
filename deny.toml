@@ -22,7 +22,6 @@ ignore = []
 version = 2
 confidence-threshold = 0.90
 allow = [
-    "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
@@ -57,7 +56,7 @@ deny = [
     { crate = "wasmtime", use-instead = "wasmi 2.0.3 (AGENTS.md §6)" },
     { crate = "git2", use-instead = "koda-git hardened CLI + imara-diff (AGENTS.md §7)" },
     { crate = "gix", use-instead = "koda-git hardened CLI + imara-diff (AGENTS.md §7)" },
-    { crate = "memmap2", wrappers = ["fontique"], use-instead = "koda-text positional I/O + LRU page cache (AGENTS.md §2)" },
+    { crate = "memmap2", wrappers = ["fontique", "winit", "smithay-client-toolkit", "sctk-adwaita"], use-instead = "koda-text positional I/O + LRU page cache (AGENTS.md §2)" },
 ]
 
 # Documented upstream transitive version splits required by existing crates.io graphs:
@@ -79,6 +78,7 @@ skip = [
     { crate = "thiserror@1", reason = "winit 0.30.13 -> calloop/smithay-client-toolkit on Linux requires thiserror 1.x while wgpu uses 2.x" },
     { crate = "thiserror-impl@1", reason = "thiserror 1.x transitive proc-macro dependency" },
     { crate = "windows-sys@0.52", reason = "winit 0.30.13 on Windows requires windows-sys 0.52 while runtime/term/termina use 0.61" },
+    { crate = "windows-sys@0.59", reason = "rustix 0.38.44 (via winit -> calloop/smithay-client-toolkit) depends on windows-sys 0.59 alongside 0.52 and 0.61" },
 ]
 
 [sources]

@@ -32,7 +32,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev pkg-config
+            libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev \
+            libfontconfig1-dev pkg-config
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@8cbdedb5103daa674dcf46d3590fe06a76645684 # v2.8.0

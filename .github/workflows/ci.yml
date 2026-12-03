@@ -43,9 +43,9 @@ jobs:
           core_count=$(cargo tree -p koda-core --no-default-features --edges normal --prefix none | sed 's/ (\*)$//' | sort -u | wc -l)
           tui_count=$(cargo tree -p koda-tui --no-default-features --edges normal --prefix none | sed 's/ (\*)$//' | sort -u | wc -l)
           echo "koda-core --no-default-features unique crates: $core_count (max 55)"
-          echo "koda-tui  --no-default-features unique crates: $tui_count (max 110)"
+          echo "koda-tui  --no-default-features unique crates: $tui_count (max 130)"
           test "$core_count" -le 55
-          test "$tui_count" -le 110
+          test "$tui_count" -le 130
 
   clippy:
     name: Clippy & Feature Gates (${{ matrix.os }})

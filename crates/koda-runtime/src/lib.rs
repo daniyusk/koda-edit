@@ -14,6 +14,7 @@ pub mod cli_tools;
 pub mod crash;
 pub mod ports;
 pub mod session;
+pub mod session_store;
 #[cfg(feature = "term")]
 pub mod term_hub;
 pub mod ui_bridge;

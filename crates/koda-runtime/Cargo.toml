@@ -42,6 +42,7 @@ koda-term = { path = "../koda-term", optional = true }
 koda-text = { path = "../koda-text" }
 notify = { workspace = true }
 serde_json = { workspace = true }
+toml-spanner = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

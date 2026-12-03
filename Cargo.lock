@@ -1495,6 +1495,7 @@ dependencies = [
  "libc",
  "notify",
  "serde_json",
+ "toml-spanner",
  "windows-sys 0.61.2",
 ]
 

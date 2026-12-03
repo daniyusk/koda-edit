@@ -47,9 +47,12 @@ impl RenderBackendChoice {
 }
 
 /// Backend ativo em `KodaApp` via despacho estático por `enum` (proibido `Box<dyn>` no hot-path).
-#[expect(
-    clippy::large_enum_variant,
-    reason = "existe exatamente 1 instância de ActiveSurfaceBackend por processo; enum estático evita Box<dyn> no hot-path"
+#[cfg_attr(
+    target_os = "windows",
+    expect(
+        clippy::large_enum_variant,
+        reason = "existe exatamente 1 instância de ActiveSurfaceBackend por processo; enum estático evita Box<dyn> no hot-path"
+    )
 )]
 #[derive(Debug)]
 pub(crate) enum ActiveSurfaceBackend {

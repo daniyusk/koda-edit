@@ -13,9 +13,9 @@ use compact_str::CompactString;
 #[cfg(feature = "syntax")]
 use koda_core::SyntaxMode;
 use koda_core::{
-    ClipboardPayload, CoreEffect, Document, DocumentId, EditorConfig, EditorCore, FormatTrigger,
-    HostEffect, InputEvent, Rect, RenderFrame, RuntimeEffect, TrustState,
-    default_config_toml_template,
+    ClipboardPayload, CoreEffect, Document, DocumentId, EditorConfig, EditorCore,
+    FileDialogRequest, FormatTrigger, HostCapabilities, HostEffect, InputEvent, Rect, RenderFrame,
+    RuntimeEffect, TrustState, default_config_toml_template,
 };
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, WorkspaceTrustState};
 use koda_text::TextMeasurer;
@@ -82,6 +82,17 @@ pub trait UiHost {
 
     /// Notifica que uma configuração em memória foi alterada por comando do editor.
     fn on_config_applied(&mut self, _editor: &mut EditorCore, _config: Arc<EditorConfig>) {}
+
+    /// Declara capacidades nativas suportadas pelo frontend concreto (`koda-app` vs `koda-tui`).
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities::default()
+    }
+
+    /// Dispara exibição não bloqueante de diálogo nativo de arquivo quando suportado.
+    fn show_file_dialog(&mut self, _req: FileDialogRequest) {}
+
+    /// Notifica o frontend que [`HostEffect::ExitApp`] autorizou o encerramento da aplicação.
+    fn exit_app(&mut self, _exit_code: i32) {}
 
     /// Trata pedido para salvar um buffer sem caminho associado.
     fn on_request_save_path(&mut self, doc_id: DocumentId) {
@@ -211,6 +222,8 @@ impl<H: UiHost> SessionDriver<H> {
                 doc.set_path(Some(path.to_path_buf()));
             }
         }
+
+        editor.set_host_capabilities(host.capabilities());
 
         Self {
             editor,
@@ -473,7 +486,8 @@ impl<H: UiHost> SessionDriver<H> {
 
     fn handle_host_effect(&mut self, host_effect: HostEffect, now: Instant) {
         match host_effect {
-            HostEffect::ShowFileDialog(_) | HostEffect::ExitApp { .. } => {}
+            HostEffect::ShowFileDialog(req) => self.host.show_file_dialog(req),
+            HostEffect::ExitApp { exit_code } => self.host.exit_app(exit_code),
             HostEffect::SetClipboard(payload) => {
                 let max_os_bytes = self.editor.config().clipboard_os_max_bytes;
                 if let Some(res) = self.host.set_clipboard(&payload, max_os_bytes) {
@@ -858,6 +872,25 @@ impl<H: UiHost> SessionDriver<H> {
                     path.display()
                 ));
             }
+            WorkerEvent::SaveFailed {
+                doc_id,
+                rev,
+                path,
+                message,
+            } => {
+                self.host.log_message(&format!(
+                    "koda: erro de I/O (save) em {}: {message}",
+                    path.display()
+                ));
+                self.dispatch(
+                    InputEvent::SaveFailed {
+                        doc_id,
+                        rev,
+                        message: CompactString::new(message),
+                    },
+                    HostDirtyHint::CONTENT,
+                );
+            }
             other => {
                 if let Some((input_ev, hint)) = worker_event_to_input(other) {
                     self.dispatch(input_ev, hint);
@@ -1183,6 +1216,15 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         RuntimeEffect::WalRecoverDocument { doc_id, path } => {
             WorkerJob::WalRecoverDocument { doc_id, path }
         }
+        RuntimeEffect::ListDirectoryForPicker {
+            req_id,
+            dir,
+            show_hidden,
+        } => WorkerJob::ListDirectoryForPicker {
+            req_id,
+            dir,
+            show_hidden,
+        },
         RuntimeEffect::CloseSyntax { .. }
         | RuntimeEffect::TrustWorkspace
         | RuntimeEffect::UntrustWorkspace
@@ -1190,8 +1232,7 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         | RuntimeEffect::InvokePluginCommand { .. }
         | RuntimeEffect::OpenExternalUrl { .. }
         | RuntimeEffect::OpenFileAt { .. }
-        | RuntimeEffect::SyncExplorerCwd { .. }
-        | RuntimeEffect::ListDirectoryForPicker { .. } => return None,
+        | RuntimeEffect::SyncExplorerCwd { .. } => return None,
     })
 }
 
@@ -1535,6 +1576,22 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
         WorkerEvent::WalRecoveryRejected { path, reason } => {
             (InputEvent::WalRecoveryRejected { path, reason }, content)
         }
+        WorkerEvent::PickerDirListed {
+            req_id,
+            dir,
+            entries,
+        } => (
+            InputEvent::PickerDirListed {
+                req_id,
+                dir,
+                entries,
+            },
+            HostDirtyHint::CONTENT | HostDirtyHint::LAYOUT,
+        ),
+        WorkerEvent::PickerDirListFailed { req_id, message } => (
+            InputEvent::PickerDirListFailed { req_id, message },
+            HostDirtyHint::CONTENT | HostDirtyHint::LAYOUT,
+        ),
         _ => return None,
     })
 }

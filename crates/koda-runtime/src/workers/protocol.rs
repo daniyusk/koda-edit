@@ -13,8 +13,8 @@ use koda_core::{
     ConfigDiagnostic, DirEntryData, DocumentId, EditorConfig, FormatTrigger, GitBlameInfo,
     GitHeadInfo, GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding,
     LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
-    LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch,
-    RecoveryMode, TermId, TermViewportSnapshot, TrustState,
+    LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerDirEntry, PickerItem, PickerKind,
+    PluginMarkBatch, RecoveryMode, TermId, TermViewportSnapshot, TrustState,
 };
 use koda_plugin::{DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState};
 #[cfg(feature = "syntax")]
@@ -533,12 +533,21 @@ pub enum WorkerJob {
         /// Documento fechado sem crash.
         doc_id: DocumentId,
     },
-    /// Verifica e recupera eventual WAL pendente ao abrir `path`.
+    /// Recuperação de Crash-Recovery WAL ao abrir `path`.
     WalRecoverDocument {
         /// Documento aberto.
         doc_id: DocumentId,
         /// Caminho do arquivo base em disco.
         path: PathBuf,
+    },
+    /// Lista entradas imediatas de um diretório para [`koda_core::PathPickerState`].
+    ListDirectoryForPicker {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Diretório alvo da listagem.
+        dir: PathBuf,
+        /// Indica se entradas ocultas devem ser incluídas.
+        show_hidden: bool,
     },
     /// Descarrega imediatamente o lote pendente do WAL (uso exclusivo em testes).
     #[cfg(test)]
@@ -949,5 +958,32 @@ pub enum WorkerEvent {
         path: PathBuf,
         /// Mensagem descritiva do erro.
         message: String,
+    },
+    /// Falha ao salvar um [`BufferSnapshot`] específico (aborta `PendingCloseQueue` imediatamente).
+    SaveFailed {
+        /// Documento cujo salvamento falhou.
+        doc_id: DocumentId,
+        /// Revisão associada à tentativa que falhou.
+        rev: u64,
+        /// Caminho de destino.
+        path: PathBuf,
+        /// Mensagem descritiva do erro.
+        message: String,
+    },
+    /// Resultado assíncrono de [`WorkerJob::ListDirectoryForPicker`].
+    PickerDirListed {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Diretório listado.
+        dir: PathBuf,
+        /// Entradas ordenadas encontradas em `dir`.
+        entries: Vec<PickerDirEntry>,
+    },
+    /// Falha recuperável ao listar diretório em [`WorkerJob::ListDirectoryForPicker`].
+    PickerDirListFailed {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Mensagem legível do erro de E/S.
+        message: CompactString,
     },
 }

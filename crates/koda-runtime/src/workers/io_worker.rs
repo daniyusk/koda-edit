@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
-use koda_core::{ConfigDiagnostic, DocumentId, GitHeadInfo, TrustState, parse_editor_config_toml};
+use koda_core::{
+    ConfigDiagnostic, DocumentId, GitHeadInfo, PickerDirEntry, TrustState, parse_editor_config_toml,
+};
 use koda_plugin::{DeclarativeCatalog, WorkspaceTrustState, WorkspaceTrustStore};
 use koda_text::{IndexingNotifier, OpenConfig, TextBuffer};
 
@@ -62,14 +64,22 @@ pub(super) fn run_io_worker(
                         });
                     }
                     Err(err) => {
-                        let _ = event_tx.send(WorkerEvent::IoError {
-                            operation: "save",
+                        let _ = event_tx.send(WorkerEvent::SaveFailed {
+                            doc_id,
+                            rev,
                             path,
                             message: err.to_string(),
                         });
                     }
                 }
                 wake.wake();
+            }
+            WorkerJob::ListDirectoryForPicker {
+                req_id,
+                dir,
+                show_hidden,
+            } => {
+                handle_list_directory_for_picker(req_id, dir, show_hidden, &event_tx, &wake);
             }
             WorkerJob::LoadConfig { path } => {
                 load_and_emit_config(&path, &event_tx, &wake);
@@ -221,4 +231,92 @@ fn handle_open_file(
             wake.wake();
         }
     }
+}
+
+/// Máximo de entradas coletadas por listagem de diretório para o `PathPicker`.
+const MAX_PICKER_DIR_ENTRIES: usize = 16_384;
+
+fn handle_list_directory_for_picker(
+    req_id: u64,
+    dir: PathBuf,
+    show_hidden: bool,
+    event_tx: &Sender<WorkerEvent>,
+    wake: &CoalescedWaker,
+) {
+    let read_dir = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            let _ = event_tx.send(WorkerEvent::PickerDirListFailed {
+                req_id,
+                message: CompactString::new(err.to_string()),
+            });
+            wake.wake();
+            return;
+        }
+    };
+
+    let mut entries = Vec::with_capacity(64);
+    for entry_res in read_dir {
+        if entries.len() >= MAX_PICKER_DIR_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name_lossy = file_name.to_string_lossy();
+        let is_dot_hidden = name_lossy.starts_with('.');
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let meta_opt = if file_type.is_symlink() || cfg!(windows) {
+            std::fs::metadata(&path).ok()
+        } else {
+            None
+        };
+        let is_dir = if file_type.is_dir() {
+            true
+        } else if file_type.is_symlink() {
+            meta_opt.as_ref().is_some_and(std::fs::Metadata::is_dir)
+        } else {
+            false
+        };
+        let is_hidden = is_dot_hidden || is_os_hidden_attr(meta_opt.as_ref());
+        if !show_hidden && is_hidden {
+            continue;
+        }
+        entries.push(PickerDirEntry {
+            name: CompactString::new(name_lossy.as_ref()),
+            path,
+            is_dir,
+            is_hidden,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let _ = event_tx.send(WorkerEvent::PickerDirListed {
+        req_id,
+        dir,
+        entries,
+    });
+    wake.wake();
+}
+
+#[cfg(windows)]
+fn is_os_hidden_attr(meta: Option<&std::fs::Metadata>) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    meta.is_some_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0)
+}
+
+#[cfg(not(windows))]
+const fn is_os_hidden_attr(_meta: Option<&std::fs::Metadata>) -> bool {
+    false
 }

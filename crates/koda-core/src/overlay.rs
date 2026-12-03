@@ -498,9 +498,24 @@ pub struct CommandSpec {
 /// Catálogo embutido de comandos disponíveis na Command Palette (`Ctrl+Shift+P`).
 pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        id: "file.open",
+        label: "File: Open File...",
+        shortcut: "Ctrl+O",
+    },
+    CommandSpec {
+        id: "file.open_folder",
+        label: "File: Open Folder...",
+        shortcut: "",
+    },
+    CommandSpec {
         id: "file.save",
         label: "File: Save",
         shortcut: "Ctrl+S",
+    },
+    CommandSpec {
+        id: "file.save_as",
+        label: "File: Save As...",
+        shortcut: "Ctrl+Shift+S",
     },
     CommandSpec {
         id: "file.new_tab",
@@ -511,6 +526,16 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         id: "file.close_tab",
         label: "File: Close Tab",
         shortcut: "Ctrl+W",
+    },
+    CommandSpec {
+        id: "view.close_pane",
+        label: "View: Close Pane",
+        shortcut: "Ctrl+K Ctrl+W",
+    },
+    CommandSpec {
+        id: "app.quit",
+        label: "Application: Quit",
+        shortcut: "Ctrl+Q",
     },
     CommandSpec {
         id: "file.quick_open",
@@ -1049,7 +1074,7 @@ pub struct FileOpPromptState {
 
 /// Overlay modal atualmente com foco de teclado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ActiveOverlay {
+pub enum OverlayKind {
     /// Barra flutuante de Find / Replace.
     FindReplace,
     /// Modal de Command Palette, Quick Open, Locations ou Code Actions.
@@ -1058,7 +1083,14 @@ pub enum ActiveOverlay {
     Rename,
     /// Prompt modal de criação, renomeação ou exclusão de arquivo no explorador.
     FileOpPrompt,
+    /// Confirmação determinística para fechamento de aba/painel/app com documentos sujos.
+    DirtyConfirm,
+    /// Seletor modal headless de arquivos e diretórios com `MiniInput` e `frizbee`.
+    PathPicker,
 }
+
+/// Alias de compatibilidade para código legado que referenciava `ActiveOverlay`.
+pub type ActiveOverlay = OverlayKind;
 
 #[cfg(test)]
 mod tests {

@@ -599,6 +599,12 @@ impl Document {
         self.modified
     }
 
+    /// Alias semântico de [`Self::is_modified`] indicando se há alterações pendentes.
+    #[inline]
+    pub const fn is_dirty(&self) -> bool {
+        self.modified
+    }
+
     /// Estado atual de indexação Tier 2 do documento.
     #[inline]
     pub const fn indexing_state(&self) -> &Tier2IndexingState {

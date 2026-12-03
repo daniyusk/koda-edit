@@ -15,6 +15,7 @@ use koda_text::{ChangeSet, FoldCandidate, MatchSpan, PluginId, TextBuffer};
 use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::{DocumentId, TermId};
 use crate::config::{ConfigDiagnostic, EditorConfig};
+use crate::dialog::{FileDialogOutcome, HostCapabilities, PickerDirEntry};
 use crate::effect::{FormatTrigger, PluginMarkBatch};
 use crate::file_tree::DirEntryData;
 use crate::git::{GitBlameInfo, GitHeadInfo, GitHunkIndex};
@@ -138,6 +139,47 @@ pub enum InputEvent {
         /// quando aplicável (documentos Tier 2 / acima do limiar).
         rebound_buffer: Option<TextBuffer>,
     },
+    /// Notificação do host de que [`crate::RuntimeEffect::SaveSnapshot`] falhou.
+    SaveFailed {
+        /// Documento cujo salvamento falhou.
+        doc_id: DocumentId,
+        /// Revisão associada à tentativa que falhou.
+        rev: u64,
+        /// Mensagem descritiva do erro de gravação.
+        message: CompactString,
+    },
+    /// Capacidades reportadas pelo host de UI (`koda-app` vs `koda-tui`).
+    HostCapabilitiesUpdated(HostCapabilities),
+    /// Resultado assíncrono de [`crate::RuntimeEffect::ListDirectoryForPicker`].
+    PickerDirListed {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Diretório listado.
+        dir: PathBuf,
+        /// Entradas ordenadas encontradas no diretório.
+        entries: Vec<PickerDirEntry>,
+    },
+    /// Erro de I/O ao listar diretório solicitado para o [`crate::PathPickerState`].
+    PickerDirListFailed {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Mensagem de erro legível.
+        message: CompactString,
+    },
+    /// Resposta assíncrona de [`crate::HostEffect::ShowFileDialog`].
+    FileDialogCompleted {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Desfecho retornado pelo diálogo nativo.
+        outcome: FileDialogOutcome,
+    },
+    /// Abre uma pasta como nova raiz de workspace no explorador/LSP/Git/picker.
+    OpenWorkspaceFolder {
+        /// Caminho do diretório raiz escolhido.
+        path: PathBuf,
+    },
+    /// Solicitação de fechamento da janela/sessão originada pelo SO (`CloseRequested` / `Ctrl+Q`).
+    CloseRequested,
     /// Notificação do host de que um arquivo foi carregado do disco.
     FileLoaded {
         /// Caminho do arquivo aberto.

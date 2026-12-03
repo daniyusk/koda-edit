@@ -18,8 +18,10 @@ pub use metrics::{
     STATUS_BAR_PADDING_X_PX,
 };
 pub use overlays::{
-    FindOverlayGeometry, PickerOverlayGeometry, compute_card_bounds, compute_completion_bounds,
-    compute_find_overlay_geometry, compute_picker_overlay_geometry, compute_rename_bounds,
+    DirtyConfirmOverlayGeometry, FindOverlayGeometry, PathPickerOverlayGeometry,
+    PickerOverlayGeometry, compute_card_bounds, compute_completion_bounds,
+    compute_dirty_confirm_overlay_geometry, compute_find_overlay_geometry,
+    compute_path_picker_overlay_geometry, compute_picker_overlay_geometry, compute_rename_bounds,
 };
 pub use sidebar::{
     SidebarChromeGeometry, SidebarRowGeometry, compute_sidebar_chrome, compute_sidebar_row_geometry,

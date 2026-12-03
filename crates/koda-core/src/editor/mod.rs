@@ -9,12 +9,15 @@
 //!   e [`HitLayout`] em `O(log N + W_viewport)` com 0 alocações em regime estacionário.
 
 mod actions;
+mod close_queue;
 mod dock_state;
 mod find_session;
 mod input_ctrl;
 mod lsp_coord;
 mod overlay_stack;
+mod path_dialog;
 mod render_build;
+mod render_build_dialogs;
 mod scratch;
 
 use std::collections::HashMap;
@@ -37,7 +40,7 @@ use crate::keymap::{FocusTarget, KeyContext, KeyResolution, KeyResolver};
 use crate::layout::{BottomDock, LayoutRoot, SidebarDock};
 use crate::lsp::{LspPositionEncoding, LspSyncStatus, detect_lsp_language_id};
 use crate::overlay::{
-    ActiveOverlay, FindReplaceState, HoverCardState, PickerState, RegisteredCommand,
+    FindReplaceState, HoverCardState, OverlayKind, PickerState, RegisteredCommand,
     RenamePromptState, SignatureHelpState,
 };
 use crate::snippet::{DeclarativeSnippet, SnippetSession};
@@ -182,6 +185,39 @@ impl EditorCore {
     #[inline]
     pub fn config_arc(&self) -> Arc<EditorConfig> {
         self.session.config_arc()
+    }
+
+    /// Declara as capacidades do frontend ativo (`koda-app` vs `koda-tui`).
+    #[inline]
+    pub fn set_host_capabilities(&mut self, caps: crate::dialog::HostCapabilities) {
+        self.session.set_host_capabilities(caps);
+    }
+
+    /// Retorna as capacidades declaradas do frontend ativo.
+    #[inline]
+    #[must_use]
+    pub const fn host_capabilities(&self) -> crate::dialog::HostCapabilities {
+        self.session.host_capabilities()
+    }
+
+    /// Define o diretório home usado na expansão de `~` no `PathPicker` (útil em testes).
+    #[inline]
+    pub fn set_home_dir(&mut self, home: Option<PathBuf>) {
+        self.session.set_home_dir(home);
+    }
+
+    /// Retorna o tipo do overlay modal atualmente ativo, se houver.
+    #[inline]
+    #[must_use]
+    pub const fn active_overlay_kind(&self) -> Option<OverlayKind> {
+        self.overlays.active_kind()
+    }
+
+    /// Retorna a fila ativa de fechamento com documentos sujos, se houver.
+    #[inline]
+    #[must_use]
+    pub fn pending_close(&self) -> Option<&crate::pending_close::PendingCloseQueue> {
+        self.session.pending_close()
     }
 
     /// Referência mutável à [`EditorConfig`] (realiza CoW no `Arc` quando compartilhado).
@@ -641,7 +677,7 @@ impl EditorCore {
             Some(HitTarget::TerminalArea { term_id, .. }) => Some(term_id),
             _ => None,
         };
-        if self.overlays.active_kind() == Some(ActiveOverlay::Picker)
+        if self.overlays.active_kind() == Some(OverlayKind::Picker)
             && let Some(picker) = self.overlays.picker_mut()
         {
             let step = if dy > 0.0 {
@@ -653,6 +689,20 @@ impl EditorCore {
             };
             if step != 0 {
                 picker.move_selection(step);
+            }
+            self.input.set_last_scroll_applied((0.0, dy));
+        } else if self.overlays.active_kind() == Some(OverlayKind::PathPicker)
+            && let Some(pp) = self.overlays.path_picker_mut()
+        {
+            let step = if dy > 0.0 {
+                1
+            } else if dy < 0.0 {
+                -1
+            } else {
+                0
+            };
+            if step != 0 {
+                pp.picker.move_selection(step);
             }
             self.input.set_last_scroll_applied((0.0, dy));
         } else if pointer_in_sidebar
@@ -687,6 +737,27 @@ impl EditorCore {
                 rev,
                 rebound_buffer,
             } => self.handle_save_completed(doc_id, rev, rebound_buffer, effects),
+            InputEvent::SaveFailed {
+                doc_id,
+                rev,
+                message,
+            } => self.handle_save_failed(doc_id, rev, message),
+            InputEvent::HostCapabilitiesUpdated(caps) => self.session.set_host_capabilities(caps),
+            InputEvent::PickerDirListed {
+                req_id,
+                dir,
+                entries,
+            } => self.handle_picker_dir_listed(req_id, dir, entries),
+            InputEvent::PickerDirListFailed { req_id, message } => {
+                self.handle_picker_dir_list_failed(req_id, message);
+            }
+            InputEvent::FileDialogCompleted { req_id, outcome } => {
+                self.handle_file_dialog_completed(req_id, outcome, effects);
+            }
+            InputEvent::OpenWorkspaceFolder { path } => {
+                self.handle_open_workspace_folder(path, effects);
+            }
+            InputEvent::CloseRequested => self.request_close_app(effects),
             InputEvent::FileLoaded { path, buffer } => {
                 self.handle_file_loaded(path, buffer, measurer, effects);
             }
@@ -1150,6 +1221,7 @@ impl EditorCore {
         rebound_buffer: Option<koda_text::TextBuffer>,
         effects: &mut Vec<CoreEffect>,
     ) {
+        self.apply_pending_save_as_on_complete(doc_id, rev, effects);
         if let Some(doc) = self.workspace.document_mut(doc_id) {
             doc.apply_save_completed(rev, rebound_buffer);
         }
@@ -1184,6 +1256,7 @@ impl EditorCore {
                 .into(),
             );
         }
+        self.on_save_completed_pending_close(doc_id, effects);
     }
 
     fn handle_file_loaded(
@@ -1495,8 +1568,21 @@ mod paste_tests {
         core.dispatch(InputEvent::Action(Action::FormatDocumentForce), &measurer);
         assert!(core.workspace().document(target_doc).unwrap().is_modified());
 
-        // Fecha a aba modificada; o documento sem outras referências deve ser coletado e limpar subsistemas.
-        let effects = core.dispatch(InputEvent::Action(Action::CloseTab), &measurer);
+        // Fecha a aba modificada: primeiro abre `DirtyConfirm`; após confirmar "Don't Save",
+        // o documento sem outras referências deve ser coletado e limpar subsistemas.
+        core.dispatch(InputEvent::Action(Action::CloseTab), &measurer);
+        assert_eq!(core.active_overlay_kind(), Some(OverlayKind::DirtyConfirm));
+        assert!(
+            core.workspace().document(target_doc).is_some(),
+            "dirty tab must remain open while DirtyConfirm is active"
+        );
+        let effects = core.dispatch(
+            InputEvent::Key {
+                stroke: KeyStroke::char('d', crate::action::Modifiers::empty()),
+                text: Some("d".into()),
+            },
+            &measurer,
+        );
         assert!(
             core.workspace().document(target_doc).is_none(),
             "modified unreferenced document must be garbage collected on tab close"

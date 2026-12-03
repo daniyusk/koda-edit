@@ -1100,6 +1100,128 @@ impl Workspace {
         }
     }
 
+    /// Conta quantos `ViewId` abertos na árvore de painéis referenciam `doc_id`.
+    #[must_use]
+    pub fn open_view_count_for_doc(&self, doc_id: DocumentId) -> usize {
+        self.views.iter().filter(|(_, v)| v.doc_id() == doc_id).count()
+    }
+
+    /// Localiza o índice da aba `PaneItem::Editor(view_id)` dentro de `pane_id`.
+    #[must_use]
+    pub fn find_pane_tab_for_view(&self, pane_id: PaneId, view_id: ViewId) -> Option<usize> {
+        let pane = self.panes.get(pane_id)?;
+        pane.tabs
+            .iter()
+            .position(|&item| item == PaneItem::Editor(view_id))
+    }
+
+    /// Localiza o primeiro `(pane_id, tab_index, view_id)` aberto que aponta para `doc_id`.
+    #[must_use]
+    pub fn find_pane_tab_for_doc(&self, doc_id: DocumentId) -> Option<(PaneId, usize, ViewId)> {
+        for pane_id in self.leaf_panes() {
+            let Some(pane) = self.panes.get(pane_id) else {
+                continue;
+            };
+            for (tab_idx, item) in pane.tabs.iter().enumerate() {
+                if let Some(vid) = item.view_id()
+                    && self.views.get(vid).is_some_and(|v| v.doc_id() == doc_id)
+                {
+                    return Some((pane_id, tab_idx, vid));
+                }
+            }
+        }
+        None
+    }
+
+    /// Retorna `(doc_id, pane_id, view_id)` para fechar `(pane_id, tab_index)` apenas se
+    /// o documento estiver modificado (`is_dirty`) e não possuir nenhuma outra [`View`]
+    /// aberta em outro painel/aba.
+    #[must_use]
+    pub fn dirty_doc_close_target_for_tab(
+        &self,
+        pane_id: PaneId,
+        tab_index: usize,
+    ) -> Option<(DocumentId, PaneId, ViewId)> {
+        let view_id = self.panes.get(pane_id)?.tabs.get(tab_index)?.view_id()?;
+        let doc_id = self.views.get(view_id)?.doc_id();
+        if !self.documents.get(doc_id)?.is_dirty() {
+            return None;
+        }
+        if self.open_view_count_for_doc(doc_id) > 1 {
+            return None;
+        }
+        Some((doc_id, pane_id, view_id))
+    }
+
+    /// Retorna todos os documentos sujos em `pane_id` que ficariam com `0` views abertas
+    /// ao fechar `pane_id` (ignorando documentos ainda referenciados em outros splits BSP).
+    #[must_use]
+    pub fn dirty_doc_close_targets_for_pane(
+        &self,
+        pane_id: PaneId,
+    ) -> Vec<(DocumentId, PaneId, ViewId)> {
+        let Some(pane) = self.panes.get(pane_id) else {
+            return Vec::new();
+        };
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for item in &pane.tabs {
+            let Some(vid) = item.view_id() else {
+                continue;
+            };
+            let Some(doc_id) = self.views.get(vid).map(View::doc_id) else {
+                continue;
+            };
+            if seen.contains(&doc_id) {
+                continue;
+            }
+            seen.push(doc_id);
+            if !self.documents.get(doc_id).is_some_and(Document::is_dirty) {
+                continue;
+            }
+            let referenced_elsewhere = self.panes.iter().any(|(other_pid, other_pane)| {
+                other_pid != pane_id
+                    && other_pane.tabs.iter().any(|t| {
+                        t.view_id()
+                            .and_then(|v| self.views.get(v))
+                            .is_some_and(|v| v.doc_id() == doc_id)
+                    })
+            });
+            if !referenced_elsewhere {
+                out.push((doc_id, pane_id, vid));
+            }
+        }
+        out
+    }
+
+    /// Retorna todos os documentos sujos abertos no workspace em ordem determinística de fechamento.
+    #[must_use]
+    pub fn dirty_doc_close_targets_for_quit(&self) -> Vec<(DocumentId, PaneId, ViewId)> {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for pane_id in self.leaf_panes() {
+            let Some(pane) = self.panes.get(pane_id) else {
+                continue;
+            };
+            for item in &pane.tabs {
+                let Some(vid) = item.view_id() else {
+                    continue;
+                };
+                let Some(doc_id) = self.views.get(vid).map(View::doc_id) else {
+                    continue;
+                };
+                if seen.contains(&doc_id) {
+                    continue;
+                }
+                seen.push(doc_id);
+                if self.documents.get(doc_id).is_some_and(Document::is_dirty) {
+                    out.push((doc_id, pane_id, vid));
+                }
+            }
+        }
+        out
+    }
+
     fn find_bsp_node_for_pane(&self, pane_id: PaneId) -> Option<BspNodeId> {
         self.bsp_nodes.iter().find_map(|(bsp_id, node)| match node {
             PaneNode::Leaf(pid) if *pid == pane_id => Some(bsp_id),

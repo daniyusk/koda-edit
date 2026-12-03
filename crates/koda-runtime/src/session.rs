@@ -473,7 +473,7 @@ impl<H: UiHost> SessionDriver<H> {
 
     fn handle_host_effect(&mut self, host_effect: HostEffect, now: Instant) {
         match host_effect {
-            HostEffect::RequestSavePath { doc_id } => self.host.on_request_save_path(doc_id),
+            HostEffect::ShowFileDialog(_) | HostEffect::ExitApp { .. } => {}
             HostEffect::SetClipboard(payload) => {
                 let max_os_bytes = self.editor.config().clipboard_os_max_bytes;
                 if let Some(res) = self.host.set_clipboard(&payload, max_os_bytes) {
@@ -1190,7 +1190,8 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         | RuntimeEffect::InvokePluginCommand { .. }
         | RuntimeEffect::OpenExternalUrl { .. }
         | RuntimeEffect::OpenFileAt { .. }
-        | RuntimeEffect::SyncExplorerCwd { .. } => return None,
+        | RuntimeEffect::SyncExplorerCwd { .. }
+        | RuntimeEffect::ListDirectoryForPicker { .. } => return None,
     })
 }
 

@@ -318,4 +318,107 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
         "picker aberto em build_render_frame_with_syntax_into deve executar com 0 alocações, observou {picker_blocks} blocos ({picker_bytes} bytes)"
     );
     assert_eq!(picker_bytes, 0);
+
+    // PathPicker aberto com caminho longo (> 24 B) e entradas listadas deve manter 0 alocações/frame.
+    let _ = core.dispatch(InputEvent::Action(Action::CloseOverlay), &measurer);
+    let _ = core.dispatch(InputEvent::Action(Action::OpenFile), &measurer);
+    let long_dir = std::path::PathBuf::from("/workspace/deeply/nested/project/crates/koda-core/src");
+    core.dispatch(
+        InputEvent::OpenWorkspaceFolder {
+            path: long_dir.clone(),
+        },
+        &measurer,
+    );
+    let _ = core.dispatch(InputEvent::Action(Action::CloseOverlay), &measurer);
+    let _ = core.dispatch(InputEvent::Action(Action::OpenFile), &measurer);
+    let entries = vec![
+        koda_core::PickerDirEntry {
+            name: CompactString::const_new("editor"),
+            path: long_dir.join("editor"),
+            is_dir: true,
+            is_hidden: false,
+        },
+        koda_core::PickerDirEntry {
+            name: CompactString::const_new("very_long_module_filename_exceeding_24_bytes.rs"),
+            path: long_dir.join("very_long_module_filename_exceeding_24_bytes.rs"),
+            is_dir: false,
+            is_hidden: false,
+        },
+    ];
+    core.dispatch(
+        InputEvent::PickerDirListed {
+            req_id: 3,
+            dir: long_dir,
+            entries,
+        },
+        &measurer,
+    );
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(
+        frame
+            .overlays
+            .iter()
+            .any(|o| matches!(o, koda_core::OverlayFrame::PathPicker(_)))
+    );
+    let before_pp = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_pp = dhat::HeapStats::get();
+    assert_eq!(
+        after_pp.total_blocks - before_pp.total_blocks,
+        0,
+        "PathPicker deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_pp.total_bytes - before_pp.total_bytes, 0);
+
+    // DirtyConfirm aberto também deve manter 0 alocações por frame.
+    let _ = core.dispatch(InputEvent::Action(Action::CloseOverlay), &measurer);
+    let _ = core.dispatch(
+        InputEvent::Action(Action::InsertText(CompactString::const_new("edit"))),
+        &measurer,
+    );
+    let _ = core.dispatch(InputEvent::Action(Action::CloseTab), &measurer);
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(
+        frame
+            .overlays
+            .iter()
+            .any(|o| matches!(o, koda_core::OverlayFrame::DirtyConfirm(_)))
+    );
+    let before_dc = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_dc = dhat::HeapStats::get();
+    assert_eq!(
+        after_dc.total_blocks - before_dc.total_blocks,
+        0,
+        "DirtyConfirm deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_dc.total_bytes - before_dc.total_bytes, 0);
 }

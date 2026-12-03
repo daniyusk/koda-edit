@@ -7,9 +7,11 @@
 use koda_text::{DisplayPoint, MatchSpan, ResolvedSpan, SelectionRange};
 
 use crate::arena::{DocumentId, PaneId, TermId, ViewId};
+use crate::hit_test::OverlayButtonId;
 use crate::overlay::PickerKind;
 use crate::render_frame::{
-    MiniInputVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect,
+    DirtyConfirmOverlayFrame, MiniInputVisual, OverlayButtonVisual, OverlayFrame,
+    PaneRenderFrame, PathPickerOverlayFrame, PickerItemVisual, PickerOverlayFrame, Rect,
     RenderFrame, RenderRow, RenderSpan, TabBarFrame, TabItemVisual, TermPaneRenderFrame,
 };
 use crate::theme::Rgba8;
@@ -34,6 +36,8 @@ pub(crate) struct FrameScratch {
     tab_item_pool: Vec<TabItemVisual>,
     picker_overlay_pool: Vec<PickerOverlayFrame>,
     picker_item_pool: Vec<PickerItemVisual>,
+    dirty_confirm_pool: Vec<DirtyConfirmOverlayFrame>,
+    path_picker_pool: Vec<PathPickerOverlayFrame>,
 }
 
 impl FrameScratch {
@@ -41,12 +45,27 @@ impl FrameScratch {
     pub(crate) fn recycle_render_frame(&mut self, frame: &mut RenderFrame) {
         frame.dividers.clear();
         while let Some(overlay) = frame.overlays.pop() {
-            if let OverlayFrame::Picker(mut picker) = overlay {
-                while let Some(mut item) = picker.items.pop() {
-                    item.match_indices.clear();
-                    self.picker_item_pool.push(item);
+            match overlay {
+                OverlayFrame::Picker(mut picker) => {
+                    while let Some(mut item) = picker.items.pop() {
+                        item.match_indices.clear();
+                        self.picker_item_pool.push(item);
+                    }
+                    self.picker_overlay_pool.push(picker);
                 }
-                self.picker_overlay_pool.push(picker);
+                OverlayFrame::DirtyConfirm(mut dc) => {
+                    dc.message.clear();
+                    self.dirty_confirm_pool.push(dc);
+                }
+                OverlayFrame::PathPicker(mut pp) => {
+                    pp.status_text.clear();
+                    while let Some(mut item) = pp.items.pop() {
+                        item.match_indices.clear();
+                        self.picker_item_pool.push(item);
+                    }
+                    self.path_picker_pool.push(pp);
+                }
+                _ => {}
             }
         }
         frame.sidebar = None;
@@ -243,6 +262,79 @@ impl FrameScratch {
     }
 
     #[inline]
+    pub(crate) fn take_dirty_confirm_overlay(&mut self) -> DirtyConfirmOverlayFrame {
+        if let Some(mut frame) = self.dirty_confirm_pool.pop() {
+            frame.message.clear();
+            frame
+        } else {
+            DirtyConfirmOverlayFrame {
+                bounds: Rect::ZERO,
+                bg: Rgba8::TRANSPARENT,
+                border_color: Rgba8::TRANSPARENT,
+                title: compact_str::CompactString::default(),
+                title_rect: Rect::ZERO,
+                title_fg: Rgba8::TRANSPARENT,
+                message: String::with_capacity(64),
+                message_rect: Rect::ZERO,
+                message_fg: Rgba8::TRANSPARENT,
+                buttons: [
+                    empty_button(OverlayButtonId::DirtyConfirmSave),
+                    empty_button(OverlayButtonId::DirtyConfirmSaveAll),
+                    empty_button(OverlayButtonId::DirtyConfirmDontSave),
+                    empty_button(OverlayButtonId::DirtyConfirmCancel),
+                ],
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_path_picker_overlay(&mut self) -> PathPickerOverlayFrame {
+        if let Some(mut frame) = self.path_picker_pool.pop() {
+            frame.status_text.clear();
+            frame.items.clear();
+            frame.error = None;
+            frame.error_rect = None;
+            frame
+        } else {
+            PathPickerOverlayFrame {
+                bounds: Rect::ZERO,
+                bg: Rgba8::TRANSPARENT,
+                border_color: Rgba8::TRANSPARENT,
+                title: compact_str::CompactString::default(),
+                title_rect: Rect::ZERO,
+                title_fg: Rgba8::TRANSPARENT,
+                input: MiniInputVisual {
+                    box_rect: Rect::ZERO,
+                    text_rect: Rect::ZERO,
+                    text: compact_str::CompactString::default(),
+                    placeholder: compact_str::CompactString::default(),
+                    cursor_rect: None,
+                    selection_rect: None,
+                    is_focused: true,
+                    bg: Rgba8::TRANSPARENT,
+                    border_color: Rgba8::TRANSPARENT,
+                    fg: Rgba8::TRANSPARENT,
+                    placeholder_fg: Rgba8::TRANSPARENT,
+                    cursor_color: Rgba8::TRANSPARENT,
+                    selection_color: Rgba8::TRANSPARENT,
+                },
+                status_text: String::with_capacity(32),
+                status_rect: Rect::ZERO,
+                status_fg: Rgba8::TRANSPARENT,
+                error: None,
+                error_rect: None,
+                error_fg: Rgba8::TRANSPARENT,
+                items: Vec::with_capacity(12),
+                buttons: [
+                    empty_button(OverlayButtonId::PathPickerToggleHidden),
+                    empty_button(OverlayButtonId::PathPickerConfirm),
+                    empty_button(OverlayButtonId::PathPickerCancel),
+                ],
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn take_term_pane_frame(
         &mut self,
         term_id: TermId,
@@ -334,5 +426,18 @@ impl FrameScratch {
                 scrollbar_v: None,
             }
         }
+    }
+}
+
+#[inline]
+const fn empty_button(id: OverlayButtonId) -> OverlayButtonVisual {
+    OverlayButtonVisual {
+        id,
+        rect: Rect::ZERO,
+        label: compact_str::CompactString::const_new(""),
+        is_active: false,
+        bg: Rgba8::TRANSPARENT,
+        border_color: Rgba8::TRANSPARENT,
+        fg: Rgba8::TRANSPARENT,
     }
 }

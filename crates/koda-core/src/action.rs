@@ -343,16 +343,26 @@ pub enum Action {
     },
 
     // --- Workspace e Clipboard ---
-    /// Solicita gravação do documento ativo (emite [`crate::CoreEffect::SaveSnapshot`]).
+    /// Solicita gravação do documento ativo (emite [`crate::RuntimeEffect::SaveSnapshot`] ou abre Save As em `[untitled]`).
     Save,
+    /// Solicita escolha de caminho e gravação do documento ativo (`Ctrl+Shift+S`).
+    SaveAs,
+    /// Solicita abertura de um ou mais arquivos via diálogo nativo ou `PathPicker` (`Ctrl+O`).
+    OpenFile,
+    /// Solicita abertura de uma pasta de workspace via diálogo nativo ou `PathPicker`.
+    OpenFolder,
     /// Divide o painel ativo segundo o [`SplitAxis`] especificado.
     SplitPane(SplitAxis),
+    /// Fecha o painel ativo (`ClosePane`, protegendo abas sujas cujo último view será fechado).
+    ClosePane,
     /// Fecha a view/aba ativa (colapsando o painel BSP se for a última aba de um split).
     CloseView,
     /// Abre uma nova aba vazia no painel ativo (`Ctrl+T`).
     NewTab,
     /// Fecha a aba ativa no painel focado (`Ctrl+W`).
     CloseTab,
+    /// Solicita encerramento da aplicação com confirmação de abas sujas (`Ctrl+Q`).
+    QuitRequested,
     /// Alterna para a próxima aba no painel focado (`Ctrl+Tab`).
     NextTab,
     /// Alterna para a aba anterior no painel focado (`Ctrl+Shift+Tab`).

@@ -46,6 +46,20 @@ pub enum OverlayButtonId {
     FileOpConfirm,
     /// Cancelar operação de arquivo no prompt.
     FileOpCancel,
+    /// Salvar o documento sujo atual no modal `DirtyConfirm`.
+    DirtyConfirmSave,
+    /// Salvar o documento atual e todos os demais sujos na fila `DirtyConfirm`.
+    DirtyConfirmSaveAll,
+    /// Descartar alterações não salvas do documento atual em `DirtyConfirm`.
+    DirtyConfirmDontSave,
+    /// Cancelar o fechamento em `DirtyConfirm`.
+    DirtyConfirmCancel,
+    /// Alternar exibição de arquivos ocultos no `PathPicker`.
+    PathPickerToggleHidden,
+    /// Confirmar o caminho/seleção atual no `PathPicker`.
+    PathPickerConfirm,
+    /// Cancelar o `PathPicker`.
+    PathPickerCancel,
 }
 
 /// Alvo lógico resolvido por [`HitLayout::hit_test`] em ordem reversa de Z-order.
@@ -67,6 +81,13 @@ pub enum HitTarget {
     },
     /// Item da lista do Picker (índice absoluto em `PickerState::items`).
     PickerItem(usize),
+    /// Campo de caminho editável do `PathPicker`.
+    PathPickerInput {
+        /// Retângulo interno de texto do campo.
+        text_rect: Rect,
+    },
+    /// Item da lista do `PathPicker` (índice absoluto em `PathPickerState::picker.items`).
+    PathPickerItem(usize),
     /// Item da lista do popup de Autocomplete LSP (índice absoluto em `CompletionSession::filtered`).
     CompletionItem(usize),
     /// Campo de entrada do prompt inline de Rename (`F2`).

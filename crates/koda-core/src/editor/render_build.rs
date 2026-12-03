@@ -965,6 +965,16 @@ impl EditorCore {
             overlays.push(prompt_overlay);
         }
 
+        if let Some(pp_overlay) =
+            self.build_path_picker_overlay(metrics, workspace_rect, measurer)
+        {
+            overlays.push(pp_overlay);
+        }
+
+        if let Some(dc_overlay) = self.build_dirty_confirm_overlay(metrics, workspace_rect) {
+            overlays.push(dc_overlay);
+        }
+
         self.push_lsp_overlays(metrics, bsp_rect, measurer, overlays);
     }
 
@@ -1192,50 +1202,17 @@ impl EditorCore {
             }
             let is_selected = abs_idx == picker.selected_index;
             hit_layout.push_overlay(item_rect, HitTarget::PickerItem(abs_idx));
-
-            let mut vis = if let Some(mut recycled) = self.scratch.take_picker_item() {
-                recycled.index = abs_idx;
-                recycled.rect = item_rect;
-                recycled.label.clear();
-                recycled.label.push_str(&item.label);
-                match (recycled.detail.as_mut(), item.detail.as_ref()) {
-                    (Some(dst), Some(src)) => {
-                        dst.clear();
-                        dst.push_str(src);
-                    }
-                    (None, Some(src)) => {
-                        recycled.detail = Some(src.clone());
-                    }
-                    (_, None) => {
-                        recycled.detail = None;
-                    }
-                }
-                recycled.match_indices.clear();
-                recycled
-                    .match_indices
-                    .extend_from_slice(&item.match_indices);
-                recycled.is_selected = is_selected;
-                recycled.bg = is_selected.then_some(sel_bg);
-                recycled.fg = fg;
-                recycled.match_fg = match_fg;
-                recycled.detail_fg = detail_fg;
-                recycled
-            } else {
-                PickerItemVisual {
-                    index: abs_idx,
-                    rect: item_rect,
-                    label: item.label.clone(),
-                    detail: item.detail.clone(),
-                    match_indices: item.match_indices.clone(),
-                    is_selected,
-                    bg: is_selected.then_some(sel_bg),
-                    fg,
-                    match_fg,
-                    detail_fg,
-                }
-            };
-            // Garante atualização uniforme em caso de reuso.
-            vis.index = abs_idx;
+            let vis = build_recycled_picker_item_visual(
+                &mut self.scratch,
+                abs_idx,
+                item_rect,
+                item,
+                is_selected,
+                sel_bg,
+                fg,
+                match_fg,
+                detail_fg,
+            );
             frame.items.push(vis);
         }
 
@@ -2415,7 +2392,63 @@ impl EditorCore {
 }
 
 #[expect(clippy::too_many_arguments)]
-fn build_mini_input_visual_with(
+pub(crate) fn build_recycled_picker_item_visual(
+    scratch: &mut FrameScratch,
+    abs_idx: usize,
+    item_rect: Rect,
+    item: &crate::overlay::PickerItem,
+    is_selected: bool,
+    sel_bg: Rgba8,
+    fg: Rgba8,
+    match_fg: Rgba8,
+    detail_fg: Rgba8,
+) -> PickerItemVisual {
+    let mut vis = if let Some(mut recycled) = scratch.take_picker_item() {
+        recycled.index = abs_idx;
+        recycled.rect = item_rect;
+        if recycled.label != item.label {
+            recycled.label.clear();
+            recycled.label.push_str(&item.label);
+        }
+        match (recycled.detail.as_mut(), item.detail.as_ref()) {
+            (Some(dst), Some(src)) => {
+                if *dst != *src {
+                    dst.clear();
+                    dst.push_str(src);
+                }
+            }
+            (None, Some(src)) => recycled.detail = Some(src.clone()),
+            (_, None) => recycled.detail = None,
+        }
+        recycled.match_indices.clear();
+        recycled.match_indices.extend_from_slice(&item.match_indices);
+        recycled.is_selected = is_selected;
+        recycled.bg = is_selected.then_some(sel_bg);
+        recycled.fg = fg;
+        recycled.match_fg = match_fg;
+        recycled.detail_fg = detail_fg;
+        recycled
+    } else {
+        PickerItemVisual {
+            index: abs_idx,
+            rect: item_rect,
+            label: item.label.clone(),
+            detail: item.detail.clone(),
+            match_indices: item.match_indices.clone(),
+            is_selected,
+            bg: is_selected.then_some(sel_bg),
+            fg,
+            match_fg,
+            detail_fg,
+        }
+    };
+    vis.index = abs_idx;
+    vis
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn update_mini_input_visual_with(
+    out: &mut MiniInputVisual,
     theme: &Theme,
     metrics: &ChromeMetrics,
     input: &MiniInput,
@@ -2426,7 +2459,7 @@ fn build_mini_input_visual_with(
     fg: Rgba8,
     placeholder_fg: Rgba8,
     measurer: &dyn TextMeasurer,
-) -> MiniInputVisual {
+) {
     let pad_x = metrics.mini_pad_x;
     let pad_y = metrics.mini_pad_y;
     let text_rect = Rect::new(
@@ -2458,21 +2491,69 @@ fn build_mini_input_visual_with(
         (right > left).then(|| Rect::new(left, text_rect.y + pad_y, right - left, marker_h))
     });
 
-    MiniInputVisual {
+    out.box_rect = box_rect;
+    out.text_rect = text_rect;
+    if out.text != text {
+        out.text.clear();
+        out.text.push_str(text);
+    }
+    if out.placeholder != input.placeholder() {
+        out.placeholder.clear();
+        out.placeholder.push_str(input.placeholder());
+    }
+    out.cursor_rect = cursor_rect;
+    out.selection_rect = selection_rect;
+    out.is_focused = is_focused;
+    out.bg = bg;
+    out.border_color = border_color;
+    out.fg = fg;
+    out.placeholder_fg = placeholder_fg;
+    out.cursor_color = theme.style(ThemeRole::CursorPrimary).fg;
+    out.selection_color = theme.bg_or_fg(ThemeRole::SelectionBg);
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_mini_input_visual_with(
+    theme: &Theme,
+    metrics: &ChromeMetrics,
+    input: &MiniInput,
+    box_rect: Rect,
+    is_focused: bool,
+    bg: Rgba8,
+    border_color: Rgba8,
+    fg: Rgba8,
+    placeholder_fg: Rgba8,
+    measurer: &dyn TextMeasurer,
+) -> MiniInputVisual {
+    let mut visual = MiniInputVisual {
+        box_rect: Rect::ZERO,
+        text_rect: Rect::ZERO,
+        text: CompactString::const_new(""),
+        placeholder: CompactString::const_new(""),
+        cursor_rect: None,
+        selection_rect: None,
+        is_focused: false,
+        bg: Rgba8::TRANSPARENT,
+        border_color: Rgba8::TRANSPARENT,
+        fg: Rgba8::TRANSPARENT,
+        placeholder_fg: Rgba8::TRANSPARENT,
+        cursor_color: Rgba8::TRANSPARENT,
+        selection_color: Rgba8::TRANSPARENT,
+    };
+    update_mini_input_visual_with(
+        &mut visual,
+        theme,
+        metrics,
+        input,
         box_rect,
-        text_rect,
-        text: CompactString::new(text),
-        placeholder: CompactString::new(input.placeholder()),
-        cursor_rect,
-        selection_rect,
         is_focused,
         bg,
         border_color,
         fg,
         placeholder_fg,
-        cursor_color: theme.style(ThemeRole::CursorPrimary).fg,
-        selection_color: theme.bg_or_fg(ThemeRole::SelectionBg),
-    }
+        measurer,
+    );
+    visual
 }
 
 #[expect(clippy::too_many_arguments)]

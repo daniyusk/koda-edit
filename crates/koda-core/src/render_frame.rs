@@ -547,6 +547,66 @@ pub struct FileOpPromptFrame {
     pub buttons: Vec<OverlayButtonVisual>,
 }
 
+/// Projeção visual do modal de confirmação de documentos sujos (`OverlayKind::DirtyConfirm`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirtyConfirmOverlayFrame {
+    /// Retângulo externo opaco do modal (usado para oclusão no Pass 2).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do painel.
+    pub bg: Rgba8,
+    /// Cor da borda SDF de destaque.
+    pub border_color: Rgba8,
+    /// Título do modal (`"Unsaved Changes"`).
+    pub title: CompactString,
+    /// Retângulo do título.
+    pub title_rect: Rect,
+    /// Cor do título.
+    pub title_fg: Rgba8,
+    /// Mensagem contextual pré-formatada (armazenada em `String` para reciclagem zero-alloc).
+    pub message: String,
+    /// Retângulo da mensagem.
+    pub message_rect: Rect,
+    /// Cor da mensagem.
+    pub message_fg: Rgba8,
+    /// Botões fixos em ordem (`Save`, `Save All`, `Don't Save`, `Cancel`).
+    pub buttons: [OverlayButtonVisual; 4],
+}
+
+/// Projeção visual do seletor modal headless de arquivos/pastas (`OverlayKind::PathPicker`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathPickerOverlayFrame {
+    /// Retângulo externo opaco do painel modal (usado para oclusão no Pass 2).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do painel.
+    pub bg: Rgba8,
+    /// Cor da borda SDF do painel.
+    pub border_color: Rgba8,
+    /// Título curto (`"Open File"`, `"Open Folder"`, `"Save As"`).
+    pub title: CompactString,
+    /// Retângulo do título no topo do modal.
+    pub title_rect: Rect,
+    /// Cor do título.
+    pub title_fg: Rgba8,
+    /// Campo de caminho editável (`MiniInput`).
+    pub input: MiniInputVisual,
+    /// Contagem/progresso no cabeçalho (reciclado sem realocação).
+    pub status_text: String,
+    /// Retângulo do status no cabeçalho.
+    pub status_rect: Rect,
+    /// Cor do status.
+    pub status_fg: Rgba8,
+    /// Mensagem de erro inline opcional.
+    pub error: Option<CompactString>,
+    /// Retângulo do erro inline.
+    pub error_rect: Option<Rect>,
+    /// Cor do erro inline.
+    pub error_fg: Rgba8,
+    /// Itens visíveis filtrados via `frizbee`, reciclados em `FrameScratch::picker_item_pool`.
+    pub items: Vec<PickerItemVisual>,
+    /// Botões fixos de rodapé (`Hidden`, `Confirm`, `Cancel`).
+    pub buttons: [OverlayButtonVisual; 3],
+}
+
 /// Linha individual visível projetada dentro da [`SidebarFrame`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidebarRowVisual {
@@ -635,6 +695,10 @@ pub enum OverlayFrame {
     Rename(RenameOverlayFrame),
     /// Prompt modal de operações de arquivo do explorador (`Create` / `Rename` / `Delete`).
     FileOpPrompt(FileOpPromptFrame),
+    /// Confirmação determinística para fechamento de documentos sujos (`PendingCloseQueue`).
+    DirtyConfirm(DirtyConfirmOverlayFrame),
+    /// Seletor headless de arquivos e diretórios (`PathPicker`).
+    PathPicker(PathPickerOverlayFrame),
 }
 
 impl OverlayFrame {
@@ -649,6 +713,8 @@ impl OverlayFrame {
             Self::SignatureHelp(s) => s.bounds,
             Self::Rename(r) => r.bounds,
             Self::FileOpPrompt(fp) => fp.bounds,
+            Self::DirtyConfirm(dc) => dc.bounds,
+            Self::PathPicker(pp) => pp.bounds,
         }
     }
 }

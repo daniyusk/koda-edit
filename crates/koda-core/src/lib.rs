@@ -20,6 +20,7 @@ pub mod cell;
 pub mod chrome_layout;
 pub mod completion;
 pub mod config;
+pub mod dialog;
 pub mod document;
 pub mod editor;
 pub mod effect;
@@ -32,6 +33,8 @@ pub mod keymap;
 pub mod layout;
 pub mod lsp;
 pub mod overlay;
+pub mod path_picker;
+pub mod pending_close;
 pub mod render_frame;
 pub mod snippet;
 pub mod syntax;
@@ -110,18 +113,27 @@ pub use lsp::{
 };
 pub use overlay::{
     ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FileOpKind, FileOpPromptState, FindField,
-    FindReplaceState, HoverCardState, MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem, PickerKind,
-    PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
+    FindReplaceState, HoverCardState, MAX_VIEWPORT_SYNC_MATCHES, MiniInput, OverlayKind,
+    PickerItem, PickerKind, PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
     filter_picker_items_local,
+};
+pub use dialog::{
+    FileDialogKind, FileDialogOutcome, FileDialogRequest, HostCapabilities, PathPickerPurpose,
+    PickerDirEntry,
+};
+pub use path_picker::PathPickerState;
+pub use pending_close::{
+    CloseScope, DirtyConfirmChoice, DirtyConfirmState, PendingCloseEntry, PendingCloseQueue,
 };
 pub use render_frame::{
     BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, CursorVisual,
-    DiagnosticUndercurlRect, FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind,
-    GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
-    PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, RenderRow, RenderSpan,
-    ScrollbarVisual, SearchHighlightRect, SelectionRect, SidebarFrame, SidebarRowVisual,
-    SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TabItemVisual, TermPaneRenderFrame,
+    DiagnosticUndercurlRect, DirtyConfirmOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame,
+    GitGutterMarkerKind, GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual,
+    InlineBlameVisual, MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame,
+    PathPickerOverlayFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame,
+    RenderFrame, RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect,
+    SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame,
+    TabItemVisual, TermPaneRenderFrame,
 };
 pub use snippet::{
     DeclarativeSnippet, ParsedSnippet, ParsedTabStopGroup, SnippetCatalog, SnippetSession,

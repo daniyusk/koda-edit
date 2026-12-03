@@ -13,6 +13,7 @@ use compact_str::CompactString;
 use koda_text::{BufferSnapshot, ChangeSet, PluginId, PluginMarkSpec, RevisionId, TextEditEvent};
 
 use crate::config::RecoveryMode;
+use crate::dialog::FileDialogRequest;
 
 /// Limiar em bytes até o qual cópias para o clipboard são materializadas inline
 /// em [`CompactString`] sem reter um [`BufferSnapshot`] (`4 KiB`).
@@ -824,7 +825,16 @@ pub enum RuntimeEffect {
         /// Documento fechado sem crash.
         doc_id: DocumentId,
     },
-    /// Solicita verificar e recuperar eventual WAL pendente ao abrir `path`.
+    /// Solicita listar entradas imediatas de um diretório para o [`crate::PathPickerState`].
+    ListDirectoryForPicker {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Diretório a listar.
+        dir: PathBuf,
+        /// Indica se entradas ocultas devem ser incluídas no resultado.
+        show_hidden: bool,
+    },
+    /// Solicita ao host verificar e recuperar eventual WAL pendente ao abrir `path`.
     WalRecoverDocument {
         /// Documento recém-aberto.
         doc_id: DocumentId,
@@ -837,11 +847,12 @@ pub enum RuntimeEffect {
 /// de UI (`UiHost`: clipboard, IME, timers de event loop, diálogos/config).
 #[derive(Debug, Clone)]
 pub enum HostEffect {
-    /// Solicita ao host um caminho de destino quando `Action::Save` é disparado
-    /// em um documento sem caminho associado (`path == None`).
-    RequestSavePath {
-        /// Documento que aguarda caminho para salvamento.
-        doc_id: DocumentId,
+    /// Solicita ao host exibir um diálogo nativo não bloqueante (`OpenFile`, `OpenFolder`, `SaveAs`).
+    ShowFileDialog(FileDialogRequest),
+    /// Autoriza e solicita o encerramento limpo do processo/loop de eventos com `exit_code`.
+    ExitApp {
+        /// Código de saída esperado pelo processo (`0` em fechamento limpo).
+        exit_code: i32,
     },
     /// Atualiza a área de transferência do sistema com carga útil em duas camadas
     /// (inline `<= 4 KiB` ou [`ClipboardPayload::SnapshotSlice`] zero-copy).

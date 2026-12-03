@@ -16,6 +16,7 @@ use koda_text::{
 use crate::action::Action;
 use crate::arena::{DocumentId, PaneId, ViewId};
 use crate::config::{ConfigDiagnostic, EditorConfig, RecoveryConfig, ThemePreset};
+use crate::dialog::{HostCapabilities, PendingFileDialog, detect_home_dir};
 use crate::effect::{
     CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, HostEffect,
     InlineRanges, RuntimeEffect,
@@ -24,6 +25,7 @@ use crate::git::{GIT_DIFF_DEBOUNCE_MS, GitHeadInfo, GitStatusIndex};
 use crate::keymap::FocusTarget;
 use crate::lsp::{LspSyncStatus, detect_lsp_language_id};
 use crate::overlay::{PickerKind, RegisteredCommand};
+use crate::pending_close::PendingCloseQueue;
 use crate::snippet::{DeclarativeSnippet, SnippetCatalog};
 use crate::syntax::SyntaxMode;
 use crate::theme::Theme;
@@ -77,6 +79,13 @@ pub(crate) struct SessionMeta {
     internal_clipboard_seq_token: Option<u64>,
     last_emitted_recovery: RecoveryConfig,
     status_notice: Option<CompactString>,
+    host_capabilities: HostCapabilities,
+    workspace_root: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    next_dialog_req_id: u64,
+    pending_dialog: Option<PendingFileDialog>,
+    pending_save_as: HashMap<DocumentId, (u64, PathBuf)>,
+    pending_close: Option<PendingCloseQueue>,
 }
 
 impl Default for SessionMeta {
@@ -110,6 +119,13 @@ impl SessionMeta {
             internal_clipboard_seq_token: None,
             last_emitted_recovery: RecoveryConfig::default(),
             status_notice: None,
+            host_capabilities: HostCapabilities::default(),
+            workspace_root: None,
+            home_dir: detect_home_dir(),
+            next_dialog_req_id: 0,
+            pending_dialog: None,
+            pending_save_as: HashMap::new(),
+            pending_close: None,
         }
     }
 
@@ -271,6 +287,106 @@ impl SessionMeta {
     #[inline]
     pub(crate) fn clear_last_blame_cursor(&mut self) {
         self.last_blame_cursor = None;
+    }
+
+    #[inline]
+    pub(crate) const fn host_capabilities(&self) -> HostCapabilities {
+        self.host_capabilities
+    }
+
+    #[inline]
+    pub(crate) fn set_host_capabilities(&mut self, caps: HostCapabilities) {
+        self.host_capabilities = caps;
+    }
+
+    #[inline]
+    pub(crate) fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn set_workspace_root(&mut self, root: Option<PathBuf>) {
+        self.workspace_root = root;
+    }
+
+    #[inline]
+    pub(crate) fn home_dir(&self) -> Option<&Path> {
+        self.home_dir.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn set_home_dir(&mut self, home: Option<PathBuf>) {
+        self.home_dir = home;
+    }
+
+    #[inline]
+    pub(crate) fn next_dialog_req_id(&mut self) -> u64 {
+        self.next_dialog_req_id = self.next_dialog_req_id.saturating_add(1);
+        self.next_dialog_req_id
+    }
+
+    #[inline]
+    pub(crate) fn pending_dialog(&self) -> Option<&PendingFileDialog> {
+        self.pending_dialog.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn set_pending_dialog(&mut self, dialog: Option<PendingFileDialog>) {
+        self.pending_dialog = dialog;
+    }
+
+    #[inline]
+    pub(crate) fn take_pending_dialog_matching(
+        &mut self,
+        req_id: u64,
+    ) -> Option<PendingFileDialog> {
+        if self
+            .pending_dialog
+            .as_ref()
+            .is_some_and(|d| d.req_id == req_id)
+        {
+            self.pending_dialog.take()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_pending_save_as(&mut self, doc_id: DocumentId, rev: u64, path: PathBuf) {
+        self.pending_save_as.insert(doc_id, (rev, path));
+    }
+
+    #[inline]
+    pub(crate) fn take_pending_save_as(&mut self, doc_id: DocumentId, rev: u64) -> Option<PathBuf> {
+        if self
+            .pending_save_as
+            .get(&doc_id)
+            .is_some_and(|(r, _)| *r == rev)
+        {
+            self.pending_save_as.remove(&doc_id).map(|(_, p)| p)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pending_close(&self) -> Option<&PendingCloseQueue> {
+        self.pending_close.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn pending_close_mut(&mut self) -> Option<&mut PendingCloseQueue> {
+        self.pending_close.as_mut()
+    }
+
+    #[inline]
+    pub(crate) fn set_pending_close(&mut self, queue: Option<PendingCloseQueue>) {
+        self.pending_close = queue;
+    }
+
+    #[inline]
+    pub(crate) fn take_pending_close(&mut self) -> Option<PendingCloseQueue> {
+        self.pending_close.take()
     }
 
     #[inline]
@@ -629,6 +745,13 @@ impl EditorCore {
                 }
             }
             Action::Save => self.execute_save_action(effects),
+            Action::SaveAs => {
+                if let Some(doc_id) = self.workspace.active_document_id() {
+                    self.open_save_as_for_doc(doc_id, false, effects);
+                }
+            }
+            Action::OpenFile => self.request_open_file(effects),
+            Action::OpenFolder => self.request_open_folder(effects),
             Action::SplitPane(axis) => {
                 let tab_size = self.session.config().tab_size;
                 if let Some((_, new_view)) = self.workspace.split_active_pane(axis, 0.5)
@@ -637,17 +760,9 @@ impl EditorCore {
                     v.set_tab_size(tab_size);
                 }
             }
-            Action::CloseView => {
+            Action::ClosePane | Action::CloseView => {
                 if let Some(pane_id) = self.workspace.active_pane() {
-                    let candidates = self.pane_document_close_meta(pane_id);
-                    let removed = self.workspace.close_pane_items(pane_id);
-                    self.emit_closed_docs_cleanup(&candidates, effects);
-                    for item in removed {
-                        if let PaneItem::Terminal(tid) = item {
-                            self.close_terminal(tid, effects);
-                        }
-                    }
-                    self.sync_focus_to_active_pane_item();
+                    self.request_close_pane(pane_id, effects);
                 }
             }
             Action::NewTab => {
@@ -658,7 +773,8 @@ impl EditorCore {
                 }
                 self.input.set_focus(FocusTarget::Editor);
             }
-            Action::CloseTab => self.execute_close_tab_action(effects),
+            Action::CloseTab => self.request_close_active_tab(effects),
+            Action::QuitRequested => self.request_close_app(effects),
             Action::NextTab => {
                 self.cancel_active_doc_lsp_requests(effects);
                 let _ = self.workspace.next_tab_item();
@@ -880,6 +996,22 @@ impl EditorCore {
         let Some(doc_id) = self.workspace.active_document_id() else {
             return;
         };
+        let has_path = self
+            .workspace
+            .document(doc_id)
+            .is_some_and(|d| d.path().is_some());
+        if has_path {
+            self.execute_save_existing_doc(doc_id, effects);
+        } else {
+            self.open_save_as_for_doc(doc_id, false, effects);
+        }
+    }
+
+    pub(crate) fn execute_save_existing_doc(
+        &mut self,
+        doc_id: DocumentId,
+        effects: &mut Vec<CoreEffect>,
+    ) {
         let max_format_bytes = self.session.config().max_format_bytes;
         let max_format_line_bytes = self.session.config().max_format_line_bytes;
         let format_on_save = self.session.config().format_on_save;
@@ -896,58 +1028,21 @@ impl EditorCore {
             };
             (path, defer_to_format, snapshot, rev)
         });
-        if let Some((path_opt, defer_to_format, snapshot, rev)) = save_meta {
-            if let Some(path) = path_opt {
-                if defer_to_format {
-                    self.session.pending_save_after_format.insert(doc_id, path);
-                    self.trigger_format_buffer(doc_id, None, FormatTrigger::OnSave, false, effects);
-                } else if let Some(snapshot) = snapshot {
-                    effects.push(
-                        RuntimeEffect::SaveSnapshot {
-                            doc_id,
-                            path,
-                            snapshot,
-                            rev,
-                        }
-                        .into(),
-                    );
-                }
-            } else {
-                effects.push(HostEffect::RequestSavePath { doc_id }.into());
-            }
-        }
-    }
-
-    fn execute_close_tab_action(&mut self, effects: &mut Vec<CoreEffect>) {
-        let active_term = match self.input.focus() {
-            FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t)
-                if self.dock.bottom_dock().visible && self.dock.bottom_dock().tabs.contains(&t) =>
-            {
-                Some(t)
-            }
-            _ => None,
-        };
-        if let Some(tid) = active_term {
-            self.close_terminal(tid, effects);
-        } else {
-            let candidate = self
-                .workspace
-                .active_document_id()
-                .map(|id| self.doc_close_meta(id));
-            if let Some(removed) = self.workspace.close_active_tab_item() {
-                match removed {
-                    PaneItem::Editor(_) => {
-                        if let Some(meta) = candidate {
-                            self.emit_closed_docs_cleanup(&[meta], effects);
-                        }
+        if let Some((Some(path), defer_to_format, snapshot, rev)) = save_meta {
+            if defer_to_format {
+                self.session.pending_save_after_format.insert(doc_id, path);
+                self.trigger_format_buffer(doc_id, None, FormatTrigger::OnSave, false, effects);
+            } else if let Some(snapshot) = snapshot {
+                effects.push(
+                    RuntimeEffect::SaveSnapshot {
+                        doc_id,
+                        path,
+                        snapshot,
+                        rev,
                     }
-                    PaneItem::Terminal(tid) => self.close_terminal(tid, effects),
-                }
+                    .into(),
+                );
             }
-            self.sync_focus_to_active_pane_item();
-        }
-        if self.find.is_open() {
-            self.trigger_find_search(effects);
         }
     }
 
@@ -2104,7 +2199,7 @@ impl EditorCore {
         self.input.set_focus(next);
     }
 
-    fn pane_document_close_meta(
+    pub(crate) fn pane_document_close_meta(
         &self,
         pane_id: PaneId,
     ) -> Vec<(DocumentId, Option<PathBuf>, bool)> {
@@ -2773,9 +2868,14 @@ impl EditorCore {
 
 pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
     Some(match id {
+        "file.open" => Action::OpenFile,
+        "file.open_folder" => Action::OpenFolder,
         "file.save" => Action::Save,
+        "file.save_as" => Action::SaveAs,
         "file.new_tab" => Action::NewTab,
         "file.close_tab" => Action::CloseTab,
+        "view.close_pane" => Action::ClosePane,
+        "app.quit" => Action::QuitRequested,
         "file.quick_open" => Action::OpenQuickOpen,
         "file.open_config" => Action::OpenConfig,
         "edit.find" => Action::OpenFind,

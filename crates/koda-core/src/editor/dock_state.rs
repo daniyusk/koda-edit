@@ -292,6 +292,7 @@ impl EditorCore {
         if open_sidebar {
             self.dock.sidebar_dock_mut().set_visible(true);
         }
+        self.session.set_workspace_root(Some(root.clone()));
         let followups = self.dock.file_tree_mut().set_root(
             root,
             root_file_id,
@@ -687,7 +688,7 @@ impl EditorCore {
         }
     }
 
-    /// Processa entrada de teclado no prompt modal `ActiveOverlay::FileOpPrompt`.
+    /// Processa entrada de teclado no prompt modal `OverlayKind::FileOpPrompt`.
     pub(crate) fn handle_file_op_prompt_key(
         &mut self,
         stroke: KeyStroke,

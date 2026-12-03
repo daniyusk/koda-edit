@@ -584,7 +584,10 @@ impl KeyResolver {
             ContextMatcher::always().require_flags(ContextFlags::HAS_SELECTION),
             Action::CollapseCursors,
         );
+        r.bind(KeyStroke::char('o', ctrl), Action::OpenFile);
         r.bind(KeyStroke::char('s', ctrl), Action::Save);
+        r.bind(KeyStroke::char('s', ctrl_shift), Action::SaveAs);
+        r.bind(KeyStroke::char('q', ctrl), Action::QuitRequested);
         r.bind(KeyStroke::char('c', ctrl), Action::Copy);
         r.bind(KeyStroke::char('x', ctrl), Action::Cut);
         r.bind(KeyStroke::char('v', ctrl), Action::Paste);
@@ -1331,7 +1334,7 @@ mod tests {
             KeyResolution::Action(Action::InsertText(CompactString::const_new("á")))
         );
         assert_eq!(
-            resolver.resolve(KeyStroke::char('q', ctrl), Some("\x11"), ctx),
+            resolver.resolve(KeyStroke::char('u', ctrl), Some("\x15"), ctx),
             KeyResolution::Ignored
         );
 

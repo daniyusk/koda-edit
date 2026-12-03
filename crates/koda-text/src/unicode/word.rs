@@ -52,7 +52,11 @@ fn read_local_window<'a>(
     Ok(core::str::from_utf8(&buf[..written]).expect("janela alinhada a fronteiras UTF-8"))
 }
 
-fn starts_inside_crlf(buffer: &TextBuffer, win_start: ByteOffset, window: &str) -> io::Result<bool> {
+fn starts_inside_crlf(
+    buffer: &TextBuffer,
+    win_start: ByteOffset,
+    window: &str,
+) -> io::Result<bool> {
     if win_start.0 == 0 || !window.starts_with('\n') {
         return Ok(false);
     }
@@ -68,10 +72,7 @@ fn starts_inside_crlf(buffer: &TextBuffer, win_start: ByteOffset, window: &str) 
 /// Retorna o intervalo da palavra (ou sequência homogênea de classe por grafemas
 /// UAX #29) ao redor de `offset`, impondo teto rígido de [`MAX_LOCAL_QUERY_BYTES`]
 /// (512 B) na janela lida — jamais varrendo uma linha gigante até `\n`.
-pub fn try_word_range_at(
-    buffer: &TextBuffer,
-    offset: ByteOffset,
-) -> io::Result<Range<ByteOffset>> {
+pub fn try_word_range_at(buffer: &TextBuffer, offset: ByteOffset) -> io::Result<Range<ByteOffset>> {
     let total = buffer.len();
     if total == 0 {
         return Ok(ByteOffset::ZERO..ByteOffset::ZERO);
@@ -195,8 +196,9 @@ pub fn try_next_word_boundary(buffer: &TextBuffer, offset: ByteOffset) -> io::Re
         return Ok(ByteOffset(total));
     }
 
-    let win_end = buffer
-        .try_floor_char_boundary(ByteOffset(cur.0.saturating_add(MAX_LOCAL_QUERY_BYTES).min(total)))?;
+    let win_end = buffer.try_floor_char_boundary(ByteOffset(
+        cur.0.saturating_add(MAX_LOCAL_QUERY_BYTES).min(total),
+    ))?;
     if win_end <= cur {
         return Ok(cur);
     }

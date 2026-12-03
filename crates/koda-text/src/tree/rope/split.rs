@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use arrayvec::ArrayVec;
 
-use crate::storage::Tier2Storage;
+use crate::storage::reader::FileId;
+use crate::storage::{PAGE_SIZE_BYTES, Tier2Storage};
 
 use super::super::node::{
     ChildArray, FilePiece, InternalNode, LeafNode, MATERIALIZE_HALF_WINDOW, MAX_CHILDREN,
-    MAX_INLINE_BYTES, ceil_valid_boundary, floor_valid_boundary,
+    MAX_INLINE_BYTES,
 };
-use super::super::summary::PieceSummary;
 use super::build_index::build_root_from_str;
 use super::concat::concat_roots;
 use super::{Root, empty_leaf};
@@ -135,13 +135,12 @@ fn split_file_pieces_leaf_for_edit(
         ));
     }
 
-    // Corte no interior de `target`: lê apenas esta peça (<= 64 KiB) do LRU Cache
-    // e materializa somente a vizinhança (~2–4 KiB) em folhas `Inline` do Tier 1.
+    // Corte no interior de `target`: lê apenas a vizinhança (~2–4 KiB) via
+    // sub-faixas paginadas (sem jamais materializar peças grandes de 1–4 MiB).
     let storage = storage
         .ok_or_else(|| io::Error::other("Tier2Storage ausente ao materializar FilePiece"))?;
-    let chunk = storage.read_piece_text(&target)?;
-    let text = chunk.as_str();
-    let piece_len = text.len();
+    let piece_len = target.len();
+    let bypass_lru = piece_len > PAGE_SIZE_BYTES;
 
     let raw_win_start = pos.saturating_sub(MATERIALIZE_HALF_WINDOW);
     let raw_win_end = (pos + MATERIALIZE_HALF_WINDOW).min(piece_len);
@@ -150,17 +149,25 @@ fn split_file_pieces_leaf_for_edit(
     let win_start = if raw_win_start < MAX_INLINE_BYTES {
         0
     } else {
-        floor_valid_boundary(text, raw_win_start)
+        storage.floor_piece_valid_boundary(&target, raw_win_start)?
     };
     let win_end = if piece_len - raw_win_end < MAX_INLINE_BYTES {
         piece_len
     } else {
-        ceil_valid_boundary(text, raw_win_end)
+        storage.ceil_piece_valid_boundary(&target, raw_win_end)?
     };
 
-    // Prefixo imutável Tier 2 (já com PieceSummary exato!).
+    let window = storage.read_piece_subrange_string(&target, win_start..win_end)?;
+    let rel_pos = pos - win_start;
+
+    // Prefixo imutável Tier 2 (sumário exato em streaming <= 64 KiB).
     if win_start > 0 {
-        let prefix_summary = PieceSummary::from_str_slice(&text[..win_start]);
+        let prefix_summary = storage.compute_span_summary_streaming(
+            FileId(target.file_id),
+            target.file_offset,
+            win_start as u32,
+            bypass_lru,
+        )?;
         let l_idx = left_pieces.len();
         left_pieces.push(FilePiece::indexed(
             target.file_id,
@@ -171,12 +178,17 @@ fn split_file_pieces_leaf_for_edit(
         left_mask |= 1u16 << l_idx;
     }
 
-    // Sufixo imutável Tier 2 (já com PieceSummary exato!).
+    // Sufixo imutável Tier 2 (sumário exato em streaming <= 64 KiB).
     let mut final_right_pieces: ArrayVec<FilePiece, MAX_CHILDREN> = ArrayVec::new();
     let mut final_right_mask = 0u16;
     if win_end < piece_len {
         let suffix_len = (piece_len - win_end) as u32;
-        let suffix_summary = PieceSummary::from_str_slice(&text[win_end..]);
+        let suffix_summary = storage.compute_span_summary_streaming(
+            FileId(target.file_id),
+            target.file_offset + win_end as u64,
+            suffix_len,
+            bypass_lru,
+        )?;
         final_right_pieces.push(FilePiece::indexed(
             target.file_id,
             target.file_offset + win_end as u64,
@@ -194,8 +206,8 @@ fn split_file_pieces_leaf_for_edit(
     }
 
     let left_tier2 = pieces_to_root(left_pieces, left_mask);
-    let left_inline = build_root_from_str(&text[win_start..pos]);
-    let right_inline = build_root_from_str(&text[pos..win_end]);
+    let left_inline = build_root_from_str(&window[..rel_pos]);
+    let right_inline = build_root_from_str(&window[rel_pos..]);
     let right_tier2 = pieces_to_root(final_right_pieces, final_right_mask);
 
     let left = concat_roots(left_tier2, left_inline, Some(storage))?;

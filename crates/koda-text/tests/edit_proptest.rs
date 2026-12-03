@@ -99,8 +99,14 @@ fn apply_and_verify_events(
         // 2. Valida e aplica no shadow LSP via coordenadas UTF-16.
         let lsp_start = naive_utf16_to_byte(lsp_shadow, ev.start_utf16);
         let lsp_end = naive_utf16_to_byte(lsp_shadow, ev.old_end_utf16);
-        assert_eq!(lsp_start, ev.start_byte.0, "start_utf16 divergente para {ev:?}");
-        assert_eq!(lsp_end, ev.old_end_byte.0, "old_end_utf16 divergente para {ev:?}");
+        assert_eq!(
+            lsp_start, ev.start_byte.0,
+            "start_utf16 divergente para {ev:?}"
+        );
+        assert_eq!(
+            lsp_end, ev.old_end_byte.0,
+            "old_end_utf16 divergente para {ev:?}"
+        );
         lsp_shadow.replace_range(lsp_start..lsp_end, &ev.inserted_text);
 
         // 3. Aplica no shadow de bytes e valida `new_end_byte` e `new_end_point`.
@@ -131,18 +137,11 @@ enum EditAction {
         delay_ms: u16,
     },
     /// Digita contiguamente nos cursores atuais (exercita coalescência).
-    TypeAtCurrent {
-        text: String,
-        delay_ms: u16,
-    },
+    TypeAtCurrent { text: String, delay_ms: u16 },
     /// Executa backspace multi-cursor nos cursores atuais.
-    DeleteBackward {
-        delay_ms: u16,
-    },
+    DeleteBackward { delay_ms: u16 },
     /// Executa delete para frente multi-cursor nos cursores atuais.
-    DeleteForward {
-        delay_ms: u16,
-    },
+    DeleteForward { delay_ms: u16 },
 }
 
 fn token_strategy() -> impl Strategy<Value = &'static str> {
@@ -417,7 +416,10 @@ fn multicursor_sequence_without_cursor_jumps_restores_exact_initial_and_tip_sele
     let mut history = History::with_coalesce_window(sel.clone(), Duration::from_millis(300));
     let mut now = Instant::now();
 
-    for (i, token) in ["[", "1", "]", " ", "🦀", "-", "ok"].into_iter().enumerate() {
+    for (i, token) in ["[", "1", "]", " ", "🦀", "-", "ok"]
+        .into_iter()
+        .enumerate()
+    {
         now += Duration::from_millis(if i % 3 == 0 { 500 } else { 40 });
         let tx = Transaction::replace_selection(&buf, &sel, token).expect("tx");
         tx.apply_at(&mut buf, &mut sel, Some(&mut history), now)
@@ -480,7 +482,11 @@ fn assert_history_budget_invariants(history: &History) {
             stack.push(child);
         }
     }
-    assert_eq!(visited, history.len(), "contagem de revisões vivas divergente");
+    assert_eq!(
+        visited,
+        history.len(),
+        "contagem de revisões vivas divergente"
+    );
     assert_eq!(
         summed_bytes,
         history.total_retained_bytes(),
@@ -510,9 +516,7 @@ enum LargeEditAction {
         replacement: String,
     },
     /// Simula `Ctrl+A` seguido de substituição (deleção de 100% do documento).
-    SelectAllReplace {
-        replacement: String,
-    },
+    SelectAllReplace { replacement: String },
     /// Substituição multi-cursor com 2..=4 intervalos.
     MultiCursorReplace {
         pairs: Vec<(u16, u16)>,

@@ -271,15 +271,15 @@ fn run_syntax_worker_with_provider(
                 };
 
                 // Camada 2: parsing incremental zero-concatenação com cancelamento + parser.reset().
-                match parse_snapshot_with_options(&mut parser, &snapshot, old_tree_for_parse, &cancel)
-                {
+                match parse_snapshot_with_options(
+                    &mut parser,
+                    &snapshot,
+                    old_tree_for_parse,
+                    &cancel,
+                ) {
                     ParseOutcome::Complete(new_tree) => {
                         let folds = extract_fold_ranges(
-                            &new_tree,
-                            &compiled,
-                            &snapshot,
-                            &guard_cfg,
-                            &cancel,
+                            &new_tree, &compiled, &snapshot, &guard_cfg, &cancel,
                         );
                         let parse_us = t0.elapsed().as_micros() as u64;
                         let ui_tree = ParsedTree::new(new_tree.clone(), Arc::clone(&compiled), rev);
@@ -373,7 +373,10 @@ mod tests {
                 assert_eq!(rev, 0);
                 #[cfg(feature = "dogfood-langs")]
                 {
-                    assert_eq!(mode, CoreSyntaxMode::Active(CompactString::const_new("rust")));
+                    assert_eq!(
+                        mode,
+                        CoreSyntaxMode::Active(CompactString::const_new("rust"))
+                    );
                     parsed_tree
                 }
                 #[cfg(not(feature = "dogfood-langs"))]

@@ -21,8 +21,8 @@ use std::time::Duration;
 use koda_git::{
     BaseBlob, BlameLruCache, GIT_STATUS_ADDED, GIT_STATUS_DELETED, GIT_STATUS_MODIFIED,
     GIT_STATUS_RENAMED, GIT_STATUS_UNTRACKED, GitBlameInfo, GitError, GitHeadInfo, GitHunk,
-    GitHunkKind, GitLimits, GitTrust, HARDENED_GLOBAL_FLAGS, HardenedGitCliBackend,
-    IsolatedChild, VcsBackend, build_hardened_git_args, compute_gutter_diff, parse_head_content,
+    GitHunkKind, GitLimits, GitTrust, HARDENED_GLOBAL_FLAGS, HardenedGitCliBackend, IsolatedChild,
+    VcsBackend, build_hardened_git_args, compute_gutter_diff, parse_head_content,
     parse_porcelain_v2_z,
 };
 use koda_text::{BufferSnapshot, TextBuffer};
@@ -111,7 +111,10 @@ fn hardened_args_always_include_mandatory_security_flags() {
     assert!(args.iter().any(|a| a == "diff.autoRefreshIndex=false"));
     assert!(args.iter().any(|a| a == "safe.bareRepository=explicit"));
     assert!(args.iter().any(|a| a == "protocol.allow=never"));
-    assert!(args.iter().any(|a| a == "hook.post-index-change.enabled=false"));
+    assert!(
+        args.iter()
+            .any(|a| a == "hook.post-index-change.enabled=false")
+    );
 }
 
 #[test]
@@ -152,7 +155,10 @@ fn passive_head_reads_branch_detached_and_linked_worktree_without_spawning_git()
     let wt_head = backend
         .read_head_passive(&wt_loc)
         .expect("read worktree head");
-    assert_eq!(wt_head, GitHeadInfo::Branch("feat/worktree-test".to_owned()));
+    assert_eq!(
+        wt_head,
+        GitHeadInfo::Branch("feat/worktree-test".to_owned())
+    );
 
     // 3. Detached HEAD real no worktree.
     run_git(&wt_dir, &["checkout", "--detach", "HEAD"]);
@@ -294,12 +300,8 @@ fn trusted_backend_reads_blobs_rejects_binary_and_oversized_and_supports_show_fa
         assert!(untracked.is_none());
 
         // 3. Blob acima de max_bytes é rejeitado ANTES de alocar conteúdo completo.
-        let too_big = backend.read_base_blob(
-            &repo,
-            Path::new("large.txt"),
-            GitTrust::Trusted,
-            1024,
-        );
+        let too_big =
+            backend.read_base_blob(&repo, Path::new("large.txt"), GitTrust::Trusted, 1024);
         assert!(
             matches!(too_big, Err(GitError::BlobTooLarge { .. })),
             "expected BlobTooLarge (fallback={force_fallback}), got {too_big:?}"
@@ -319,7 +321,12 @@ fn trusted_backend_reads_blobs_rejects_binary_and_oversized_and_supports_show_fa
 
         // 5. Processo persistente cat-file permanece saudável após rejeições de binário/tamanho!
         let blob_again = backend
-            .read_base_blob(&repo, Path::new("README.md"), GitTrust::Trusted, 1024 * 1024)
+            .read_base_blob(
+                &repo,
+                Path::new("README.md"),
+                GitTrust::Trusted,
+                1024 * 1024,
+            )
             .expect("cat-file stays in sync after binary drain")
             .expect("README exists");
         assert_eq!(blob_again.as_str(), "# Demo\nline two\n");
@@ -336,8 +343,11 @@ fn trusted_status_propagates_git_mask_to_ancestor_directories() {
     init_sample_repo(tmp.path());
 
     // Modifica src/sub/hello.rs e cria arquivo não rastreado em src/new_file.txt.
-    fs::write(tmp.path().join("src/sub/hello.rs"), "fn main() { /* edited */ }\n")
-        .expect("modify hello.rs");
+    fs::write(
+        tmp.path().join("src/sub/hello.rs"),
+        "fn main() { /* edited */ }\n",
+    )
+    .expect("modify hello.rs");
     fs::write(tmp.path().join("src/new_file.txt"), "hello\n").expect("create untracked");
 
     let backend = HardenedGitCliBackend::new();
@@ -368,11 +378,7 @@ fn trusted_status_propagates_git_mask_to_ancestor_directories() {
             & GIT_STATUS_MODIFIED)
             != 0
     );
-    let src_mask = status
-        .dir_masks
-        .get(Path::new("src"))
-        .copied()
-        .unwrap_or(0);
+    let src_mask = status.dir_masks.get(Path::new("src")).copied().unwrap_or(0);
     assert!((src_mask & GIT_STATUS_MODIFIED) != 0);
     assert!((src_mask & GIT_STATUS_UNTRACKED) != 0);
 
@@ -407,7 +413,14 @@ fn trusted_blame_streams_contents_and_absorbs_broken_pipe_on_untracked() {
     let snap = BufferSnapshot::from_buffer(&edited, 2);
 
     let line1 = backend
-        .blame_lines(&repo, Path::new("src/sub/hello.rs"), &snap, 1, 1, GitTrust::Trusted)
+        .blame_lines(
+            &repo,
+            Path::new("src/sub/hello.rs"),
+            &snap,
+            1,
+            1,
+            GitTrust::Trusted,
+        )
         .expect("blame line 1");
     assert_eq!(line1.len(), 1);
     assert_eq!(line1[0].author, "Koda Tester");
@@ -415,7 +428,14 @@ fn trusted_blame_streams_contents_and_absorbs_broken_pipe_on_untracked() {
     assert!(!line1[0].is_uncommitted);
 
     let line2 = backend
-        .blame_lines(&repo, Path::new("src/sub/hello.rs"), &snap, 2, 2, GitTrust::Trusted)
+        .blame_lines(
+            &repo,
+            Path::new("src/sub/hello.rs"),
+            &snap,
+            2,
+            2,
+            GitTrust::Trusted,
+        )
         .expect("blame line 2");
     assert_eq!(line2.len(), 1);
     assert!(line2[0].is_uncommitted);
@@ -443,8 +463,8 @@ fn diff_gutter_normalizes_crlf_without_false_positives_and_enforces_o1_gate() {
     // 1. LF no blob base vs CRLF idêntico no buffer Windows => ZERO hunks.
     let crlf_clean = TextBuffer::from_str("alpha\r\nbeta\r\ngamma\r\ndelta\r\n");
     let snap_clean = BufferSnapshot::from_buffer(&crlf_clean, 1);
-    let clean_idx = compute_gutter_diff(&base, &snap_clean, GitLimits::default())
-        .expect("crlf clean diff");
+    let clean_idx =
+        compute_gutter_diff(&base, &snap_clean, GitLimits::default()).expect("crlf clean diff");
     assert!(
         clean_idx.is_empty(),
         "CRLF line endings must not produce false-positive hunks: {:?}",
@@ -454,8 +474,8 @@ fn diff_gutter_normalizes_crlf_without_false_positives_and_enforces_o1_gate() {
     // 2. Edição real em arquivo CRLF: modifica linha 1, adiciona linha após 2, remove linha 3.
     let crlf_edited = TextBuffer::from_str("alpha\r\nBETA_MOD\r\ngamma\r\nADDED_LINE\r\n");
     let snap_edited = BufferSnapshot::from_buffer(&crlf_edited, 2);
-    let idx = compute_gutter_diff(&base, &snap_edited, GitLimits::default())
-        .expect("crlf edited diff");
+    let idx =
+        compute_gutter_diff(&base, &snap_edited, GitLimits::default()).expect("crlf edited diff");
     assert_eq!(idx.hunks().len(), 2);
     assert_eq!(idx.hunks()[0], GitHunk::new(1, 1, 1, 1));
     assert_eq!(idx.hunks()[0].kind(), GitHunkKind::Modified);

@@ -29,24 +29,48 @@ impl TextBuffer {
         }
 
         if !self.edited {
-            if let Some(ref indexer) = self.indexer {
-                let (latest, version) = indexer.latest_snapshot();
-                if version > self.applied_version {
-                    self.root = latest;
-                    self.applied_version = version;
-                    return Ok(true);
-                }
+            let mut updated = false;
+            if let Some(ref indexer) = self.indexer
+                && let Some((latest, version)) = indexer.latest_snapshot()
+                && version > self.applied_version
+            {
+                self.root = latest;
+                self.applied_version = version;
+                updated = true;
             }
-            return Ok(false);
+            self.release_completed_indexing_resources();
+            return Ok(updated);
         }
 
         if self.root.is_fully_indexed() {
+            self.release_completed_indexing_resources();
             return Ok(false);
         }
         let Some(ref storage) = self.storage else {
             return Ok(false);
         };
-        Ok(apply_cached_summaries_to_root(&mut self.root, storage) > 0)
+        let updated = apply_cached_summaries_to_root(&mut self.root, storage) > 0;
+        self.release_completed_indexing_resources();
+        Ok(updated)
+    }
+
+    /// Libera o `Root` retido no `BackgroundIndexer` e a tabela auxiliar `FileIndexState`
+    /// em `Tier2Storage` assim que a árvore ativa estiver 100% indexada e o worker tiver
+    /// finalizado sem erros.
+    pub(super) fn release_completed_indexing_resources(&mut self) {
+        if !self.root.is_fully_indexed() {
+            return;
+        }
+        let Some(ref indexer) = self.indexer else {
+            return;
+        };
+        if !indexer.is_finished_ok() {
+            return;
+        }
+        indexer.release_published_root();
+        if let Some(ref storage) = self.storage {
+            storage.clear_index_state(indexer.file_id());
+        }
     }
 
     /// Aguarda a conclusão do indexador em background e sincroniza os sumários na árvore.
@@ -63,6 +87,7 @@ impl TextBuffer {
         {
             resolve_all_unindexed_in_root(&mut self.root, &storage)?;
         }
+        self.release_completed_indexing_resources();
         Ok(())
     }
 }
@@ -289,7 +314,9 @@ fn apply_cached_summaries_to_internal(
         if Arc::strong_count(node_arc) == 1 {
             let node = Arc::make_mut(node_arc);
             let child_updated = match &mut node.children {
-                ChildArray::Leaf(leaves) => apply_cached_summaries_to_leaf(&mut leaves[idx], storage),
+                ChildArray::Leaf(leaves) => {
+                    apply_cached_summaries_to_leaf(&mut leaves[idx], storage)
+                }
                 ChildArray::Internal(nodes) => {
                     apply_cached_summaries_to_internal(&mut nodes[idx], storage)
                 }

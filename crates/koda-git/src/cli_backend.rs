@@ -28,8 +28,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use koda_process::{
-    IsolatedChild, SpawnOptions, StderrRingBuffer, spawn_stderr_drainer as proc_spawn_stderr_drainer,
-    spawn_stderr_ring_drainer,
+    IsolatedChild, SpawnOptions, StderrRingBuffer,
+    spawn_stderr_drainer as proc_spawn_stderr_drainer, spawn_stderr_ring_drainer,
 };
 use koda_text::BufferSnapshot;
 
@@ -140,14 +140,12 @@ impl PersistentCatFile {
         let (child, stdin_opt, stdout, stderr) =
             spawn_isolated_git(git_bin, &args, worktree_root, true)
                 .map_err(GitError::ProcessSpawn)?;
-        let stdin = stdin_opt.ok_or_else(|| {
-            GitError::Io(io::Error::other("cat-file stdin pipe unavailable"))
-        })?;
+        let stdin = stdin_opt
+            .ok_or_else(|| GitError::Io(io::Error::other("cat-file stdin pipe unavailable")))?;
 
         let stderr_ring = StderrRingBuffer::new(64);
         let stderr_thread =
-            spawn_stderr_ring_drainer("koda-git-catfile-stderr", stderr, stderr_ring.clone())
-                .ok();
+            spawn_stderr_ring_drainer("koda-git-catfile-stderr", stderr, stderr_ring.clone()).ok();
 
         Ok(Self {
             child,
@@ -237,8 +235,8 @@ impl PersistentCatFile {
             return Err(CatFileQueryError::Transport);
         }
 
-        let text =
-            String::from_utf8(content).map_err(|_| CatFileQueryError::Git(GitError::InvalidUtf8))?;
+        let text = String::from_utf8(content)
+            .map_err(|_| CatFileQueryError::Git(GitError::InvalidUtf8))?;
         Ok(Some(Arc::new(BaseBlob::new(text))))
     }
 
@@ -336,9 +334,7 @@ impl HardenedGitCliBackend {
     /// Retorna quantos processos persistentes `cat-file` estão atualmente ativos (diagnóstico/testes).
     #[must_use]
     pub fn active_cat_file_count(&self) -> usize {
-        self.cat_file_workers
-            .lock()
-            .map_or(0, |guard| guard.len())
+        self.cat_file_workers.lock().map_or(0, |guard| guard.len())
     }
 
     fn read_blob_via_cat_file(
@@ -368,7 +364,9 @@ impl HardenedGitCliBackend {
             Err(CatFileQueryError::Transport) => {
                 // Coleta o processo falho e verifica se Git < 2.38 rejeitou `--batch-command` / `-Z`.
                 let dead = guard.remove(&repo.worktree_root);
-                let stderr = dead.as_ref().map_or_else(String::new, PersistentCatFile::stderr_string);
+                let stderr = dead
+                    .as_ref()
+                    .map_or_else(String::new, PersistentCatFile::stderr_string);
                 if let Some(w) = dead {
                     w.shutdown();
                 }
@@ -486,13 +484,8 @@ impl HardenedGitCliBackend {
 
     fn execute_status_uncached(&self, repo: &RepoLocation) -> Result<GitStatusResult, GitError> {
         // IMPORTANTE: sempre `-unormal` (jamais `-uall`) para escalar em monorepos.
-        let args = build_hardened_git_args(&[
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-            "-unormal",
-        ]);
+        let args =
+            build_hardened_git_args(&["status", "--porcelain=v2", "-z", "--branch", "-unormal"]);
         let (mut child, _stdin, mut stdout, stderr) =
             spawn_isolated_git(&self.git_bin, &args, &repo.worktree_root, false)
                 .map_err(GitError::ProcessSpawn)?;
@@ -782,9 +775,7 @@ fn normalize_git_rel_path(rel_path: &Path) -> Result<String, GitError> {
             Component::Normal(os) => {
                 let s = os.to_str().ok_or(GitError::InvalidUtf8)?;
                 if s.contains('\0') {
-                    return Err(GitError::InvalidGitDir(
-                        "path contains NUL byte".to_owned(),
-                    ));
+                    return Err(GitError::InvalidGitDir("path contains NUL byte".to_owned()));
                 }
                 parts.push(s);
             }
@@ -858,7 +849,9 @@ fn parse_cat_file_header(header: &str) -> Result<Option<usize>, CatFileQueryErro
     let size_str = parts.next();
     match (kind, size_str) {
         (Some("blob"), Some(sz)) => {
-            let size = sz.parse::<usize>().map_err(|_| CatFileQueryError::Transport)?;
+            let size = sz
+                .parse::<usize>()
+                .map_err(|_| CatFileQueryError::Transport)?;
             Ok(Some(size))
         }
         (Some(_other_kind), Some(_)) => Ok(None),
@@ -985,11 +978,7 @@ fn xy_to_git_mask(xy: &str) -> u8 {
             _ => {}
         }
     }
-    if mask == 0 {
-        GIT_STATUS_MODIFIED
-    } else {
-        mask
-    }
+    if mask == 0 { GIT_STATUS_MODIFIED } else { mask }
 }
 
 fn record_status_with_ancestors(result: &mut GitStatusResult, rel_path: &Path, mask: u8) {

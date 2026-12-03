@@ -5,7 +5,7 @@
 //! fatias CoW [`SnapshotSlice`](super::changeset::SnapshotSlice) compartilhadas
 //! por revisão acima de [`MAX_UNDO_INLINE_DELETE_BYTES`] (`64 KiB`) — e jamais
 //! descarta silenciosamente `current.parent`: quando a RAM retida ultrapassa o
-//! orçamento dinâmico (`max(64 MiB, 1.5 * doc_inline_bytes)`), revisões frias
+//! orçamento dinâmico (`max(16 MiB, 1.5 * doc_inline_bytes)`), revisões frias
 //! são marcadas como elegíveis para transbordo assíncrono mantendo a cadeia de
 //! Undo integralmente intacta.
 
@@ -24,8 +24,8 @@ use super::selection::{Range as SelectionRange, SelectionSet};
 /// Janela temporal padrão para coalescência de rajadas contíguas de digitação (500 ms).
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
-/// Orçamento padrão de memória retida em RAM na árvore de histórico (64 MiB).
-pub const DEFAULT_HISTORY_RAM_BUDGET: usize = 64 * 1024 * 1024;
+/// Orçamento padrão de memória retida em RAM na árvore de histórico (16 MiB).
+pub const DEFAULT_HISTORY_RAM_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Alias de compatibilidade para [`DEFAULT_HISTORY_RAM_BUDGET`].
 pub const DEFAULT_HISTORY_BUDGET_BYTES: usize = DEFAULT_HISTORY_RAM_BUDGET;
@@ -526,7 +526,9 @@ impl History {
         let cur = self
             .revision(cur_id)
             .ok_or(EditError::InvalidRevision { id: cur_id })?;
-        let parent_id = cur.parent.ok_or(EditError::InvalidRevision { id: cur_id })?;
+        let parent_id = cur
+            .parent
+            .ok_or(EditError::InvalidRevision { id: cur_id })?;
 
         let events = cur.inverse.apply(buffer)?;
         let selection = cur.selection_before.clone();
@@ -831,8 +833,10 @@ impl History {
         let active_ptr = active_storage.map(|s| Arc::as_ptr(s) as usize);
         let mut ptrs = Vec::new();
         for rev in self.revisions.iter().rev().flatten() {
-            rev.inverse.collect_presave_storage_ptrs(active_ptr, &mut ptrs);
-            rev.changes.collect_presave_storage_ptrs(active_ptr, &mut ptrs);
+            rev.inverse
+                .collect_presave_storage_ptrs(active_ptr, &mut ptrs);
+            rev.changes
+                .collect_presave_storage_ptrs(active_ptr, &mut ptrs);
         }
         ptrs.len()
     }
@@ -868,18 +872,12 @@ impl History {
         let mut newly_pending = Vec::new();
 
         for rev in self.revisions.iter_mut().flatten() {
-            let ok_inv = rev.inverse.detach_expired_storages(
-                active_ptr,
-                keep_ptrs,
-                max_inline,
-                max_extract,
-            );
-            let ok_chg = rev.changes.detach_expired_storages(
-                active_ptr,
-                keep_ptrs,
-                max_inline,
-                max_extract,
-            );
+            let ok_inv =
+                rev.inverse
+                    .detach_expired_storages(active_ptr, keep_ptrs, max_inline, max_extract);
+            let ok_chg =
+                rev.changes
+                    .detach_expired_storages(active_ptr, keep_ptrs, max_inline, max_extract);
             rev.retained_bytes = compute_revision_retained_bytes(
                 &rev.changes,
                 &rev.inverse,
@@ -1162,7 +1160,10 @@ mod tests {
             .filter(|r| r.spill_state() == SpillState::InRam)
             .map(Revision::retained_bytes)
             .sum();
-        assert!(in_ram <= budget, "RAM não-spilled ({in_ram}) excedeu {budget}");
+        assert!(
+            in_ram <= budget,
+            "RAM não-spilled ({in_ram}) excedeu {budget}"
+        );
 
         let tip_text = buf.to_string();
         while history.undo(&mut buf).expect("undo").is_some() {}
@@ -1267,10 +1268,7 @@ mod tests {
             DEFAULT_HISTORY_RAM_BUDGET
         );
         history.update_doc_inline_bytes(100 * 1024 * 1024);
-        assert_eq!(
-            history.effective_memory_budget_bytes(),
-            150 * 1024 * 1024
-        );
+        assert_eq!(history.effective_memory_budget_bytes(), 150 * 1024 * 1024);
     }
 
     #[test]
@@ -1364,7 +1362,10 @@ mod tests {
             "Slice puro Tier 2 não deve inflar RAM: {} B",
             history_16g.total_retained_bytes()
         );
-        history_16g.undo(&mut buf_16g).expect("undo 16g").expect("some");
+        history_16g
+            .undo(&mut buf_16g)
+            .expect("undo 16g")
+            .expect("some");
         assert_eq!(buf_16g.len(), TOTAL_16G_PLUS as usize);
     }
 
@@ -1394,15 +1395,19 @@ mod tests {
         assert_eq!(history.presave_storage_count(g0.storage_arc()), 0);
 
         // Save 1: G1 passa a ser o buffer ativo; G0 vira a 1ª geração pré-save permitida.
-        let g1_snap = open_reader_with_config(Arc::new(MemoryReader::from_str(&g0.to_string())), cfg)
-            .unwrap();
+        let g1_snap =
+            open_reader_with_config(Arc::new(MemoryReader::from_str(&g0.to_string())), cfg)
+                .unwrap();
         let mut g1 = g1_snap;
         g1.wait_for_indexing().unwrap();
         let weak_g1 = Arc::downgrade(g1.storage_arc().expect("g1"));
         drop(g0);
         history.enforce_presave_storage_limit(g1.storage_arc(), 1);
         assert_eq!(history.presave_storage_count(g1.storage_arc()), 1);
-        assert!(weak_g0.upgrade().is_some(), "1 geração pré-save é permitida");
+        assert!(
+            weak_g0.upgrade().is_some(),
+            "1 geração pré-save é permitida"
+        );
 
         // Nova deleção >64 KiB sobre G1.
         let mut sel1 = SelectionSet::single(crate::edit::Range::new(
@@ -1415,8 +1420,9 @@ mod tests {
         assert_eq!(history.presave_storage_count(g1.storage_arc()), 1);
 
         // Save 2: G2 passa a ser ativo -> G1 fica como 1 pré-save e G0 DEVE ser liberada!
-        let mut g2 = open_reader_with_config(Arc::new(MemoryReader::from_str(&g1.to_string())), cfg)
-            .unwrap();
+        let mut g2 =
+            open_reader_with_config(Arc::new(MemoryReader::from_str(&g1.to_string())), cfg)
+                .unwrap();
         g2.wait_for_indexing().unwrap();
         drop(g1);
         history.enforce_presave_storage_limit(g2.storage_arc(), 1);
@@ -1424,7 +1430,10 @@ mod tests {
             history.presave_storage_count(g2.storage_arc()) <= 1,
             "teto máximo de 1 geração pré-save no History"
         );
-        assert!(weak_g1.upgrade().is_some(), "G1 mais recente permanece no máximo 1 pré-save");
+        assert!(
+            weak_g1.upgrade().is_some(),
+            "G1 mais recente permanece no máximo 1 pré-save"
+        );
         assert!(
             weak_g0.upgrade().is_none(),
             "G0 mais antiga deve ser liberada (strong_count == 0) ao salvar G2"
@@ -1459,7 +1468,8 @@ mod tests {
 
         // 2. Deleta > 128 MiB deixando apenas "tail"; excede orçamento de 64 MiB -> PendingSpill.
         let tx = Transaction::replace_selection(&buf, &sel, "tail").expect("tx");
-        tx.apply(&mut buf, &mut sel, Some(&mut history)).expect("apply");
+        tx.apply(&mut buf, &mut sel, Some(&mut history))
+            .expect("apply");
         assert_eq!(buf.to_string(), "tail");
         assert!(history.has_unspilled_pending());
 
@@ -1495,7 +1505,10 @@ mod tests {
         assert_eq!(inline_leaves, 0);
         assert!(file_pieces > 1000);
         assert_eq!(
-            buf.storage_arc().expect("spill storage").cache_stats().misses,
+            buf.storage_arc()
+                .expect("spill storage")
+                .cache_stats()
+                .misses,
             0,
             "Undo não deve descomprimir frames durante a restauração na B+ Tree"
         );
@@ -1516,7 +1529,10 @@ mod tests {
         }
         assert_eq!(head, line);
         assert_eq!(
-            buf.storage_arc().expect("spill storage").cache_stats().misses,
+            buf.storage_arc()
+                .expect("spill storage")
+                .cache_stats()
+                .misses,
             1
         );
     }

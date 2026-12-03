@@ -8,6 +8,7 @@
 //! - Submissão estrita em até **2 draw calls instanciados por frame** (`QuadInstance` + `GlyphInstance`),
 //!   com zero texturas MSAA intermediárias.
 
+pub mod software;
 pub mod wgpu_backend;
 
 use core::fmt;
@@ -15,7 +16,33 @@ use core::fmt;
 use koda_core::Rgba8;
 
 pub use crate::primitives::{GlyphAtlasKind, GlyphInstance, QuadInstance};
+pub use software::SoftwareCanvas;
 pub use wgpu_backend::WgpuBackend;
+
+/// Preferência explícita de backend GPU para [`WgpuBackend::new_with_preference`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GpuBackendPreference {
+    /// Seleção automática nativa da plataforma (`DX12` no Windows, `Metal` no macOS, `Vulkan` no Linux).
+    #[default]
+    Auto,
+    /// Força DirectX 12 (`wgpu::Backends::DX12`).
+    Dx12,
+    /// Força Vulkan (`wgpu::Backends::VULKAN`; no Windows requer feature `wgpu-vulkan`).
+    Vulkan,
+}
+
+/// Resumo de sub-alocações do alocador GPU (`gpu-allocator`) reportado pelo `wgpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuAllocatorSummary {
+    /// Bytes efetivamente ocupados por buffers e texturas ativos.
+    pub allocated_bytes: u64,
+    /// Bytes totais reservados em blocos pelo alocador GPU.
+    pub reserved_bytes: u64,
+    /// Quantidade de alocações ativas.
+    pub allocation_count: usize,
+    /// Quantidade de blocos de memória GPU reservados.
+    pub block_count: usize,
+}
 
 /// Identifica qual textura de atlas GPU recebe um [`AtlasPatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

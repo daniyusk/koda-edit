@@ -77,10 +77,8 @@ fn bench_30m_lines_cr2_and_cr3_targets() {
         assert_eq!(buf.len(), TOTAL_BYTES_915M);
         assert_eq!(buf.summary().lines, LINES_30M as u32);
 
-        let mut sel = SelectionSet::single(SelectionRange::new(
-            ByteOffset::ZERO,
-            ByteOffset(buf.len()),
-        ));
+        let mut sel =
+            SelectionSet::single(SelectionRange::new(ByteOffset::ZERO, ByteOffset(buf.len())));
         let mut history = History::with_coalesce_window(sel.clone(), Duration::from_millis(500));
 
         let stats_before = dhat::HeapStats::get();
@@ -189,7 +187,10 @@ fn bench_30m_lines_cr2_and_cr3_targets() {
         drop(short_raw);
         let (inline_leaves, file_pieces) = buf.tier_counts();
         assert_eq!(file_pieces, 0);
-        assert!(inline_leaves > 50_000, "esperadas > 50k folhas, obtidas {inline_leaves}");
+        assert!(
+            inline_leaves > 50_000,
+            "esperadas > 50k folhas, obtidas {inline_leaves}"
+        );
 
         // 2a. Inserção pura (99% das teclas digitadas) -> fast-path O(1) sem tocar B+ Tree.
         let cs_ins = ChangeSet::from_edits(
@@ -213,9 +214,8 @@ fn bench_30m_lines_cr2_and_cr3_targets() {
 
         // 2b. Deleção pontual de 1 byte no meio (seek O(log N) sem caminhar em Retain).
         let mid = buf.len() / 2;
-        let cs_del =
-            ChangeSet::from_edits(buf.len(), [(ByteOffset(mid)..ByteOffset(mid + 1), "")])
-                .expect("cs_del");
+        let cs_del = ChangeSet::from_edits(buf.len(), [(ByteOffset(mid)..ByteOffset(mid + 1), "")])
+            .expect("cs_del");
 
         for _ in 0..10 {
             black_box(cs_del.invert(black_box(&buf)).expect("warmup del"));
@@ -228,8 +228,12 @@ fn bench_30m_lines_cr2_and_cr3_targets() {
         }
         let avg_del_us = (t1.elapsed().as_secs_f64() * 1_000_000.0) / (ITERS as f64);
 
-        println!("\n=== CR-3: 30M short lines Tier 1 ({inline_leaves} leaves) ChangeSet::invert ===");
-        println!("  Pure insert invert (O(1))     : {avg_ins_us:.3} us/op (target < 5 us, before: 643.7 us)");
+        println!(
+            "\n=== CR-3: 30M short lines Tier 1 ({inline_leaves} leaves) ChangeSet::invert ==="
+        );
+        println!(
+            "  Pure insert invert (O(1))     : {avg_ins_us:.3} us/op (target < 5 us, before: 643.7 us)"
+        );
         println!("  Single-byte delete (O(log N)) : {avg_del_us:.3} us/op");
 
         assert!(

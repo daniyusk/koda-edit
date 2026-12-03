@@ -363,11 +363,14 @@ impl WalEngine {
             return;
         }
         let est = estimate_encoded_changeset_bytes(&changeset);
-        let entry = self.pending.entry(doc_id).or_insert_with(|| PendingDocBatch {
-            path: path.clone(),
-            changesets: Vec::new(),
-            approx_bytes: 0,
-        });
+        let entry = self
+            .pending
+            .entry(doc_id)
+            .or_insert_with(|| PendingDocBatch {
+                path: path.clone(),
+                changesets: Vec::new(),
+                approx_bytes: 0,
+            });
         if path.is_some() {
             entry.path = path;
         }
@@ -440,7 +443,14 @@ impl WalEngine {
             let seq = active.next_seq;
             active.next_seq = active.next_seq.saturating_add(1);
             let encoded = encode_changeset(cs)?;
-            append_encoded_record(&mut wire, seq, RECORD_KIND_CHANGESET, &encoded, &active.salt, key.as_ref())?;
+            append_encoded_record(
+                &mut wire,
+                seq,
+                RECORD_KIND_CHANGESET,
+                &encoded,
+                &active.salt,
+                key.as_ref(),
+            )?;
             count += 1;
         }
 
@@ -571,38 +581,36 @@ pub(crate) fn run_wal_worker(
             WalJob::DocumentClosed { doc_id } => {
                 engine.on_document_closed(doc_id);
             }
-            WalJob::RecoverDocument { doc_id, path } => {
-                match engine.recover_document(&path) {
-                    Ok(WalRecoveryOutcome::Recovered {
+            WalJob::RecoverDocument { doc_id, path } => match engine.recover_document(&path) {
+                Ok(WalRecoveryOutcome::Recovered {
+                    buffer,
+                    recovered_records,
+                    ..
+                }) => {
+                    let _ = event_tx.send(WorkerEvent::WalRecovered {
+                        doc_id,
+                        path,
                         buffer,
                         recovered_records,
-                        ..
-                    }) => {
-                        let _ = event_tx.send(WorkerEvent::WalRecovered {
-                            doc_id,
-                            path,
-                            buffer,
-                            recovered_records,
-                        });
-                        wake.wake();
-                    }
-                    Ok(WalRecoveryOutcome::RejectedExternalChange { reason }) => {
-                        let _ = event_tx.send(WorkerEvent::WalRecoveryRejected {
-                            path,
-                            reason: CompactString::new(reason),
-                        });
-                        wake.wake();
-                    }
-                    Ok(WalRecoveryOutcome::NotFound | WalRecoveryOutcome::EmptyOrCorruptHeader) => {}
-                    Err(err) => {
-                        let _ = event_tx.send(WorkerEvent::WalRecoveryRejected {
-                            path,
-                            reason: CompactString::new(err.to_string()),
-                        });
-                        wake.wake();
-                    }
+                    });
+                    wake.wake();
                 }
-            }
+                Ok(WalRecoveryOutcome::RejectedExternalChange { reason }) => {
+                    let _ = event_tx.send(WorkerEvent::WalRecoveryRejected {
+                        path,
+                        reason: CompactString::new(reason),
+                    });
+                    wake.wake();
+                }
+                Ok(WalRecoveryOutcome::NotFound | WalRecoveryOutcome::EmptyOrCorruptHeader) => {}
+                Err(err) => {
+                    let _ = event_tx.send(WorkerEvent::WalRecoveryRejected {
+                        path,
+                        reason: CompactString::new(err.to_string()),
+                    });
+                    wake.wake();
+                }
+            },
             #[cfg(test)]
             WalJob::FlushNow(ack) => {
                 let _ = engine.flush_pending();
@@ -711,7 +719,8 @@ pub fn recover_wal_from_file(
                 reason: "document length mismatch during WAL replay",
             });
         }
-        cs.apply(&mut buf).map_err(|e| io::Error::other(e.to_string()))?;
+        cs.apply(&mut buf)
+            .map_err(|e| io::Error::other(e.to_string()))?;
         applied += 1;
     }
 
@@ -956,11 +965,7 @@ fn parse_wal_header(
         None
     };
 
-    Ok(Some((
-        ParsedWalHeader { salt, anchor },
-        body_end + 32,
-        key,
-    )))
+    Ok(Some((ParsedWalHeader { salt, anchor }, body_end + 32, key)))
 }
 
 fn append_encoded_record(
@@ -1095,7 +1100,8 @@ fn encode_changeset(cs: &ChangeSet) -> io::Result<Vec<u8>> {
                 out.push(OP_INSERT);
                 out.extend_from_slice(&(slice.len() as u64).to_le_bytes());
                 for chunk_res in slice.snapshot.buffer().try_chunks_in_range(
-                    koda_text::ByteOffset(slice.range.start)..koda_text::ByteOffset(slice.range.end),
+                    koda_text::ByteOffset(slice.range.start)
+                        ..koda_text::ByteOffset(slice.range.end),
                 )? {
                     let chunk = chunk_res?;
                     out.extend_from_slice(chunk.as_str().as_bytes());
@@ -1411,7 +1417,9 @@ fn os_keychain_store(key: &[u8; 32]) -> io::Result<()> {
         ])
         .status()?;
     if !status.success() {
-        return Err(io::Error::other("falha ao gravar chave WAL no macOS Keychain"));
+        return Err(io::Error::other(
+            "falha ao gravar chave WAL no macOS Keychain",
+        ));
     }
     Ok(())
 }
@@ -1419,7 +1427,13 @@ fn os_keychain_store(key: &[u8; 32]) -> io::Result<()> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn os_keychain_load() -> io::Result<[u8; 32]> {
     let out = std::process::Command::new("secret-tool")
-        .args(["lookup", "service", "koda-edit-wal", "account", "wal-master-key"])
+        .args([
+            "lookup",
+            "service",
+            "koda-edit-wal",
+            "account",
+            "wal-master-key",
+        ])
         .output()?;
     if !out.status.success() {
         return Err(io::Error::new(
@@ -1449,7 +1463,9 @@ fn os_keychain_store(key: &[u8; 32]) -> io::Result<()> {
     }
     let status = child.wait()?;
     if !status.success() {
-        return Err(io::Error::other("falha ao gravar chave WAL no Secret Service"));
+        return Err(io::Error::other(
+            "falha ao gravar chave WAL no Secret Service",
+        ));
     }
     Ok(())
 }
@@ -1474,7 +1490,7 @@ fn decode_hex_32(hex: &str) -> io::Result<[u8; 32]> {
         ));
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = core::str::from_utf8(chunk)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "hex inválido"))?;
         out[i] = u8::from_str_radix(s, 16)
@@ -1576,7 +1592,8 @@ mod tests {
         fs::write(&file_path, "alpha\nbeta\n").unwrap();
 
         let key_store = Arc::new(MockKeyStore::new());
-        let mut engine = WalEngine::new(wal_dir.clone(), RecoveryMode::Local0600, key_store.clone());
+        let mut engine =
+            WalEngine::new(wal_dir.clone(), RecoveryMode::Local0600, key_store.clone());
         let mut arena: Arena<DocumentId, ()> = Arena::new();
         let doc_id = arena.insert(());
 
@@ -1610,7 +1627,8 @@ mod tests {
         raw.extend_from_slice(&partial[..partial.len() - 12]);
         fs::write(&wal_path, &raw).unwrap();
 
-        let outcome = recover_wal_from_file(&wal_path, Some(&file_path), key_store.as_ref()).unwrap();
+        let outcome =
+            recover_wal_from_file(&wal_path, Some(&file_path), key_store.as_ref()).unwrap();
         match outcome {
             WalRecoveryOutcome::Recovered {
                 buffer,
@@ -1677,7 +1695,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(recovered_records, 1);
-                assert_eq!(buffer.to_string(), format!("fn main() {{}}\n{secret_marker}"));
+                assert_eq!(
+                    buffer.to_string(),
+                    format!("fn main() {{}}\n{secret_marker}")
+                );
             }
             other => panic!("esperava Recovered, obtido {other:?}"),
         }
@@ -1699,7 +1720,8 @@ mod tests {
         fs::write(&file_path, &initial).unwrap();
 
         let key_store = Arc::new(MockKeyStore::new());
-        let mut engine = WalEngine::new(wal_dir.clone(), RecoveryMode::Local0600, key_store.clone());
+        let mut engine =
+            WalEngine::new(wal_dir.clone(), RecoveryMode::Local0600, key_store.clone());
         let mut arena: Arena<DocumentId, ()> = Arena::new();
         let doc_id = arena.insert(());
 
@@ -1832,7 +1854,10 @@ mod tests {
         while !wal_path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(wal_path.exists(), "batch WAL deveria ter sido gravado após 500 ms");
+        assert!(
+            wal_path.exists(),
+            "batch WAL deveria ter sido gravado após 500 ms"
+        );
         // Sincroniza fim do `write_all` + `sync_data` no worker antes de ler da thread de teste.
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
         hub.submit(WorkerJob::WalFlushNow(ack_tx));

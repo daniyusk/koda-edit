@@ -42,6 +42,8 @@ use std::time::Duration;
 #[cfg(feature = "git")]
 use koda_git::GitTrust;
 
+#[cfg(feature = "term")]
+use crate::term_hub::TermJob;
 use file_tree_worker::FileTreeJob;
 use format_worker::{FormatJob, FormatRunTask};
 #[cfg(feature = "git")]
@@ -54,8 +56,6 @@ use search_worker::SearchJob;
 use spill_worker::SpillJob;
 #[cfg(feature = "syntax")]
 use syntax_worker::SyntaxJob;
-#[cfg(feature = "term")]
-use crate::term_hub::TermJob;
 use wal::WalJob;
 use watcher_worker::WatcherCmd;
 use workspace_edit_worker::WorkspaceEditJob;
@@ -222,7 +222,16 @@ impl WorkerHub {
                     );
                 }
                 #[cfg(not(feature = "syntax"))]
-                let _ = (doc_id, path, rev, snapshot, edits, full_reparse, max_bytes, max_line_bytes);
+                let _ = (
+                    doc_id,
+                    path,
+                    rev,
+                    snapshot,
+                    edits,
+                    full_reparse,
+                    max_bytes,
+                    max_line_bytes,
+                );
             }
             WorkerJob::CloseSyntax { doc_id } => {
                 #[cfg(feature = "syntax")]
@@ -425,19 +434,73 @@ impl WorkerHub {
     fn submit_lsp(&self, job: WorkerJob) {
         #[cfg(feature = "lsp")]
         match job {
-            WorkerJob::LspOpen { doc_id, path, language_id, lsp_version, snapshot } => {
-                self.send_lsp(LspJob::Open { doc_id, path, language_id, lsp_version, snapshot }, true);
+            WorkerJob::LspOpen {
+                doc_id,
+                path,
+                language_id,
+                lsp_version,
+                snapshot,
+            } => {
+                self.send_lsp(
+                    LspJob::Open {
+                        doc_id,
+                        path,
+                        language_id,
+                        lsp_version,
+                        snapshot,
+                    },
+                    true,
+                );
             }
-            WorkerJob::LspDidChange { doc_id, lsp_version, changes, snapshot } => {
-                self.send_lsp(LspJob::DidChange { doc_id, lsp_version, changes, snapshot }, false);
+            WorkerJob::LspDidChange {
+                doc_id,
+                lsp_version,
+                changes,
+                snapshot,
+            } => {
+                self.send_lsp(
+                    LspJob::DidChange {
+                        doc_id,
+                        lsp_version,
+                        changes,
+                        snapshot,
+                    },
+                    false,
+                );
             }
             WorkerJob::LspDidSave { doc_id } => self.send_lsp(LspJob::DidSave { doc_id }, false),
             WorkerJob::LspClose { doc_id } => self.send_lsp(LspJob::Close { doc_id }, false),
-            WorkerJob::LspRequest { doc_id, lsp_version, generation, kind, payload } => {
-                self.send_lsp(LspJob::Request { doc_id, lsp_version, generation, kind, payload }, true);
+            WorkerJob::LspRequest {
+                doc_id,
+                lsp_version,
+                generation,
+                kind,
+                payload,
+            } => {
+                self.send_lsp(
+                    LspJob::Request {
+                        doc_id,
+                        lsp_version,
+                        generation,
+                        kind,
+                        payload,
+                    },
+                    true,
+                );
             }
-            WorkerJob::LspCancel { doc_id, kind, generation } => {
-                self.send_lsp(LspJob::Cancel { doc_id, kind, generation }, false);
+            WorkerJob::LspCancel {
+                doc_id,
+                kind,
+                generation,
+            } => {
+                self.send_lsp(
+                    LspJob::Cancel {
+                        doc_id,
+                        kind,
+                        generation,
+                    },
+                    false,
+                );
             }
             WorkerJob::RegisterLspServers { servers } => {
                 if let Ok(mut lsp) = self.lsp_slot.lock() {
@@ -448,17 +511,40 @@ impl WorkerHub {
                     }
                 }
             }
-            WorkerJob::SetLspWorkspaceTrust { workspace_root, trusted } => {
+            WorkerJob::SetLspWorkspaceTrust {
+                workspace_root,
+                trusted,
+            } => {
                 if let Ok(mut lsp) = self.lsp_slot.lock() {
                     if let Some(ref tx) = lsp.slot.tx {
-                        let _ = tx.send(LspJob::SetWorkspaceTrust { workspace_root, trusted });
+                        let _ = tx.send(LspJob::SetWorkspaceTrust {
+                            workspace_root,
+                            trusted,
+                        });
                     } else {
                         lsp.pending_trust = Some((workspace_root, trusted));
                     }
                 }
             }
-            WorkerJob::LspFormatFallback { doc_id, expected_rev, range, trigger, tab_size, insert_spaces } => {
-                self.send_lsp(LspJob::FormatFallback { doc_id, expected_rev, range, trigger, tab_size, insert_spaces }, true);
+            WorkerJob::LspFormatFallback {
+                doc_id,
+                expected_rev,
+                range,
+                trigger,
+                tab_size,
+                insert_spaces,
+            } => {
+                self.send_lsp(
+                    LspJob::FormatFallback {
+                        doc_id,
+                        expected_rev,
+                        range,
+                        trigger,
+                        tab_size,
+                        insert_spaces,
+                    },
+                    true,
+                );
             }
             _ => {}
         }
@@ -470,7 +556,11 @@ impl WorkerHub {
         #[cfg(feature = "git")]
         match job {
             WorkerJob::GitSetTrust { trusted } => {
-                let trust = if trusted { GitTrust::Trusted } else { GitTrust::Restricted };
+                let trust = if trusted {
+                    GitTrust::Trusted
+                } else {
+                    GitTrust::Restricted
+                };
                 let should_spawn = self.git_slot.lock().is_ok_and(|mut git| {
                     git.pending_trust = trust;
                     git.slot.tx.is_some() || trust.is_trusted()
@@ -594,8 +684,19 @@ impl WorkerHub {
             WorkerJob::TermInput { term_id, bytes } => {
                 self.send_term(TermJob::Input { term_id, bytes }, false);
             }
-            WorkerJob::TermResize { term_id, cols, rows } => {
-                self.send_term(TermJob::Resize { term_id, cols, rows }, false);
+            WorkerJob::TermResize {
+                term_id,
+                cols,
+                rows,
+            } => {
+                self.send_term(
+                    TermJob::Resize {
+                        term_id,
+                        cols,
+                        rows,
+                    },
+                    false,
+                );
             }
             WorkerJob::TermScroll {
                 term_id,
@@ -800,7 +901,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        assert!(buf.is_fully_indexed(), "BackgroundIndexer deve notificar até conclusão via push");
+        assert!(
+            buf.is_fully_indexed(),
+            "BackgroundIndexer deve notificar até conclusão via push"
+        );
         assert!(wake_count.load(Ordering::SeqCst) >= 2);
         assert_eq!(pool.spawned_thread_count(), 3);
 

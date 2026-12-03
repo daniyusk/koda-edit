@@ -158,12 +158,7 @@ fn encode_legacy(key: KeyStroke, mode: TermKeyMode, out: &mut Vec<u8>) {
     }
 }
 
-fn encode_named_csi(
-    named: NamedKey,
-    mods: Modifiers,
-    application_cursor: bool,
-    out: &mut Vec<u8>,
-) {
+fn encode_named_csi(named: NamedKey, mods: Modifiers, application_cursor: bool, out: &mut Vec<u8>) {
     let mod_param = kitty_modifier_param(mods);
     let has_mods = mod_param > 1;
 
@@ -318,11 +313,7 @@ mod tests {
         assert_eq!(out, b"\x1bOA");
 
         out.clear();
-        encode_key_bytes(
-            KeyStroke::char('c', Modifiers::CTRL),
-            legacy,
-            &mut out,
-        );
+        encode_key_bytes(KeyStroke::char('c', Modifiers::CTRL), legacy, &mut out);
         assert_eq!(out, b"\x03");
 
         out.clear();

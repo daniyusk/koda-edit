@@ -30,8 +30,7 @@ pub const DEFAULT_OSC5522_MAX_BYTES: usize = koda_core::DEFAULT_OSC5522_MAX_BYTE
 /// para gerar exatos `4096` bytes Base64 sem padding `=` intermediário.
 pub const OSC5522_RAW_CHUNK_BYTES: usize = 3072;
 
-const BASE64_TABLE: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Modalidade de sessão detectada para o backend de clipboard da TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,9 +46,8 @@ pub fn encode_base64_into(input: &[u8], out: &mut Vec<u8>) {
     out.reserve(input.len().div_ceil(3) * 4);
     let mut i = 0usize;
     while i + 3 <= input.len() {
-        let n = (u32::from(input[i]) << 16)
-            | (u32::from(input[i + 1]) << 8)
-            | u32::from(input[i + 2]);
+        let n =
+            (u32::from(input[i]) << 16) | (u32::from(input[i + 1]) << 8) | u32::from(input[i + 2]);
         out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize]);
         out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize]);
         out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize]);
@@ -197,12 +195,7 @@ where
     Ok(Ok(()))
 }
 
-fn emit_osc5522_wdata_packet(
-    out: &mut Vec<u8>,
-    tmux_dcs: bool,
-    is_first: bool,
-    raw_bytes: &[u8],
-) {
+fn emit_osc5522_wdata_packet(out: &mut Vec<u8>, tmux_dcs: bool, is_first: bool, raw_bytes: &[u8]) {
     write_osc_packet(out, tmux_dcs, |buf| {
         if is_first {
             // "text/plain" em Base64 padrão = "dGV4dC9wbGFpbg=="
@@ -269,7 +262,12 @@ impl Osc52Clipboard {
     }
 
     /// Atualiza os parâmetros após *hot-reload* de `[tui]` em `config.toml`.
-    pub fn reconfigure(&mut self, osc5522_max_bytes: usize, osc52_max_bytes: usize, tmux_dcs: bool) {
+    pub fn reconfigure(
+        &mut self,
+        osc5522_max_bytes: usize,
+        osc52_max_bytes: usize,
+        tmux_dcs: bool,
+    ) {
         self.osc5522_max_bytes = osc5522_max_bytes;
         self.osc52_max_bytes = osc52_max_bytes;
         self.tmux_dcs = tmux_dcs;
@@ -298,11 +296,7 @@ impl Osc52Clipboard {
 
     /// Transmite os pacotes OSC 5522 / OSC 52 pendentes em streaming constante $O(1)$
     /// usando `scratch`, liberando o [`ClipboardPayload`] imediatamente (0 B retidos).
-    pub fn write_pending_with<E, F>(
-        &mut self,
-        scratch: &mut Vec<u8>,
-        mut emit: F,
-    ) -> Result<(), E>
+    pub fn write_pending_with<E, F>(&mut self, scratch: &mut Vec<u8>, mut emit: F) -> Result<(), E>
     where
         F: FnMut(&[u8]) -> Result<(), E>,
     {
@@ -462,7 +456,12 @@ impl TuiClipboard {
     }
 
     /// Atualiza parâmetros de transporte VT após *hot-reload* de `[tui]`.
-    pub fn reconfigure(&mut self, osc5522_max_bytes: usize, osc52_max_bytes: usize, tmux_dcs: bool) {
+    pub fn reconfigure(
+        &mut self,
+        osc5522_max_bytes: usize,
+        osc52_max_bytes: usize,
+        tmux_dcs: bool,
+    ) {
         if let TuiClipboardKind::Terminal(ref mut osc) = self.inner {
             osc.reconfigure(osc5522_max_bytes, osc52_max_bytes, tmux_dcs);
         }
@@ -479,11 +478,7 @@ impl TuiClipboard {
     }
 
     /// Emite pacotes OSC 5522 / OSC 52 pendentes em streaming constante $O(1)$.
-    pub fn write_pending_with<E, F>(
-        &mut self,
-        scratch: &mut Vec<u8>,
-        emit: F,
-    ) -> Result<(), E>
+    pub fn write_pending_with<E, F>(&mut self, scratch: &mut Vec<u8>, emit: F) -> Result<(), E>
     where
         F: FnMut(&[u8]) -> Result<(), E>,
     {
@@ -602,7 +597,9 @@ mod tests {
             }
         }
         let count = Arc::new(AtomicUsize::new(0));
-        let mut hub = WorkerHub::start(CoalescedWaker::new(Arc::new(CountSignal(Arc::clone(&count)))));
+        let mut hub = WorkerHub::start(CoalescedWaker::new(Arc::new(CountSignal(Arc::clone(
+            &count,
+        )))));
         let sender = hub.clipboard_paste_sender();
         cb.request_paste(sender).unwrap();
         assert!(hub.try_recv().is_none());
@@ -658,11 +655,22 @@ mod tests {
 
     #[test]
     fn tui_clipboard_uses_osc_transport_over_ssh_and_native_locally() {
-        let ssh_cb = TuiClipboard::new(true, DEFAULT_OSC5522_MAX_BYTES, DEFAULT_OSC52_MAX_BYTES, false, true);
+        let ssh_cb = TuiClipboard::new(
+            true,
+            DEFAULT_OSC5522_MAX_BYTES,
+            DEFAULT_OSC52_MAX_BYTES,
+            false,
+            true,
+        );
         assert!(!ssh_cb.is_native());
 
-        let mut local_cb =
-            TuiClipboard::new(false, DEFAULT_OSC5522_MAX_BYTES, DEFAULT_OSC52_MAX_BYTES, false, false);
+        let mut local_cb = TuiClipboard::new(
+            false,
+            DEFAULT_OSC5522_MAX_BYTES,
+            DEFAULT_OSC52_MAX_BYTES,
+            false,
+            false,
+        );
         #[cfg(target_os = "windows")]
         assert!(local_cb.is_native());
         assert!(!local_cb.has_pending());

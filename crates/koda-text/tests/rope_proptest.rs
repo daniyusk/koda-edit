@@ -4,8 +4,7 @@ use std::fs;
 use std::sync::Arc;
 
 use koda_text::{
-    ByteOffset, MemoryReader, OpenConfig, Point, PointUtf16, TempFileGuard, TextBuffer,
-    TextSummary,
+    ByteOffset, MemoryReader, OpenConfig, Point, PointUtf16, TempFileGuard, TextBuffer, TextSummary,
 };
 use proptest::prelude::*;
 
@@ -193,8 +192,14 @@ fn coordinate_conversions_and_clamping_edge_cases() {
     );
 
     assert_eq!(buf.point_to_byte(Point::new(1, 1)), ByteOffset(5));
-    assert_eq!(buf.point_utf16_to_byte(PointUtf16::new(1, 2)), ByteOffset(7));
-    assert_eq!(buf.point_utf16_to_byte(PointUtf16::new(1, 3)), ByteOffset(11));
+    assert_eq!(
+        buf.point_utf16_to_byte(PointUtf16::new(1, 2)),
+        ByteOffset(7)
+    );
+    assert_eq!(
+        buf.point_utf16_to_byte(PointUtf16::new(1, 3)),
+        ByteOffset(11)
+    );
 
     assert_eq!(buf.point_to_byte(Point::new(99, 0)), ByteOffset(text.len()));
     assert_eq!(
@@ -298,7 +303,10 @@ fn open_temp_file_raii_guard_deletes_backing_file_on_drop_for_tier1_and_tier2() 
         OpenConfig::default(),
     )
     .unwrap();
-    assert!(!path_t1.exists(), "Tier 1 não retém arquivo temporário em disco");
+    assert!(
+        !path_t1.exists(),
+        "Tier 1 não retém arquivo temporário em disco"
+    );
     assert_eq!(buf_t1.to_string(), "pequeno\n");
 
     // 2. Tier 2 (> threshold com BackgroundIndexer ativo): mantém arquivo enquanto
@@ -314,11 +322,17 @@ fn open_temp_file_raii_guard_deletes_backing_file_on_drop_for_tier1_and_tier2() 
     )
     .unwrap();
     assert!(buf_t2.storage_arc().expect("tier2").has_temp_guard());
-    assert!(path_t2.exists(), "arquivo temporário deve existir enquanto buffer vive");
+    assert!(
+        path_t2.exists(),
+        "arquivo temporário deve existir enquanto buffer vive"
+    );
 
     let cloned_ref = buf_t2.clone();
     drop(buf_t2);
-    assert!(path_t2.exists(), "clones vivos ainda retêm Arc<Tier2Storage>");
+    assert!(
+        path_t2.exists(),
+        "clones vivos ainda retêm Arc<Tier2Storage>"
+    );
 
     drop(cloned_ref);
     assert!(
@@ -435,7 +449,7 @@ proptest! {
             prop_assert_eq!(buf.point_utf16_to_byte(p16), naive_point_utf16_to_byte(&s, p16));
         }
 
-        for pair in sample_fracs.chunks_exact(2) {
+        for pair in sample_fracs.as_chunks::<2>().0 {
             let p1 = frac_to_offset(&s, pair[0]);
             let p2 = frac_to_offset(&s, pair[1]);
             let (start, end) = if p1 <= p2 { (p1, p2) } else { (p2, p1) };

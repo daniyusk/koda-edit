@@ -15,6 +15,8 @@ use std::path::PathBuf;
 
 use compact_str::CompactString;
 #[cfg(feature = "syntax")]
+use koda_core::DocumentId;
+#[cfg(feature = "syntax")]
 use koda_core::HighlightSpan as CoreHighlightSpan;
 #[cfg(feature = "syntax")]
 use koda_core::SyntaxHighlighter;
@@ -22,8 +24,6 @@ use koda_core::{
     CoreEffect, DeclarativeSnippet, EditorCore, InputEvent, PickerItem, RegisteredCommand, Theme,
     TrustState,
 };
-#[cfg(feature = "syntax")]
-use koda_core::DocumentId;
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, PluginRuntime, WorkspaceTrustState};
 #[cfg(feature = "syntax")]
 use koda_syntax::{HighlightSpan, LanguageRegistration, ParsedTree, ViewportHighlighter};
@@ -182,7 +182,10 @@ pub fn apply_trust_and_catalog(
     workers.submit(WorkerJob::GitSetTrust {
         trusted: trust_state.is_trusted(),
     });
-    let effects = editor.dispatch(InputEvent::WorkspaceTrustChanged { state: trust_state }, measurer);
+    let effects = editor.dispatch(
+        InputEvent::WorkspaceTrustChanged { state: trust_state },
+        measurer,
+    );
     workers.submit(WorkerJob::SetLspWorkspaceTrust {
         workspace_root,
         trusted: trust_state.is_trusted(),
@@ -320,8 +323,9 @@ pub fn open_external_url(url: &str) {
         return;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let allowed =
-        lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:");
+    let allowed = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:");
     if !allowed {
         return;
     }

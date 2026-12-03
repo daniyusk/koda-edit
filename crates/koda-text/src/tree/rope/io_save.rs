@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::storage::loader::{OpenConfig, pack_pieces_into_leaves};
 use crate::storage::reader::{FileId, OsFileReader};
-use crate::storage::{FileIndexState, TempFileGuard, Tier2Storage};
+use crate::storage::{TempFileGuard, Tier2Storage};
 
 use super::super::node::{FILE_PIECE_BYTES, FilePiece};
 use super::super::summary::PieceSummary;
@@ -155,9 +155,12 @@ impl TextBuffer {
             .unwrap_or("koda");
 
         let total_bytes = self.len();
-        let should_build_tier2 =
-            total_bytes > 0 && (self.storage.is_some() || total_bytes > config.tier2_threshold_bytes);
-        let mut piece_builder = should_build_tier2.then(StreamingPieceBuilder::new);
+        let should_build_tier2 = total_bytes > 0
+            && (self.storage.is_some() || total_bytes > config.tier2_threshold_bytes);
+        let target_piece_bytes = config.resolved_piece_size(total_bytes as u64);
+        let mut piece_builder = should_build_tier2.then(|| {
+            StreamingPieceBuilder::new(config.sync_prefix_bytes as u64, target_piece_bytes)
+        });
 
         let (temp_file, temp_path) = create_unique_temp_file(parent_dir, file_stem)?;
         let mut guard = TempFileGuard::new(temp_path.clone());
@@ -196,13 +199,7 @@ impl TextBuffer {
             }
             let new_reader = Arc::new(OsFileReader::open(target_path)?);
             let new_storage = Arc::new(Tier2Storage::new(config.cache_budget_bytes));
-            let piece_specs: Vec<(u64, u32)> =
-                pieces.iter().map(|p| (p.file_offset, p.byte_len)).collect();
-            let index_state = Arc::new(FileIndexState::new(&piece_specs));
-            for (idx, piece) in pieces.iter().enumerate() {
-                index_state.set_by_index(idx, piece.summary);
-            }
-            let _ = new_storage.register_reader(new_reader, Some(index_state));
+            let _ = new_storage.register_reader(new_reader, None);
             let (leaves, _meta) = pack_pieces_into_leaves(&pieces, pieces.len());
             let root = build_root_from_leaves(leaves);
             return Ok(Some(Self::from_tier2_parts(root, new_storage, None)));
@@ -242,21 +239,41 @@ where
     Ok(())
 }
 
-/// Acumulador de peças `~64 KiB` durante `save_to_file_reindexed`, construindo
-/// `PieceSummary` em passagem única sem re-ler o arquivo do disco nem partir
-/// sequências UTF-8 multibyte ou pares `\r\n`.
+/// Acumulador de peças adaptativas (`64 KiB` / `1 MiB` / `4 MiB`) durante
+/// `save_to_file_reindexed`, construindo `PieceSummary` em passagem única via
+/// streaming de sub-blocos de `64 KiB` (`pending` fixo em ~64 KiB) sem re-ler
+/// o arquivo do disco nem partir sequências UTF-8 multibyte ou pares `\r\n`.
 struct StreamingPieceBuilder {
     pending: Vec<u8>,
     pieces: Vec<FilePiece>,
     file_offset: u64,
+    sync_prefix_bytes: u64,
+    target_piece_bytes: u32,
+    cur_piece_start: u64,
+    cur_piece_len: u32,
+    cur_piece_summary: PieceSummary,
 }
 
 impl StreamingPieceBuilder {
-    fn new() -> Self {
+    fn new(sync_prefix_bytes: u64, target_piece_bytes: u32) -> Self {
         Self {
             pending: Vec::with_capacity(FILE_PIECE_BYTES as usize + 256),
             pieces: Vec::new(),
             file_offset: 0,
+            sync_prefix_bytes,
+            target_piece_bytes: target_piece_bytes.max(FILE_PIECE_BYTES),
+            cur_piece_start: 0,
+            cur_piece_len: 0,
+            cur_piece_summary: PieceSummary::ZERO,
+        }
+    }
+
+    #[inline]
+    fn current_piece_limit(&self) -> u32 {
+        if self.cur_piece_start < self.sync_prefix_bytes {
+            FILE_PIECE_BYTES
+        } else {
+            self.target_piece_bytes
         }
     }
 
@@ -264,46 +281,94 @@ impl StreamingPieceBuilder {
         if s.is_empty() {
             return Ok(());
         }
-        self.pending.extend_from_slice(s.as_bytes());
-        let target = FILE_PIECE_BYTES as usize;
-        // Mantém 4 bytes extras de lookahead para garantir ajuste UTF-8 e `\r\n`.
-        while self.pending.len() >= target + 4 {
-            let cut = aligned_piece_cut(&self.pending, target);
-            self.emit_prefix(cut)?;
+        let mut rest = s.as_bytes();
+        let step_cap = FILE_PIECE_BYTES as usize;
+        while !rest.is_empty() {
+            let room = (step_cap + 4).saturating_sub(self.pending.len()).max(1);
+            let take = rest.len().min(room);
+            self.pending.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+
+            while self.pending.len() >= step_cap + 4 {
+                let remaining_in_piece = (self.current_piece_limit() - self.cur_piece_len) as usize;
+                let max_cut = step_cap.min(remaining_in_piece);
+                if max_cut < 4 && self.cur_piece_len > 0 {
+                    self.flush_current_piece();
+                    continue;
+                }
+                let cut = aligned_piece_cut(&self.pending, max_cut);
+                if cut == 0 {
+                    self.flush_current_piece();
+                    continue;
+                }
+                self.consume_pending_prefix(cut)?;
+                if self.cur_piece_len >= self.current_piece_limit()
+                    || (self.current_piece_limit() - self.cur_piece_len) < 4
+                {
+                    self.flush_current_piece();
+                }
+            }
         }
         Ok(())
     }
 
     fn finish(mut self) -> io::Result<Vec<FilePiece>> {
-        let target = FILE_PIECE_BYTES as usize;
+        let step_cap = FILE_PIECE_BYTES as usize;
         while !self.pending.is_empty() {
-            let cut = if self.pending.len() <= target {
+            let remaining_in_piece = (self.current_piece_limit() - self.cur_piece_len) as usize;
+            let max_cut = step_cap.min(remaining_in_piece);
+            if max_cut < 4 && self.pending.len() > max_cut && self.cur_piece_len > 0 {
+                self.flush_current_piece();
+                continue;
+            }
+            let cut = if self.pending.len() <= max_cut {
                 self.pending.len()
             } else {
-                aligned_piece_cut(&self.pending, target)
+                aligned_piece_cut(&self.pending, max_cut)
             };
-            self.emit_prefix(cut)?;
+            if cut == 0 {
+                self.flush_current_piece();
+                continue;
+            }
+            self.consume_pending_prefix(cut)?;
+            if self.cur_piece_len >= self.current_piece_limit()
+                || (self.current_piece_limit() - self.cur_piece_len) < 4
+            {
+                self.flush_current_piece();
+            }
         }
+        self.flush_current_piece();
         Ok(self.pieces)
     }
 
-    fn emit_prefix(&mut self, cut: usize) -> io::Result<()> {
-        let piece_str = core::str::from_utf8(&self.pending[..cut]).map_err(|e| {
+    fn consume_pending_prefix(&mut self, cut: usize) -> io::Result<()> {
+        let sub_str = core::str::from_utf8(&self.pending[..cut]).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("sequência UTF-8 inválida durante indexação em save: {e}"),
             )
         })?;
-        let summary = PieceSummary::from_str_slice(piece_str);
-        self.pieces.push(FilePiece::indexed(
-            FileId(0).0,
-            self.file_offset,
-            cut as u32,
-            summary,
-        ));
+        let sub_summary = PieceSummary::from_str_slice(sub_str);
+        self.cur_piece_summary = self.cur_piece_summary.combine(sub_summary);
+        self.cur_piece_len += cut as u32;
         self.file_offset += cut as u64;
         self.pending.drain(..cut);
         Ok(())
+    }
+
+    fn flush_current_piece(&mut self) {
+        if self.cur_piece_len == 0 {
+            return;
+        }
+        self.pieces.push(FilePiece::indexed(
+            FileId(0).0,
+            self.cur_piece_start,
+            self.cur_piece_len,
+            self.cur_piece_summary,
+        ));
+        self.cur_piece_start = self.file_offset;
+        self.cur_piece_len = 0;
+        self.cur_piece_summary = PieceSummary::ZERO;
     }
 }
 

@@ -28,7 +28,9 @@ pub use atlas::{
     COLOR_ATLAS_INITIAL_DIM, COLOR_ATLAS_MAX_DIM, CachedGlyph, GlyphAtlas, GlyphKey,
     MONO_ATLAS_INITIAL_DIM, MONO_ATLAS_MAX_DIM,
 };
-pub use font_manager::{FontConfig, FontId, FontManager, FontMetrics, FontStyleKey, VS_EMOJI, VS_TEXT};
+pub use font_manager::{
+    FontConfig, FontId, FontManager, FontMetrics, FontStyleKey, VS_EMOJI, VS_TEXT,
+};
 pub use measurer::FontTextMeasurer;
 pub use rasterizer::{GlyphRasterizer, RasterizedGlyph};
 pub use shaper::{ShapedGlyph, TextShaper};
@@ -197,10 +199,7 @@ impl TextSystem {
     }
 
     /// Envia todos os patches de atlas pendentes para o [`SurfaceBackend`].
-    pub fn flush_atlas(
-        &mut self,
-        backend: &mut dyn SurfaceBackend,
-    ) -> Result<usize, RenderError> {
+    pub fn flush_atlas(&mut self, backend: &mut dyn SurfaceBackend) -> Result<usize, RenderError> {
         self.atlas.flush_to_backend(backend)
     }
 }

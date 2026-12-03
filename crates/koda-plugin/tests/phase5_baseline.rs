@@ -116,7 +116,10 @@ fn read_process_memory_bytes() -> (u64, u64) {
         if let Ok(statm) = fs::read_to_string("/proc/self/statm") {
             let mut parts = statm.split_whitespace();
             let _size = parts.next();
-            let rss_pages = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let rss_pages = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
             let rss = rss_pages * 4096;
             return (rss, rss);
         }
@@ -243,8 +246,8 @@ fn phase5_baseline_wasmi_1_5_10_plugins_and_store_recycling() {
         .collect();
     let plugin_ids: Vec<String> = (0..10).map(|i| format!("wasm-bench-{i:02}")).collect();
 
-    let sample_doc = "fn café() {\n    // TODO: 🦀 benchmark\n    let x = 1; // TODO: check\n}\n"
-        .repeat(40);
+    let sample_doc =
+        "fn café() {\n    // TODO: 🦀 benchmark\n    let x = 1; // TODO: check\n}\n".repeat(40);
     let buf = TextBuffer::from_str(&sample_doc);
     let snap = BufferSnapshot::from_buffer(&buf, 1);
 
@@ -262,11 +265,8 @@ fn phase5_baseline_wasmi_1_5_10_plugins_and_store_recycling() {
         base_priv as f64 / (1024.0 * 1024.0)
     );
 
-    let mut runtime = WasmPluginRuntime::with_options(
-        32,
-        Duration::from_secs(60),
-        STORE_RECYCLE_MEMORY_BYTES,
-    );
+    let mut runtime =
+        WasmPluginRuntime::with_options(32, Duration::from_secs(60), STORE_RECYCLE_MEMORY_BYTES);
 
     for target_count in [1usize, 5, 10] {
         let mut cold_us_samples = Vec::new();
@@ -457,8 +457,14 @@ fn phase5_baseline_format_imara_diff_large_files() {
 
         let t_apply = Instant::now();
         let cs = edits_to_changeset(original.len(), &edits).expect("build changeset");
-        apply_bulk_changeset(&mut buf, &cs, Some(&mut sel), Some(&mut history), Some(&mut marks))
-            .expect("apply bulk changeset");
+        apply_bulk_changeset(
+            &mut buf,
+            &cs,
+            Some(&mut sel),
+            Some(&mut history),
+            Some(&mut marks),
+        )
+        .expect("apply bulk changeset");
         let apply_ms = t_apply.elapsed().as_secs_f64() * 1_000.0;
 
         let after = buf.to_string();
@@ -533,7 +539,8 @@ fn phase5_baseline_luau_latency() {
             end
         }
     "#;
-    let doc = "fn café() {\n    // TODO: 🦀 benchmark\n    let x = 1; // TODO: check\n}\n".repeat(40);
+    let doc =
+        "fn café() {\n    // TODO: 🦀 benchmark\n    let x = 1; // TODO: check\n}\n".repeat(40);
     let buf = TextBuffer::from_str(&doc);
     let snap = BufferSnapshot::from_buffer(&buf, 1);
     let caps = PluginCapabilities {

@@ -10,15 +10,16 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use koda_core::{Osc52TmuxPassthrough, TuiColorMode, TuiConfig, TuiUndercurlMode};
-use termina::escape::csi::{Csi, DecModeSetting, DecPrivateMode, DecPrivateModeCode, Device, Keyboard, Mode};
+use termina::escape::csi::{
+    Csi, DecModeSetting, DecPrivateMode, DecPrivateModeCode, Device, Keyboard, Mode,
+};
 use termina::{Event, Parser};
 
 use crate::backend::{TtyBackend, WriteStatus};
 
 /// Sequência única de sondagem enviada no startup:
 /// Kitty flags (`CSI ? u`) + DECRQM 2026 + DECRQM 2027 + DECRQM 5522 + XTVERSION (`CSI > 0 q`) + sentinela DA1 (`CSI c`).
-pub const PROBE_QUERY_SEQ: &[u8] =
-    b"\x1b[?u\x1b[?2026$p\x1b[?2027$p\x1b[?5522$p\x1b[>0q\x1b[c";
+pub const PROBE_QUERY_SEQ: &[u8] = b"\x1b[?u\x1b[?2026$p\x1b[?2027$p\x1b[?5522$p\x1b[>0q\x1b[c";
 
 /// Deadline rígido de sondagem para terminais locais.
 pub const PROBE_LOCAL_DEADLINE: Duration = Duration::from_millis(150);
@@ -352,8 +353,9 @@ impl ProbeScanner {
                 && let Ok(val) = s.parse::<u8>()
             {
                 self.kitty_flags = Some(val);
-            } else if let Some(setting_bytes) =
-                rest.strip_prefix(b"5522;").and_then(|s| s.strip_suffix(b"$y"))
+            } else if let Some(setting_bytes) = rest
+                .strip_prefix(b"5522;")
+                .and_then(|s| s.strip_suffix(b"$y"))
                 && let Ok(setting_str) = core::str::from_utf8(setting_bytes)
                 && let Ok(ps) = setting_str.parse::<u16>()
             {
@@ -507,8 +509,7 @@ fn resolve_undercurl(
             env.wt_session.is_some()
                 || env.vte_version.is_some_and(|v| v >= 5200)
                 || matches_modern_terminal(env.term_program.as_deref(), xtversion)
-                || xtversion
-                    .is_some_and(|x| x.to_ascii_lowercase().contains("tmux"))
+                || xtversion.is_some_and(|x| x.to_ascii_lowercase().contains("tmux"))
         }
     }
 }
@@ -595,8 +596,11 @@ mod tests {
             tmux_set_clipboard_on: true,
             ..env.clone()
         };
-        let caps_tmux_on =
-            probe_from_byte_chunks(&[b"\x1b[?5522;0$y\x1b[?1;2c"], &env_tmux_on, TuiConfig::default());
+        let caps_tmux_on = probe_from_byte_chunks(
+            &[b"\x1b[?5522;0$y\x1b[?1;2c"],
+            &env_tmux_on,
+            TuiConfig::default(),
+        );
         assert!(!caps_tmux_on.osc5522_supported);
         assert!(!caps_tmux_on.osc52_tmux_dcs);
 

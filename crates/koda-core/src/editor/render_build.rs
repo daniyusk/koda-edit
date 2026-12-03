@@ -7,8 +7,8 @@ use std::path::Path;
 
 use compact_str::{CompactString, format_compact};
 use koda_text::{
-    ByteOffset, MARK_DIAG_LAYERS_MASK, Point, SelectionRange, TextBuffer, TextMeasurer,
-    VisualRow, VisualSpan, VisualSpanKind, WrapMode,
+    ByteOffset, MARK_DIAG_LAYERS_MASK, Point, SelectionRange, TextBuffer, TextMeasurer, VisualRow,
+    VisualSpan, VisualSpanKind, WrapMode,
 };
 
 use crate::arena::{ArenaKey, PaneId, TermId, ViewId};
@@ -32,10 +32,10 @@ use crate::render_frame::{
     BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, CursorVisual,
     DiagnosticUndercurlRect, FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind,
     GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
-    Rect, RenderFrame, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect,
-    SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame,
-    TabItemVisual, TermPaneRenderFrame, RenameOverlayFrame,
+    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, Rect,
+    RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual, SearchHighlightRect,
+    SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame,
+    TabBarFrame, TabItemVisual, TermPaneRenderFrame,
 };
 use crate::syntax::{HighlightSpan, SyntaxHighlighter};
 use crate::terminal::{TerminalCursorShape, TerminalHoverLink};
@@ -134,7 +134,8 @@ impl EditorCore {
             )
         };
 
-        out.sidebar = if let (Some(sb_rect), Some(div_rect)) = (sidebar_rect, sidebar_divider_rect) {
+        out.sidebar = if let (Some(sb_rect), Some(div_rect)) = (sidebar_rect, sidebar_divider_rect)
+        {
             Some(self.build_sidebar_frame(&metrics, sb_rect, div_rect, workspace_rect, measurer))
         } else {
             self.input.hit_layout_mut().set_sidebar_bounds(None);
@@ -142,9 +143,12 @@ impl EditorCore {
         };
 
         for div in self.scratch.divider_layouts() {
-            self.input
-                .hit_layout_mut()
-                .push_divider(div.rect, div.node_id, div.axis, div.split_bounds);
+            self.input.hit_layout_mut().push_divider(
+                div.rect,
+                div.node_id,
+                div.axis,
+                div.split_bounds,
+            );
             out.dividers.push(div.rect);
         }
 
@@ -213,9 +217,15 @@ impl EditorCore {
             None
         };
 
-        out.status_bar =
-            status_rect.map(|rect| self.build_status_bar(rect, active_cursor_point, recycled_status));
-        self.build_overlays_into(&metrics, bsp_rect, workspace_rect, measurer, &mut out.overlays);
+        out.status_bar = status_rect
+            .map(|rect| self.build_status_bar(rect, active_cursor_point, recycled_status));
+        self.build_overlays_into(
+            &metrics,
+            bsp_rect,
+            workspace_rect,
+            measurer,
+            &mut out.overlays,
+        );
 
         out.viewport_px = (width, height);
         out.clear_color = self.session.theme().bg_or_fg(ThemeRole::EditorBg);
@@ -414,14 +424,7 @@ impl EditorCore {
         let gutter_active_fg = theme.style(ThemeRole::GutterActiveFg).fg;
         let active_line_bg = theme.bg_or_fg(ThemeRole::ActiveLineBg);
 
-        let (
-            primary_point,
-            ime_preedit_snapshot,
-            scroll_x,
-            snapshot,
-            vp_byte_range,
-            subpixel_y,
-        ) = {
+        let (primary_point, ime_preedit_snapshot, scroll_x, snapshot, vp_byte_range, subpixel_y) = {
             let view = self.workspace.view_mut(view_id)?;
             let primary_head = view.selections.primary().head;
             let primary_idx = view.selections.primary_idx();
@@ -457,9 +460,7 @@ impl EditorCore {
                 let all_ranges = view.selections.ranges();
                 let start_idx = all_ranges.partition_point(|sel| {
                     sel.to() < vp_byte_range.start
-                        || (sel.to() == vp_byte_range.start
-                            && !sel.is_empty()
-                            && sel.is_reversed())
+                        || (sel.to() == vp_byte_range.start && !sel.is_empty() && sel.is_reversed())
                 });
                 let end_idx = start_idx
                     + all_ranges[start_idx..]
@@ -489,8 +490,7 @@ impl EditorCore {
                     view.syntax_cache_mut().spans_mut(),
                 )
             {
-                view.syntax_cache_mut()
-                    .mark_fresh(doc_rev, vp_usize_range);
+                view.syntax_cache_mut().mark_fresh(doc_rev, vp_usize_range);
             }
 
             (
@@ -840,11 +840,14 @@ impl EditorCore {
             let byte_proportional = !snapshot_buf.is_fully_indexed();
             let (ratio, thumb_frac) = if byte_proportional {
                 let top_byte = hit_pane.rows.first().map_or(0, |r| r.byte_range.start.0);
-                let end_byte = hit_pane.rows.last().map_or(top_byte, |r| r.byte_range.end.0);
+                let end_byte = hit_pane
+                    .rows
+                    .last()
+                    .map_or(top_byte, |r| r.byte_range.end.0);
                 let total_bytes = snapshot_buf.len().max(1) as f64;
                 let r = (top_byte as f64 / total_bytes).clamp(0.0, 1.0) as f32;
-                let vis = (end_byte.saturating_sub(top_byte) as f64 / total_bytes).clamp(0.0, 1.0)
-                    as f32;
+                let vis =
+                    (end_byte.saturating_sub(top_byte) as f64 / total_bytes).clamp(0.0, 1.0) as f32;
                 (r, vis)
             } else {
                 let r = scroll.fraction(lh, total_display_lines) as f32;
@@ -853,12 +856,15 @@ impl EditorCore {
                 (r, vis)
             };
 
-            let thumb_h = (thumb_frac * track.height).clamp(
-                metrics.min_scrollbar_thumb.min(track.height),
-                track.height,
-            );
+            let thumb_h = (thumb_frac * track.height)
+                .clamp(metrics.min_scrollbar_thumb.min(track.height), track.height);
             let thumb_y = track.y + ratio * (track.height - thumb_h).max(0.0);
-            let thumb_rect = Rect::new(track.x + 1.0, thumb_y, (track.width - 2.0).max(2.0), thumb_h);
+            let thumb_rect = Rect::new(
+                track.x + 1.0,
+                thumb_y,
+                (track.width - 2.0).max(2.0),
+                thumb_h,
+            );
 
             hit_layout.push_scrollbar(layout.pane_id, view_id, track, thumb_rect);
 
@@ -889,8 +895,8 @@ impl EditorCore {
                 {
                     row_cursor = 0;
                 }
-                row_cursor += row_fold_indices[row_cursor..]
-                    .partition_point(|&entry| entry < target);
+                row_cursor +=
+                    row_fold_indices[row_cursor..].partition_point(|&entry| entry < target);
             }
             if row_fold_indices.get(row_cursor) == Some(&target)
                 && let Some(row) = pane_frame.rows.get(row_cursor)
@@ -907,9 +913,7 @@ impl EditorCore {
                         },
                     });
                 }
-                if is_primary
-                    && let Some((ref preedit_text, cursor_bytes)) = ime_preedit_snapshot
-                {
+                if is_primary && let Some((ref preedit_text, cursor_bytes)) = ime_preedit_snapshot {
                     pane_frame.ime_preedit = Some(ImePreeditVisual {
                         origin_x: cx,
                         origin_y: row.y,
@@ -1023,7 +1027,11 @@ impl EditorCore {
 
         let mut buttons = Vec::with_capacity(7);
         let row1_btns = [
-            (OverlayButtonId::FindCaseSensitive, "Aa", find.case_sensitive),
+            (
+                OverlayButtonId::FindCaseSensitive,
+                "Aa",
+                find.case_sensitive,
+            ),
             (OverlayButtonId::FindRegex, ".*", find.use_regex),
             (OverlayButtonId::FindPrev, "↑", false),
             (OverlayButtonId::FindNext, "↓", false),
@@ -1066,7 +1074,10 @@ impl EditorCore {
                 },
             );
 
-            hit_layout.push_overlay(r1, HitTarget::OverlayButton(OverlayButtonId::ReplaceCurrent));
+            hit_layout.push_overlay(
+                r1,
+                HitTarget::OverlayButton(OverlayButtonId::ReplaceCurrent),
+            );
             hit_layout.push_overlay(r2, HitTarget::OverlayButton(OverlayButtonId::ReplaceAll));
             buttons.push(OverlayButtonVisual {
                 id: OverlayButtonId::ReplaceCurrent,
@@ -1200,7 +1211,9 @@ impl EditorCore {
                     }
                 }
                 recycled.match_indices.clear();
-                recycled.match_indices.extend_from_slice(&item.match_indices);
+                recycled
+                    .match_indices
+                    .extend_from_slice(&item.match_indices);
                 recycled.is_selected = is_selected;
                 recycled.bg = is_selected.then_some(sel_bg);
                 recycled.fg = fg;
@@ -1240,7 +1253,11 @@ impl EditorCore {
         let error_fg = theme.style(ThemeRole::ErrorFg).fg;
         let warning_fg = theme.style(ThemeRole::DiagnosticWarning).fg;
         let trust_state = self.session.trust_state();
-        let pending_chord = self.input.key_resolver().pending_label().map(CompactString::new);
+        let pending_chord = self
+            .input
+            .key_resolver()
+            .pending_label()
+            .map(CompactString::new);
         let config_error = self
             .session
             .config_diagnostics()
@@ -1689,7 +1706,9 @@ impl EditorCore {
 
         let cancel_w = metrics.file_op_cancel_w;
         let confirm_w = if metrics.cell_mode {
-            ((confirm_label.len() as f32) + 2.0).clamp(8.0, 22.0).round()
+            ((confirm_label.len() as f32) + 2.0)
+                .clamp(8.0, 22.0)
+                .round()
         } else {
             ((confirm_label.len() as f32) * 8.5 + 24.0)
                 .clamp(96.0, 180.0)
@@ -1698,8 +1717,14 @@ impl EditorCore {
         let confirm_rect = Rect::new(bounds.right() - pad - confirm_w, cursor_y, confirm_w, btn_h);
         let cancel_rect = Rect::new(confirm_rect.x - gap - cancel_w, cursor_y, cancel_w, btn_h);
 
-        hit_layout.push_overlay(cancel_rect, HitTarget::OverlayButton(OverlayButtonId::FileOpCancel));
-        hit_layout.push_overlay(confirm_rect, HitTarget::OverlayButton(OverlayButtonId::FileOpConfirm));
+        hit_layout.push_overlay(
+            cancel_rect,
+            HitTarget::OverlayButton(OverlayButtonId::FileOpCancel),
+        );
+        hit_layout.push_overlay(
+            confirm_rect,
+            HitTarget::OverlayButton(OverlayButtonId::FileOpConfirm),
+        );
 
         let buttons = vec![
             OverlayButtonVisual {
@@ -1765,9 +1790,13 @@ impl EditorCore {
         let cols = (content_rect.width / cell_w).floor().clamp(1.0, 500.0) as u16;
         let rows = (content_rect.height / cell_h).floor().clamp(1.0, 200.0) as u16;
 
-        self.input
-            .hit_layout_mut()
-            .push_terminal_area(term_id, pane_id, content_rect, cell_w, cell_h);
+        self.input.hit_layout_mut().push_terminal_area(
+            term_id,
+            pane_id,
+            content_rect,
+            cell_w,
+            cell_h,
+        );
 
         let theme = self.session.theme();
         let mut frame = self.scratch.take_term_pane_frame(term_id, pane_id);
@@ -1941,7 +1970,10 @@ impl EditorCore {
                 );
             }
             if let Some(vis_close) = slot.clipped_close {
-                hit_layout.push_tab(vis_close, HitTarget::BottomDockTabClose { tab_index: index });
+                hit_layout.push_tab(
+                    vis_close,
+                    HitTarget::BottomDockTabClose { tab_index: index },
+                );
             }
 
             let mut item = if let Some(mut recycled) = self.scratch.take_tab_item() {
@@ -2189,7 +2221,9 @@ impl EditorCore {
         let fg = theme.style(ThemeRole::EditorFg).fg;
         let code_fg = theme.style(ThemeRole::TabAccent).fg;
 
-        self.input.hit_layout_mut().push_overlay(bounds, HitTarget::OverlayPanel);
+        self.input
+            .hit_layout_mut()
+            .push_overlay(bounds, HitTarget::OverlayPanel);
 
         let mut lines = Vec::with_capacity(formatted.len());
         for (i, (text, is_code)) in formatted.into_iter().enumerate() {
@@ -2283,7 +2317,9 @@ impl EditorCore {
         let active_param_fg = theme.style(ThemeRole::SignatureActiveParamFg).fg;
         let doc_fg = theme.style(ThemeRole::TabInactiveFg).fg;
 
-        self.input.hit_layout_mut().push_overlay(bounds, HitTarget::OverlayPanel);
+        self.input
+            .hit_layout_mut()
+            .push_overlay(bounds, HitTarget::OverlayPanel);
 
         let signature_rect = Rect::new(panel_x + pad, panel_y + pad, panel_w - pad * 2.0, lh);
         let doc_rect = doc_line

@@ -3,7 +3,10 @@
 use core::ops::Range;
 
 use compact_str::CompactString;
-use koda_text::{ByteOffset, DisplayPoint, SelectionRange, SelectionSet, TextMeasurer, WrapMode, try_word_range_at};
+use koda_text::{
+    ByteOffset, DisplayPoint, SelectionRange, SelectionSet, TextMeasurer, WrapMode,
+    try_word_range_at,
+};
 
 use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::{DocumentId, PaneId, ViewId};
@@ -135,7 +138,8 @@ impl InputController {
         y: f32,
         timestamp_ms: u64,
     ) -> (u8, SelectionGranularity) {
-        self.click_tracker.register_click(pane_id, x, y, timestamp_ms)
+        self.click_tracker
+            .register_click(pane_id, x, y, timestamp_ms)
     }
 
     #[inline]
@@ -288,19 +292,23 @@ pub(crate) fn compute_granularity_selection(
                 .and_then(|d| koda_text::try_word_range_at(d.buffer(), offset).ok())
                 .unwrap_or(offset..offset);
             if cur_word.start >= anchor_range.start {
-                koda_text::SelectionRange::new(anchor_range.start, cur_word.end.max(anchor_range.end))
+                koda_text::SelectionRange::new(
+                    anchor_range.start,
+                    cur_word.end.max(anchor_range.end),
+                )
             } else {
                 koda_text::SelectionRange::new(anchor_range.end, cur_word.start)
             }
         }
         SelectionGranularity::Line => {
-            let cur_line = workspace
-                .document(doc_id)
-                .map_or(offset..offset, |d| {
-                    super::render_build::logical_line_span_no_materialize(d.buffer(), row)
-                });
+            let cur_line = workspace.document(doc_id).map_or(offset..offset, |d| {
+                super::render_build::logical_line_span_no_materialize(d.buffer(), row)
+            });
             if cur_line.start >= anchor_range.start {
-                koda_text::SelectionRange::new(anchor_range.start, cur_line.end.max(anchor_range.end))
+                koda_text::SelectionRange::new(
+                    anchor_range.start,
+                    cur_line.end.max(anchor_range.end),
+                )
             } else {
                 koda_text::SelectionRange::new(anchor_range.end, cur_line.start)
             }
@@ -375,7 +383,9 @@ impl EditorCore {
                 self.input.reset_clicks();
                 if let Some(picker) = self.overlays.picker_mut() {
                     let off = measurer.hit_test_x(picker.input.text(), text_rect.x, x);
-                    picker.input.set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
+                    picker
+                        .input
+                        .set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
                 }
             }
             HitTarget::PickerItem(idx) => {
@@ -400,14 +410,18 @@ impl EditorCore {
                 self.input.reset_clicks();
                 if let Some(prompt) = self.overlays.rename_mut() {
                     let off = measurer.hit_test_x(prompt.input.text(), text_rect.x, x);
-                    prompt.input.set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
+                    prompt
+                        .input
+                        .set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
                 }
             }
             HitTarget::FileOpPromptInput { text_rect } => {
                 self.input.reset_clicks();
                 if let Some(prompt) = self.overlays.file_op_prompt_mut() {
                     let off = measurer.hit_test_x(prompt.input.text(), text_rect.x, x);
-                    prompt.input.set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
+                    prompt
+                        .input
+                        .set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
                 }
             }
             HitTarget::OverlayPanel => {
@@ -428,11 +442,12 @@ impl EditorCore {
             } => {
                 self.input.reset_clicks();
                 self.input.set_focus(FocusTarget::Sidebar);
-                self.input.set_drag_state(Some(DragState::SidebarScrollbarThumb {
-                    track_rect,
-                    thumb_height: thumb_rect.height,
-                    grab_offset_y: y - thumb_rect.y,
-                }));
+                self.input
+                    .set_drag_state(Some(DragState::SidebarScrollbarThumb {
+                        track_rect,
+                        thumb_height: thumb_rect.height,
+                        grab_offset_y: y - thumb_rect.y,
+                    }));
             }
             HitTarget::SidebarScrollbarTrack { track_rect } => {
                 self.input.reset_clicks();
@@ -619,10 +634,12 @@ impl EditorCore {
                 self.input.reset_clicks();
                 self.focus_editor_from_click();
                 self.workspace.set_active_pane(pane_id);
-                let Some((row, gutter_rect)) = self.input.hit_layout().pane_rows(pane_id).and_then(|p| {
-                    let (r, _) = p.hit_test_text(x, y, measurer)?;
-                    Some((r, p.gutter_rect))
-                }) else {
+                let Some((row, gutter_rect)) =
+                    self.input.hit_layout().pane_rows(pane_id).and_then(|p| {
+                        let (r, _) = p.hit_test_text(x, y, measurer)?;
+                        Some((r, p.gutter_rect))
+                    })
+                else {
                     return;
                 };
                 let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id) else {
@@ -748,26 +765,19 @@ impl EditorCore {
                             .and_then(|d| try_word_range_at(d.buffer(), offset).ok())
                             .unwrap_or(offset..offset);
                         if let Some(view) = self.workspace.view_mut(view_id) {
-                            view.selections = SelectionSet::single(SelectionRange::new(
-                                range.start,
-                                range.end,
-                            ));
+                            view.selections =
+                                SelectionSet::single(SelectionRange::new(range.start, range.end));
                             view.preferred_x = None;
                         }
                         range
                     }
                     SelectionGranularity::Line => {
-                        let range = self
-                            .workspace
-                            .document(doc_id)
-                            .map_or(offset..offset, |d| {
-                                logical_line_span_no_materialize(d.buffer(), logical_row)
-                            });
+                        let range = self.workspace.document(doc_id).map_or(offset..offset, |d| {
+                            logical_line_span_no_materialize(d.buffer(), logical_row)
+                        });
                         if let Some(view) = self.workspace.view_mut(view_id) {
-                            view.selections = SelectionSet::single(SelectionRange::new(
-                                range.start,
-                                range.end,
-                            ));
+                            view.selections =
+                                SelectionSet::single(SelectionRange::new(range.start, range.end));
                             view.preferred_x = None;
                         }
                         range
@@ -1151,7 +1161,10 @@ impl EditorCore {
                 (crate::VerticalScroll::at_row(u64::from(pt.row)), anchor)
             } else {
                 let total_lines = total_display_lines.unwrap_or_else(|| buf.line_count());
-                (crate::VerticalScroll::from_fraction(frac, lh, total_lines), None)
+                (
+                    crate::VerticalScroll::from_fraction(frac, lh, total_lines),
+                    None,
+                )
             }
         };
         if let Some(view) = self.workspace.view_mut(view_id) {

@@ -59,7 +59,7 @@ Comparações de igualdade entre buffers (`TextBuffer::eq`) e asserções de con
    - `ChangeSet::apply` delega automaticamente para `apply_bulk_single_pass` sempre que o número de hunks `H > 16`, reduzindo edições multi-cursor massivas de $O(H \log N)$ para passagem única $O(N_{\text{touched}} + H)$.
    - Eliminam-se clones redundantes de `ChangeSet` em `Document::undo`, `Document::redo`, `Document::apply_transaction` e `EditorCore::apply_undo_redo`/`apply_edit_tx` por empréstimo direto das revisões do `History`.
 3. **Orçamento dinâmico sem perda silenciosa de `current.parent`:**
-   - Orçamento de RAM de histórico: `DEFAULT_HISTORY_RAM_BUDGET = 64 MiB` (ou dinâmico `max(64 MiB, 1.5 * doc_inline_bytes)`).
+   - Orçamento de RAM de histórico: `DEFAULT_HISTORY_RAM_BUDGET = 16 MiB` (ajustado de `64 MiB` na emenda de otimização de memória Nível 1; orçamento dinâmico `max(16 MiB, 1.5 * doc_inline_bytes)`).
    - `History::enforce_memory_budget()` **nunca** pode descartar silenciosamente `current.parent` (nem avançar `root` sobre `current`).
    - Quando o orçamento em RAM é excedido, revisões ancestrais frias (ou ramos redo inativos) são marcadas para **transbordo assíncrono em background para o Spill-to-Disk**, trocando seus payloads inline/snapshot por referências de frames do `BackingStore` sem interromper a thread principal nem destruir a cadeia de Undo.
 
@@ -89,14 +89,14 @@ Para manter RAM previsível mesmo com gigabytes de histórico acumulado sem jama
   - **macOS:** `O_CREAT | O_EXCL | O_RDWR` (`0o600`) + `unlink()` imediato.
   - **Windows:** `CreateFileW` com `FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE` e `dwShareMode = 0` (isolamento exclusivo do processo; usar `DuplicateHandle` quando um worker precisar de handle adicional).
 - **Undo sub-milissegundo sem descompressão integral:**
-  Ao executar `Ctrl+Z` sobre uma revisão despejada no `BackingStore`, a B+ Tree reintroduz as fatias diretamente como `LeafNode::FilePieces` apontando para um leitor decodificador de frames do `BackingStore` integrado ao `LruPageCache` (**16–32 MiB**). Apenas as páginas efetivamente alcançadas pelo `Viewport2D` são decodificadas sob demanda.
+  Ao executar `Ctrl+Z` sobre uma revisão despejada no `BackingStore`, a B+ Tree reintroduz as fatias diretamente como `LeafNode::FilePieces` apontando para um leitor decodificador de frames do `BackingStore` integrado ao `LruPageCache` (**`8 MiB`** padrão, ajustado de `32 MiB` na emenda de otimização de memória Nível 1). Apenas as páginas efetivamente alcançadas pelo `Viewport2D` são decodificadas sob demanda.
 
 ---
 
 ### 2.4. Promoção Tier 2 de `[untitled]` e Crash-Recovery WAL Opt-in
 
 1. **Promoção automática de `[untitled]`:**
-   - Quando `doc.path().is_none()` e `buffer.summary().inline_bytes > 64 MiB`, o `koda-runtime` agenda em background a serialização do snapshot para um `BackingStore` temporário Tier 2 cifrado (mesmo formato de frames `64 KiB` AEAD) e promove o documento atomicamente via troca de geração de armazenamento sem bloquear a digitação.
+   - Quando `doc.path().is_none()` e `buffer.summary().inline_bytes > 8 MiB` (`TIER2_THRESHOLD_BYTES`, ajustado de `64 MiB` na emenda Nível 1), o `koda-runtime` agenda em background a serialização do snapshot para um `BackingStore` temporário Tier 2 cifrado (mesmo formato de frames `64 KiB` AEAD) e promove o documento atomicamente via troca de geração de armazenamento sem bloquear a digitação.
 2. **Crash-Recovery WAL separado do Spill efêmero:**
    - O Spill efêmero morre com a chave de sessão na RAM (zero rastro após crash).
    - O **Crash-Recovery WAL** é um log *append-only* independente, estritamente configurável por `recovery.mode`:

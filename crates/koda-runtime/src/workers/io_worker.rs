@@ -6,9 +6,7 @@ use std::sync::Arc;
 
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
-use koda_core::{
-    ConfigDiagnostic, DocumentId, GitHeadInfo, TrustState, parse_editor_config_toml,
-};
+use koda_core::{ConfigDiagnostic, DocumentId, GitHeadInfo, TrustState, parse_editor_config_toml};
 use koda_plugin::{DeclarativeCatalog, WorkspaceTrustState, WorkspaceTrustStore};
 use koda_text::{IndexingNotifier, OpenConfig, TextBuffer};
 
@@ -212,7 +210,11 @@ fn handle_open_file(
         }
         Err(err) => {
             let _ = event_tx.send(WorkerEvent::IoError {
-                operation: if reload_doc.is_some() { "reload" } else { "open" },
+                operation: if reload_doc.is_some() {
+                    "reload"
+                } else {
+                    "open"
+                },
                 path,
                 message: err.to_string(),
             });

@@ -48,8 +48,7 @@ impl IsolatedChild {
     ) -> io::Result<(Self, ChildStdin, ChildStdout, ChildStderr)> {
         let (child, stdin_opt, stdout, stderr) =
             Self::spawn_with_stdio(program, args, env, cwd, true)?;
-        let stdin =
-            stdin_opt.ok_or_else(|| io::Error::other("child stdin pipe unavailable"))?;
+        let stdin = stdin_opt.ok_or_else(|| io::Error::other("child stdin pipe unavailable"))?;
         Ok((child, stdin, stdout, stderr))
     }
 

@@ -259,7 +259,10 @@ fn measure_editing_navigation_layout_undo() -> Vec<LatencyRow> {
     // Documento 100k linhas LF
     let base_100k = TextBuffer::from_str(&generate_vertical_string(100_000, LineEnding::Lf));
     let offsets = sample_valid_offsets(&base_100k, 10_000, DEFAULT_SEED ^ 0x11);
-    let points: Vec<Point> = offsets.iter().map(|&o| base_100k.byte_to_point(o)).collect();
+    let points: Vec<Point> = offsets
+        .iter()
+        .map(|&o| base_100k.byte_to_point(o))
+        .collect();
 
     // 1. Edição individual (início, meio, fim) + 100 cursores
     {
@@ -520,8 +523,8 @@ fn measure_tier2_512mib_rss() {
 
     let rss_before_create = read_process_rss();
     let t_gen = Instant::now();
-    let fixture = create_large_tier2_disk_file(FILE_BYTES, LineEnding::Crlf)
-        .expect("criar arquivo 520 MiB");
+    let fixture =
+        create_large_tier2_disk_file(FILE_BYTES, LineEnding::Crlf).expect("criar arquivo 520 MiB");
     let gen_elapsed = t_gen.elapsed();
 
     let rss_before_open = read_process_rss();
@@ -635,7 +638,10 @@ fn measure_tier2_512mib_rss() {
                 format_mib(s.peak_bytes),
             );
         } else {
-            println!("| {:<40} | {:>14} | {:>14} | {:>14} |", label, "n/a", "n/a", "n/a");
+            println!(
+                "| {:<40} | {:>14} | {:>14} | {:>14} |",
+                label, "n/a", "n/a", "n/a"
+            );
         }
     }
 
@@ -652,7 +658,10 @@ fn main() {
     measure_tier2_512mib_rss();
 
     let open_rows = measure_open_and_first_viewport();
-    print_latency_table("Abertura e Primeiro Viewport2D (Tier 1 vs. Tier 2)", &open_rows);
+    print_latency_table(
+        "Abertura e Primeiro Viewport2D (Tier 1 vs. Tier 2)",
+        &open_rows,
+    );
 
     let op_rows = measure_editing_navigation_layout_undo();
     print_latency_table(

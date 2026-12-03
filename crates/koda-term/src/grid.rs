@@ -362,7 +362,10 @@ impl TermRow {
             self.overflow.extend_from_slice(&bytes[..capped_len]);
             let o = off.to_ne_bytes();
             let l = len.to_ne_bytes();
-            ([o[0], o[1], o[2], o[3], l[0], l[1], l[2], l[3]], OVERFLOW_LEN_SENTINEL)
+            (
+                [o[0], o[1], o[2], o[3], l[0], l[1], l[2], l[3]],
+                OVERFLOW_LEN_SENTINEL,
+            )
         }
     }
 
@@ -651,9 +654,7 @@ impl TermGrid {
 
     /// Limpa todas as faixas de dano após sincronizar a UI.
     pub fn clear_damage(&mut self) {
-        for d in &mut self.damage {
-            *d = LineDamageBounds::CLEAN;
-        }
+        self.damage.fill(LineDamageBounds::CLEAN);
     }
 
     /// Drena bytes de respostas automáticas (`DA1`, `DA2`, `DSR 6n`, `Kitty ?u`) para envio ao PTY.
@@ -666,7 +667,12 @@ impl TermGrid {
 
     /// Retorna o hyperlink associado à célula visível `(col, row)` (considerando `scrollback_offset`).
     #[must_use]
-    pub fn hyperlink_at(&self, scrollback_offset: usize, col: u16, row: u16) -> Option<&HyperlinkEntry> {
+    pub fn hyperlink_at(
+        &self,
+        scrollback_offset: usize,
+        col: u16,
+        row: u16,
+    ) -> Option<&HyperlinkEntry> {
         if self.modes.alt_screen {
             return None;
         }
@@ -772,7 +778,10 @@ impl TermGrid {
                 continue;
             };
             let copy_cols = cols.min(row_data.cells.len());
-            for (dst, &src) in dst_slice[..copy_cols].iter_mut().zip(&row_data.cells[..copy_cols]) {
+            for (dst, &src) in dst_slice[..copy_cols]
+                .iter_mut()
+                .zip(&row_data.cells[..copy_cols])
+            {
                 let mut cell = src;
                 if cell.is_overflow() {
                     let (off, len) = cell.overflow_range();
@@ -996,7 +1005,8 @@ impl TermGrid {
             } else {
                 self.cell_links.insert((abs, col), self.active_hyperlink);
                 if width == 2 {
-                    self.cell_links.insert((abs, col + 1), self.active_hyperlink);
+                    self.cell_links
+                        .insert((abs, col + 1), self.active_hyperlink);
                 }
             }
         }
@@ -1034,7 +1044,13 @@ impl TermGrid {
         let mut col = self.cursor_col;
         for _ in 0..count {
             let mut next = col + 1;
-            while next < self.cols && !self.tab_stops.get(usize::from(next)).copied().unwrap_or(false) {
+            while next < self.cols
+                && !self
+                    .tab_stops
+                    .get(usize::from(next))
+                    .copied()
+                    .unwrap_or(false)
+            {
                 next += 1;
             }
             col = next.min(self.cols - 1);
@@ -1051,7 +1067,13 @@ impl TermGrid {
                 break;
             }
             let mut prev = col - 1;
-            while prev > 0 && !self.tab_stops.get(usize::from(prev)).copied().unwrap_or(false) {
+            while prev > 0
+                && !self
+                    .tab_stops
+                    .get(usize::from(prev))
+                    .copied()
+                    .unwrap_or(false)
+            {
                 prev -= 1;
             }
             col = prev;
@@ -1097,7 +1119,8 @@ impl TermGrid {
         }
         let n = usize::from(count).min(bottom - top);
         let fill = self.blank_with_active_bg();
-        let push_to_scrollback = !self.modes.alt_screen && top == 0 && bottom == usize::from(self.rows);
+        let push_to_scrollback =
+            !self.modes.alt_screen && top == 0 && bottom == usize::from(self.rows);
 
         for _ in 0..n {
             let mut removed = self.active_rows_mut().remove(top);
@@ -1149,7 +1172,9 @@ impl TermGrid {
 
         while self.scrollback_bytes + row_bytes > self.max_scrollback_bytes {
             if let Some(dropped) = self.scrollback.pop_front() {
-                self.scrollback_bytes = self.scrollback_bytes.saturating_sub(dropped.allocated_bytes());
+                self.scrollback_bytes = self
+                    .scrollback_bytes
+                    .saturating_sub(dropped.allocated_bytes());
                 self.evicted_lines += 1;
             } else {
                 break;
@@ -1167,7 +1192,11 @@ impl TermGrid {
         {
             self.cell_links = self.cell_links.split_off(&(min_line, 0));
         }
-        if self.prompt_marks.first().is_some_and(|m| m.abs_line < min_line) {
+        if self
+            .prompt_marks
+            .first()
+            .is_some_and(|m| m.abs_line < min_line)
+        {
             let cut = self.prompt_marks.partition_point(|m| m.abs_line < min_line);
             self.prompt_marks.drain(..cut);
         }
@@ -1183,7 +1212,10 @@ impl TermGrid {
         self.last_written_cell = None;
         let col = col_1based.saturating_sub(1).min(self.cols - 1);
         let row = if self.modes.origin_mode {
-            let max_rel = self.scroll_bottom.saturating_sub(self.scroll_top).saturating_sub(1);
+            let max_rel = self
+                .scroll_bottom
+                .saturating_sub(self.scroll_top)
+                .saturating_sub(1);
             let rel = row_1based.saturating_sub(1).min(max_rel);
             (self.scroll_top + rel).min(self.rows - 1)
         } else {
@@ -1302,9 +1334,7 @@ impl TermGrid {
             if end > 0 && end <= cols {
                 r.clear_orphan_at(end - 1);
             }
-            for c in start..end {
-                r.cells[c] = fill;
-            }
+            r.cells[start..end].fill(fill);
             if mode == 2 || mode == 0 {
                 r.wrapped = false;
             }
@@ -1369,9 +1399,7 @@ impl TermGrid {
             if end > 0 && end <= r.cells.len() {
                 r.clear_orphan_at(end - 1);
             }
-            for c in start..end {
-                r.cells[c] = fill;
-            }
+            r.cells[start..end].fill(fill);
         }
         self.mark_row_dirty(row, start as u16, end as u16);
         self.last_written_cell = None;
@@ -1388,7 +1416,10 @@ impl TermGrid {
         let fill = self.blank_with_active_bg();
         if let Some(r) = self.active_rows_mut().get_mut(usize::from(row)) {
             // Se o cursor está na metade direita (`CONTINUATION`), limpa o par inteiro antes de deslocar.
-            if r.cells.get(col).is_some_and(|c| c.flags.contains(CellFlags::CONTINUATION)) {
+            if r.cells
+                .get(col)
+                .is_some_and(|c| c.flags.contains(CellFlags::CONTINUATION))
+            {
                 r.clear_orphan_at(col);
                 r.cells[col] = fill;
             }
@@ -1416,7 +1447,10 @@ impl TermGrid {
         }
         let fill = self.blank_with_active_bg();
         if let Some(r) = self.active_rows_mut().get_mut(usize::from(row)) {
-            if r.cells.get(col).is_some_and(|c| c.flags.contains(CellFlags::CONTINUATION)) {
+            if r.cells
+                .get(col)
+                .is_some_and(|c| c.flags.contains(CellFlags::CONTINUATION))
+            {
                 r.clear_orphan_at(col);
             }
             if col + n < cols
@@ -1480,7 +1514,8 @@ impl TermGrid {
             self.cursor_row = ar.min(new_rows - 1);
         }
 
-        self.damage.resize(usize::from(new_rows), LineDamageBounds::CLEAN);
+        self.damage
+            .resize(usize::from(new_rows), LineDamageBounds::CLEAN);
         self.mark_all_dirty();
     }
 
@@ -1536,7 +1571,12 @@ impl TermGrid {
             let mut logical_cells: Vec<(ScreenCell, Option<Vec<u8>>)> = Vec::new();
             let mut cursor_logical_idx: Option<usize> = None;
 
-            for (r_idx, row) in old_rows.iter().enumerate().take(group_end).skip(group_start) {
+            for (r_idx, row) in old_rows
+                .iter()
+                .enumerate()
+                .take(group_end)
+                .skip(group_start)
+            {
                 let effective_len = if row.wrapped && row.wide_wrap_pad && !row.cells.is_empty() {
                     row.cells.len() - 1
                 } else {
@@ -1644,10 +1684,7 @@ impl TermGrid {
                     cur_row.cells.push(cell);
                     if width == 2 {
                         cur_row.cells.push(ScreenCell::continuation(
-                            cell.fg,
-                            cell.bg,
-                            cell.ul,
-                            cell.flags,
+                            cell.fg, cell.bg, cell.ul, cell.flags,
                         ));
                     }
                 }
@@ -1737,7 +1774,11 @@ pub fn validate_osc7_cwd(uri: &str, local_hostname: &str) -> Option<String> {
     #[cfg(windows)]
     {
         let bytes = decoded.as_bytes();
-        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
             return Some(decoded[1..].to_owned());
         }
     }

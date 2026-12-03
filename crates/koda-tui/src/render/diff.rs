@@ -281,7 +281,8 @@ impl CellDiffRenderer {
         };
 
         // Se estávamos em undercurl/ul colorido e saímos para sem-ul, reseta cor de underline via CSI 59 m.
-        let need_ul_color_reset = prev.is_some_and(|p| p.ul != PackedColor::DEFAULT && target.ul == PackedColor::DEFAULT);
+        let need_ul_color_reset =
+            prev.is_some_and(|p| p.ul != PackedColor::DEFAULT && target.ul == PackedColor::DEFAULT);
 
         let mut started = false;
         let mut sep = |out: &mut Vec<u8>| {
@@ -374,14 +375,7 @@ impl CellDiffRenderer {
         *active = Some(target);
     }
 
-    fn push_color_sgr(
-        &mut self,
-        is_fg: bool,
-        r: u8,
-        g: u8,
-        b: u8,
-        mode: ResolvedColorMode,
-    ) {
+    fn push_color_sgr(&mut self, is_fg: bool, r: u8, g: u8, b: u8, mode: ResolvedColorMode) {
         match mode {
             ResolvedColorMode::Truecolor => {
                 self.frame_out
@@ -468,9 +462,5 @@ fn find_trailing_el_start(
     }
     // Só emite `CSI K` se pelo menos uma célula nesse sufixo realmente difere de `front_row`.
     let any_diff = (start..n).any(|i| !back.cells_equal(&back_row[i], front, &front_row[i]));
-    if any_diff {
-        Some(start as u16)
-    } else {
-        None
-    }
+    if any_diff { Some(start as u16) } else { None }
 }

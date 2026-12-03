@@ -33,22 +33,21 @@ pub use proto::{
     DidSaveTextDocumentParams, DocumentChangeOperation, DocumentFormattingParams,
     DocumentRangeFormattingParams, Documentation, FoldingRange, FoldingRangeClientCapabilities,
     FoldingRangeKind, FoldingRangeKindClientCapabilities, FoldingRangeParams,
-    FoldingRangeTextClientCapabilities, FormattingOptions, Hover, HoverContents,
-    InitializeParams, InitializeResult, InitializedParams, InlayHint, InlayHintKind,
-    InlayHintLabel, InlayHintLabelPart, InlayHintParams, InsertReplaceEdit, InsertTextFormat,
-    InsertTextMode, Location, LocationLink, MarkedString, MarkupContent, MarkupKind,
-    NumberOrString, OptionalVersionedTextDocumentIdentifier, ParameterInformation, ParameterLabel,
-    Position, PositionEncodingKind, PrepareRenameResponse, ProgressParams, ProgressToken,
+    FoldingRangeTextClientCapabilities, FormattingOptions, Hover, HoverContents, InitializeParams,
+    InitializeResult, InitializedParams, InlayHint, InlayHintKind, InlayHintLabel,
+    InlayHintLabelPart, InlayHintParams, InsertReplaceEdit, InsertTextFormat, InsertTextMode,
+    Location, LocationLink, MarkedString, MarkupContent, MarkupKind, NumberOrString,
+    OptionalVersionedTextDocumentIdentifier, ParameterInformation, ParameterLabel, Position,
+    PositionEncodingKind, PrepareRenameResponse, ProgressParams, ProgressToken,
     PublishDiagnosticsParams, Range, ReferenceContext, ReferenceParams, RenameFile,
     RenameFileOptions, RenameParams, ResourceOperation, ServerCapabilities, ServerInfo,
     SignatureHelp, SignatureHelpContext, SignatureHelpParams, SignatureHelpTriggerKind,
-    SignatureInformation, TextDocumentContentChangeEvent, TextDocumentEdit,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextEdit,
-    VersionedTextDocumentIdentifier, WorkDoneProgressCreateParams, WorkDoneProgressValue,
-    WorkspaceEdit, WorkspaceFolder, folding_ranges_to_candidates, methods,
+    SignatureInformation, TextDocumentContentChangeEvent, TextDocumentEdit, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, TextEdit, VersionedTextDocumentIdentifier,
+    WorkDoneProgressCreateParams, WorkDoneProgressValue, WorkspaceEdit, WorkspaceFolder,
+    folding_ranges_to_candidates, methods,
 };
-pub use uri::{Uri, file_path_to_url, url_to_file_path};
 pub use supervisor::{
     ConfigSource, LspSupervisor, ProgressSummary, ServerConfig, ServerConfigId, ServerKey,
     StopReason, SupervisorConfig, SupervisorEvent, WakeCallback, WorkspaceRoot, WorkspaceTrust,
@@ -60,6 +59,7 @@ pub use transport::{
     ResponseError, StderrRingBuffer, StdioTransport, TransportConfig, TransportError,
     TransportEvent, WritePriority, error_codes, read_message, write_message,
 };
+pub use uri::{Uri, file_path_to_url, url_to_file_path};
 
 /// Erro estruturado e recuperável da API pública do `koda-lsp` (zero `panic`).
 #[derive(Debug)]
@@ -85,7 +85,11 @@ impl fmt::Display for LspError {
             Self::Json(err) => write!(f, "LSP JSON error: {err}"),
             Self::Transport(err) => write!(f, "LSP transport error: {err}"),
             Self::InvalidPathUri(path) => {
-                write!(f, "failed to convert path '{}' to file:// URL", path.display())
+                write!(
+                    f,
+                    "failed to convert path '{}' to file:// URL",
+                    path.display()
+                )
             }
             Self::InvalidFileUrl(url) => {
                 write!(f, "failed to convert file:// URL '{url}' to local path")

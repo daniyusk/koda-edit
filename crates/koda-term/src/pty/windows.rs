@@ -119,7 +119,10 @@ impl Write for PlatformWriter {
         }
         let guard = self.pipe_in_write.lock();
         let Some(handle) = guard.as_ref() else {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pty input closed"));
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pty input closed",
+            ));
         };
         let max_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let mut written: u32 = 0;
@@ -381,12 +384,20 @@ pub(crate) fn spawn_pty(
     let mut hpcon: HPCON = 0;
     // SAFETY: `pty_in_read` e `pty_out_write` são handles de pipe válidos; `hpcon` recebe o resultado.
     let mut hr = unsafe {
-        CreatePseudoConsole(size, pty_in_read.raw(), pty_out_write.raw(), flags, &mut hpcon)
+        CreatePseudoConsole(
+            size,
+            pty_in_read.raw(),
+            pty_out_write.raw(),
+            flags,
+            &mut hpcon,
+        )
     };
     if hr != 0 && flags != 0 {
         // Fallback compatível caso o build rejeite flags estendidas.
         // SAFETY: Mesmos handles válidos, tentando agora com `flags = 0`.
-        hr = unsafe { CreatePseudoConsole(size, pty_in_read.raw(), pty_out_write.raw(), 0, &mut hpcon) };
+        hr = unsafe {
+            CreatePseudoConsole(size, pty_in_read.raw(), pty_out_write.raw(), 0, &mut hpcon)
+        };
     }
 
     // Fechamento imediato das pontas do lado ConPTY no processo pai (evita deadlock de EOF).
@@ -411,10 +422,7 @@ pub(crate) fn spawn_pty(
     si_ex.StartupInfo.hStdError = null_mut();
     si_ex.lpAttributeList = attr_list.as_raw();
 
-    let program = config
-        .program
-        .clone()
-        .unwrap_or_else(resolve_default_shell);
+    let program = config.program.clone().unwrap_or_else(resolve_default_shell);
     let mut cmdline = build_command_line(&program, &config.args);
     let cwd_wide = config.cwd.as_deref().map(|p| to_wide_null(p.as_os_str()));
     let env_block = build_unicode_env_block(&config.env);
@@ -460,10 +468,8 @@ pub(crate) fn spawn_pty(
         Err(err) => {
             // SAFETY: Processo ainda está suspenso; encerramento imediato via Win32.
             unsafe {
-                let _ = windows_sys::Win32::System::Threading::TerminateProcess(
-                    proc_handle.raw(),
-                    1,
-                );
+                let _ =
+                    windows_sys::Win32::System::Threading::TerminateProcess(proc_handle.raw(), 1);
             }
             conpty_guard.close_safely();
             return Err(err);
@@ -583,10 +589,8 @@ fn windows_build_number() -> u32 {
         let Some(proc) = GetProcAddress(hmod, c"RtlGetVersion".as_ptr().cast()) else {
             return 0;
         };
-        let rtl_get_version: RtlGetVersionFn = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            RtlGetVersionFn,
-        >(proc);
+        let rtl_get_version: RtlGetVersionFn =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, RtlGetVersionFn>(proc);
         let mut info: OSVERSIONINFOW = zeroed();
         info.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
         if rtl_get_version(&mut info) == 0 && info.dwMajorVersion >= 10 {

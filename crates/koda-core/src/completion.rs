@@ -703,7 +703,8 @@ mod tests {
         let mut docs: Arena<DocumentId, Document> = Arena::new();
         let mut views: Arena<ViewId, ()> = Arena::new();
         let view_id = views.insert(());
-        let doc_id = docs.insert_with(|id| Document::from_text(id, "fn main() {\n    let m = HashM\n}\n", None));
+        let doc_id = docs
+            .insert_with(|id| Document::from_text(id, "fn main() {\n    let m = HashM\n}\n", None));
 
         let mut item = mk_item("HashMap");
         item.insert_text_format = Some(LspInsertTextFormat::Snippet);

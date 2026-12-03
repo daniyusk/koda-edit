@@ -232,11 +232,7 @@ impl ClipboardPayload {
     /// Transmite o conteúdo UTF-8 em blocos limitados sem poluir o `LruPageCache` no Tier 2.
     ///
     /// `chunk_buf` deve possuir ao menos `4` bytes para acomodar qualquer ponto de código UTF-8.
-    pub fn for_each_chunk_bypass_lru<F>(
-        &self,
-        chunk_buf: &mut [u8],
-        mut f: F,
-    ) -> io::Result<()>
+    pub fn for_each_chunk_bypass_lru<F>(&self, chunk_buf: &mut [u8], mut f: F) -> io::Result<()>
     where
         F: FnMut(&str) -> io::Result<()>,
     {

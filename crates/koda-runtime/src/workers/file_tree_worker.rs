@@ -322,18 +322,18 @@ fn validate_workspace_target(
     let parent = target
         .parent()
         .ok_or_else(|| "Target path has no parent directory".to_owned())?;
-    let canon_parent = fs::canonicalize(parent)
-        .map_err(|e| format!("Cannot resolve parent directory: {e}"))?;
+    let canon_parent =
+        fs::canonicalize(parent).map_err(|e| format!("Cannot resolve parent directory: {e}"))?;
     if !canon_parent.starts_with(root) {
         return Err("Target escapes workspace root".to_owned());
     }
 
     if target_must_exist {
-        let meta = fs::symlink_metadata(target)
-            .map_err(|e| format!("Target does not exist: {e}"))?;
+        let meta =
+            fs::symlink_metadata(target).map_err(|e| format!("Target does not exist: {e}"))?;
         if !meta.file_type().is_symlink() {
-            let canon_target = fs::canonicalize(target)
-                .map_err(|e| format!("Cannot resolve target path: {e}"))?;
+            let canon_target =
+                fs::canonicalize(target).map_err(|e| format!("Cannot resolve target path: {e}"))?;
             if canon_target == root {
                 return Err("Cannot modify or delete workspace root".to_owned());
             }
@@ -410,11 +410,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "koda_ft_worker_{}_{}",
-            tag,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("koda_ft_worker_{}_{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         fs::canonicalize(&dir).unwrap_or(dir)
@@ -471,7 +468,15 @@ mod tests {
 
         // 2. Bloqueio incondicional de `.git/**` e path traversal `..`.
         assert!(perform_create_file(Some(&root), &root.join(".git").join("evil")).is_err());
-        assert!(perform_delete(Some(&root), &root.join(".git").join("config"), true, &unsupported).is_err());
+        assert!(
+            perform_delete(
+                Some(&root),
+                &root.join(".git").join("config"),
+                true,
+                &unsupported
+            )
+            .is_err()
+        );
         assert!(perform_delete(Some(&root), &root.join(".git"), false, &unsupported).is_err());
         assert!(perform_create_file(Some(&root), &root.join("..").join("escape.txt")).is_err());
 

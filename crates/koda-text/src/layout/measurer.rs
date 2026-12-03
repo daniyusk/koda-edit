@@ -199,7 +199,9 @@ impl TextMeasurer for MonospaceMeasurer {
     }
 
     fn fit_prefix(&self, text: &str, start_x: f32, max_width: f32) -> (usize, f32) {
-        if text.is_empty() || !max_width.is_finite() && max_width.is_sign_negative() || max_width <= 0.0
+        if text.is_empty()
+            || !max_width.is_finite() && max_width.is_sign_negative()
+            || max_width <= 0.0
         {
             return (0, 0.0);
         }

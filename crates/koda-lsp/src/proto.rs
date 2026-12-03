@@ -19,10 +19,10 @@ use serde_json::value::RawValue;
 
 use crate::LspError;
 use crate::transport::RequestId;
-pub use crate::uri::{Uri, file_path_to_url, url_to_file_path};
+use crate::uri::Uri as Url;
 #[cfg(test)]
 use crate::uri::strip_windows_verbatim;
-use crate::uri::Uri as Url;
+pub use crate::uri::{Uri, file_path_to_url, url_to_file_path};
 
 /// Constantes canônicas de métodos do protocolo LSP 3.17/3.18.
 pub mod methods {
@@ -135,7 +135,9 @@ impl<'de> Deserialize<'de> for PositionEncodingKind {
 }
 
 /// Posição 0-based em um documento de texto (`line`, `character`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct Position {
     /// Linha lógica 0-based.
     pub line: u32,
@@ -1409,10 +1411,13 @@ pub fn folding_ranges_to_candidates(
         }
         let end_line = fr.end_line.min(total_lines - 1);
 
-        let Ok(start_offset) = resolve_folding_boundary(buffer, fr.start_line, fr.start_character, encoding) else {
+        let Ok(start_offset) =
+            resolve_folding_boundary(buffer, fr.start_line, fr.start_character, encoding)
+        else {
             continue;
         };
-        let Ok(end_offset) = resolve_folding_boundary(buffer, end_line, fr.end_character, encoding) else {
+        let Ok(end_offset) = resolve_folding_boundary(buffer, end_line, fr.end_character, encoding)
+        else {
             continue;
         };
         if start_offset >= end_offset {
@@ -1468,11 +1473,15 @@ fn resolve_folding_boundary(
     };
     let raw = match encoding {
         PositionEncodingKind::Utf8 => buffer.try_point_to_byte(Point::new(line, col))?,
-        PositionEncodingKind::Utf16 | PositionEncodingKind::Utf32 | PositionEncodingKind::Other(_) => {
+        PositionEncodingKind::Utf16
+        | PositionEncodingKind::Utf32
+        | PositionEncodingKind::Other(_) => {
             buffer.try_point_utf16_to_byte(PointUtf16::new(line, col))?
         }
     };
-    Ok(ByteOffset(raw.0.clamp(line_range.start.0, line_range.end.0)))
+    Ok(ByteOffset(
+        raw.0.clamp(line_range.start.0, line_range.end.0),
+    ))
 }
 
 // ---------------------------------------------------------------------------

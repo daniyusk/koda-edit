@@ -303,7 +303,9 @@ mod tests {
         // Gera código Rust com dezenas de funções para garantir múltiplos callbacks.
         let mut src = String::new();
         for i in 0..400 {
-            src.push_str(&format!("pub fn func_{i}(x: usize) -> usize {{ x + {i} }}\n"));
+            src.push_str(&format!(
+                "pub fn func_{i}(x: usize) -> usize {{ x + {i} }}\n"
+            ));
         }
         let buf = TextBuffer::from_str(&src);
         let snap = BufferSnapshot::from_buffer(&buf, 1);
@@ -377,7 +379,9 @@ mod tests {
 
         // Edição 1: renomeia função inserindo prefixo UTF-8 + ASCII.
         let tx1 = Transaction::replace_selection(&buf, &sel, "say_").expect("tx1");
-        let res1 = tx1.apply(&mut buf, &mut sel, Some(&mut history)).expect("apply1");
+        let res1 = tx1
+            .apply(&mut buf, &mut sel, Some(&mut history))
+            .expect("apply1");
         let snap1 = BufferSnapshot::from_buffer(&buf, 1);
         let old1 = session
             .update(&snap1, &res1.events, false, &cancel)
@@ -449,7 +453,10 @@ mod tests {
                 .any(|s| s.role_id == SyntaxRole::StringEscape.as_u16())
         );
         for w in out.windows(2) {
-            assert!(w[0].end_byte <= w[1].start_byte, "spans must be non-overlapping");
+            assert!(
+                w[0].end_byte <= w[1].start_byte,
+                "spans must be non-overlapping"
+            );
         }
 
         // Segunda consulta aciona reciclagem periódica (interval = 2).
@@ -471,20 +478,28 @@ mod tests {
         session
             .open_document(Some(Path::new("data.json")), &json_snap, &provider)
             .expect("open json");
-        session.update(&json_snap, &[], true, &cancel).expect("parse json");
+        session
+            .update(&json_snap, &[], true, &cancel)
+            .expect("parse json");
         let tree = session.tree().expect("json tree").clone();
         let mut spans = Vec::new();
         session.query_viewport(&tree, &json_snap, 0..json_buf.len(), &mut spans);
         assert!(
-            spans.iter().any(|s| s.role_id == SyntaxRole::Property.as_u16()),
+            spans
+                .iter()
+                .any(|s| s.role_id == SyntaxRole::Property.as_u16()),
             "JSON keys should highlight as Property: {spans:?}"
         );
         assert!(
-            spans.iter().any(|s| s.role_id == SyntaxRole::String.as_u16()),
+            spans
+                .iter()
+                .any(|s| s.role_id == SyntaxRole::String.as_u16()),
             "JSON string values should highlight as String: {spans:?}"
         );
         assert!(
-            spans.iter().any(|s| s.role_id == SyntaxRole::Number.as_u16()),
+            spans
+                .iter()
+                .any(|s| s.role_id == SyntaxRole::Number.as_u16()),
             "JSON numbers should highlight as Number: {spans:?}"
         );
 
@@ -495,7 +510,9 @@ mod tests {
         session
             .open_document(Some(Path::new("config.toml")), &toml_snap, &provider)
             .expect("open toml");
-        session.update(&toml_snap, &[], true, &cancel).expect("parse toml");
+        session
+            .update(&toml_snap, &[], true, &cancel)
+            .expect("parse toml");
         let toml_tree = session.tree().expect("toml tree").clone();
         session.query_viewport(&toml_tree, &toml_snap, 0..toml_buf.len(), &mut spans);
         assert!(
@@ -503,11 +520,15 @@ mod tests {
             "TOML table header should highlight as Type: {spans:?}"
         );
         assert!(
-            spans.iter().any(|s| s.role_id == SyntaxRole::Property.as_u16()),
+            spans
+                .iter()
+                .any(|s| s.role_id == SyntaxRole::Property.as_u16()),
             "TOML keys should highlight as Property: {spans:?}"
         );
         assert!(
-            spans.iter().any(|s| s.role_id == SyntaxRole::Boolean.as_u16()),
+            spans
+                .iter()
+                .any(|s| s.role_id == SyntaxRole::Boolean.as_u16()),
             "TOML booleans should highlight as Boolean: {spans:?}"
         );
     }

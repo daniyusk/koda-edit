@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "koda"
@@ -80,7 +81,8 @@ license-file = ["../../LICENSE", "0"]
 extended-description = "High-performance GPU and terminal code editor built on a 2D-virtualized Rust text engine with integrated native terminal and offline Tree-sitter language packs."
 section = "editors"
 priority = "optional"
-depends = "$auto"
+depends = "libc6 (>= 2.28)"
+recommends = "libfontconfig1, libvulkan1, libxkbcommon0"
 assets = [
     ["../../target/dist/koda", "usr/bin/koda", "755"],
     ["../../target/dist/koda-tui", "usr/bin/koda-tui", "755"],

@@ -126,7 +126,9 @@ pub(crate) fn run_spill_worker(
     }
 }
 
-fn ensure_backing_store(slot: &mut Option<Arc<BackingStore>>) -> std::io::Result<Arc<BackingStore>> {
+fn ensure_backing_store(
+    slot: &mut Option<Arc<BackingStore>>,
+) -> std::io::Result<Arc<BackingStore>> {
     if let Some(ref store) = *slot {
         return Ok(Arc::clone(store));
     }
@@ -185,16 +187,17 @@ mod tests {
     }
 
     #[test]
-    fn spill_worker_offloads_cold_undo_and_promotes_over_64mib_untitled() {
+    fn spill_worker_offloads_cold_undo_and_promotes_over_tier2_threshold_untitled() {
         let wake_count = Arc::new(AtomicUsize::new(0));
         let wake = CoalescedWaker::new(Arc::new(CounterSignal(wake_count)));
         let hub = WorkerHub::start(wake);
         // Lazy spawn: no startup permanece apenas 3 threads.
         assert_eq!(hub.spawned_thread_count(), 3);
 
-        // 1. Cria documento `[untitled]` > 64 MiB (~66 MiB).
+        // 1. Cria documento `[untitled]` acima de `TIER2_THRESHOLD_BYTES` (+2 MiB).
         let line = "untitled_buffer_tier2_promotion_line_0123456789abcdef0123456789\n";
-        let big = line.repeat((66 * 1024 * 1024) / line.len());
+        let target_bytes = TIER2_THRESHOLD_BYTES + 2 * 1024 * 1024;
+        let big = line.repeat(target_bytes / line.len() + 1);
         let big_len = big.len();
         assert!(big_len > TIER2_THRESHOLD_BYTES);
 
@@ -202,7 +205,7 @@ mod tests {
         let measurer = MonospaceMeasurer::new(8.0, 4);
         let doc_id = core.workspace().active_document_id().expect("active doc");
 
-        // Insere os 66 MiB no buffer ativo `[untitled]`.
+        // Insere o payload acima do limiar Tier 2 no buffer ativo `[untitled]`.
         let effects = core.dispatch(InputEvent::Paste(big.into()), &measurer);
         let promote_effect = effects
             .into_iter()
@@ -216,7 +219,7 @@ mod tests {
                 ) => Some((doc_id, doc_rev, snapshot)),
                 _ => None,
             })
-            .expect("deve emitir PromoteUntitledBuffer ao ultrapassar 64 MiB");
+            .expect("deve emitir PromoteUntitledBuffer ao ultrapassar TIER2_THRESHOLD_BYTES");
 
         // Mantém cursor no meio do texto e faz uma edição concorrente antes da promoção terminar!
         let _ = core.dispatch(InputEvent::Paste("CONCURRENT".into()), &measurer);
@@ -263,7 +266,11 @@ mod tests {
             doc.buffer().summary().inline_bytes
         );
         let (_, file_pieces) = doc.buffer().tier_counts();
-        assert!(file_pieces > 500, "conteúdo promovido para FilePieces cifrados");
+        let min_expected_pieces = (target_bytes / (64 * 1024)).saturating_sub(4);
+        assert!(
+            file_pieces >= min_expected_pieces,
+            "conteúdo promovido para FilePieces cifrados: esperadas >= {min_expected_pieces}, obtidas {file_pieces}"
+        );
         assert_eq!(
             core.workspace()
                 .view(active_view_id)
@@ -304,12 +311,7 @@ mod tests {
             } => Some((doc_id, rev_id, spill_epoch, changes, inverse)),
             _ => None,
         });
-        assert!(doc2.apply_spilled_history_revision(
-            spilled.1,
-            spilled.2,
-            spilled.3,
-            spilled.4
-        ));
+        assert!(doc2.apply_spilled_history_revision(spilled.1, spilled.2, spilled.3, spilled.4));
         assert_eq!(
             doc2.history()
                 .revision(spilled.1)

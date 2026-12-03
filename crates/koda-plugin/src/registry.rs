@@ -286,11 +286,7 @@ impl FormatterRegistry {
                 plugin_id: builtin,
                 language_ids: vec![CompactString::const_new("toml")],
                 command: PathBuf::from("dprint"),
-                args: vec![
-                    "fmt".to_owned(),
-                    "--stdin".to_owned(),
-                    "{file}".to_owned(),
-                ],
+                args: vec!["fmt".to_owned(), "--stdin".to_owned(), "{file}".to_owned()],
                 range_args: None,
                 stdin: true,
                 timeout_ms: default_timeout,
@@ -473,10 +469,7 @@ impl DeclarativeCatalog {
     /// `$DATA_DIR/koda/extensions/`) deduplicadas por caminho canônico, e inclui
     /// `<workspace>/.koda/extensions` quando confiável.
     #[must_use]
-    pub fn load_layered(
-        workspace_root: Option<&Path>,
-        trust_state: WorkspaceTrustState,
-    ) -> Self {
+    pub fn load_layered(workspace_root: Option<&Path>, trust_state: WorkspaceTrustState) -> Self {
         let mut catalog = Self::default();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for dir in crate::layered_extension_dirs() {
@@ -956,7 +949,10 @@ command = "fake-fmt"
         // LSP e formatter originais de `"rust"` devem permanecer intactos!
         let lsp = catalog.lsp_for_language("rust").expect("rust lsp");
         assert_eq!(lsp.id, "rust-analyzer");
-        let fmt = catalog.formatters.for_language("rust").expect("rust formatter");
+        let fmt = catalog
+            .formatters
+            .for_language("rust")
+            .expect("rust formatter");
         assert_eq!(fmt.id, "rustfmt");
 
         let _ = fs::remove_dir_all(&ext_root);

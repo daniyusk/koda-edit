@@ -42,7 +42,8 @@ Qualquer alteração que quebre um dos 7 invariantes abaixo deve ser rejeitada i
 
 3. **Proibido expor `mmap` como `&[u8]` no core:**
    - Nunca utilize arquivos mapeados em memória (`mmap`) expostos como slices `&[u8]` no núcleo da engine (previne `SIGBUS` em truncamento/erro de disco e *Undefined Behavior* por mutação concorrente externa em Rust).
-   - O acesso Tier 2 a arquivos grandes deve usar exclusivamente I/O posicional (`read_at` em Unix / `seek_read` em Windows) combinado com o LRU Page Cache em `storage/`.
+   - O acesso Tier 2 a arquivos grandes (`> 8 MiB`) deve usar exclusivamente I/O posicional (`read_at` em Unix / `seek_read` em Windows) combinado com o `LruPageCache` de páginas de `64 KiB` (`DEFAULT_CACHE_BUDGET_BYTES = 8 MiB`) em `storage/`.
+   - O particionamento de `FilePiece` escala adaptativamente conforme o tamanho do arquivo (`64 KiB` até `1 GiB`, `1 MiB` de `1 GiB..=16 GiB`, `4 MiB` acima de `16 GiB`, mantendo sempre o prefixo síncrono inicial de `256 KiB` em `64 KiB`), com todas as leituras de cursor, coordenadas, edição e `Tier2SearchRing` (`4 × 64 KiB = 256 KiB` fixos) operando em sub-janelas paginadas de `<= 64 KiB`.
 
 4. **Fronteiras de folhas íntegras (UTF-8 e CRLF):**
    - Nunca divida uma sequência UTF-8 multibyte entre folhas adjacentes.
@@ -55,7 +56,7 @@ Qualquer alteração que quebre um dos 7 invariantes abaixo deve ser rejeitada i
 6. **Snapshots CoW (`Arc`) vs. Histórico Invertível (`ChangeSet` + Spill):**
    - Snapshots *Copy-on-Write* via `Arc` existem para concorrência efêmera $O(1)$ (renderização, busca, indexação) e para `DeletedPayload::SnapshotSlice` em deleções `> 64 KiB` (compartilhando **um único `Arc<BufferSnapshot>` por revisão** e contabilizando exclusivamente `inline_bytes` exclusivos).
    - Undo/Redo usa `ChangeSet` invertível armazenado em uma árvore de revisões em `edit/` (`DeletedPayload::Inline` até `64 KiB`), delegando `ChangeSet::apply` automaticamente para `apply_bulk_single_pass` quando `H > 16`.
-   - O orçamento de RAM do histórico (`DEFAULT_HISTORY_RAM_BUDGET = 64 MiB` ou `max(64 MiB, 1.5 * doc_inline_bytes)`) **nunca** descarta silenciosamente `current.parent`; ao exceder o teto, revisões frias transbordam assincronamente para o `BackingStore` criptografado (conforme [ADR-010](docs/architecture/ADR-010-cow-history-aead-spill-and-wal.md)).
+   - O orçamento de RAM do histórico (`DEFAULT_HISTORY_RAM_BUDGET = 16 MiB` ou `max(16 MiB, 1.5 * doc_inline_bytes)`) **nunca** descarta silenciosamente `current.parent`; ao exceder o teto, revisões frias transbordam assincronamente para o `BackingStore` criptografado (conforme [ADR-010](docs/architecture/ADR-010-cow-history-aead-spill-and-wal.md)).
 
 7. **Asserções de tamanho em tempo de compilação obrigatórias:**
    - O orçamento de memória e alinhamento em cache das estruturas centrais é contrato de compilação obrigatório em plataformas de 64 bits (emendado por [ADR-010](docs/architecture/ADR-010-cow-history-aead-spill-and-wal.md) para incluir `inline_bytes: u64` em `TextSummary`, preservando `FilePiece == 56 B` via `PieceSummary` de 40 B):
@@ -139,7 +140,7 @@ Qualquer alteração na Fase 3 que quebre um dos 6 invariantes abaixo deve ser r
    - Desalocar (`drop`) a `Tree` antiga assincronamente na thread worker, nunca bloqueando a thread principal.
 
 4. **Busca Dual-Tier com Bypass de LRU e `Replace All` Seguro:**
-   - Em arquivos Tier 2 (> 64 MiB), a busca deve **contornar o LRU Page Cache interativo** do viewport e usar leitura posicional direta com um anel local privado de `4 × 64 KiB` (256 KiB fixos) na thread de busca.
+   - Em arquivos Tier 2 (> 8 MiB), a busca deve **contornar o LRU Page Cache interativo** do viewport e usar leitura posicional direta com um anel local privado de `4 × 64 KiB` (256 KiB fixos) na thread de busca.
    - `Replace All` deve executar em passagem única atômica via `ChangeSet`, ou em modo streaming gravando para arquivo temporário seguido de reabertura Tier 2 caso exceda o orçamento de materialização em RAM.
 
 5. **Tetos em Operações Locais e Higiene de Crates:**
@@ -196,7 +197,7 @@ Qualquer alteração na Fase 5 que quebre um dos 6 invariantes abaixo deve ser r
 
 2. **Proteção de Memória Wasm e Tier 2:**
    - Jamais expor `get_all_text()` ou `get_line()` sem teto aos plugins.
-   - Toda leitura de buffer pelos plugins deve usar exclusivamente `read_range(start, max_bytes <= 64 KiB)` com orçamento máximo de **4 MiB por invocação** e **bypass do LRU Page Cache** em arquivos Tier 2 (> 64 MiB).
+   - Toda leitura de buffer pelos plugins deve usar exclusivamente `read_range(start, max_bytes <= 64 KiB)` com orçamento máximo de **4 MiB por invocação** e **bypass do LRU Page Cache** em arquivos Tier 2 (> 8 MiB).
    - Reciclar `wasmi::Store`s para evitar retenção permanente de RAM pelo *high-water mark* da memória linear Wasm.
    - Aplicar obrigatoriamente `set_fuel` (orçamento determinístico de execução) e `StoreLimits` com teto de **16 MiB**.
 
@@ -346,13 +347,13 @@ Qualquer alteração na Fase 7 que quebre um dos 6 invariantes abaixo deve ser r
 1. **Histórico CoW Ilimitado, Spill AEAD e Proteção de Dados (`ADR-010`):**
    - `DeletedPayload::Inline(CompactString)` limita-se a **`<= 64 KiB`**; acima disso, `DeletedPayload::SnapshotSlice` compartilha **um único `Arc<BufferSnapshot>` por revisão** e contabiliza apenas `inline_bytes` exclusivos.
    - `ChangeSet::apply` delega automaticamente para `apply_bulk_single_pass` quando `H > 16` hunks; proibidos clones redundantes de `ChangeSet` em `Document::undo`/`redo` e `EditorCore::apply_undo_redo`.
-   - O orçamento de RAM do `History` (`DEFAULT_HISTORY_RAM_BUDGET = 64 MiB` ou dinâmico `max(64 MiB, 1.5 * doc_inline_bytes)`) **jamais** pode descartar silenciosamente `current.parent`: revisões frias transbordam assincronamente para o `BackingStore`.
+   - O orçamento de RAM do `History` (`DEFAULT_HISTORY_RAM_BUDGET = 16 MiB` ou dinâmico `max(16 MiB, 1.5 * doc_inline_bytes)`) **jamais** pode descartar silenciosamente `current.parent`: revisões frias transbordam assincronamente para o `BackingStore`.
    - `BackingStore` usa frames independentes de `64 KiB` com cabeçalho de **36 bytes** (`magic/flags 4 B + frame_id: u64 8 B + raw_len: u32 4 B + comp_len: u32 4 B + tag AEAD 16 B`), compressão **`lz4_flex >= 0.14.2`** (*early abort* `> 87,5%` → flag `RAW`) e criptografia **`XChaCha20-Poly1305`** com chave de 256 bits e `session_salt` efêmeros exclusivamente em RAM.
    - Criação de arquivo de spill segura pelo kernel: Linux `O_TMPFILE | O_RDWR` (`0o600`, validando `statfs` `f_type != TMPFS_MAGIC` para nunca despejar em `tmpfs`) com fallback `O_CREAT | O_EXCL | O_RDWR` (`0o600`) + `unlink()`; macOS `O_CREAT | O_EXCL | O_RDWR` (`0o600`) + `unlink()`; Windows `CreateFileW` (`FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE`, `dwShareMode = 0`).
-   - `Ctrl+Z` sobre revisão despejada reintroduz fatias diretamente como `LeafNode::FilePieces` decodificadas sob demanda pelo `LruPageCache` (16–32 MiB), garantindo Undo sub-milissegundo sem descompressão integral.
+   - `Ctrl+Z` sobre revisão despejada reintroduz fatias diretamente como `LeafNode::FilePieces` decodificadas sob demanda pelo `LruPageCache` (`8 MiB` padrão), garantindo Undo sub-milissegundo sem descompressão integral.
 
 2. **Promoção `[untitled]`, Crash-Recovery WAL Opt-in, `MarkTree` Undo e Rebind Imutável (`ADR-010`):**
-   - Buffers `[untitled]` acima de **`64 MiB`** de `inline_bytes` promovem automaticamente em background para arquivo temporário Tier 2 cifrado.
+   - Buffers `[untitled]` acima de **`8 MiB`** de `inline_bytes` promovem automaticamente em background para arquivo temporário Tier 2 cifrado.
    - Crash-Recovery WAL é separado do spill efêmero, estritamente configurável por `recovery.mode = "off" | "keychain" | "local_0600"` (`"off"` por padrão), com flush em lote coalescido a cada **1–2 s** no worker (**proibido `fsync` por tecla**) e validação Tier 2 por `(file_len, mtime_ns, inode/file_id)` + pré-hash **`BLAKE3`** dos primeiros e últimos `64 KiB`.
    - Undo na `MarkTree` registra apenas `SpanEntry` afetados por `splice` em contêiner inline de capacidade 4 nas camadas persistentes (`6` Fold, `7` Bookmark, `8..=31` plugins opt-in), com `MarkId` geracional (`index: u32, gen: u32`) preservando `size_of::<SpanEntry>() == 16` e `size_of::<MergedFold>() == 48`.
    - Cada `Tier2Storage` é imutável (`Arc<Tier2Storage>`): salvamento atômico constrói geração `G+1` já 100% indexada em passagem única; `History`/snapshots mantêm no máximo **1 geração pré-save viva** por documento (com fallback de fechamento temporário no Windows para FAT32/exFAT/SMB); temporários (incluindo `ReplaceAllStreamed`) usam guarda RAII acoplado ao `Arc<Tier2Storage>` (proibido vetor global `owned_temp_files`).

@@ -8,12 +8,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koda_core::{
-    Action, ClipboardPayload, CoreEffect, CoreKey, EditorConfig, EditorCore, InputEvent,
-    Modifiers,
+    Action, ClipboardPayload, CoreEffect, CoreKey, EditorConfig, EditorCore, InputEvent, Modifiers,
 };
 use koda_runtime::{
-    ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome,
-    CoalescedWaker, HostDirtyHint, SessionConfig, SessionDriver, UiHost, WorkerHub,
+    ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome, CoalescedWaker,
+    HostDirtyHint, SessionConfig, SessionDriver, UiHost, WorkerHub,
 };
 use koda_text::{MonospaceMeasurer, TextBuffer};
 
@@ -92,7 +91,10 @@ impl TuiHost {
         }
         if let Some(doc_id) = editor.workspace().active_document_id()
             && let Some(doc) = editor.workspace().document(doc_id)
-            && matches!(doc.indexing_state(), koda_core::Tier2IndexingState::Complete)
+            && matches!(
+                doc.indexing_state(),
+                koda_core::Tier2IndexingState::Complete
+            )
         {
             self.indexing_metric_emitted = true;
             let elapsed_ms = self.app_start.elapsed().as_secs_f64() * 1000.0;
@@ -416,15 +418,15 @@ impl TuiApp {
             return Ok(WriteStatus::Ok);
         }
         let mut status = WriteStatus::Ok;
-        self.session
-            .host_mut()
-            .clipboard
-            .write_pending_with(&mut self.clipboard_scratch, |packet| {
+        self.session.host_mut().clipboard.write_pending_with(
+            &mut self.clipboard_scratch,
+            |packet| {
                 if status == WriteStatus::Ok {
                     status = backend.write_resilient(packet)?;
                 }
                 Ok::<(), io::Error>(())
-            })?;
+            },
+        )?;
         if self.clipboard_scratch.capacity() > 64 * 1024 {
             self.clipboard_scratch.clear();
             self.clipboard_scratch.shrink_to(4096);
@@ -477,10 +479,14 @@ impl TuiApp {
             None
         };
 
-        [self.translator.next_deadline(), self.session.next_shared_deadline(), blink_due]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.translator.next_deadline(),
+            self.session.next_shared_deadline(),
+            blink_due,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn process_due_timers(&mut self, now: Instant) {
@@ -728,7 +734,15 @@ mod tests {
         assert!(app.next_deadline().is_none());
 
         let doc_id = app.editor().workspace().active_document_id().unwrap();
-        assert_eq!(app.editor().workspace().document(doc_id).unwrap().buffer().to_string(), "hello world\n");
+        assert_eq!(
+            app.editor()
+                .workspace()
+                .document(doc_id)
+                .unwrap()
+                .buffer()
+                .to_string(),
+            "hello world\n"
+        );
 
         // Bracketed Paste + passo 1: insere texto atomicamente e rende frame DECSET 2026.
         backend.push_event(Event::Paste("koda ".into()));
@@ -741,7 +755,15 @@ mod tests {
         backend.push_event(Event::FocusIn);
         backend.push_event(Event::FocusOut);
         assert!(app.step(&mut backend).unwrap());
-        assert_eq!(app.editor().workspace().document(doc_id).unwrap().buffer().to_string(), "hello world\n");
+        assert_eq!(
+            app.editor()
+                .workspace()
+                .document(doc_id)
+                .unwrap()
+                .buffer()
+                .to_string(),
+            "hello world\n"
+        );
         assert!(app.next_deadline().is_none());
 
         let out = String::from_utf8_lossy(&backend.written);

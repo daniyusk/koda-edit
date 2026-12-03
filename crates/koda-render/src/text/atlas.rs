@@ -229,7 +229,11 @@ impl AtlasPlane {
         Some(cached)
     }
 
-    fn try_allocate_any_region(&mut self, req_w: u32, req_h: u32) -> Option<(u8, etagere::Allocation, (u32, u32))> {
+    fn try_allocate_any_region(
+        &mut self,
+        req_w: u32,
+        req_h: u32,
+    ) -> Option<(u8, etagere::Allocation, (u32, u32))> {
         let req_size = size2(req_w as i32, req_h as i32);
         for (idx, region) in self.regions.iter_mut().enumerate() {
             if let Some(alloc) = region.allocator.allocate(req_size) {
@@ -309,7 +313,10 @@ impl AtlasPlane {
             self.regions.push(AtlasRegion {
                 origin_x: 0,
                 origin_y: 0,
-                allocator: AtlasAllocator::new(size2(self.current_dim as i32, self.current_dim as i32)),
+                allocator: AtlasAllocator::new(size2(
+                    self.current_dim as i32,
+                    self.current_dim as i32,
+                )),
             });
             self.evictions = self.evictions.saturating_add(evicted);
             return self.try_allocate_any_region(req_w, req_h);
@@ -362,7 +369,11 @@ impl GlyphAtlas {
     /// Cria um [`GlyphAtlas`] com plano monocromático `512×512` e plano colorido *lazy* (`None`).
     pub fn new() -> Self {
         Self {
-            mono: AtlasPlane::new(AtlasTarget::Mono, MONO_ATLAS_INITIAL_DIM, MONO_ATLAS_MAX_DIM),
+            mono: AtlasPlane::new(
+                AtlasTarget::Mono,
+                MONO_ATLAS_INITIAL_DIM,
+                MONO_ATLAS_MAX_DIM,
+            ),
             color: None,
             frame_id: 1,
             access_seq: 0,
@@ -521,7 +532,9 @@ mod tests {
         assert_eq!(atlas.color_dimension(), None);
 
         let mut backend = NullBackend::default();
-        let flushed = atlas.flush_to_backend(&mut backend).expect("flush succeeds");
+        let flushed = atlas
+            .flush_to_backend(&mut backend)
+            .expect("flush succeeds");
         assert!(flushed > 0);
         assert_eq!(atlas.pending_patch_count(), 0);
     }

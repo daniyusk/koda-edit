@@ -58,8 +58,10 @@ pub use storage::{
     SpillStreamReader, TempFileGuard, TextChunk, Tier2Storage,
 };
 pub use tree::{
-    ByteOffset, Chunks, FILE_PIECE_BYTES, FilePiece, PieceSummary, Point, PointUtf16,
-    TIER2_THRESHOLD_BYTES, TextBuffer, TextSummary, TryChunks,
+    ADAPTIVE_PIECE_1MIB_THRESHOLD, ADAPTIVE_PIECE_4MIB_THRESHOLD, ByteOffset, Chunks,
+    FILE_PIECE_BYTES, FILE_PIECE_LARGE_BYTES, FILE_PIECE_MEDIUM_BYTES, FilePiece, PieceSummary,
+    Point, PointUtf16, TIER2_THRESHOLD_BYTES, TextBuffer, TextSummary, TryChunks,
+    adaptive_piece_bytes,
 };
 pub use unicode::{
     next_grapheme_boundary, prev_grapheme_boundary, try_next_grapheme_boundary,

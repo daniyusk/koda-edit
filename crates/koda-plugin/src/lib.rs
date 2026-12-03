@@ -45,6 +45,12 @@ pub use capability::{
 pub use diff::{
     INTRA_HUNK_REFINE_MAX_BYTES, compute_minimal_edits, edits_to_changeset, filter_edits_to_range,
 };
+pub use format::{
+    DEFAULT_MANUAL_FORMAT_TIMEOUT_MS, DEFAULT_MAX_FORMAT_BYTES, DEFAULT_MAX_FORMAT_LINE_BYTES,
+    DEFAULT_ON_SAVE_FORMAT_TIMEOUT_MS, FormatError, FormatOutcome, FormatRunOptions,
+    MAX_FORMATTER_STDERR_BYTES, refine_lsp_text_edits, run_cli_formatter,
+    validate_formatter_security,
+};
 #[cfg(feature = "script-luau")]
 pub use luau::{
     DEFAULT_LUAU_IDLE_TIMEOUT, DEFAULT_LUAU_MEMORY_LIMIT_BYTES, LUAU_RECYCLE_MEMORY_BYTES,
@@ -66,12 +72,6 @@ pub use stdio::{
 pub use wasm::{
     DEFAULT_MODULE_CACHE_CAPACITY, DEFAULT_STORE_IDLE_TIMEOUT, MAX_WASM_TABLE_ELEMENTS,
     WasmCommandOutput, WasmCommandRequest, WasmPluginError, WasmPluginRuntime,
-};
-pub use format::{
-    DEFAULT_MANUAL_FORMAT_TIMEOUT_MS, DEFAULT_MAX_FORMAT_BYTES, DEFAULT_MAX_FORMAT_LINE_BYTES,
-    DEFAULT_ON_SAVE_FORMAT_TIMEOUT_MS, FormatError, FormatOutcome, FormatRunOptions,
-    MAX_FORMATTER_STDERR_BYTES, refine_lsp_text_edits, run_cli_formatter,
-    validate_formatter_security,
 };
 
 pub use manifest::{

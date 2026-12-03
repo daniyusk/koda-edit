@@ -36,7 +36,7 @@ use super::search_worker::{SearchJob, run_search_worker};
 use super::spill_worker::{SpillJob, run_spill_worker};
 #[cfg(feature = "syntax")]
 use super::syntax_worker::{SyntaxJob, run_syntax_worker};
-use super::wal::{WalJob, WalKeyStore, default_wal_dir, OsWalKeyStore, run_wal_worker};
+use super::wal::{OsWalKeyStore, WalJob, WalKeyStore, default_wal_dir, run_wal_worker};
 use super::watcher_worker::{SelfSaveMap, SharedLazyTx, WatcherCmd, run_watcher_thread};
 use super::workspace_edit_worker::{WorkspaceEditJob, run_workspace_edit_worker};
 
@@ -370,11 +370,23 @@ impl WorkerHub {
     }
 
     pub(super) fn send_spill(&self, job: SpillJob) {
-        self.send_simple(&self.spill_slot, job, true, "koda-spill-worker", run_spill_worker);
+        self.send_simple(
+            &self.spill_slot,
+            job,
+            true,
+            "koda-spill-worker",
+            run_spill_worker,
+        );
     }
 
     pub(super) fn send_format(&self, job: FormatJob) {
-        self.send_simple(&self.format_slot, job, true, "koda-format-worker", run_format_worker);
+        self.send_simple(
+            &self.format_slot,
+            job,
+            true,
+            "koda-format-worker",
+            run_format_worker,
+        );
     }
 
     pub(super) fn send_ws_edit(&self, job: WorkspaceEditJob, spawn_if_needed: bool) {
@@ -593,7 +605,9 @@ impl WorkerHub {
         let wake = self.wake.clone();
         let was_unspawned = state.slot.tx.is_none();
         let pending_root = was_unspawned.then(|| state.pending_root.take()).flatten();
-        let pending_servers = was_unspawned.then(|| state.pending_servers.take()).flatten();
+        let pending_servers = was_unspawned
+            .then(|| state.pending_servers.take())
+            .flatten();
         let pending_trust = was_unspawned.then(|| state.pending_trust.take()).flatten();
         if let Some(tx) = state.slot.ensure_spawned(|| {
             let (tx, rx) = unbounded::<LspJob>();
@@ -739,13 +753,25 @@ impl WorkerHub {
                 s.handle.take()
             }),
             #[cfg(feature = "syntax")]
-            shutdown_mapped_slot(&self.syntax_slot, |s| &mut s.slot, Some(SyntaxJob::Shutdown)),
-            shutdown_mapped_slot(&self.picker_slot, |s| &mut s.slot, Some(PickerJob::Shutdown)),
+            shutdown_mapped_slot(
+                &self.syntax_slot,
+                |s| &mut s.slot,
+                Some(SyntaxJob::Shutdown),
+            ),
+            shutdown_mapped_slot(
+                &self.picker_slot,
+                |s| &mut s.slot,
+                Some(PickerJob::Shutdown),
+            ),
             #[cfg(feature = "lsp")]
             shutdown_mapped_slot(&self.lsp_slot, |s| &mut s.slot, Some(LspJob::Shutdown)),
             shutdown_slot(&self.ws_edit_slot, WorkspaceEditJob::Shutdown),
             shutdown_slot(&self.format_slot, FormatJob::Shutdown),
-            shutdown_mapped_slot(&self.plugin_slot, |s| &mut s.slot, Some(PluginJob::Shutdown)),
+            shutdown_mapped_slot(
+                &self.plugin_slot,
+                |s| &mut s.slot,
+                Some(PluginJob::Shutdown),
+            ),
             #[cfg(feature = "git")]
             shutdown_mapped_slot(&self.git_slot, |s| &mut s.slot, Some(GitJob::Shutdown)),
             shutdown_slot(&self.file_tree_slot, FileTreeJob::Shutdown),

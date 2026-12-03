@@ -179,9 +179,8 @@ impl core::fmt::Debug for LoadedFont {
 impl LoadedFont {
     fn from_blob(blob: Blob<u8>, face_index: u32) -> Option<Self> {
         let skrifa_ref = SkrifaFontRef::from_index(blob.data(), face_index).ok()?;
-        let has_color_tables = skrifa_ref.colr().is_ok()
-            || skrifa_ref.cbdt().is_ok()
-            || skrifa_ref.sbix().is_ok();
+        let has_color_tables =
+            skrifa_ref.colr().is_ok() || skrifa_ref.cbdt().is_ok() || skrifa_ref.sbix().is_ok();
         let units_per_em = skrifa_ref
             .head()
             .map(|h| h.units_per_em())
@@ -488,17 +487,22 @@ impl FontManager {
 
         let script = char_to_fontique_script(ch);
         let fallback_key = FallbackKey::new(script, self.locale.as_ref());
-        self.query_fallback_for_char(ch, variation_selector, style, fallback_key, prefer_monochrome)
-            .or_else(|| self.primary_font(style))
+        self.query_fallback_for_char(
+            ch,
+            variation_selector,
+            style,
+            fallback_key,
+            prefer_monochrome,
+        )
+        .or_else(|| self.primary_font(style))
     }
 
     fn query_primary_font(&mut self, style: FontStyleKey) -> Option<FontId> {
         let mut chosen: Option<(Blob<u8>, u32)> = None;
         {
             let mut query = self.collection.query(&mut self.source_cache);
-            let mut families: Vec<QueryFamily<'_>> = Vec::with_capacity(
-                self.registered_families.len() + self.config.families.len() + 2,
-            );
+            let mut families: Vec<QueryFamily<'_>> =
+                Vec::with_capacity(self.registered_families.len() + self.config.families.len() + 2);
             for &id in &self.registered_families {
                 families.push(QueryFamily::Id(id));
             }
@@ -581,9 +585,8 @@ impl FontManager {
         let mut secondary: Option<(Blob<u8>, u32)> = None;
         {
             let mut query = self.collection.query(&mut self.source_cache);
-            let mut families: Vec<QueryFamily<'_>> = Vec::with_capacity(
-                self.registered_families.len() + self.config.families.len() + 3,
-            );
+            let mut families: Vec<QueryFamily<'_>> =
+                Vec::with_capacity(self.registered_families.len() + self.config.families.len() + 3);
             for &id in &self.registered_families {
                 families.push(QueryFamily::Id(id));
             }
@@ -717,11 +720,9 @@ fn skrifa_supports(font: &SkrifaFontRef<'_>, ch: char, variation_selector: Optio
 pub(crate) fn char_to_fontique_script(ch: char) -> Script {
     let cp = ch as u32;
     let tag: [u8; 4] = match cp {
-        0x0041..=0x007A
-        | 0x00C0..=0x024F
-        | 0x1E00..=0x1EFF
-        | 0x2C60..=0x2C7F
-        | 0xA720..=0xA7FF => *b"Latn",
+        0x0041..=0x007A | 0x00C0..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF => {
+            *b"Latn"
+        }
         0x0370..=0x03FF | 0x1F00..=0x1FFF => *b"Grek",
         0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => *b"Cyrl",
         0x0530..=0x058F => *b"Armn",

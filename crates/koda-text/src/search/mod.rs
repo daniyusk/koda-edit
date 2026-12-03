@@ -32,6 +32,7 @@ use regex_cursor::{Cursor, Input};
 
 use crate::edit::{ChangeSet, ChangeSetBuilder};
 use crate::layout::BufferSnapshot;
+use crate::storage::reader::PositionalReader;
 use crate::storage::{FileId, Tier2Storage};
 use crate::tree::node::FilePiece;
 use crate::tree::rope::{CursorSegment, LeafCursor};
@@ -42,6 +43,10 @@ pub const SEARCH_RING_SLOTS: usize = 4;
 
 /// Tamanho de cada slot do anel privado Tier 2 (64 KiB; total fixo = 256 KiB).
 pub const SEARCH_RING_SLOT_BYTES: usize = 64 * 1024;
+
+/// Passo nominal das sub-janelas canônicas de peças `> 64 KiB` no [`KodaSearchCursor`],
+/// reservando 4 bytes de folga para alinhamento UTF-8 sem nunca exceder [`SEARCH_RING_SLOT_BYTES`].
+const SEARCH_SUB_WINDOW_STRIDE: usize = SEARCH_RING_SLOT_BYTES - 4;
 
 /// Ocorrência encontrada pela busca, compacta e alinhada em exatamente **16 bytes**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -348,7 +353,12 @@ impl SearchQuery {
         options: SearchOptions,
         cancel: SearchCancel<'_>,
     ) -> Result<SearchOutcome, SearchError> {
-        self.search_range(buffer, ByteOffset::ZERO..ByteOffset(buffer.len()), options, cancel)
+        self.search_range(
+            buffer,
+            ByteOffset::ZERO..ByteOffset(buffer.len()),
+            options,
+            cancel,
+        )
     }
 
     /// Executa busca completa sobre um [`BufferSnapshot`] imutável (ideal para thread worker).
@@ -398,9 +408,7 @@ impl SearchQuery {
             CompiledQuery::LiteralAsciiFold(finder) => {
                 search_literal_range(buffer, finder, true, byte_range, options, cancel)
             }
-            CompiledQuery::Regex(re) => {
-                search_regex_range(buffer, re, byte_range, options, cancel)
-            }
+            CompiledQuery::Regex(re) => search_regex_range(buffer, re, byte_range, options, cancel),
         }
     }
 
@@ -422,7 +430,23 @@ fn escape_regex_literal(s: &str) -> String {
     for ch in s.chars() {
         if matches!(
             ch,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~'
+            '\\' | '.'
+                | '+'
+                | '*'
+                | '?'
+                | '('
+                | ')'
+                | '|'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '^'
+                | '$'
+                | '#'
+                | '&'
+                | '-'
+                | '~'
         ) {
             out.push('\\');
         }
@@ -475,23 +499,30 @@ impl Tier2SearchRing {
         &self.buf[base..base + len]
     }
 
-    /// Carrega `piece` no anel privado (ou reaproveita hit de um dos 4 slots),
-    /// retornando o índice do slot residente. Nunca acessa o `LruPageCache`.
-    fn load_piece(&mut self, storage: &Tier2Storage, piece: FilePiece) -> io::Result<usize> {
-        let len = piece.len();
+    /// Carrega a faixa `[file_offset .. file_offset + byte_len)` (`<= 64 KiB`) no
+    /// anel privado (ou reaproveita hit de um dos 4 slots), retornando o índice do
+    /// slot residente. Nunca acessa o `LruPageCache`.
+    fn load_span(
+        &mut self,
+        storage: &Tier2Storage,
+        file_id: FileId,
+        file_offset: u64,
+        byte_len: u32,
+    ) -> io::Result<usize> {
+        let len = byte_len as usize;
         if len > SEARCH_RING_SLOT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "FilePiece excede capacidade do slot do anel de busca ({len} > {SEARCH_RING_SLOT_BYTES})"
+                    "sub-janela Tier 2 excede capacidade do slot do anel de busca ({len} > {SEARCH_RING_SLOT_BYTES})"
                 ),
             ));
         }
 
         let key = RingChunkKey {
-            file_id: FileId(piece.file_id),
-            file_offset: piece.file_offset,
-            byte_len: piece.byte_len,
+            file_id,
+            file_offset,
+            byte_len,
         };
 
         self.tick = self.tick.wrapping_add(1);
@@ -529,6 +560,81 @@ impl Tier2SearchRing {
     }
 }
 
+/// Calcula o maior prefixo de `bytes` que termina em fronteira completa de escalar UTF-8.
+#[inline]
+fn floor_complete_utf8_bytes(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut start = len - 1;
+    let floor = len.saturating_sub(4);
+    while start > floor && (bytes[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    let lead = bytes[start];
+    let width = if lead < 0x80 {
+        1
+    } else if (lead & 0xE0) == 0xC0 {
+        2
+    } else if (lead & 0xF0) == 0xE0 {
+        3
+    } else if (lead & 0xF8) == 0xF0 {
+        4
+    } else {
+        return start;
+    };
+    if start + width <= len { len } else { start }
+}
+
+/// Índice da última sub-janela canônica `<= 64 KiB` dentro de uma peça de `piece_len` bytes.
+#[inline]
+const fn last_piece_sub_idx(piece_len: usize) -> usize {
+    if piece_len <= SEARCH_RING_SLOT_BYTES {
+        0
+    } else {
+        (piece_len - 1) / SEARCH_SUB_WINDOW_STRIDE
+    }
+}
+
+/// Calcula a fronteira canônica UTF-8 `B(sub_idx)` dentro de `piece` via leitura
+/// posicional direta (sem tocar no `LruPageCache`).
+///
+/// Para peças `<= 64 KiB`, não executa nenhum I/O (retorna `0` ou `piece.len()`).
+/// Para peças `> 64 KiB`, garante:
+/// - `B(k)` sempre cai em fronteira válida de escalar UTF-8;
+/// - `1 <= B(k + 1) - B(k) <= SEARCH_RING_SLOT_BYTES` para toda sub-janela;
+/// - particionamento determinístico idêntico em `advance` e `backtrack` (hits no anel).
+fn canonical_piece_boundary(
+    reader: &dyn PositionalReader,
+    piece: FilePiece,
+    sub_idx: usize,
+) -> io::Result<usize> {
+    let piece_len = piece.len();
+    if piece_len <= SEARCH_RING_SLOT_BYTES {
+        return Ok(if sub_idx == 0 { 0 } else { piece_len });
+    }
+    let raw = sub_idx.saturating_mul(SEARCH_SUB_WINDOW_STRIDE);
+    if raw == 0 {
+        return Ok(0);
+    }
+    if raw >= piece_len {
+        return Ok(piece_len);
+    }
+    let probe_start = raw.saturating_sub(3);
+    let probe_len = raw - probe_start + 1;
+    let mut tmp = [0u8; 4];
+    reader.read_exact_at(
+        piece.file_offset + probe_start as u64,
+        &mut tmp[..probe_len],
+    )?;
+    let mut pos = raw;
+    while pos > probe_start && (tmp[pos - probe_start] & 0xC0) == 0x80 {
+        pos -= 1;
+    }
+    Ok(pos)
+}
+
 /// Lê `range` de `buffer` usando `ring` no Tier 2 (bypass do LRU) e anexa em `out`.
 fn read_range_bypass_lru(
     buffer: &TextBuffer,
@@ -543,31 +649,58 @@ fn read_range_bypass_lru(
     let mut pos = range.start;
 
     while pos < range.end {
-        let (seg, chunk_start) = cursor.current_segment();
-        let bytes: &[u8] = match seg {
-            CursorSegment::Inline(b) => b,
+        let (seg, seg_start) = cursor.current_segment();
+        match seg {
+            CursorSegment::Inline(bytes) => {
+                let seg_end = seg_start + bytes.len();
+                let slice_start = pos - seg_start;
+                let slice_end = range.end.min(seg_end) - seg_start;
+                let text = core::str::from_utf8(&bytes[slice_start..slice_end]).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("UTF-8 inválido ao expandir captura Tier 1: {e}"),
+                    )
+                })?;
+                out.push_str(text);
+                pos = range.end.min(seg_end);
+                if pos < range.end && !cursor.step_forward() {
+                    break;
+                }
+            }
             CursorSegment::FilePiece(piece) => {
                 let storage = buffer
                     .storage()
                     .ok_or_else(|| io::Error::other("Tier2Storage ausente ao ler FilePiece"))?;
                 let ring_ref = ring.get_or_insert_with(Tier2SearchRing::new);
-                let slot = ring_ref.load_piece(storage, piece)?;
-                ring_ref.slot_slice(slot)
+                let piece_end = seg_start + piece.len();
+                let target_end = range.end.min(piece_end);
+                let local_start = pos - seg_start;
+                let rem = target_end - pos;
+                let take = rem.min(SEARCH_RING_SLOT_BYTES);
+                let slot = ring_ref.load_span(
+                    storage,
+                    FileId(piece.file_id),
+                    piece.file_offset + local_start as u64,
+                    take as u32,
+                )?;
+                let raw = ring_ref.slot_slice(slot);
+                let safe_len = if take < rem {
+                    floor_complete_utf8_bytes(raw)
+                } else {
+                    raw.len()
+                };
+                let text = core::str::from_utf8(&raw[..safe_len]).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("UTF-8 inválido ao expandir captura Tier 2: {e}"),
+                    )
+                })?;
+                out.push_str(text);
+                pos += safe_len;
+                if pos == piece_end && pos < range.end && !cursor.step_forward() {
+                    break;
+                }
             }
-        };
-        let chunk_end = chunk_start + bytes.len();
-        let slice_start = pos - chunk_start;
-        let slice_end = range.end.min(chunk_end) - chunk_start;
-        let text = core::str::from_utf8(&bytes[slice_start..slice_end]).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("UTF-8 inválido ao expandir captura Tier 2: {e}"),
-            )
-        })?;
-        out.push_str(text);
-        pos = range.end.min(chunk_end);
-        if pos < range.end && !cursor.step_forward() {
-            break;
         }
     }
     Ok(())
@@ -605,24 +738,35 @@ fn search_literal_range(
             return Ok(outcome);
         }
 
-        let (seg, chunk_start) = cursor.current_segment();
-        let raw_chunk: &[u8] = match seg {
-            CursorSegment::Inline(b) => b,
+        let (seg, seg_start) = cursor.current_segment();
+        let (raw_slice, seg_end): (&[u8], usize) = match seg {
+            CursorSegment::Inline(b) => {
+                let end = seg_start + b.len();
+                let local_start = pos - seg_start;
+                let local_end = range.end.min(end) - seg_start;
+                (&b[local_start..local_end], end)
+            }
             CursorSegment::FilePiece(piece) => {
-                let storage = buffer
-                    .storage()
-                    .ok_or_else(|| io::Error::other("Tier2Storage ausente durante busca literal"))?;
+                let storage = buffer.storage().ok_or_else(|| {
+                    io::Error::other("Tier2Storage ausente durante busca literal")
+                })?;
                 let ring_ref = ring.get_or_insert_with(Tier2SearchRing::new);
-                let slot = ring_ref.load_piece(storage, piece)?;
-                ring_ref.slot_slice(slot)
+                let end = seg_start + piece.len();
+                let local_start = pos - seg_start;
+                let rem = range.end.min(end) - pos;
+                let take = rem.min(SEARCH_RING_SLOT_BYTES);
+                let slot = ring_ref.load_span(
+                    storage,
+                    FileId(piece.file_id),
+                    piece.file_offset + local_start as u64,
+                    take as u32,
+                )?;
+                (ring_ref.slot_slice(slot), end)
             }
         };
 
-        let chunk_end = chunk_start + raw_chunk.len();
-        let local_start = pos - chunk_start;
-        let local_end = range.end.min(chunk_end) - chunk_start;
-        let raw_slice = &raw_chunk[local_start..local_end];
         let slice_abs_start = pos;
+        let slice_len = raw_slice.len();
 
         let hay: &[u8] = if ascii_fold {
             fold_scratch.clear();
@@ -691,8 +835,8 @@ fn search_literal_range(
             }
         }
 
-        pos = range.end.min(chunk_end);
-        if pos < range.end && !cursor.step_forward() {
+        pos += slice_len;
+        if pos == seg_end && pos < range.end && !cursor.step_forward() {
             break;
         }
     }
@@ -765,6 +909,9 @@ pub struct KodaSearchCursor<'a> {
     ring: Option<Tier2SearchRing>,
     current_inline: &'a [u8],
     active_slot: Option<usize>,
+    sub_idx: usize,
+    sub_start: usize,
+    sub_end: usize,
     current_offset: usize,
     total_len: usize,
     cancel: SearchCancel<'a>,
@@ -803,6 +950,9 @@ impl<'a> KodaSearchCursor<'a> {
                 ring: None,
                 current_inline: &[],
                 active_slot: None,
+                sub_idx: 0,
+                sub_start: 0,
+                sub_end: 0,
                 current_offset: 0,
                 total_len: 0,
                 cancel,
@@ -820,6 +970,9 @@ impl<'a> KodaSearchCursor<'a> {
             ring: None,
             current_inline: &[],
             active_slot: None,
+            sub_idx: 0,
+            sub_start: 0,
+            sub_end: 0,
             current_offset: 0,
             total_len,
             cancel,
@@ -827,7 +980,7 @@ impl<'a> KodaSearchCursor<'a> {
             local_io_error: None,
             local_cancelled: false,
         };
-        this.load_current_chunk()?;
+        this.load_subwindow_containing(probe)?;
         Ok(this)
     }
 
@@ -861,35 +1014,109 @@ impl<'a> KodaSearchCursor<'a> {
     fn has_aborted(&self) -> bool {
         self.local_cancelled
             || self.local_io_error.is_some()
-            || self
-                .sink
-                .is_some_and(|s| s.has_error() || s.is_cancelled())
+            || self.sink.is_some_and(|s| s.has_error() || s.is_cancelled())
     }
 
-    fn load_current_chunk(&mut self) -> io::Result<()> {
+    fn load_subwindow_containing(&mut self, abs_probe: usize) -> io::Result<()> {
         let Some(ref cursor) = self.cursor else {
             self.current_inline = &[];
             self.active_slot = None;
+            self.sub_idx = 0;
+            self.sub_start = 0;
+            self.sub_end = 0;
             self.current_offset = 0;
             return Ok(());
         };
-        let (seg, chunk_start) = cursor.current_segment();
+        let (seg, seg_start) = cursor.current_segment();
         match seg {
             CursorSegment::Inline(bytes) => {
                 self.current_inline = bytes;
                 self.active_slot = None;
-                self.current_offset = chunk_start;
+                self.sub_idx = 0;
+                self.sub_start = 0;
+                self.sub_end = bytes.len();
+                self.current_offset = seg_start;
                 Ok(())
             }
             CursorSegment::FilePiece(piece) => {
-                let storage = self.buffer.storage().ok_or_else(|| {
-                    io::Error::other("Tier2Storage ausente em KodaSearchCursor")
-                })?;
+                let storage = self
+                    .buffer
+                    .storage()
+                    .ok_or_else(|| io::Error::other("Tier2Storage ausente em KodaSearchCursor"))?;
+                let local_probe = abs_probe.saturating_sub(seg_start);
+                let mut sub_idx = if piece.len() <= SEARCH_RING_SLOT_BYTES {
+                    0
+                } else {
+                    local_probe / SEARCH_SUB_WINDOW_STRIDE
+                };
+                let reader = storage.get_reader(FileId(piece.file_id))?;
+                let mut s0 = canonical_piece_boundary(reader.as_ref(), piece, sub_idx)?;
+                let mut s1 = canonical_piece_boundary(reader.as_ref(), piece, sub_idx + 1)?;
+                if local_probe >= s1 && s1 < piece.len() {
+                    sub_idx += 1;
+                    s0 = s1;
+                    s1 = canonical_piece_boundary(reader.as_ref(), piece, sub_idx + 1)?;
+                }
                 let ring = self.ring.get_or_insert_with(Tier2SearchRing::new);
-                let slot = ring.load_piece(storage, piece)?;
+                let slot = ring.load_span(
+                    storage,
+                    FileId(piece.file_id),
+                    piece.file_offset + s0 as u64,
+                    (s1 - s0) as u32,
+                )?;
                 self.current_inline = &[];
                 self.active_slot = Some(slot);
-                self.current_offset = chunk_start;
+                self.sub_idx = sub_idx;
+                self.sub_start = s0;
+                self.sub_end = s1;
+                self.current_offset = seg_start + s0;
+                Ok(())
+            }
+        }
+    }
+
+    fn load_current_subwindow(&mut self, sub_idx: usize) -> io::Result<()> {
+        let Some(ref cursor) = self.cursor else {
+            self.current_inline = &[];
+            self.active_slot = None;
+            self.sub_idx = 0;
+            self.sub_start = 0;
+            self.sub_end = 0;
+            self.current_offset = 0;
+            return Ok(());
+        };
+        let (seg, seg_start) = cursor.current_segment();
+        match seg {
+            CursorSegment::Inline(bytes) => {
+                self.current_inline = bytes;
+                self.active_slot = None;
+                self.sub_idx = 0;
+                self.sub_start = 0;
+                self.sub_end = bytes.len();
+                self.current_offset = seg_start;
+                Ok(())
+            }
+            CursorSegment::FilePiece(piece) => {
+                let storage = self
+                    .buffer
+                    .storage()
+                    .ok_or_else(|| io::Error::other("Tier2Storage ausente em KodaSearchCursor"))?;
+                let reader = storage.get_reader(FileId(piece.file_id))?;
+                let s0 = canonical_piece_boundary(reader.as_ref(), piece, sub_idx)?;
+                let s1 = canonical_piece_boundary(reader.as_ref(), piece, sub_idx + 1)?;
+                let ring = self.ring.get_or_insert_with(Tier2SearchRing::new);
+                let slot = ring.load_span(
+                    storage,
+                    FileId(piece.file_id),
+                    piece.file_offset + s0 as u64,
+                    (s1 - s0) as u32,
+                )?;
+                self.current_inline = &[];
+                self.active_slot = Some(slot);
+                self.sub_idx = sub_idx;
+                self.sub_start = s0;
+                self.sub_end = s1;
+                self.current_offset = seg_start + s0;
                 Ok(())
             }
         }
@@ -920,6 +1147,21 @@ impl Cursor for KodaSearchCursor<'_> {
             return false;
         }
 
+        // Fast-path: próxima sub-janela canônica <= 64 KiB dentro da mesma FilePiece.
+        if let Some(ref c) = self.cursor
+            && let (CursorSegment::FilePiece(piece), _) = c.current_segment()
+            && self.sub_end < piece.len()
+        {
+            let next_sub = self.sub_idx + 1;
+            return match self.load_current_subwindow(next_sub) {
+                Ok(()) => true,
+                Err(err) => {
+                    self.record_error(err);
+                    false
+                }
+            };
+        }
+
         let stepped = match self.cursor.as_mut() {
             Some(c) => c.step_forward(),
             None => false,
@@ -928,7 +1170,7 @@ impl Cursor for KodaSearchCursor<'_> {
             return false;
         }
 
-        match self.load_current_chunk() {
+        match self.load_current_subwindow(0) {
             Ok(()) => true,
             Err(err) => {
                 if let Some(c) = self.cursor.as_mut() {
@@ -955,6 +1197,19 @@ impl Cursor for KodaSearchCursor<'_> {
             return false;
         }
 
+        // Fast-path: sub-janela canônica anterior <= 64 KiB dentro da mesma FilePiece.
+        if self.sub_start > 0 {
+            let prev_sub = self.sub_idx - 1;
+            return match self.load_current_subwindow(prev_sub) {
+                Ok(()) => true,
+                Err(err) => {
+                    self.record_error(err);
+                    self.current_offset = 0;
+                    false
+                }
+            };
+        }
+
         let stepped = match self.cursor.as_mut() {
             Some(c) => c.step_backward(),
             None => false,
@@ -964,7 +1219,11 @@ impl Cursor for KodaSearchCursor<'_> {
             return false;
         }
 
-        match self.load_current_chunk() {
+        let target_sub = match self.cursor.as_ref().map(LeafCursor::current_segment) {
+            Some((CursorSegment::FilePiece(piece), _)) => last_piece_sub_idx(piece.len()),
+            _ => 0,
+        };
+        match self.load_current_subwindow(target_sub) {
             Ok(()) => true,
             Err(err) => {
                 self.record_error(err);
@@ -1497,26 +1756,36 @@ fn write_range_bypass_lru<W: io::Write>(
         if cancel.is_cancelled() {
             break;
         }
-        let (seg, chunk_start) = cursor.current_segment();
-        let bytes: &[u8] = match seg {
-            CursorSegment::Inline(b) => b,
+        let (seg, seg_start) = cursor.current_segment();
+        let (slice, seg_end): (&[u8], usize) = match seg {
+            CursorSegment::Inline(b) => {
+                let end = seg_start + b.len();
+                let slice_start = pos - seg_start;
+                let slice_end = range.end.min(end) - seg_start;
+                (&b[slice_start..slice_end], end)
+            }
             CursorSegment::FilePiece(piece) => {
                 let storage = buffer
                     .storage()
                     .ok_or_else(|| io::Error::other("Tier2Storage ausente ao copiar FilePiece"))?;
                 let ring_ref = ring.get_or_insert_with(Tier2SearchRing::new);
-                let slot = ring_ref.load_piece(storage, piece)?;
-                ring_ref.slot_slice(slot)
+                let end = seg_start + piece.len();
+                let local_start = pos - seg_start;
+                let rem = range.end.min(end) - pos;
+                let take = rem.min(SEARCH_RING_SLOT_BYTES);
+                let slot = ring_ref.load_span(
+                    storage,
+                    FileId(piece.file_id),
+                    piece.file_offset + local_start as u64,
+                    take as u32,
+                )?;
+                (ring_ref.slot_slice(slot), end)
             }
         };
-        let chunk_end = chunk_start + bytes.len();
-        let slice_start = pos - chunk_start;
-        let slice_end = range.end.min(chunk_end) - chunk_start;
-        let slice = &bytes[slice_start..slice_end];
         writer.write_all(slice)?;
         written = written.saturating_add(slice.len() as u64);
-        pos = range.end.min(chunk_end);
-        if pos < range.end && !cursor.step_forward() {
+        pos += slice.len();
+        if pos == seg_end && pos < range.end && !cursor.step_forward() {
             break;
         }
     }
@@ -1567,22 +1836,33 @@ fn stream_literal_replace_to_writer<W: io::Write>(
             });
         }
 
-        let (seg, chunk_start) = cursor.current_segment();
-        let raw_chunk: &[u8] = match seg {
-            CursorSegment::Inline(b) => b,
+        let (seg, seg_start) = cursor.current_segment();
+        let (raw_slice, seg_end): (&[u8], usize) = match seg {
+            CursorSegment::Inline(b) => {
+                let end = seg_start + b.len();
+                let local_start = pos - seg_start;
+                (&b[local_start..], end)
+            }
             CursorSegment::FilePiece(piece) => {
                 let storage = buffer.storage().ok_or_else(|| {
                     io::Error::other("Tier2Storage ausente em stream_replace_all")
                 })?;
                 let ring_ref = ring.get_or_insert_with(Tier2SearchRing::new);
-                let slot = ring_ref.load_piece(storage, piece)?;
-                ring_ref.slot_slice(slot)
+                let end = seg_start + piece.len();
+                let local_start = pos - seg_start;
+                let rem = end - pos;
+                let take = rem.min(SEARCH_RING_SLOT_BYTES);
+                let slot = ring_ref.load_span(
+                    storage,
+                    FileId(piece.file_id),
+                    piece.file_offset + local_start as u64,
+                    take as u32,
+                )?;
+                (ring_ref.slot_slice(slot), end)
             }
         };
 
-        let chunk_end = chunk_start + raw_chunk.len();
-        let local_start = pos - chunk_start;
-        let raw_slice = &raw_chunk[local_start..];
+        let slice_len = raw_slice.len();
         pending.extend_from_slice(raw_slice);
         if ascii_fold {
             fold_pending.extend(raw_slice.iter().map(u8::to_ascii_lowercase));
@@ -1630,8 +1910,8 @@ fn stream_literal_replace_to_writer<W: io::Write>(
             }
         }
 
-        pos = chunk_end;
-        if pos < doc_len && !cursor.step_forward() {
+        pos += slice_len;
+        if pos == seg_end && pos < doc_len && !cursor.step_forward() {
             break;
         }
     }
@@ -1710,13 +1990,8 @@ fn stream_regex_replace_to_writer<W: io::Write>(
         }
 
         if m.start() > last_end {
-            let copied = write_range_bypass_lru(
-                buffer,
-                &mut aux_ring,
-                last_end..m.start(),
-                writer,
-                cancel,
-            )?;
+            let copied =
+                write_range_bypass_lru(buffer, &mut aux_ring, last_end..m.start(), writer, cancel)?;
             bytes_written = bytes_written.saturating_add(copied);
         }
 

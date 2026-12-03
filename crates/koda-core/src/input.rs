@@ -122,7 +122,7 @@ pub enum InputEvent {
     /// interno via `apply_bulk_single_pass` sem alocação de `String`.
     ClipboardPasteInternal,
     /// Buffer Tier 2 promovido em arquivo temporário quando uma colagem externa
-    /// ultrapassou o limiar `TIER2_THRESHOLD_BYTES` (64 MiB).
+    /// ultrapassou o limiar `TIER2_THRESHOLD_BYTES` (8 MiB).
     ClipboardPasteBuffer(TextBuffer),
     /// Colagem atômica de primeira classe (ex.: *Bracketed Paste* do terminal),
     /// inserida como uma única transação `ChangeSet` e um único nó no `History`,

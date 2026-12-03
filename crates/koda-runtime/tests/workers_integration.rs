@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use koda_core::{Arena, Document, DocumentId, ThemePreset};
-use koda_runtime::{CoalescedWaker, WakeSignal, WorkerEvent, WorkerHub, WorkerJob};
 use koda_runtime::workers::should_ignore_watch_path;
+use koda_runtime::{CoalescedWaker, WakeSignal, WorkerEvent, WorkerHub, WorkerJob};
 
 fn test_waker() -> (CoalescedWaker, Arc<AtomicUsize>) {
     struct CounterSignal(Arc<AtomicUsize>);
@@ -20,15 +20,15 @@ fn test_waker() -> (CoalescedWaker, Arc<AtomicUsize>) {
         }
     }
     let counter = Arc::new(AtomicUsize::new(0));
-    (CoalescedWaker::new(Arc::new(CounterSignal(Arc::clone(&counter)))), counter)
+    (
+        CoalescedWaker::new(Arc::new(CounterSignal(Arc::clone(&counter)))),
+        counter,
+    )
 }
 
 fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "koda_workers_integ_{}_{}",
-        tag,
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("koda_workers_integ_{}_{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp test dir");
     dir
@@ -54,8 +54,12 @@ fn wait_for_event<T>(
 #[test]
 fn ignores_noisy_directories_in_watch_filter() {
     assert!(should_ignore_watch_path(Path::new("/repo/.git/index.lock")));
-    assert!(should_ignore_watch_path(Path::new("/repo/target/debug/koda")));
-    assert!(should_ignore_watch_path(Path::new("/repo/node_modules/pkg/a.js")));
+    assert!(should_ignore_watch_path(Path::new(
+        "/repo/target/debug/koda"
+    )));
+    assert!(should_ignore_watch_path(Path::new(
+        "/repo/node_modules/pkg/a.js"
+    )));
     assert!(!should_ignore_watch_path(Path::new("/repo/src/main.rs")));
 }
 
@@ -81,7 +85,11 @@ fn worker_pool_opens_saves_atomically_and_watches_parent_dir_through_atomic_rena
 
     let mut arena: Arena<DocumentId, Document> = Arena::new();
     let doc_id = arena.insert_with(|id| {
-        Document::from_text(id, "conteúdo salvo atomicamente 🎉", Some(file_path.clone()))
+        Document::from_text(
+            id,
+            "conteúdo salvo atomicamente 🎉",
+            Some(file_path.clone()),
+        )
     });
     let snapshot = arena.get(doc_id).expect("doc").snapshot();
     wake.acknowledge();
@@ -480,7 +488,10 @@ fn phase6a_empirical_release_baseline() {
 
     let t_filter = Instant::now();
     editor.file_tree_mut().start_filter();
-    editor.file_tree_mut().filter_input_mut().insert_str("editor");
+    editor
+        .file_tree_mut()
+        .filter_input_mut()
+        .insert_str("editor");
     editor.file_tree_mut().rebuild_filtered_rows();
     let filter_us = t_filter.elapsed().as_micros();
     let filter_hits = editor.file_tree().display_row_count();

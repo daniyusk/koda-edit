@@ -115,7 +115,8 @@ pub fn compute_sidebar_row_geometry(
         row_rect.width,
         (clipped_y1 - clipped_y0).max(0.0),
     );
-    let chevron_x = list_rect.x + metrics.sidebar_pad_x + f32::from(depth) * metrics.sidebar_indent_step;
+    let chevron_x =
+        list_rect.x + metrics.sidebar_pad_x + f32::from(depth) * metrics.sidebar_indent_step;
     let chevron_w = metrics
         .sidebar_chevron_w
         .min((clipped_hit.right() - chevron_x).max(0.0));

@@ -357,8 +357,10 @@ impl WrapMap {
         let chars_per_subrow = (wrap_width / cell_w).floor().max(1.0) as usize;
         let est_subrows_per_seg = FAST_WRAP_SEGMENT_BYTES.div_ceil(chars_per_subrow).max(1);
         let num_segments = line_len.div_ceil(FAST_WRAP_SEGMENT_BYTES);
-        let seg_idx = ((subrow_offset as usize) / est_subrows_per_seg).min(num_segments.saturating_sub(1));
-        let local_subrow = (subrow_offset as usize).saturating_sub(seg_idx * est_subrows_per_seg) as u32;
+        let seg_idx =
+            ((subrow_offset as usize) / est_subrows_per_seg).min(num_segments.saturating_sub(1));
+        let local_subrow =
+            (subrow_offset as usize).saturating_sub(seg_idx * est_subrows_per_seg) as u32;
         (seg_idx, local_subrow)
     }
 }
@@ -470,9 +472,9 @@ fn materialize_subrows_from_breaks_into(
     out.reserve(breaks.len());
     for (idx, &rel_start) in breaks.iter().enumerate() {
         let start = ByteOffset(base_start.0 + rel_start as usize);
-        let end = breaks
-            .get(idx + 1)
-            .map_or(base_end, |&next_rel| ByteOffset(base_start.0 + next_rel as usize));
+        let end = breaks.get(idx + 1).map_or(base_end, |&next_rel| {
+            ByteOffset(base_start.0 + next_rel as usize)
+        });
         out.push(WrappedSubrow {
             byte_range: start..end,
             subrow_index: subrow_base.saturating_add(idx as u32),
@@ -492,7 +494,9 @@ pub(crate) fn fast_segment_byte_bounds(
     seg_idx: usize,
 ) -> io::Result<(ByteOffset, ByteOffset)> {
     let line_len = line_range.end.0 - line_range.start.0;
-    let raw_start = seg_idx.saturating_mul(FAST_WRAP_SEGMENT_BYTES).min(line_len);
+    let raw_start = seg_idx
+        .saturating_mul(FAST_WRAP_SEGMENT_BYTES)
+        .min(line_len);
     let raw_end = seg_idx
         .saturating_add(1)
         .saturating_mul(FAST_WRAP_SEGMENT_BYTES)
@@ -605,8 +609,8 @@ mod tests {
         assert_eq!(wrap.exact_cached_rows(), 3);
 
         // Edita apenas a linha 1 inserindo uma quebra de linha (linha 2 desloca para linha 3).
-        let cs = ChangeSet::from_edits(buf.len(), [(ByteOffset(13)..ByteOffset(13), "\n")])
-            .expect("cs");
+        let cs =
+            ChangeSet::from_edits(buf.len(), [(ByteOffset(13)..ByteOffset(13), "\n")]).expect("cs");
         let events = cs.apply(&mut buf).expect("apply");
         for ev in &events {
             wrap.apply_edit_event(ev);

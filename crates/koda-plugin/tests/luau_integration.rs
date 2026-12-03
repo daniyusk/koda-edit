@@ -395,10 +395,8 @@ fn hostile_luau_git_config_and_shell_exec_are_blocked_by_capability_guard() {
 
 #[test]
 fn luau_vm_recycles_on_memory_spike_and_idle_timeout() {
-    let mut runtime = LuauPluginRuntime::with_options(
-        Duration::from_secs(10),
-        LUAU_RECYCLE_MEMORY_BYTES,
-    );
+    let mut runtime =
+        LuauPluginRuntime::with_options(Duration::from_secs(10), LUAU_RECYCLE_MEMORY_BYTES);
     let buf = TextBuffer::from_str("hello");
     let t0 = Instant::now();
 

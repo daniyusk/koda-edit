@@ -429,9 +429,7 @@ fn flush_pending_debounces(state: &mut WatcherState<'_>, now: Instant) {
         };
         #[cfg(not(feature = "git"))]
         let sent_to_worker = false;
-        if !sent_to_worker
-            && let Some(ref root) = state.tree_root
-        {
+        if !sent_to_worker && let Some(ref root) = state.tree_root {
             let head = read_passive_git_head(root);
             let _ = state.event_tx.send(WorkerEvent::GitHeadUpdated { head });
             state.wake.wake();

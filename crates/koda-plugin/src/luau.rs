@@ -28,20 +28,18 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
-use koda_text::{
-    Bias, BufferSnapshot, ByteOffset, MAX_MARKS_PER_PLUGIN_PER_DOC, PluginMarkSpec,
-};
+use koda_text::{Bias, BufferSnapshot, ByteOffset, MAX_MARKS_PER_PLUGIN_PER_DOC, PluginMarkSpec};
 use mlua::{Error as LuaError, Function, Lua, RegistryKey, Table, Value, VmState};
 use sha2::{Digest, Sha256};
 
 use crate::capability::CapabilityGuard;
 use crate::manifest::{MAX_WASM_MEMORY_BYTES, PluginCapabilities};
-use crate::trust::WorkspaceTrustState;
 use crate::reader::{
     MAX_EDITS_PER_INVOCATION, MAX_INSERT_BYTES_PER_INVOCATION, MAX_MARK_MESSAGE_BYTES,
     MAX_READ_BUDGET_PER_CALL, MAX_RESPONSE_BYTES, MAX_SLICE_BYTES, PaginatedBufferReader,
     PaginatedReadError, STORE_RECYCLE_MEMORY_BYTES,
 };
+use crate::trust::WorkspaceTrustState;
 
 /// Teto absoluto de memória da VM Luau por instância (16 MiB).
 pub const DEFAULT_LUAU_MEMORY_LIMIT_BYTES: usize = MAX_WASM_MEMORY_BYTES;
@@ -131,7 +129,10 @@ impl fmt::Display for LuauPluginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sha256Mismatch { expected, actual } => {
-                write!(f, "luau script sha256 mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "luau script sha256 mismatch: expected {expected}, got {actual}"
+                )
             }
             Self::Syntax(msg) => write!(f, "luau syntax error: {msg}"),
             Self::TimedOut { timeout } => {
@@ -737,7 +738,12 @@ fn register_koda_luau_api(lua: &Lua) -> Result<(), LuaError> {
                     )));
                 }
                 let s = ctx.reader.snapshot().summary();
-                (s.bytes, s.lines, s.longest_row_bytes, ctx.reader.snapshot().version())
+                (
+                    s.bytes,
+                    s.lines,
+                    s.longest_row_bytes,
+                    ctx.reader.snapshot().version(),
+                )
             };
             let tbl = lua.create_table()?;
             tbl.set("bytes", bytes)?;
@@ -818,7 +824,9 @@ fn register_koda_luau_api(lua: &Lua) -> Result<(), LuaError> {
                 return Err(LuaError::external(LuauHostFault::CapabilityDenied(msg)));
             }
             if start > end {
-                return Err(LuaError::runtime(format!("invalid edit range {start}..{end}")));
+                return Err(LuaError::runtime(format!(
+                    "invalid edit range {start}..{end}"
+                )));
             }
             if ctx.staged_edits.len() >= MAX_EDITS_PER_INVOCATION {
                 return Err(LuaError::runtime("exceeded max edits per invocation"));
@@ -826,7 +834,9 @@ fn register_koda_luau_api(lua: &Lua) -> Result<(), LuaError> {
             if ctx.staged_edit_insert_bytes.saturating_add(text.len())
                 > MAX_INSERT_BYTES_PER_INVOCATION
             {
-                return Err(LuaError::runtime("exceeded max inserted bytes per invocation"));
+                return Err(LuaError::runtime(
+                    "exceeded max inserted bytes per invocation",
+                ));
             }
             let snap = ctx.reader.snapshot();
             if end > snap.buffer().len() {
@@ -845,7 +855,8 @@ fn register_koda_luau_api(lua: &Lua) -> Result<(), LuaError> {
                 _ => return Err(LuaError::runtime("I/O error validating edit boundary")),
             }
             ctx.staged_edit_insert_bytes += text.len();
-            ctx.staged_edits.push((start..end, CompactString::new(text)));
+            ctx.staged_edits
+                .push((start..end, CompactString::new(text)));
             Ok(())
         })?,
     )?;
@@ -873,7 +884,9 @@ fn register_koda_luau_api(lua: &Lua) -> Result<(), LuaError> {
                     return Err(LuaError::external(LuauHostFault::CapabilityDenied(msg)));
                 }
                 if start > end {
-                    return Err(LuaError::runtime(format!("invalid mark range {start}..{end}")));
+                    return Err(LuaError::runtime(format!(
+                        "invalid mark range {start}..{end}"
+                    )));
                 }
                 let msg_str = message.unwrap_or_default();
                 if msg_str.len() > MAX_MARK_MESSAGE_BYTES {
@@ -924,7 +937,10 @@ fn register_koda_luau_api(lua: &Lua) -> Result<(), LuaError> {
                     MAX_READ_BUDGET_PER_CALL,
                 )));
             }
-            let cap = max_bytes.unwrap_or(MAX_SLICE_BYTES).min(MAX_SLICE_BYTES).min(rem);
+            let cap = max_bytes
+                .unwrap_or(MAX_SLICE_BYTES)
+                .min(MAX_SLICE_BYTES)
+                .min(rem);
             match ctx.guard.open_workspace_read(&rel_path) {
                 Ok(mut file) => {
                     let mut buf = vec![0u8; cap];
@@ -955,7 +971,9 @@ fn register_koda_luau_api(lua: &Lua) -> Result<(), LuaError> {
                 let mut ctx = cell.borrow_mut();
                 let fixed_args = fixed.unwrap_or_default();
                 let dynamic_args = dynamic.unwrap_or_default();
-                let remaining = ctx.invoke_deadline.saturating_duration_since(Instant::now());
+                let remaining = ctx
+                    .invoke_deadline
+                    .saturating_duration_since(Instant::now());
                 let timeout = remaining
                     .min(Duration::from_millis(
                         ctx.guard.capabilities().limits.timeout_ms.max(1),

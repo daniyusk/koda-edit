@@ -434,7 +434,9 @@ impl GitHunkIndex {
         line_ending: LineEnding,
     ) -> Result<Option<ChangeSet>, EditError> {
         let range = compute_buffer_line_byte_range(buffer, hunk.new_start, hunk.new_count)?;
-        let old_raw = self.base_blob.lines_range_text(hunk.old_start, hunk.old_count);
+        let old_raw = self
+            .base_blob
+            .lines_range_text(hunk.old_start, hunk.old_count);
         let replacement = normalize_line_endings(old_raw, line_ending);
 
         if range.start == range.end && replacement.is_empty() {
@@ -721,11 +723,13 @@ mod tests {
 
         let effects = editor.dispatch(InputEvent::Action(Action::ToggleInlineBlame), &measurer);
         assert!(editor.inline_blame_enabled());
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, crate::CoreEffect::Runtime(crate::RuntimeEffect::GitRequestBlame { line_0based: 0, .. })))
-        );
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            crate::CoreEffect::Runtime(crate::RuntimeEffect::GitRequestBlame {
+                line_0based: 0,
+                ..
+            })
+        )));
 
         let doc_id = editor.workspace().active_document_id().expect("doc");
         let rev = editor.workspace().document(doc_id).expect("doc").revision();

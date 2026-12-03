@@ -630,8 +630,14 @@ mod tests {
         let mut sel = SelectionSet::point(ByteOffset::ZERO);
         let mut history = History::default();
         let mut marks = MarkTree::new();
-        apply_bulk_changeset(&mut buf, &cs, Some(&mut sel), Some(&mut history), Some(&mut marks))
-            .expect("apply changeset");
+        apply_bulk_changeset(
+            &mut buf,
+            &cs,
+            Some(&mut sel),
+            Some(&mut history),
+            Some(&mut marks),
+        )
+        .expect("apply changeset");
 
         assert_eq!(buf.to_string(), formatted);
 
@@ -680,8 +686,14 @@ mod tests {
 
         let cs = edits_to_changeset(original.len(), &edits).expect("changeset");
         let mut history = History::default();
-        apply_bulk_changeset(&mut buf, &cs, Some(&mut sel), Some(&mut history), Some(&mut marks))
-            .expect("apply");
+        apply_bulk_changeset(
+            &mut buf,
+            &cs,
+            Some(&mut sel),
+            Some(&mut history),
+            Some(&mut marks),
+        )
+        .expect("apply");
 
         let after = buf.to_string();
         assert_eq!(after, formatted);

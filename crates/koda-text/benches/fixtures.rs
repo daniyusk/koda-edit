@@ -87,9 +87,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn register_shared_temp_path(path: PathBuf) {
     let reg = SHARED_TEMP_PATHS.get_or_init(|| Mutex::new(Vec::new()));
-    reg.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(path);
+    reg.lock().unwrap_or_else(|e| e.into_inner()).push(path);
 }
 
 /// Remove todos os arquivos temporários criados em cache compartilhado.
@@ -183,10 +181,7 @@ pub fn generate_vertical_string(line_count: usize, ending: LineEnding) -> String
 }
 
 /// Gera arquivo temporário em disco contendo `line_count` linhas (streaming, `O(1)` RAM).
-pub fn create_vertical_file(
-    line_count: usize,
-    ending: LineEnding,
-) -> io::Result<TempFixtureFile> {
+pub fn create_vertical_file(line_count: usize, ending: LineEnding) -> io::Result<TempFixtureFile> {
     let path = unique_bench_file_path(&format!("vertical_{line_count}_{}", ending.label()));
     let file = File::create(&path)?;
     let mut writer = BufWriter::with_capacity(1024 * 1024, file);
@@ -266,7 +261,7 @@ pub fn create_giant_single_line_file(target_bytes: usize) -> io::Result<TempFixt
     while written + 1 < target_bytes {
         let frag = MINIFIED_JSON_FRAGMENTS
             [(rng.next_u64() as usize) % MINIFIED_JSON_FRAGMENTS.len()]
-            .as_bytes();
+        .as_bytes();
         let remaining = target_bytes - 1 - written;
         let take = frag.len().min(remaining);
         writer.write_all(&frag[..take])?;
@@ -305,7 +300,10 @@ pub fn generate_unicode_stress(line_count: usize) -> String {
 
 /// Gera arquivo real em disco de tamanho `target_bytes` (>= 512 MiB) em streaming
 /// com `O(1)` de RAM (ideal para medir o RSS real do Tier 2 sem poluir o RSS na criação).
-pub fn create_large_tier2_disk_file(target_bytes: u64, ending: LineEnding) -> io::Result<TempFixtureFile> {
+pub fn create_large_tier2_disk_file(
+    target_bytes: u64,
+    ending: LineEnding,
+) -> io::Result<TempFixtureFile> {
     let path = unique_bench_file_path(&format!(
         "tier2_{}mib_{}",
         target_bytes / (1024 * 1024),

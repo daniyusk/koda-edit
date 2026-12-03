@@ -467,14 +467,8 @@ impl FileTreeState {
             self.dir_file_ids.insert(NodeId::ROOT, fid);
         }
 
-        let followups = self.apply_dir_entries_inner(
-            NodeId::ROOT,
-            root_file_id,
-            entries,
-            false,
-            git_status,
-            0,
-        );
+        let followups =
+            self.apply_dir_entries_inner(NodeId::ROOT, root_file_id, entries, false, git_status, 0);
         if let Some(&first) = self.visible_rows.first() {
             self.selected_node = Some(first);
         }
@@ -536,7 +530,8 @@ impl FileTreeState {
         }
 
         // Ordenação: diretórios primeiro, comparação natural case-insensitive.
-        entries.sort_by(|a, b| compare_entries(a.is_dir, a.name.as_str(), b.is_dir, b.name.as_str()));
+        entries
+            .sort_by(|a, b| compare_entries(a.is_dir, a.name.as_str(), b.is_dir, b.name.as_str()));
 
         // Mapa dos filhos antigos por nome para preservar NodeId e subárvores expandidas.
         let old_children: Vec<NodeId> = self.children_of(parent_id).to_vec();
@@ -781,7 +776,10 @@ impl FileTreeState {
     }
 
     /// Produz pedidos de recarregamento para um conjunto de diretórios expandidos alterados pelo watcher.
-    pub fn build_reload_requests_for_dirs(&mut self, changed_dirs: &[PathBuf]) -> Vec<DirReadRequest> {
+    pub fn build_reload_requests_for_dirs(
+        &mut self,
+        changed_dirs: &[PathBuf],
+    ) -> Vec<DirReadRequest> {
         let Some(root) = self.root_path.clone() else {
             return Vec::new();
         };
@@ -800,7 +798,9 @@ impl FileTreeState {
             if !seen.insert(nid) {
                 continue;
             }
-            if self.node(nid).is_some_and(|n| n.is_dir() && n.is_expanded())
+            if self
+                .node(nid)
+                .is_some_and(|n| n.is_dir() && n.is_expanded())
                 && let Some(path) = self.full_path(nid)
             {
                 requests.push(DirReadRequest {
@@ -838,7 +838,10 @@ impl FileTreeState {
                 });
             }
             for &cid in self.children_of(nid).iter().rev() {
-                if self.node(cid).is_some_and(|c| c.is_dir() && c.is_expanded()) {
+                if self
+                    .node(cid)
+                    .is_some_and(|c| c.is_dir() && c.is_expanded())
+                {
                     stack.push(cid);
                 }
             }
@@ -924,7 +927,8 @@ impl FileTreeState {
             if node.is_dir() && node.is_loaded() {
                 for &cid in self.children_of(nid).iter().rev() {
                     if let Some(child) = self.node(cid) {
-                        let mut child_rel = String::with_capacity(rel_str.len() + 1 + child.name.len());
+                        let mut child_rel =
+                            String::with_capacity(rel_str.len() + 1 + child.name.len());
                         child_rel.push_str(&rel_str);
                         child_rel.push('/');
                         child_rel.push_str(child.name.as_str());
@@ -1454,7 +1458,11 @@ impl FileTreeState {
         if self.dead_pool_entries < 256 || self.dead_pool_entries * 2 < self.children_pool.len() {
             return;
         }
-        let mut new_pool = Vec::with_capacity(self.children_pool.len().saturating_sub(self.dead_pool_entries));
+        let mut new_pool = Vec::with_capacity(
+            self.children_pool
+                .len()
+                .saturating_sub(self.dead_pool_entries),
+        );
         for node in &mut self.nodes {
             if node.is_dead() || node.children_len == 0 {
                 continue;
@@ -1499,9 +1507,7 @@ pub fn validate_entry_name(raw: &str) -> Result<&str, &'static str> {
 #[must_use]
 pub fn path_touches_git_dir(path: &Path) -> bool {
     path.components().any(|c| match c {
-        Component::Normal(seg) => seg
-            .to_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(".git")),
+        Component::Normal(seg) => seg.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git")),
         _ => false,
     })
 }
@@ -1579,17 +1585,15 @@ fn names_equal_platform(a: &str, b: &str) -> bool {
 }
 
 fn paths_equal_loose(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
-        strip_win_verbatim(&a.to_string_lossy())
-            .eq_ignore_ascii_case(strip_win_verbatim(&b.to_string_lossy()))
+        a == b
+            || strip_win_verbatim(&a.to_string_lossy())
+                .eq_ignore_ascii_case(strip_win_verbatim(&b.to_string_lossy()))
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 

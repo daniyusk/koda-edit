@@ -36,8 +36,7 @@ pub fn try_next_grapheme_boundary(
         return Ok(None);
     }
 
-    let leaf_cursor = buffer.leaf_cursor_at(offset.0);
-    let (chunk, chunk_start) = leaf_cursor.current_chunk()?;
+    let (chunk, chunk_start) = buffer.try_chunk_starting_at(offset.0)?;
     let local = offset.0 - chunk_start;
     let bytes = chunk.as_bytes();
     let b0 = bytes[local];
@@ -62,12 +61,7 @@ pub fn try_next_grapheme_boundary(
         let next_is_ascii = if local + 1 < bytes.len() {
             bytes[local + 1] < 0x80
         } else {
-            let mut peek = leaf_cursor.clone();
-            match peek.next_chunk() {
-                Some(Ok((next_chunk, _))) => next_chunk.as_bytes()[0] < 0x80,
-                Some(Err(e)) => return Err(e),
-                None => false,
-            }
+            buffer.try_byte_at(offset.0 + 1)? < 0x80
         };
         if next_is_ascii {
             return Ok(Some(ByteOffset(offset.0 + 1)));
@@ -171,12 +165,11 @@ fn find_safe_uax29_left_anchor(buffer: &TextBuffer, offset: usize) -> io::Result
         return Ok(0);
     }
     let min_allowed = offset.saturating_sub(MAX_CROSS_CHUNK_SCAN_BYTES);
-    let mut leaf_cursor = buffer.leaf_cursor_at(offset - 1);
-    let (mut chunk, mut chunk_start) = leaf_cursor.current_chunk()?;
     let mut pos = offset;
     let mut right_byte: Option<u8> = None;
 
     loop {
+        let (chunk, chunk_start) = buffer.try_chunk_ending_at(pos)?;
         let bytes = chunk.as_bytes();
         let mut local = pos - chunk_start;
         while local > 0 {
@@ -204,10 +197,6 @@ fn find_safe_uax29_left_anchor(buffer: &TextBuffer, offset: usize) -> io::Result
             return Ok(chunk_start);
         }
         pos = chunk_start;
-        let Some(prev) = leaf_cursor.prev_chunk() else {
-            return Ok(0);
-        };
-        (chunk, chunk_start) = prev?;
     }
 }
 
@@ -219,15 +208,17 @@ fn find_safe_uax29_right_anchor(
     if offset >= total_len {
         return Ok(total_len);
     }
-    let max_allowed = offset.saturating_add(MAX_CROSS_CHUNK_SCAN_BYTES).min(total_len);
-    let mut leaf_cursor = buffer.leaf_cursor_at(offset);
-    let (mut chunk, mut chunk_start) = leaf_cursor.current_chunk()?;
-    let mut local = offset - chunk_start;
+    let max_allowed = offset
+        .saturating_add(MAX_CROSS_CHUNK_SCAN_BYTES)
+        .min(total_len);
+    let mut pos = offset;
     let mut prev_byte: Option<u8> = None;
     let mut advanced_past_offset = false;
 
     loop {
+        let (chunk, chunk_start) = buffer.try_chunk_starting_at(pos)?;
         let bytes = chunk.as_bytes();
+        let mut local = pos - chunk_start;
         while local < bytes.len() {
             let b = bytes[local];
             let abs = chunk_start + local;
@@ -253,11 +244,10 @@ fn find_safe_uax29_right_anchor(
         if chunk_end >= max_allowed {
             return Ok(chunk_end);
         }
-        let Some(next) = leaf_cursor.next_chunk() else {
+        if chunk_end >= total_len {
             return Ok(total_len);
-        };
-        (chunk, chunk_start) = next?;
-        local = 0;
+        }
+        pos = chunk_end;
     }
 }
 
@@ -298,8 +288,7 @@ pub fn try_prev_grapheme_boundary(
         return Ok(None);
     }
 
-    let mut leaf_cursor = buffer.leaf_cursor_at(offset.0 - 1);
-    let (mut chunk, mut chunk_start) = leaf_cursor.current_chunk()?;
+    let (mut chunk, mut chunk_start) = buffer.try_chunk_ending_at(offset.0)?;
     let local_prev = (offset.0 - 1) - chunk_start;
     let bytes = chunk.as_bytes();
     let b_prev = bytes[local_prev];
@@ -320,14 +309,7 @@ pub fn try_prev_grapheme_boundary(
         let prev2_is_ascii = if local_prev > 0 {
             bytes[local_prev - 1] < 0x80
         } else {
-            let mut peek = leaf_cursor.clone();
-            match peek.prev_chunk() {
-                Some(Ok((prev_chunk, _))) => {
-                    prev_chunk.as_bytes().last().is_some_and(|&b| b < 0x80)
-                }
-                Some(Err(e)) => return Err(e),
-                None => false,
-            }
+            buffer.try_byte_at(offset.0 - 2)? < 0x80
         };
         if prev2_is_ascii {
             return Ok(Some(ByteOffset(offset.0 - 1)));
@@ -358,10 +340,10 @@ pub fn try_prev_grapheme_boundary(
                 if slice_start <= min_allowed {
                     return resolve_cross_chunk_grapheme(buffer, offset.0, total_len, false);
                 }
-                let Some(prev) = leaf_cursor.prev_chunk() else {
+                if chunk_start == 0 {
                     return Ok(None);
-                };
-                (chunk, chunk_start) = prev?;
+                }
+                (chunk, chunk_start) = buffer.try_chunk_ending_at(chunk_start)?;
             }
             Err(GraphemeIncomplete::PreContext(ctx_offset)) => {
                 if offset.0.saturating_sub(ctx_offset) >= MAX_CROSS_CHUNK_SCAN_BYTES {
@@ -447,7 +429,10 @@ mod tests {
 
         let buf = TextBuffer::from_str(&text);
         buf.assert_invariants();
-        assert!(buf.chunks().count() >= 4, "teste deve cruzar múltiplas folhas");
+        assert!(
+            buf.chunks().count() >= 4,
+            "teste deve cruzar múltiplas folhas"
+        );
 
         let expected = expected_grapheme_boundaries(&text);
         assert_eq!(walk_forward(&buf), expected);
@@ -481,7 +466,11 @@ mod tests {
     fn prepend_followed_by_lf_crossing_leaf_boundary() {
         // Garante GB4/GB5 (`Prepend ÷ LF`) mesmo quando `\u{0600}` termina uma folha
         // e `\n` inicia a folha seguinte.
-        let text = format!("{}😀\u{0600}\n🏳\u{fe0f}\u{200d}🌈{}", "a".repeat(753), "b".repeat(750));
+        let text = format!(
+            "{}😀\u{0600}\n🏳\u{fe0f}\u{200d}🌈{}",
+            "a".repeat(753),
+            "b".repeat(750)
+        );
         let buf = TextBuffer::from_str(&text);
         buf.assert_invariants();
         assert_eq!(buf.chunks().count(), 2);
@@ -518,7 +507,9 @@ mod tests {
         // Também valida limite de PreContext em `try_next_grapheme_boundary` com 25.000 bandeiras.
         let flags = "🇧🇷".repeat(12_500);
         let flags_buf = TextBuffer::from_str(&flags);
-        let mid = flags_buf.try_floor_char_boundary(ByteOffset(flags.len() - 16)).unwrap();
+        let mid = flags_buf
+            .try_floor_char_boundary(ByteOffset(flags.len() - 16))
+            .unwrap();
         let next = try_next_grapheme_boundary(&flags_buf, mid)
             .expect("sem erro de IO")
             .expect("deve avançar");

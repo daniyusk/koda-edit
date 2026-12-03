@@ -174,18 +174,16 @@ fn resolve_gitdir_pointer(worktree_root: &Path, dot_git_file: &Path) -> Result<P
     };
 
     // Rejeita se o próprio alvo final for um symlink.
-    let target_meta = fs::symlink_metadata(&joined).map_err(|err| {
-        GitError::InvalidGitDir(format!("gitdir target unreachable: {err}"))
-    })?;
+    let target_meta = fs::symlink_metadata(&joined)
+        .map_err(|err| GitError::InvalidGitDir(format!("gitdir target unreachable: {err}")))?;
     if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
         return Err(GitError::InvalidGitDir(
             "gitdir target must be a real directory (not a symlink or file)".to_owned(),
         ));
     }
 
-    let canonical = fs::canonicalize(&joined).map_err(|err| {
-        GitError::InvalidGitDir(format!("failed to canonicalize gitdir: {err}"))
-    })?;
+    let canonical = fs::canonicalize(&joined)
+        .map_err(|err| GitError::InvalidGitDir(format!("failed to canonicalize gitdir: {err}")))?;
 
     // Valida estrutura real de diretório de metadados Git (`HEAD` regular + `objects`/`commondir`).
     validate_git_metadata_dir(&canonical, true)?;
@@ -292,9 +290,8 @@ fn resolve_common_dir(git_dir: &Path) -> Result<PathBuf, GitError> {
     } else {
         git_dir.join(rel)
     };
-    let canonical = fs::canonicalize(&candidate).map_err(|err| {
-        GitError::InvalidGitDir(format!("commondir unreachable: {err}"))
-    })?;
+    let canonical = fs::canonicalize(&candidate)
+        .map_err(|err| GitError::InvalidGitDir(format!("commondir unreachable: {err}")))?;
     if !canonical.is_dir() {
         return Err(GitError::InvalidGitDir(
             "commondir is not a directory".to_owned(),

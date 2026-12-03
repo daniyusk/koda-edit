@@ -214,7 +214,9 @@ fn estimate_tier2_touched_bytes_impl(buffer: &TextBuffer, changeset: &ChangeSet)
                         let rel_s = hunk_start.saturating_sub(seg_start);
                         let rel_e = hunk_end.min(seg_end).saturating_sub(seg_start);
                         let win_s = rel_s.saturating_sub(MATERIALIZE_HALF_WINDOW);
-                        let win_e = rel_e.saturating_add(MATERIALIZE_HALF_WINDOW).min(piece.len());
+                        let win_e = rel_e
+                            .saturating_add(MATERIALIZE_HALF_WINDOW)
+                            .min(piece.len());
                         merge_win(
                             &mut active_piece_start,
                             &mut active_win,

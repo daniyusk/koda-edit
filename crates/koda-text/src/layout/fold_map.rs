@@ -252,9 +252,7 @@ pub fn insert_fold(
     let start_pt = buffer
         .try_byte_to_point(range.start)
         .unwrap_or_else(|_| crate::tree::Point::new(0, 0));
-    let end_pt = buffer
-        .try_byte_to_point(range.end)
-        .unwrap_or(start_pt);
+    let end_pt = buffer.try_byte_to_point(range.end).unwrap_or(start_pt);
     let multiline = end_pt.row > start_pt.row;
 
     let id = marks.insert(
@@ -600,12 +598,12 @@ impl FoldSnapshot {
                     true,
                 );
                 let line_start = buffer.try_line_byte_range(start_pt.row)?.start;
-                let col_inlay = inlay_map.buffer_col_to_inlay_col_on_line(
-                    line_start,
-                    start_off,
-                    true,
-                );
-                (start_b + cum_inlay_bytes, InlayPoint::new(start_pt.row, col_inlay))
+                let col_inlay =
+                    inlay_map.buffer_col_to_inlay_col_on_line(line_start, start_off, true);
+                (
+                    start_b + cum_inlay_bytes,
+                    InlayPoint::new(start_pt.row, col_inlay),
+                )
             } else {
                 (start_b, InlayPoint::new(start_pt.row, start_pt.col_byte))
             };
@@ -621,22 +619,20 @@ impl FoldSnapshot {
                     true,
                 );
                 let line_start = buffer.try_line_byte_range(end_pt.row)?.start;
-                let col_inlay = inlay_map.buffer_col_to_inlay_col_on_line(
-                    line_start,
-                    end_off,
-                    true,
-                );
-                (end_b + cum_inlay_bytes, InlayPoint::new(end_pt.row, col_inlay))
+                let col_inlay =
+                    inlay_map.buffer_col_to_inlay_col_on_line(line_start, end_off, true);
+                (
+                    end_b + cum_inlay_bytes,
+                    InlayPoint::new(end_pt.row, col_inlay),
+                )
             } else {
                 (end_b, InlayPoint::new(end_pt.row, end_pt.col_byte))
             };
 
-            let placeholder_str = meta
-                .get(&outermost_id)
-                .map_or_else(
-                    || CompactString::const_new(DEFAULT_FOLD_PLACEHOLDER),
-                    |m| m.placeholder.clone(),
-                );
+            let placeholder_str = meta.get(&outermost_id).map_or_else(
+                || CompactString::const_new(DEFAULT_FOLD_PLACEHOLDER),
+                |m| m.placeholder.clone(),
+            );
             let placeholder_bytes = placeholder_str.len().min(u16::MAX as usize) as u16;
             let placeholder_cols = placeholder_str
                 .graphemes(true)
@@ -663,8 +659,8 @@ impl FoldSnapshot {
                 (start_inlay.1.row, start_inlay.1.col)
             };
 
-            total_hidden_rows = total_hidden_rows
-                .saturating_add(end_inlay.1.row.saturating_sub(start_inlay.1.row));
+            total_hidden_rows =
+                total_hidden_rows.saturating_add(end_inlay.1.row.saturating_sub(start_inlay.1.row));
 
             merged.push(MergedFold {
                 inlay_start_byte: start_inlay.0,
@@ -704,9 +700,8 @@ impl FoldSnapshot {
             return FoldPoint::new(point.row, point.col);
         }
 
-        let idx = merged.partition_point(|f| {
-            (f.inlay_start_row, f.inlay_start_col) <= (point.row, point.col)
-        });
+        let idx = merged
+            .partition_point(|f| (f.inlay_start_row, f.inlay_start_col) <= (point.row, point.col));
         if idx == 0 {
             return FoldPoint::new(point.row, point.col);
         }
@@ -741,9 +736,8 @@ impl FoldSnapshot {
             return (InlayPoint::new(point.row, point.col), None);
         }
 
-        let idx = merged.partition_point(|f| {
-            (f.fold_start_row, f.fold_start_col) <= (point.row, point.col)
-        });
+        let idx = merged
+            .partition_point(|f| (f.fold_start_row, f.fold_start_col) <= (point.row, point.col));
         if idx == 0 {
             return (InlayPoint::new(point.row, point.col), None);
         }
@@ -815,11 +809,12 @@ impl FoldSnapshot {
 
     /// Retorna o índice e metadados da dobra que contém estritamente `offset`
     /// (`buf_start < offset < buf_end`), em $O(\log F)$.
-    pub fn enclosing_fold_at_offset(&self, offset: ByteOffset) -> Option<(usize, &MergedFold, Range<ByteOffset>)> {
+    pub fn enclosing_fold_at_offset(
+        &self,
+        offset: ByteOffset,
+    ) -> Option<(usize, &MergedFold, Range<ByteOffset>)> {
         let inner = self.inner.as_ref()?;
-        let idx = inner
-            .buf_ranges
-            .partition_point(|r| r.start < offset);
+        let idx = inner.buf_ranges.partition_point(|r| r.start < offset);
         if idx == 0 {
             return None;
         }
@@ -833,16 +828,28 @@ impl FoldSnapshot {
     }
 
     /// Retorna a dobra cuja fronteira inicial coincide exatamente com `offset` em $O(\log F)$.
-    pub fn fold_starting_at_offset(&self, offset: ByteOffset) -> Option<(usize, &MergedFold, Range<ByteOffset>)> {
+    pub fn fold_starting_at_offset(
+        &self,
+        offset: ByteOffset,
+    ) -> Option<(usize, &MergedFold, Range<ByteOffset>)> {
         let inner = self.inner.as_ref()?;
-        let idx = inner.buf_ranges.binary_search_by_key(&offset, |r| r.start).ok()?;
+        let idx = inner
+            .buf_ranges
+            .binary_search_by_key(&offset, |r| r.start)
+            .ok()?;
         Some((idx, &inner.merged[idx], inner.buf_ranges[idx].clone()))
     }
 
     /// Retorna a dobra cuja fronteira final coincide exatamente com `offset` em $O(\log F)$.
-    pub fn fold_ending_at_offset(&self, offset: ByteOffset) -> Option<(usize, &MergedFold, Range<ByteOffset>)> {
+    pub fn fold_ending_at_offset(
+        &self,
+        offset: ByteOffset,
+    ) -> Option<(usize, &MergedFold, Range<ByteOffset>)> {
         let inner = self.inner.as_ref()?;
-        let idx = inner.buf_ranges.binary_search_by_key(&offset, |r| r.end).ok()?;
+        let idx = inner
+            .buf_ranges
+            .binary_search_by_key(&offset, |r| r.end)
+            .ok()?;
         Some((idx, &inner.merged[idx], inner.buf_ranges[idx].clone()))
     }
 

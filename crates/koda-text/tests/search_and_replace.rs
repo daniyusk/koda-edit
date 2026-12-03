@@ -80,7 +80,10 @@ fn literal_and_regex_cross_1kib_tier1_boundaries_including_long_patterns() {
         .unwrap();
     assert_eq!(
         res.matches,
-        vec![MatchSpan::new(expected_pos, expected_pos + "CROSS_1K_BOUNDARY".len())]
+        vec![MatchSpan::new(
+            expected_pos,
+            expected_pos + "CROSS_1K_BOUNDARY".len()
+        )]
     );
 
     // 2. Padrão literal > 1 KiB cruzando 2 fronteiras de folha consecutivas.
@@ -90,7 +93,10 @@ fn literal_and_regex_cross_1kib_tier1_boundaries_including_long_patterns() {
         .unwrap();
     assert_eq!(
         res_long.matches,
-        vec![MatchSpan::new(expected_long, expected_long + long_needle.len())]
+        vec![MatchSpan::new(
+            expected_long,
+            expected_long + long_needle.len()
+        )]
     );
 
     // 3. Literal ASCII case-insensitive.
@@ -213,8 +219,8 @@ fn search_range_cancellation_max_matches_and_external_truncation() {
     let config = OpenConfig::default()
         .with_tier2_threshold(32 * 1024)
         .with_sync_prefix_bytes(32 * 1024);
-    let mut buf = TextBuffer::open_reader(Arc::clone(&reader) as Arc<dyn PositionalReader>, config)
-        .unwrap();
+    let mut buf =
+        TextBuffer::open_reader(Arc::clone(&reader) as Arc<dyn PositionalReader>, config).unwrap();
     buf.wait_for_indexing().unwrap();
 
     // 1. `search_range` restrito à janela do viewport (ex.: linhas 2000..2020) com âncora `\b`.
@@ -237,7 +243,11 @@ fn search_range_cancellation_max_matches_and_external_truncation() {
 
     // 2. Teto `max_matches`.
     let capped = SearchQuery::literal("alpha")
-        .search_buffer(&buf, SearchOptions::with_max_matches(25), SearchCancel::None)
+        .search_buffer(
+            &buf,
+            SearchOptions::with_max_matches(25),
+            SearchCancel::None,
+        )
         .unwrap();
     assert_eq!(capped.matches.len(), 25);
     assert!(capped.truncated);
@@ -322,7 +332,11 @@ fn bulk_replace_all_50k_literal_and_regex_captures_with_single_history_and_marks
     .unwrap();
     assert_eq!(res.hunks_applied, line_count);
     assert!(res.revision.is_some());
-    assert_eq!(history.len(), 2, "Replace All deve gerar exatamente 1 nó de History");
+    assert_eq!(
+        history.len(),
+        2,
+        "Replace All deve gerar exatamente 1 nó de History"
+    );
 
     // Constrói oráculo esperado e compara texto integral.
     let mut expected = String::with_capacity(line_count * 18);
@@ -374,9 +388,14 @@ fn bulk_replace_all_50k_literal_and_regex_captures_with_single_history_and_marks
 fn estimate_tier2_touched_bytes_is_zero_io_and_deduplicates_per_piece() {
     // Tier 1 puro deve retornar 0 em O(1).
     let t1 = TextBuffer::from_str("hello world hello");
-    let cs_t1 = build_replace_all_changeset(&t1, &SearchQuery::literal("hello"), "hi", SearchCancel::None)
-        .unwrap()
-        .changeset;
+    let cs_t1 = build_replace_all_changeset(
+        &t1,
+        &SearchQuery::literal("hello"),
+        "hi",
+        SearchCancel::None,
+    )
+    .unwrap()
+    .changeset;
     assert_eq!(t1.estimate_tier2_touched_bytes(&cs_t1), 0);
 
     // Tier 2 (~512 KiB = 8 peças de 64 KiB).
@@ -386,33 +405,44 @@ fn estimate_tier2_touched_bytes_is_zero_io_and_deduplicates_per_piece() {
     let config = OpenConfig::default()
         .with_tier2_threshold(128 * 1024)
         .with_sync_prefix_bytes(64 * 1024);
-    let mut buf = TextBuffer::open_reader(Arc::clone(&counting) as Arc<dyn PositionalReader>, config)
-        .unwrap();
+    let mut buf =
+        TextBuffer::open_reader(Arc::clone(&counting) as Arc<dyn PositionalReader>, config)
+            .unwrap();
     buf.wait_for_indexing().unwrap();
 
     // 1. Edição localizada (1 única ocorrência na primeira peça).
-    let local_cs = koda_text::ChangeSet::from_edits(
-        buf.len(),
-        [(ByteOffset(100)..ByteOffset(105), "ALPHA")],
-    )
-    .unwrap();
+    let local_cs =
+        koda_text::ChangeSet::from_edits(buf.len(), [(ByteOffset(100)..ByteOffset(105), "ALPHA")])
+            .unwrap();
     counting.reset_reads();
     let local_est = buf.estimate_tier2_touched_bytes(&local_cs);
-    assert_eq!(counting.read_count(), 0, "estimador não pode executar I/O de disco");
+    assert_eq!(
+        counting.read_count(),
+        0,
+        "estimador não pode executar I/O de disco"
+    );
     assert!(
         local_est > 0 && local_est <= 4096,
         "edição localizada deve estimar apenas vizinhança (~2 KiB): obtido {local_est}"
     );
 
     // 2. Edição densa em todas as 8 peças (8.192 substituições de 5 bytes).
-    let dense_build =
-        build_replace_all_changeset(&buf, &SearchQuery::literal("alpha"), "OMEGA", SearchCancel::None)
-            .unwrap();
+    let dense_build = build_replace_all_changeset(
+        &buf,
+        &SearchQuery::literal("alpha"),
+        "OMEGA",
+        SearchCancel::None,
+    )
+    .unwrap();
     assert_eq!(dense_build.replacement_count, 8 * 1024);
 
     counting.reset_reads();
     let dense_est = buf.estimate_tier2_touched_bytes(&dense_build.changeset);
-    assert_eq!(counting.read_count(), 0, "estimador não pode executar I/O de disco");
+    assert_eq!(
+        counting.read_count(),
+        0,
+        "estimador não pode executar I/O de disco"
+    );
     // Deve cobrir os ~512 KiB tocados + ~40 KiB inseridos sem multiplicar por 8.192!
     assert!(
         (512 * 1024..=600 * 1024).contains(&dense_est),

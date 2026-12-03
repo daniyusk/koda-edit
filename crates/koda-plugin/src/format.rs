@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use koda_process::{IsolatedChild, spawn_stderr_drainer};
-use koda_text::{
-    BufferSnapshot, ByteOffset, ChangeSet, EditError, apply_bulk_changeset,
-};
+use koda_text::{BufferSnapshot, ByteOffset, ChangeSet, EditError, apply_bulk_changeset};
 
 use crate::diff::{compute_minimal_edits, edits_to_changeset, filter_edits_to_range};
 use crate::manifest::is_forbidden_shell_or_batch;
@@ -718,7 +716,15 @@ mod tests {
 
     #[test]
     fn forbidden_shell_and_batch_formatters_are_rejected() {
-        for bad in ["sh", "/bin/bash", "cmd", "cmd.exe", "powershell", "prettier.cmd", "fmt.BAT"] {
+        for bad in [
+            "sh",
+            "/bin/bash",
+            "cmd",
+            "cmd.exe",
+            "powershell",
+            "prettier.cmd",
+            "fmt.BAT",
+        ] {
             let spec = FormatterSpec {
                 id: CompactString::new("bad"),
                 plugin_id: CompactString::new("test"),
@@ -793,7 +799,10 @@ mod tests {
         assert_eq!(after, formatted);
 
         let new_cursor = sel.primary().head.0;
-        assert_eq!(&after[new_cursor..new_cursor + "target_var".len()], "target_var");
+        assert_eq!(
+            &after[new_cursor..new_cursor + "target_var".len()],
+            "target_var"
+        );
 
         let mut resolved_marks = Vec::new();
         marks.query_layer(MARK_LAYER_DIAG_ERROR, &mut resolved_marks);

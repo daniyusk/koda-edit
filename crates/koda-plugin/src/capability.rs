@@ -111,7 +111,9 @@ impl fmt::Display for CapabilityError {
             Self::WorkspaceNotTrusted => {
                 f.write_str("operation requires a trusted workspace (:workspace-trust)")
             }
-            Self::NoWorkspaceRoot => f.write_str("no workspace root available for capability guard"),
+            Self::NoWorkspaceRoot => {
+                f.write_str("no workspace root available for capability guard")
+            }
             Self::InvalidPath(msg) => write!(f, "invalid path: {msg}"),
             Self::PathTraversal(p) => write!(f, "path traversal ('..') denied: '{}'", p.display()),
             Self::AbsolutePathForbidden(p) => {
@@ -121,10 +123,17 @@ impl fmt::Display for CapabilityError {
                 write!(f, "symlink/reparse point denied: '{}'", p.display())
             }
             Self::GitAccessDenied(p) => {
-                write!(f, "access to .git/** is unconditionally denied: '{}'", p.display())
+                write!(
+                    f,
+                    "access to .git/** is unconditionally denied: '{}'",
+                    p.display()
+                )
             }
             Self::CommandNotAllowed(cmd) => {
-                write!(f, "command '{cmd}' is not in capabilities.exec_commands.allowed")
+                write!(
+                    f,
+                    "command '{cmd}' is not in capabilities.exec_commands.allowed"
+                )
             }
             Self::ForbiddenExecutable(cmd) => {
                 write!(f, "forbidden shell or .bat/.cmd executable denied: '{cmd}'")
@@ -137,10 +146,17 @@ impl fmt::Display for CapabilityError {
                 f.write_str("network access is denied (privacy-first policy, network = false)")
             }
             Self::TimedOut { timeout } => {
-                write!(f, "plugin command timed out after {} ms", timeout.as_millis())
+                write!(
+                    f,
+                    "plugin command timed out after {} ms",
+                    timeout.as_millis()
+                )
             }
             Self::OutputLimitExceeded { limit_bytes } => {
-                write!(f, "plugin command stdout exceeded {limit_bytes} bytes limit")
+                write!(
+                    f,
+                    "plugin command stdout exceeded {limit_bytes} bytes limit"
+                )
             }
             Self::Io(err) => write!(f, "capability I/O error: {err}"),
         }
@@ -291,7 +307,12 @@ impl CapabilityGuard {
         fixed_args: &[String],
         dynamic_args: &[String],
     ) -> Result<PreparedCommand, CapabilityError> {
-        self.prepare_exec_with_path(command, fixed_args, dynamic_args, std::env::var_os("PATH").as_deref())
+        self.prepare_exec_with_path(
+            command,
+            fixed_args,
+            dynamic_args,
+            std::env::var_os("PATH").as_deref(),
+        )
     }
 
     /// Variante testável de [`Self::prepare_exec`] aceitando `PATH` explícito.
@@ -451,7 +472,9 @@ impl CapabilityGuard {
 pub fn validate_workspace_relative_path(raw: &str) -> Result<PathBuf, CapabilityError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CapabilityError::InvalidPath("path must not be empty".to_owned()));
+        return Err(CapabilityError::InvalidPath(
+            "path must not be empty".to_owned(),
+        ));
     }
     if trimmed.contains('\0') {
         return Err(CapabilityError::InvalidPath(
@@ -506,18 +529,17 @@ fn path_contains_git_component(path: &Path) -> bool {
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Abre `path` usando proteção nativa do SO contra symlinks (`O_NOFOLLOW` no Unix;
@@ -584,10 +606,7 @@ const fn unix_o_nofollow() -> i32 {
     {
         0x0100
     }
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "arm")
-    ))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     {
         0x10000
     }
@@ -612,7 +631,10 @@ const fn unix_o_nofollow() -> i32 {
     }
 }
 
-fn verify_post_open_containment(canonical_root: &Path, target: &Path) -> Result<(), CapabilityError> {
+fn verify_post_open_containment(
+    canonical_root: &Path,
+    target: &Path,
+) -> Result<(), CapabilityError> {
     let canon = fs::canonicalize(target)?;
     if !canon.starts_with(canonical_root) {
         return Err(CapabilityError::SymlinkRejected(target.to_path_buf()));
@@ -669,7 +691,10 @@ fn resolve_executable_in_path(
                 vec![p]
             } else {
                 // Testa apenas extensões nativas executáveis (NUNCA `.bat`/`.cmd`/`.ps1`).
-                vec![dir.join(format!("{command}.exe")), dir.join(format!("{command}.com"))]
+                vec![
+                    dir.join(format!("{command}.exe")),
+                    dir.join(format!("{command}.com")),
+                ]
             }
         };
 
@@ -799,7 +824,9 @@ pub fn build_sanitized_env(inherit_env: &[compact_str::CompactString]) -> Vec<(S
             continue;
         }
         let is_base = SAFE_BASE_VARS.iter().any(|b| k.eq_ignore_ascii_case(b));
-        let is_inherited = inherit_env.iter().any(|e| k.eq_ignore_ascii_case(e.as_str()));
+        let is_inherited = inherit_env
+            .iter()
+            .any(|e| k.eq_ignore_ascii_case(e.as_str()));
         if is_base || is_inherited {
             out.push((k, v));
         }
@@ -1094,10 +1121,7 @@ mod tests {
                 Some(fake_bin_dir.as_os_str()),
             )
             .expect("prepare valid exec");
-        assert_eq!(
-            prepared.args,
-            vec!["--check", "--", "-weird-file.rs"]
-        );
+        assert_eq!(prepared.args, vec!["--check", "--", "-weird-file.rs"]);
         assert!(prepared.executable.is_absolute());
 
         // Sanitização de variáveis sensíveis bloqueia segredos mesmo se pedidos em inherit_env.

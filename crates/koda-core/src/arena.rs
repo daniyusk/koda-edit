@@ -271,12 +271,15 @@ impl<K: ArenaKey, T> Arena<K, T> {
 
     /// Itera sobre todos os pares `(K, &T)` ativos na arena.
     pub fn iter(&self) -> impl Iterator<Item = (K, &T)> {
-        self.slots.iter().enumerate().filter_map(|(i, slot)| match slot {
-            Slot::Occupied { generation, value } => {
-                Some((K::from_parts(i as u32, *generation), value))
-            }
-            Slot::Vacant { .. } => None,
-        })
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| match slot {
+                Slot::Occupied { generation, value } => {
+                    Some((K::from_parts(i as u32, *generation), value))
+                }
+                Slot::Vacant { .. } => None,
+            })
     }
 
     /// Itera sobre todos os pares `(K, &mut T)` ativos na arena.

@@ -18,7 +18,9 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::primitives::{GlyphInstance, QuadInstance};
 
-use super::{AtlasPatch, AtlasTarget, RenderError, SurfaceBackend};
+use super::{
+    AtlasPatch, AtlasTarget, GpuAllocatorSummary, GpuBackendPreference, RenderError, SurfaceBackend,
+};
 
 /// Fonte WGSL do passe 1 (retângulos e bordas via SDF analítico).
 pub const QUAD_SHADER_WGSL: &str = include_str!("../shaders/quad.wgsl");
@@ -37,6 +39,13 @@ const INITIAL_GLYPH_CAPACITY: usize = 1024;
 
 /// Dimensão inicial do atlas monocromático na GPU (`512x512`).
 const INITIAL_MONO_ATLAS_DIM: u32 = 512;
+
+/// Teto enxuto de descritores CBV/SRV/UAV no heap *shader-visible* (ex.: DX12).
+///
+/// `wgpu::Limits::downlevel_defaults()` usa `1_000_000` por padrão, levando o
+/// `wgpu-hal` DX12 a alocar ~32–64 MiB de GPU Dedicated para um heap onde o
+/// `koda-render` vincula apenas 3 views (uniform + mono atlas + color atlas).
+const MAX_NON_SAMPLER_BINDINGS: u32 = 1_024;
 
 /// Uniforms compartilhados entre Pass 1 e Pass 2 (32 bytes, alinhados a 16 bytes).
 #[repr(C)]
@@ -231,13 +240,7 @@ impl GpuAtlasTexture {
         true
     }
 
-    fn write_patch(
-        &self,
-        queue: &wgpu::Queue,
-        origin: (u32, u32),
-        size: (u32, u32),
-        data: &[u8],
-    ) {
+    fn write_patch(&self, queue: &wgpu::Queue, origin: (u32, u32), size: (u32, u32), data: &[u8]) {
         if size.0 == 0 || size.1 == 0 || data.is_empty() {
             return;
         }
@@ -278,6 +281,7 @@ pub struct WgpuBackend {
     active_backend: wgpu::Backend,
 
     uniform_buffer: wgpu::Buffer,
+    uniform_bind_group_layout: wgpu::BindGroupLayout,
     uniform_bind_group: wgpu::BindGroup,
 
     atlas_bind_group_layout: wgpu::BindGroupLayout,
@@ -311,6 +315,19 @@ impl fmt::Debug for WgpuBackend {
     }
 }
 
+/// Classificação compacta do backend nativo ativo em [`WgpuBackend`] sem expor tipos `wgpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuBackendKind {
+    /// DirectX 12 (Windows).
+    Dx12,
+    /// Vulkan (Linux / Windows opt-in).
+    Vulkan,
+    /// Metal (macOS).
+    Metal,
+    /// Outro backend reportado pelo `wgpu`.
+    Other,
+}
+
 impl WgpuBackend {
     /// Inicializa o [`WgpuBackend`] para qualquer janela compatível com
     /// `raw-window-handle` (`HasWindowHandle + HasDisplayHandle`), utilizando
@@ -324,9 +341,29 @@ impl WgpuBackend {
     where
         W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
+        Self::new_with_preference(
+            window,
+            width,
+            height,
+            scale_factor,
+            GpuBackendPreference::Auto,
+        )
+    }
+
+    /// Inicializa o [`WgpuBackend`] respeitando a [`GpuBackendPreference`] solicitada.
+    pub fn new_with_preference<W>(
+        window: Arc<W>,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        preference: GpuBackendPreference,
+    ) -> Result<Self, RenderError>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
         let mut last_err = RenderError::NoAdapter;
 
-        for &backends in preferred_primary_backends() {
+        for &backends in backends_for_preference(preference) {
             match Self::try_init_with_backend(
                 Arc::clone(&window),
                 width,
@@ -350,10 +387,32 @@ impl WgpuBackend {
         self.active_backend
     }
 
+    /// Retorna a classificação compacta do backend nativo ativo sem acoplar o chamador a `wgpu`.
+    #[inline]
+    pub const fn active_backend_kind(&self) -> WgpuBackendKind {
+        match self.active_backend {
+            wgpu::Backend::Dx12 => WgpuBackendKind::Dx12,
+            wgpu::Backend::Vulkan => WgpuBackendKind::Vulkan,
+            wgpu::Backend::Metal => WgpuBackendKind::Metal,
+            _ => WgpuBackendKind::Other,
+        }
+    }
+
     /// Retorna o formato atual da swapchain configurada.
     #[inline]
     pub const fn surface_format(&self) -> wgpu::TextureFormat {
         self.surface_config.format
+    }
+
+    /// Consulta o relatório do sub-alocador GPU (`gpu-allocator`) quando suportado pelo backend.
+    pub fn allocator_report(&self) -> Option<GpuAllocatorSummary> {
+        let report = self.device.generate_allocator_report()?;
+        Some(GpuAllocatorSummary {
+            allocated_bytes: report.total_allocated_bytes,
+            reserved_bytes: report.total_reserved_bytes,
+            allocation_count: report.allocations.len(),
+            block_count: report.blocks.len(),
+        })
     }
 
     fn try_init_with_backend<W>(
@@ -396,10 +455,16 @@ impl WgpuBackend {
             wgpu::Features::empty()
         };
 
+        let mut required_limits =
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        required_limits.max_non_sampler_bindings = required_limits
+            .max_non_sampler_bindings
+            .min(MAX_NON_SAMPLER_BINDINGS);
+
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("koda-render-device"),
             required_features,
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Manual {
                 suballocated_device_memory_block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
@@ -547,6 +612,12 @@ impl WgpuBackend {
             &atlas_sampler,
         );
 
+        let valid_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+
         let quad_pipeline = create_quad_pipeline(&device, format, &uniform_bind_group_layout);
         let glyph_pipeline = create_glyph_pipeline(
             &device,
@@ -554,31 +625,22 @@ impl WgpuBackend {
             &uniform_bind_group_layout,
             &atlas_bind_group_layout,
         );
-        let glyph_subpixel_pipeline = dual_source_supported.then(|| {
-            create_glyph_subpixel_pipeline(
-                &device,
-                format,
-                &uniform_bind_group_layout,
-                &atlas_bind_group_layout,
-            )
-        });
+        // Compila o 3º shader (subpixel LCD dual-source) somente se a escala inicial for 1.0x;
+        // em monitores HiDPI (> 1x), evita compilação FXC/SPIR-V e PSO desnecessários no startup.
+        let glyph_subpixel_pipeline = (dual_source_supported && (valid_scale - 1.0).abs() < 1e-3)
+            .then(|| {
+                create_glyph_subpixel_pipeline(
+                    &device,
+                    format,
+                    &uniform_bind_group_layout,
+                    &atlas_bind_group_layout,
+                )
+            });
 
-        let quad_buffer = DynamicInstanceBuffer::new(
-            &device,
-            "koda-quad-instances",
-            INITIAL_QUAD_CAPACITY,
-        );
-        let glyph_buffer = DynamicInstanceBuffer::new(
-            &device,
-            "koda-glyph-instances",
-            INITIAL_GLYPH_CAPACITY,
-        );
-
-        let valid_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-            scale_factor
-        } else {
-            1.0
-        };
+        let quad_buffer =
+            DynamicInstanceBuffer::new(&device, "koda-quad-instances", INITIAL_QUAD_CAPACITY);
+        let glyph_buffer =
+            DynamicInstanceBuffer::new(&device, "koda-glyph-instances", INITIAL_GLYPH_CAPACITY);
 
         Ok(Self {
             surface,
@@ -589,6 +651,7 @@ impl WgpuBackend {
             dual_source_supported,
             active_backend,
             uniform_buffer,
+            uniform_bind_group_layout,
             uniform_bind_group,
             atlas_bind_group_layout,
             atlas_sampler,
@@ -735,6 +798,16 @@ impl SurfaceBackend for WgpuBackend {
         self.quad_buffer.upload(&self.device, &self.queue, quads);
         self.glyph_buffer.upload(&self.device, &self.queue, glyphs);
 
+        let use_subpixel = !glyphs.is_empty() && self.supports_subpixel_lcd();
+        if use_subpixel && self.glyph_subpixel_pipeline.is_none() {
+            self.glyph_subpixel_pipeline = Some(create_glyph_subpixel_pipeline(
+                &self.device,
+                self.surface_config.format,
+                &self.uniform_bind_group_layout,
+                &self.atlas_bind_group_layout,
+            ));
+        }
+
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -774,7 +847,6 @@ impl SurfaceBackend for WgpuBackend {
 
             // Draw Call 2: Glifos instanciados (mono, subpixel LCD 1x ou colorido COLRv0/COLRv1).
             if !glyphs.is_empty() {
-                let use_subpixel = self.supports_subpixel_lcd();
                 let pipeline = match (&self.glyph_subpixel_pipeline, use_subpixel) {
                     (Some(sub), true) => sub,
                     _ => &self.glyph_pipeline,
@@ -798,6 +870,15 @@ impl SurfaceBackend for WgpuBackend {
 
     fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+}
+
+/// Seleciona a lista de backends a tentar conforme [`GpuBackendPreference`].
+fn backends_for_preference(preference: GpuBackendPreference) -> &'static [wgpu::Backends] {
+    match preference {
+        GpuBackendPreference::Auto => preferred_primary_backends(),
+        GpuBackendPreference::Dx12 => &[wgpu::Backends::DX12],
+        GpuBackendPreference::Vulkan => &[wgpu::Backends::VULKAN],
     }
 }
 

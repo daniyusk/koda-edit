@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koda_runtime::WakeSignal;
+#[cfg(windows)]
 use termina::windows::InputReaderMode;
 use termina::{Event, EventReader, PlatformTerminal, PlatformWaker, Terminal};
 
@@ -188,7 +189,10 @@ impl TtyBackend for TerminaBackend {
 
 /// Grava integralmente `bytes` lidando com `EINTR`, `WouldBlock` (`O_NONBLOCK` herdado)
 /// e `BrokenPipe` sem pânico nem truncamento parcial de sequências ANSI.
-pub(crate) fn write_all_resilient<W: Write>(writer: &mut W, mut bytes: &[u8]) -> io::Result<WriteStatus> {
+pub(crate) fn write_all_resilient<W: Write>(
+    writer: &mut W,
+    mut bytes: &[u8],
+) -> io::Result<WriteStatus> {
     while !bytes.is_empty() {
         match writer.write(bytes) {
             Ok(0) => {
@@ -264,6 +268,7 @@ fn wait_stdout_writable() -> io::Result<()> {
 
 /// Drena bytes brutos de sondagem do terminal até `deadline` usando um leitor local
 /// sem reter estado no loop principal.
+#[cfg(not(unix))]
 pub(crate) fn probe_read_with_backend(
     backend: &mut dyn TtyBackend,
     deadline: Instant,

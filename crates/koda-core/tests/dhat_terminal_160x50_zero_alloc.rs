@@ -7,8 +7,8 @@
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 use koda_core::{
-    Action, CellFlags, CoreEffect, EditorCore, InputEvent, PackedColor, RenderFrame,
-    RuntimeEffect, ScreenCell, TermViewportSnapshot, TerminalCursorShape, TerminalPromptMark,
+    Action, CellFlags, CoreEffect, EditorCore, InputEvent, PackedColor, RenderFrame, RuntimeEffect,
+    ScreenCell, TermViewportSnapshot, TerminalCursorShape, TerminalPromptMark,
     TerminalPromptMarkKind,
 };
 use koda_text::MonospaceMeasurer;
@@ -88,7 +88,10 @@ fn steady_state_terminal_160x50_render_frame_performs_zero_heap_allocations() {
         visible_links: Vec::new(),
         exited: None,
     };
-    core.dispatch(InputEvent::TermSnapshotUpdated { snapshot: snap }, &measurer);
+    core.dispatch(
+        InputEvent::TermSnapshotUpdated { snapshot: snap },
+        &measurer,
+    );
 
     let mut frame = RenderFrame::default();
     // 2 frames de aquecimento estabilizam pools e capacities.

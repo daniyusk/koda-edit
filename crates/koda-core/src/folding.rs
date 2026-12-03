@@ -164,12 +164,9 @@ pub fn compute_indent_fold_ranges(
                         // deixando `fn foo() { … }` compacto em uma única linha visual.
                         let closing_ws = prefix_scratch.len() - trimmed.len();
                         let closing_off = ByteOffset(line_range.start.0 + closing_ws);
-                        if let Some(cand) = build_delim_fold_candidate(
-                            buffer,
-                            start_row,
-                            row,
-                            closing_off,
-                        ) {
+                        if let Some(cand) =
+                            build_delim_fold_candidate(buffer, start_row, row, closing_off)
+                        {
                             out.push(cand);
                             continue;
                         }
@@ -430,8 +427,7 @@ impl DocumentFoldState {
             return;
         }
         let off_side = is_off_side_language(language_id);
-        self.indent_candidates =
-            compute_indent_fold_ranges(buffer, off_side, MAX_FOLD_REGIONS);
+        self.indent_candidates = compute_indent_fold_ranges(buffer, off_side, MAX_FOLD_REGIONS);
         self.indent_revision = Some(revision);
     }
 
@@ -716,8 +712,8 @@ impl DocumentFoldState {
 mod tests {
     use super::*;
     use crate::{
-        Action, DiagnosticSeverity, EditorCore, InputEvent, LspDiagnosticInput,
-        LspPositionEncoding, LspRange, LspPosition,
+        Action, DiagnosticSeverity, EditorCore, InputEvent, LspDiagnosticInput, LspPosition,
+        LspPositionEncoding, LspRange,
     };
     use koda_text::MonospaceMeasurer;
 
@@ -737,7 +733,10 @@ def bar():
         let cands = compute_indent_fold_ranges(&buf, true, MAX_FOLD_REGIONS);
 
         // #region abrange linhas 0..=7.
-        let region = cands.iter().find(|c| c.kind == FoldKind::Region).expect("region");
+        let region = cands
+            .iter()
+            .find(|c| c.kind == FoldKind::Region)
+            .expect("region");
         assert_eq!(region.start_row, 0);
         assert_eq!(region.end_row, 7);
 
@@ -775,7 +774,13 @@ fn outer() {
 ";
         let mut core = EditorCore::new();
         let measurer = MonospaceMeasurer::new(10.0, 4);
-        core.dispatch(InputEvent::Resize { width: 800.0, height: 600.0 }, &measurer);
+        core.dispatch(
+            InputEvent::Resize {
+                width: 800.0,
+                height: 600.0,
+            },
+            &measurer,
+        );
         let doc_id = core.workspace().active_document_id().expect("doc");
         core.dispatch(
             InputEvent::ExternalFileReloaded {
@@ -794,24 +799,39 @@ fn outer() {
         // 1. ToggleFold na linha 0 recolhe `outer()`.
         core.dispatch(InputEvent::Action(Action::ToggleFold), &measurer);
         let frame1 = core.build_render_frame((800.0, 600.0), &measurer);
-        assert_eq!(frame1.panes[0].rows[0].fold_indicator, Some(FoldIndicator::Collapsed));
+        assert_eq!(
+            frame1.panes[0].rows[0].fold_indicator,
+            Some(FoldIndicator::Collapsed)
+        );
         assert!(frame1.panes[0].rows.len() < frame0.panes[0].rows.len());
 
         // 2. UnfoldAll expande tudo novamente.
         core.dispatch(InputEvent::Action(Action::UnfoldAll), &measurer);
         let frame2 = core.build_render_frame((800.0, 600.0), &measurer);
-        assert_eq!(frame2.panes[0].rows[0].fold_indicator, Some(FoldIndicator::Expanded));
+        assert_eq!(
+            frame2.panes[0].rows[0].fold_indicator,
+            Some(FoldIndicator::Expanded)
+        );
 
         // 3. FoldLevel(2) dobra apenas o bloco interno `if a > 0 { ... }` (linha 2), deixando linha 0 aberta.
         core.dispatch(InputEvent::Action(Action::FoldLevel(2)), &measurer);
         let frame3 = core.build_render_frame((800.0, 600.0), &measurer);
-        assert_eq!(frame3.panes[0].rows[0].fold_indicator, Some(FoldIndicator::Expanded));
-        assert_eq!(frame3.panes[0].rows[2].fold_indicator, Some(FoldIndicator::Collapsed));
+        assert_eq!(
+            frame3.panes[0].rows[0].fold_indicator,
+            Some(FoldIndicator::Expanded)
+        );
+        assert_eq!(
+            frame3.panes[0].rows[2].fold_indicator,
+            Some(FoldIndicator::Collapsed)
+        );
 
         // 4. GoToLine(3) dentro da dobra fechada da linha 2 abre automaticamente a dobra!
         core.dispatch(InputEvent::Action(Action::GoToLine(3)), &measurer);
         let frame4 = core.build_render_frame((800.0, 600.0), &measurer);
-        assert_eq!(frame4.panes[0].rows[2].fold_indicator, Some(FoldIndicator::Expanded));
+        assert_eq!(
+            frame4.panes[0].rows[2].fold_indicator,
+            Some(FoldIndicator::Expanded)
+        );
 
         // 5. FoldAll + JumpToDiagnostic dentro de uma dobra fechada abre automaticamente!
         core.dispatch(InputEvent::Action(Action::FoldAll), &measurer);
@@ -831,8 +851,14 @@ fn outer() {
                 }],
             );
         }
-        core.dispatch(InputEvent::Action(Action::JumpToDiagnostic { next: true }), &measurer);
+        core.dispatch(
+            InputEvent::Action(Action::JumpToDiagnostic { next: true }),
+            &measurer,
+        );
         let frame5 = core.build_render_frame((800.0, 600.0), &measurer);
-        assert_eq!(frame5.panes[0].rows[0].fold_indicator, Some(FoldIndicator::Expanded));
+        assert_eq!(
+            frame5.panes[0].rows[0].fold_indicator,
+            Some(FoldIndicator::Expanded)
+        );
     }
 }

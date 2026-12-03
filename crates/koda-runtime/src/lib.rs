@@ -9,9 +9,9 @@
 
 #![deny(unsafe_code)]
 
+pub mod cli_tools;
 #[allow(unsafe_code)]
 pub mod crash;
-pub mod cli_tools;
 pub mod ports;
 pub mod session;
 #[cfg(feature = "term")]
@@ -250,31 +250,25 @@ impl ClipboardPasteSender {
             }
             return;
         }
-        let _ = self
-            .tx
-            .send(WorkerEvent::ClipboardPasteReady(ClipboardPasteResult::Text(
-                text,
-            )));
+        let _ = self.tx.send(WorkerEvent::ClipboardPasteReady(
+            ClipboardPasteResult::Text(text),
+        ));
         self.wake.wake();
     }
 
     /// Entrega um [`TextBuffer`] Tier 2 já promovido (ex.: streaming direto para disco).
     pub fn send_buffer(self, buffer: TextBuffer) {
-        let _ = self
-            .tx
-            .send(WorkerEvent::ClipboardPasteReady(
-                ClipboardPasteResult::Buffer(buffer),
-            ));
+        let _ = self.tx.send(WorkerEvent::ClipboardPasteReady(
+            ClipboardPasteResult::Buffer(buffer),
+        ));
         self.wake.wake();
     }
 
     /// Reporta aviso ou erro não bloqueante ocorrido durante leitura externa.
     pub fn send_notice(self, message: CompactString) {
-        let _ = self
-            .tx
-            .send(WorkerEvent::ClipboardPasteReady(
-                ClipboardPasteResult::Notice(message),
-            ));
+        let _ = self.tx.send(WorkerEvent::ClipboardPasteReady(
+            ClipboardPasteResult::Notice(message),
+        ));
         self.wake.wake();
     }
 }

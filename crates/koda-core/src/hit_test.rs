@@ -310,7 +310,10 @@ impl HitPaneRows {
         let doc_x = (x - self.text_rect.x) + self.scroll_x;
 
         if row.spans.is_empty() {
-            return Some((row.logical_row, koda_text::HitTarget::Text(row.byte_range.start)));
+            return Some((
+                row.logical_row,
+                koda_text::HitTarget::Text(row.byte_range.start),
+            ));
         }
 
         if doc_x <= row.spans[0].doc_x_start {
@@ -324,12 +327,21 @@ impl HitPaneRows {
             if doc_x <= span.doc_x_end {
                 if let Some(fold_id) = span.kind.fold_id() {
                     if doc_x >= span.doc_x_start {
-                        return Some((row.logical_row, koda_text::HitTarget::FoldPlaceholder(fold_id)));
+                        return Some((
+                            row.logical_row,
+                            koda_text::HitTarget::FoldPlaceholder(fold_id),
+                        ));
                     }
-                    return Some((row.logical_row, koda_text::HitTarget::Text(span.byte_range.start)));
+                    return Some((
+                        row.logical_row,
+                        koda_text::HitTarget::Text(span.byte_range.start),
+                    ));
                 }
                 if span.kind.is_inlay() {
-                    return Some((row.logical_row, koda_text::HitTarget::Text(span.byte_range.start)));
+                    return Some((
+                        row.logical_row,
+                        koda_text::HitTarget::Text(span.byte_range.start),
+                    ));
                 }
                 if span.kind == VisualSpanKind::Tab {
                     let mid = (span.doc_x_start + span.doc_x_end) * 0.5;
@@ -350,7 +362,10 @@ impl HitPaneRows {
         }
 
         let last = row.spans.last()?;
-        Some((row.logical_row, koda_text::HitTarget::Text(last.byte_range.end)))
+        Some((
+            row.logical_row,
+            koda_text::HitTarget::Text(last.byte_range.end),
+        ))
     }
 
     /// Resolve o [`ByteOffset`] exato clicado em `(x, y)` usando estritamente
@@ -389,7 +404,10 @@ impl HitPaneRows {
                 }
                 let rel = measurer.hit_test_x(self.span_text(span), span.doc_x_start, doc_x);
                 let clamped_rel = rel.min(span.byte_range.end.0 - span.byte_range.start.0);
-                return Some((row.logical_row, ByteOffset(span.byte_range.start.0 + clamped_rel)));
+                return Some((
+                    row.logical_row,
+                    ByteOffset(span.byte_range.start.0 + clamped_rel),
+                ));
             }
         }
 
@@ -923,18 +941,39 @@ mod tests {
         let p2 = panes.insert(());
         let mut tracker = ClickTracker::default();
 
-        assert_eq!(tracker.register_click(p1, 100.0, 50.0, 1000), (1, SelectionGranularity::Char));
-        assert_eq!(tracker.register_click(p1, 102.0, 51.0, 1300), (2, SelectionGranularity::Word));
-        assert_eq!(tracker.register_click(p1, 101.0, 52.0, 1650), (3, SelectionGranularity::Line));
+        assert_eq!(
+            tracker.register_click(p1, 100.0, 50.0, 1000),
+            (1, SelectionGranularity::Char)
+        );
+        assert_eq!(
+            tracker.register_click(p1, 102.0, 51.0, 1300),
+            (2, SelectionGranularity::Word)
+        );
+        assert_eq!(
+            tracker.register_click(p1, 101.0, 52.0, 1650),
+            (3, SelectionGranularity::Line)
+        );
         // 4º clique reinicia em 1.
-        assert_eq!(tracker.register_click(p1, 101.0, 52.0, 1800), (1, SelectionGranularity::Char));
+        assert_eq!(
+            tracker.register_click(p1, 101.0, 52.0, 1800),
+            (1, SelectionGranularity::Char)
+        );
 
         // Ultrapassa 400 ms -> reinicia em 1.
-        assert_eq!(tracker.register_click(p1, 101.0, 52.0, 2201), (1, SelectionGranularity::Char));
+        assert_eq!(
+            tracker.register_click(p1, 101.0, 52.0, 2201),
+            (1, SelectionGranularity::Char)
+        );
         // Ultrapassa 4 px -> reinicia em 1.
-        assert_eq!(tracker.register_click(p1, 106.0, 52.0, 2300), (1, SelectionGranularity::Char));
+        assert_eq!(
+            tracker.register_click(p1, 106.0, 52.0, 2300),
+            (1, SelectionGranularity::Char)
+        );
         // Outro painel -> reinicia em 1.
-        assert_eq!(tracker.register_click(p2, 106.0, 52.0, 2350), (1, SelectionGranularity::Char));
+        assert_eq!(
+            tracker.register_click(p2, 106.0, 52.0, 2350),
+            (1, SelectionGranularity::Char)
+        );
     }
 
     #[test]
@@ -969,10 +1008,7 @@ mod tests {
                 tab_index: 0,
             },
         );
-        layout.push_overlay(
-            Rect::new(50.0, 20.0, 200.0, 80.0),
-            HitTarget::OverlayPanel,
-        );
+        layout.push_overlay(Rect::new(50.0, 20.0, 200.0, 80.0), HitTarget::OverlayPanel);
 
         // Sobreposição: overlay vence sobre tab e texto.
         assert_eq!(layout.hit_test(105.0, 25.0), Some(HitTarget::OverlayPanel));

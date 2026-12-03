@@ -32,7 +32,9 @@ use koda_text::{
     BufferSnapshot, ByteOffset, DEFAULT_FOLD_PLACEHOLDER, FoldCandidate, FoldKind, FoldOrigin,
     TextEditEvent, TextSummary,
 };
-use tree_sitter::{InputEdit, Language, Parser, Point as TsPoint, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{
+    InputEdit, Language, Parser, Point as TsPoint, Query, QueryCursor, StreamingIterator, Tree,
+};
 
 use crate::SyntaxError;
 use crate::provider::{GrammarProvider, extract_bounded_first_line, validate_language_abi};
@@ -133,7 +135,10 @@ impl SyntaxMode {
 /// decide em tempo constante, sem tocar no disco nem alocar CST, se o documento
 /// pode ser submetido ao Tree-sitter.
 #[inline]
-pub const fn admit_document(summary: TextSummary, config: &SyntaxConfig) -> Result<(), PlainReason> {
+pub const fn admit_document(
+    summary: TextSummary,
+    config: &SyntaxConfig,
+) -> Result<(), PlainReason> {
     if summary.bytes > config.max_syntax_bytes {
         return Err(PlainReason::ExceedsMaxBytes);
     }
@@ -213,14 +218,13 @@ impl CompiledLanguage {
     ) -> Result<Self, SyntaxError> {
         let name = name.into();
         validate_language_abi(&name, &language)?;
-        let query = Query::new(&language, highlights_query).map_err(|err| {
-            SyntaxError::QueryCompile {
+        let query =
+            Query::new(&language, highlights_query).map_err(|err| SyntaxError::QueryCompile {
                 language: name.clone(),
                 row: err.row,
                 column: err.column,
                 message: err.message,
-            }
-        })?;
+            })?;
         let folds_query = folds_query_src.and_then(|src| Query::new(&language, src).ok());
         let capture_roles: Box<[Option<SyntaxRole>]> = query
             .capture_names()
@@ -710,14 +714,8 @@ impl SyntaxSession {
             out.clear();
             return;
         };
-        self.highlighter.query_viewport(
-            self.doc_tag,
-            tree,
-            compiled,
-            snapshot,
-            vp_byte_range,
-            out,
-        );
+        self.highlighter
+            .query_viewport(self.doc_tag, tree, compiled, snapshot, vp_byte_range, out);
     }
 
     /// Extrai faixas dobráveis (`folds.scm`) da CST ativa sob o portão de 6 camadas,
@@ -784,7 +782,8 @@ pub fn extract_fold_ranges(
 
         // Mantém delimitadores de abertura (`{`, `[`, `(`) e fechamento (`}`, `]`, `)`)
         // visíveis na linha dobrada (ex.: `fn foo() { … }`).
-        if let Ok(mut ch_iter) = buf.try_chunks_in_range(ByteOffset(start_byte)..ByteOffset(end_byte))
+        if let Ok(mut ch_iter) =
+            buf.try_chunks_in_range(ByteOffset(start_byte)..ByteOffset(end_byte))
             && let Some(Ok(first)) = ch_iter.next()
             && matches!(first.as_bytes().first(), Some(b'{' | b'[' | b'('))
             && start_byte + 1 < end_byte

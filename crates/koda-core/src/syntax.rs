@@ -276,10 +276,7 @@ mod tests {
         shift_highlight_spans(&mut spans, &[make_edit(2, 14, 2)]);
         assert_eq!(
             spans,
-            vec![
-                HighlightSpan::new(0, 2, 3),
-                HighlightSpan::new(3, 8, 6),
-            ]
+            vec![HighlightSpan::new(0, 2, 3), HighlightSpan::new(3, 8, 6),]
         );
     }
 }

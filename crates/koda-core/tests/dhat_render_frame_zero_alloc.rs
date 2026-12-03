@@ -206,11 +206,8 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
     );
 
     // Equivalência funcional exata com `build_render_frame_with_syntax`.
-    let fresh = core.build_render_frame_with_syntax(
-        (1280.0, 800.0),
-        &measurer,
-        Some(&mut highlighter),
-    );
+    let fresh =
+        core.build_render_frame_with_syntax((1280.0, 800.0), &measurer, Some(&mut highlighter));
     assert_eq!(frame, fresh);
 
     // Multi-cursor + seleção atravessando o viewport também deve manter 0 alocações/frame.
@@ -223,9 +220,8 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
     let multi_ranges: Vec<koda_text::SelectionRange> = (0..1000)
         .filter_map(|i| {
             let off = i * 16;
-            (off + 4 <= total_len).then(|| {
-                koda_text::SelectionRange::new(ByteOffset(off), ByteOffset(off + 4))
-            })
+            (off + 4 <= total_len)
+                .then(|| koda_text::SelectionRange::new(ByteOffset(off), ByteOffset(off + 4)))
         })
         .collect();
     if let Some(vid) = core.workspace().active_view_id()

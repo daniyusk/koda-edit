@@ -498,7 +498,10 @@ impl View {
     /// Define ou limpa a âncora provisória por byte offset usada durante indexação
     /// parcial Tier 2 (ex.: `Ctrl+End` ou arraste de scrollbar antes da indexação concluir).
     #[inline]
-    pub fn set_unindexed_byte_anchor(&mut self, anchor: Option<(koda_text::ByteOffset, u32, bool)>) {
+    pub fn set_unindexed_byte_anchor(
+        &mut self,
+        anchor: Option<(koda_text::ByteOffset, u32, bool)>,
+    ) {
         self.unindexed_byte_anchor = anchor;
     }
 
@@ -833,9 +836,7 @@ mod tests {
                             (step_applied - dy).abs() < 1e-4,
                             "step stalled/drifted at row={start_row}, lh={lh}, dy={dy}: applied={step_applied}"
                         );
-                        assert!(
-                            scroll.subpixel_offset_px >= 0.0 && scroll.subpixel_offset_px < lh
-                        );
+                        assert!(scroll.subpixel_offset_px >= 0.0 && scroll.subpixel_offset_px < lh);
                         sum_applied += step_applied;
                     }
                     let expected_total = (REPEAT_STEPS as f64) * dy;
@@ -855,9 +856,7 @@ mod tests {
                     for _ in 0..REPEAT_STEPS {
                         let back_applied = scroll.scroll_by_pixels(-dy, lh, TOTAL_LINES, true);
                         assert!((back_applied + dy).abs() < 1e-4);
-                        assert!(
-                            scroll.subpixel_offset_px >= 0.0 && scroll.subpixel_offset_px < lh
-                        );
+                        assert!(scroll.subpixel_offset_px >= 0.0 && scroll.subpixel_offset_px < lh);
                     }
                     let residual = ((scroll.anchor_row as i128 - start_row as i128) as f64)
                         * lh_f64
@@ -950,7 +949,10 @@ mod tests {
             };
             let f_a = s_a.fraction(lh, TOTAL_LINES);
             let f_b = s_b.fraction(lh, TOTAL_LINES);
-            assert!(f_b > f_a, "f64 fraction must distinguish row 30_000_000 vs 30_000_001");
+            assert!(
+                f_b > f_a,
+                "f64 fraction must distinguish row 30_000_000 vs 30_000_001"
+            );
             let back_b = VerticalScroll::from_fraction(f_b, lh, TOTAL_LINES);
             let diff_px = ((back_b.anchor_row as i128 - s_b.anchor_row as i128) as f64)
                 * f64::from(lh)

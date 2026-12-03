@@ -19,7 +19,9 @@ use core::fmt;
 use core::sync::atomic::{Ordering, compiler_fence};
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use chacha20poly1305::aead::array::Array;
@@ -311,7 +313,9 @@ impl BackingStore {
         let tag = self
             .cipher
             .encrypt_inout_detached(&nonce, &aad, InOutBuf::from(payload_buf.as_mut_slice()))
-            .map_err(|_| io::Error::other("falha ao cifrar frame de spill com XChaCha20-Poly1305"))?;
+            .map_err(|_| {
+                io::Error::other("falha ao cifrar frame de spill com XChaCha20-Poly1305")
+            })?;
         header.aead_tag.copy_from_slice(tag.as_slice());
 
         let header_bytes = header.encode();
@@ -409,13 +413,12 @@ impl BackingStore {
         if header.flags() == SPILL_FLAG_RAW {
             dst.copy_from_slice(ciphertext);
         } else {
-            let decompressed =
-                lz4_flex::block::decompress_into(ciphertext, dst).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("falha ao descomprimir frame LZ4 de spill: {e}"),
-                    )
-                })?;
+            let decompressed = lz4_flex::block::decompress_into(ciphertext, dst).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("falha ao descomprimir frame LZ4 de spill: {e}"),
+                )
+            })?;
             if decompressed != raw_len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -443,9 +446,9 @@ impl BackingStore {
     pub(crate) fn read_raw_header(&self, frame_id: u64) -> io::Result<SpillFrameHeader> {
         let meta = {
             let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
-            idx.get(frame_id as usize).copied().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "frame_id ausente")
-            })?
+            idx.get(frame_id as usize)
+                .copied()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "frame_id ausente"))?
         };
         let mut hdr = [0u8; SPILL_FRAME_HEADER_BYTES];
         read_exact_at(&self.file, meta.disk_offset, &mut hdr)?;
@@ -454,12 +457,17 @@ impl BackingStore {
 
     /// Adultera 1 byte diretamente no arquivo em disco para testar detecção AEAD.
     #[cfg(test)]
-    pub(crate) fn tamper_disk_byte(&self, frame_id: u64, rel_offset: usize, mask: u8) -> io::Result<()> {
+    pub(crate) fn tamper_disk_byte(
+        &self,
+        frame_id: u64,
+        rel_offset: usize,
+        mask: u8,
+    ) -> io::Result<()> {
         let meta = {
             let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
-            idx.get(frame_id as usize).copied().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "frame_id ausente")
-            })?
+            idx.get(frame_id as usize)
+                .copied()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "frame_id ausente"))?
         };
         let target_off = meta.disk_offset + rel_offset as u64;
         let mut b = [0u8; 1];
@@ -551,11 +559,16 @@ impl PositionalReader for SpillStreamReader {
         let frame_idx = (offset / SPILL_FRAME_SIZE_BYTES as u64) as usize;
         let in_frame = (offset % SPILL_FRAME_SIZE_BYTES as u64) as usize;
         let frame_ref = self.frames.get(frame_idx).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "frame de spill fora dos limites")
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "frame de spill fora dos limites",
+            )
         })?;
 
         let mut decoded = Vec::with_capacity(frame_ref.raw_len as usize);
-        let raw_len = self.store.read_frame_into(frame_ref.frame_id, &mut decoded)?;
+        let raw_len = self
+            .store
+            .read_frame_into(frame_ref.frame_id, &mut decoded)?;
         if in_frame >= raw_len {
             return Ok(0);
         }
@@ -664,7 +677,10 @@ where
     }
     if !piece_buf.is_empty() {
         let tail_str = core::str::from_utf8(&piece_buf).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("UTF-8 inválido no spill: {e}"))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("UTF-8 inválido no spill: {e}"),
+            )
         })?;
         let summary = PieceSummary::from_str_slice(tail_str);
         pieces.push(SpillPieceTemplate {
@@ -674,7 +690,10 @@ where
         });
     }
 
-    let reader = Arc::new(SpillStreamReader::new(Arc::clone(store), Arc::from(frames))?);
+    let reader = Arc::new(SpillStreamReader::new(
+        Arc::clone(store),
+        Arc::from(frames),
+    )?);
     Ok(SpilledTextStream { reader, pieces })
 }
 
@@ -794,7 +813,10 @@ fn linux_is_tmpfs(dir: &Path) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
 
     let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "caminho contém byte NUL interior")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "caminho contém byte NUL interior",
+        )
     })?;
     let mut stat = core::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: `c_path` é uma string C terminada em NUL válida e `stat` aponta
@@ -815,7 +837,10 @@ fn open_linux_temp_file(dir: &Path) -> io::Result<File> {
     use std::os::unix::io::FromRawFd;
 
     let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "caminho contém byte NUL interior")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "caminho contém byte NUL interior",
+        )
     })?;
     // SAFETY: `c_dir` é uma string C válida terminada em NUL; `O_TMPFILE | O_RDWR | O_CLOEXEC`
     // cria um inode anônimo sem entrada no diretório e com modo estrito `0o600`.
@@ -823,7 +848,7 @@ fn open_linux_temp_file(dir: &Path) -> io::Result<File> {
         libc::open(
             c_dir.as_ptr(),
             libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
-            0o600 as libc::mode_t,
+            0o600 as libc::c_uint,
         )
     };
     if fd >= 0 {
@@ -852,7 +877,10 @@ fn open_unix_unlinked_temp_file(dir: &Path) -> io::Result<File> {
         let hex = encode_hex(rand_suffix.as_slice());
         let candidate = dir.join(format!("koda-spill-{pid}-{hex}.tmp"));
         let c_path = CString::new(candidate.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "caminho contém byte NUL interior")
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "caminho contém byte NUL interior",
+            )
         })?;
         // SAFETY: `c_path` é string C válida; `O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC`
         // garante criação atômica exclusiva com permissões `0o600`.
@@ -860,7 +888,7 @@ fn open_unix_unlinked_temp_file(dir: &Path) -> io::Result<File> {
             libc::open(
                 c_path.as_ptr(),
                 libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_CLOEXEC,
-                0o600 as libc::mode_t,
+                0o600 as libc::c_uint,
             )
         };
         if fd >= 0 {
@@ -885,7 +913,9 @@ fn open_unix_unlinked_temp_file(dir: &Path) -> io::Result<File> {
 fn open_windows_delete_on_close_file(dir: &Path) -> io::Result<(File, PathBuf)> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{FromRawHandle, RawHandle};
-    use windows_sys::Win32::Foundation::{ERROR_FILE_EXISTS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_EXISTS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
     };
@@ -1081,7 +1111,9 @@ mod tests {
         );
 
         let mut decoded = Vec::new();
-        let n = store.read_frame_into(f_lz4.frame_id, &mut decoded).expect("decode lz4");
+        let n = store
+            .read_frame_into(f_lz4.frame_id, &mut decoded)
+            .expect("decode lz4");
         assert_eq!(n, SPILL_FRAME_SIZE_BYTES);
         assert_eq!(decoded.as_slice(), comp_slice);
 
@@ -1094,7 +1126,9 @@ mod tests {
         assert_eq!(hdr_raw.flags(), SPILL_FLAG_RAW);
         assert_eq!(hdr_raw.comp_len, hdr_raw.raw_len);
 
-        let n2 = store.read_frame_into(f_raw.frame_id, &mut decoded).expect("decode raw");
+        let n2 = store
+            .read_frame_into(f_raw.frame_id, &mut decoded)
+            .expect("decode raw");
         assert_eq!(n2, incompressible.len());
         assert_eq!(decoded.as_slice(), incompressible.as_slice());
     }
@@ -1110,13 +1144,19 @@ mod tests {
 
         let mut out = Vec::new();
         // 1. Adulteração no payload cifrado (após cabeçalho de 36 B) -> falha AEAD.
-        store.tamper_disk_byte(0, SPILL_FRAME_HEADER_BYTES + 5, 0x01).expect("tamper payload");
+        store
+            .tamper_disk_byte(0, SPILL_FRAME_HEADER_BYTES + 5, 0x01)
+            .expect("tamper payload");
         let err_payload = store.read_frame_into(0, &mut out).unwrap_err();
         assert_eq!(err_payload.kind(), io::ErrorKind::InvalidData);
 
         // Reverte e confirma que volta a funcionar.
-        store.tamper_disk_byte(0, SPILL_FRAME_HEADER_BYTES + 5, 0x01).expect("revert payload");
-        store.read_frame_into(0, &mut out).expect("valid after revert");
+        store
+            .tamper_disk_byte(0, SPILL_FRAME_HEADER_BYTES + 5, 0x01)
+            .expect("revert payload");
+        store
+            .read_frame_into(0, &mut out)
+            .expect("valid after revert");
         assert_eq!(out.as_slice(), data.as_slice());
 
         // 2. Adulteração na tag AEAD (bytes 20..36) -> falha AEAD.
@@ -1166,7 +1206,10 @@ mod tests {
         {
             let dir = std::env::temp_dir();
             let (file, path) = open_windows_delete_on_close_file(&dir).expect("CreateFileW");
-            assert!(path.exists(), "arquivo DELETE_ON_CLOSE existe enquanto handle aberto");
+            assert!(
+                path.exists(),
+                "arquivo DELETE_ON_CLOSE existe enquanto handle aberto"
+            );
             // `dwShareMode = 0` bloqueia abertura externa concorrente.
             assert!(
                 File::open(&path).is_err(),
@@ -1175,20 +1218,27 @@ mod tests {
             // `DuplicateHandle` funciona sobre o mesmo handle exclusivo.
             let dup = duplicate_windows_file_handle(&file).expect("DuplicateHandle");
             let store = BackingStore::from_file(file).expect("BackingStore::from_file");
-            let f = store.append_frame(b"teste kernel delete on close").expect("append");
+            let f = store
+                .append_frame(b"teste kernel delete on close")
+                .expect("append");
             let decoded = store.read_frame_arc(f.frame_id).expect("read");
             assert_eq!(&*decoded, b"teste kernel delete on close");
 
             drop(store);
             assert!(path.exists(), "handle duplicado ainda mantém arquivo vivo");
             drop(dup);
-            assert!(!path.exists(), "arquivo deve desaparecer imediatamente após último CloseHandle");
+            assert!(
+                !path.exists(),
+                "arquivo deve desaparecer imediatamente após último CloseHandle"
+            );
         }
 
         #[cfg(unix)]
         {
             let store = BackingStore::new().expect("BackingStore::new");
-            let f = store.append_frame(b"unix O_TMPFILE / unlinked fd").expect("append");
+            let f = store
+                .append_frame(b"unix O_TMPFILE / unlinked fd")
+                .expect("append");
             let decoded = store.read_frame_arc(f.frame_id).expect("read");
             assert_eq!(&*decoded, b"unix O_TMPFILE / unlinked fd");
         }

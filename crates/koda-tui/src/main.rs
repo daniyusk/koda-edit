@@ -45,7 +45,10 @@ fn run(args: &[OsString]) -> io::Result<()> {
         if let Some(s) = arg.to_str() {
             match s {
                 "-h" | "--help" => {
-                    println!("koda-tui {} — editor terminal de alto desempenho", env!("CARGO_PKG_VERSION"));
+                    println!(
+                        "koda-tui {} — editor terminal de alto desempenho",
+                        env!("CARGO_PKG_VERSION")
+                    );
                     println!("Uso:");
                     println!("  koda-tui [--metrics] [ARQUIVO | -]");
                     println!("  koda-tui --print-shell-integration <bash|zsh|pwsh>");

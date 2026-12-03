@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
+#[cfg(feature = "syntax")]
+use koda_core::SyntaxMode;
 use koda_core::{
     ClipboardPayload, CoreEffect, Document, DocumentId, EditorConfig, EditorCore, FormatTrigger,
     HostEffect, InputEvent, Rect, RenderFrame, RuntimeEffect, TrustState,
     default_config_toml_template,
 };
-#[cfg(feature = "syntax")]
-use koda_core::SyntaxMode;
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, WorkspaceTrustState};
 use koda_text::TextMeasurer;
 
@@ -652,9 +652,8 @@ impl<H: UiHost> SessionDriver<H> {
             }
             RuntimeEffect::SyncExplorerCwd { path, open_sidebar } => {
                 self.workspace_root = path.clone();
-                self.workers.submit(WorkerJob::SetWorkspaceRoot {
-                    root: path.clone(),
-                });
+                self.workers
+                    .submit(WorkerJob::SetWorkspaceRoot { root: path.clone() });
                 self.workers.submit(WorkerJob::FileTreeSetRoot {
                     root: path,
                     open_sidebar,
@@ -684,7 +683,10 @@ impl<H: UiHost> SessionDriver<H> {
         match ev {
             WorkerEvent::FileLoaded { path, buffer } => {
                 self.host.on_file_loaded(buffer.len());
-                self.dispatch(InputEvent::FileLoaded { path, buffer }, HostDirtyHint::all() ^ HostDirtyHint::RESIZE);
+                self.dispatch(
+                    InputEvent::FileLoaded { path, buffer },
+                    HostDirtyHint::all() ^ HostDirtyHint::RESIZE,
+                );
             }
             WorkerEvent::IndexingUpdated => {
                 if self.editor.poll_all_indexing() {
@@ -718,7 +720,10 @@ impl<H: UiHost> SessionDriver<H> {
                         d.message
                     ));
                 }
-                self.dispatch(InputEvent::ConfigError { diagnostics }, HostDirtyHint::CONTENT);
+                self.dispatch(
+                    InputEvent::ConfigError { diagnostics },
+                    HostDirtyHint::CONTENT,
+                );
             }
             #[cfg(feature = "syntax")]
             WorkerEvent::SyntaxReady {
@@ -835,8 +840,9 @@ impl<H: UiHost> SessionDriver<H> {
                 rev_id,
                 message,
             } => {
-                self.host
-                    .log_message(&format!("koda: falha no spill do documento {doc_id:?}: {message}"));
+                self.host.log_message(&format!(
+                    "koda: falha no spill do documento {doc_id:?}: {message}"
+                ));
                 self.dispatch(
                     InputEvent::HistorySpillFailed { doc_id, rev_id },
                     HostDirtyHint::empty(),
@@ -1045,9 +1051,7 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
             closed_edits,
             resource_ops,
         },
-        RuntimeEffect::CommitWorkspaceEdit { tx_id } => {
-            WorkerJob::CommitWorkspaceEdit { tx_id }
-        }
+        RuntimeEffect::CommitWorkspaceEdit { tx_id } => WorkerJob::CommitWorkspaceEdit { tx_id },
         RuntimeEffect::AbortWorkspaceEdit { tx_id } => WorkerJob::AbortWorkspaceEdit { tx_id },
         RuntimeEffect::CancelFormat { doc_id } => WorkerJob::CancelFormat { doc_id },
         RuntimeEffect::GitRefreshDocument {

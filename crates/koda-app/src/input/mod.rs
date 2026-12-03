@@ -15,7 +15,9 @@
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
-use koda_core::{Action, CoreKey, ImeEvent, InputEvent, KeyStroke, Modifiers, NamedKey, PhysicalCode};
+use koda_core::{
+    Action, CoreKey, ImeEvent, InputEvent, KeyStroke, Modifiers, NamedKey, PhysicalCode,
+};
 use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey as WinitNamedKey, PhysicalKey};
 
@@ -90,9 +92,8 @@ pub fn translate_key_parts(
     // Suprime `text` apenas para atalhos puros com Ctrl (sem Alt) ou Super.
     // IMPORTANTE: no Windows, `AltGr` ativa `CTRL | ALT` simultaneamente, portanto
     // `CTRL | ALT` NÃO pode suprimir `text` para preservar `/`, `?`, `°`, `º`, etc.
-    let is_pure_command_mod =
-        (mods.contains(Modifiers::CTRL) && !mods.contains(Modifiers::ALT))
-            || mods.contains(Modifiers::SUPER);
+    let is_pure_command_mod = (mods.contains(Modifiers::CTRL) && !mods.contains(Modifiers::ALT))
+        || mods.contains(Modifiers::SUPER);
 
     let insertable_text = if is_pure_command_mod {
         None
@@ -207,7 +208,11 @@ impl SmoothScroller {
     ) -> Option<(f32, f64)> {
         match delta {
             MouseScrollDelta::PixelDelta(pos) => {
-                let raw_x = if pos.x.is_finite() { -pos.x as f32 } else { 0.0 };
+                let raw_x = if pos.x.is_finite() {
+                    -pos.x as f32
+                } else {
+                    0.0
+                };
                 let raw_y = if pos.y.is_finite() { -pos.y } else { 0.0 };
                 let (dx, dy) = if shift_held && raw_x == 0.0 {
                     (raw_y as f32, 0.0)
@@ -661,7 +666,11 @@ mod tests {
         );
         let doc_id = core.workspace().active_document_id().expect("doc");
         assert_eq!(
-            core.workspace().document(doc_id).expect("doc").buffer().to_string(),
+            core.workspace()
+                .document(doc_id)
+                .expect("doc")
+                .buffer()
+                .to_string(),
             "ação"
         );
     }
@@ -685,7 +694,8 @@ mod tests {
         assert!(scroller.next_deadline(t0).is_none());
 
         // LineDelta (-1.0 = desce 3 linhas = +60 px) converge exponencialmente e faz snap < 0.25 px.
-        let queued = scroller.on_wheel(MouseScrollDelta::LineDelta(0.0, -1.0), 20.0, 8.0, false, t0);
+        let queued =
+            scroller.on_wheel(MouseScrollDelta::LineDelta(0.0, -1.0), 20.0, 8.0, false, t0);
         assert!(queued.is_none());
         assert!(scroller.is_active());
 

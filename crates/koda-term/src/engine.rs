@@ -133,7 +133,12 @@ impl VteGridEngine {
 
     /// Hyperlink associado à célula `(col, row)`, se houver.
     #[must_use]
-    pub fn hyperlink_at(&self, scrollback_offset: usize, col: u16, row: u16) -> Option<&HyperlinkEntry> {
+    pub fn hyperlink_at(
+        &self,
+        scrollback_offset: usize,
+        col: u16,
+        row: u16,
+    ) -> Option<&HyperlinkEntry> {
         self.grid.hyperlink_at(scrollback_offset, col, row)
     }
 
@@ -178,7 +183,8 @@ impl TermEngine for VteGridEngine {
         out_cells: &mut Vec<ScreenCell>,
         out_overflow: &mut Vec<u8>,
     ) -> ViewportCursorInfo {
-        self.grid.copy_viewport_into(scrollback_offset, out_cells, out_overflow)
+        self.grid
+            .copy_viewport_into(scrollback_offset, out_cells, out_overflow)
     }
 
     fn scrollback_len(&self) -> usize {

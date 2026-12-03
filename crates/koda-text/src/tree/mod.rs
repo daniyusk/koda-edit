@@ -11,8 +11,9 @@ pub mod rope;
 pub mod summary;
 
 pub use node::{
-    FILE_PIECE_BYTES, FilePiece, MAX_CHILDREN, MAX_INLINE_BYTES, MIN_CHILDREN, MIN_INLINE_BYTES,
-    TIER2_THRESHOLD_BYTES,
+    ADAPTIVE_PIECE_1MIB_THRESHOLD, ADAPTIVE_PIECE_4MIB_THRESHOLD, FILE_PIECE_BYTES,
+    FILE_PIECE_LARGE_BYTES, FILE_PIECE_MEDIUM_BYTES, FilePiece, MAX_CHILDREN, MAX_INLINE_BYTES,
+    MIN_CHILDREN, MIN_INLINE_BYTES, TIER2_THRESHOLD_BYTES, adaptive_piece_bytes,
 };
 pub use rope::{Chunks, TextBuffer, TryChunks};
 pub use summary::{ByteOffset, PieceSummary, Point, PointUtf16, TextSummary};

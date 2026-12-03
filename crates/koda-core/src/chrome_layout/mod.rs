@@ -36,9 +36,7 @@ mod tests {
     use compact_str::CompactString;
     use koda_text::MonospaceMeasurer;
 
-    use crate::{
-        DirEntryData, EditorCore, HitTarget, InputEvent, RenderFrame, Tier2IndexingState,
-    };
+    use crate::{DirEntryData, EditorCore, HitTarget, InputEvent, RenderFrame, Tier2IndexingState};
 
     use super::*;
 
@@ -74,10 +72,9 @@ mod tests {
             gpu_row.depth,
             gpu_row.git_badge.is_some(),
         );
-        let gpu_hit = gpu_core.hit_layout().hit_test(
-            gpu_geom.chevron_rect.x + 1.0,
-            gpu_geom.chevron_rect.y + 1.0,
-        );
+        let gpu_hit = gpu_core
+            .hit_layout()
+            .hit_test(gpu_geom.chevron_rect.x + 1.0, gpu_geom.chevron_rect.y + 1.0);
         assert!(matches!(
             gpu_hit,
             Some(HitTarget::SidebarRow {
@@ -118,10 +115,9 @@ mod tests {
             tui_row.git_badge.is_some(),
         );
         assert_eq!(tui_geom.chevron_x, tui_sb.list_rect.x + 1.0);
-        let tui_hit = tui_core.hit_layout().hit_test(
-            tui_geom.chevron_rect.x + 0.1,
-            tui_geom.chevron_rect.y + 0.1,
-        );
+        let tui_hit = tui_core
+            .hit_layout()
+            .hit_test(tui_geom.chevron_rect.x + 0.1, tui_geom.chevron_rect.y + 0.1);
         assert!(matches!(
             tui_hit,
             Some(HitTarget::SidebarRow {

@@ -173,9 +173,14 @@ fn synthetic_512mib_instant_open_and_exact_summary_convergence() {
         "abertura de 512 MiB demorou demais: {open_elapsed:?}"
     );
     assert_eq!(buf.len(), 512 * 1024 * 1024);
-    assert!(!buf.is_fully_indexed(), "não deveria indexar 512 MiB sincronamente");
+    assert!(
+        !buf.is_fully_indexed(),
+        "não deveria indexar 512 MiB sincronamente"
+    );
 
-    let progress = buf.indexing_progress().expect("deve possuir indexador background");
+    let progress = buf
+        .indexing_progress()
+        .expect("deve possuir indexador background");
     assert!(progress.indexed_pieces >= 4 && progress.indexed_pieces < 32);
     assert_eq!(progress.total_pieces, 8192);
     assert!(!progress.is_complete);
@@ -217,7 +222,8 @@ fn synthetic_512mib_instant_open_and_exact_summary_convergence() {
         ByteOffset((TOTAL_LINES_512MIB as usize - 1) * 64)
     );
     assert_eq!(
-        buf.try_byte_to_point_utf16(ByteOffset(512 * 1024 * 1024)).unwrap(),
+        buf.try_byte_to_point_utf16(ByteOffset(512 * 1024 * 1024))
+            .unwrap(),
         PointUtf16::new(TOTAL_LINES_512MIB as u32, 0)
     );
 }
@@ -296,38 +302,49 @@ fn edits_at_start_middle_and_end_preserve_tier2_and_save_atomically() {
 
     let (inline_initial, pieces_initial) = buf.tier_counts();
     assert_eq!(inline_initial, 0);
-    assert!(pieces_initial >= 24, "esperadas >= 24 FilePieces, obtidas {pieces_initial}");
+    assert!(
+        pieces_initial >= 24,
+        "esperadas >= 24 FilePieces, obtidas {pieces_initial}"
+    );
 
     let mut oracle = initial.clone();
 
     // 1. Edição no INÍCIO (inserção curta + remoção).
-    buf.try_insert(ByteOffset::ZERO, "/* HEADER 🦀 */\r\n").unwrap();
+    buf.try_insert(ByteOffset::ZERO, "/* HEADER 🦀 */\r\n")
+        .unwrap();
     oracle.insert_str(0, "/* HEADER 🦀 */\r\n");
 
     // 2. Edição no MEIO (dentro de uma FilePiece + remoção criando costura CRLF).
     let mid_anchor = oracle.find("row-016500").unwrap();
-    buf.try_insert(ByteOffset(mid_anchor), ">>MID-EDIT-é<<\n").unwrap();
+    buf.try_insert(ByteOffset(mid_anchor), ">>MID-EDIT-é<<\n")
+        .unwrap();
     oracle.insert_str(mid_anchor, ">>MID-EDIT-é<<\n");
 
     // Remoção no meio cruzando fronteira de ~200 bytes.
     let del_start = oracle.find("row-016505").unwrap();
     let del_end = oracle.find("row-016510").unwrap();
-    buf.try_remove(ByteOffset(del_start)..ByteOffset(del_end)).unwrap();
+    buf.try_remove(ByteOffset(del_start)..ByteOffset(del_end))
+        .unwrap();
     oracle.drain(del_start..del_end);
 
     // 3. Edição no FIM (inserção + remoção parcial do sufixo).
     let end_pos = oracle.len();
-    buf.try_insert(ByteOffset(end_pos), "\n--FOOTER-FINAL-🚀--").unwrap();
+    buf.try_insert(ByteOffset(end_pos), "\n--FOOTER-FINAL-🚀--")
+        .unwrap();
     oracle.push_str("\n--FOOTER-FINAL-🚀--");
 
     let tail_rm_start = oracle.find("row-049995").unwrap();
     let tail_rm_end = oracle.find("row-049997").unwrap();
-    buf.try_remove(ByteOffset(tail_rm_start)..ByteOffset(tail_rm_end)).unwrap();
+    buf.try_remove(ByteOffset(tail_rm_start)..ByteOffset(tail_rm_end))
+        .unwrap();
     oracle.drain(tail_rm_start..tail_rm_end);
 
     // Verifica que apenas as vizinhanças editadas viraram Inline e o restante permaneceu em FilePieces!
     let (inline_after, pieces_after) = buf.tier_counts();
-    assert!(inline_after > 0 && inline_after < 40, "materialização excessiva: {inline_after} folhas Inline");
+    assert!(
+        inline_after > 0 && inline_after < 40,
+        "materialização excessiva: {inline_after} folhas Inline"
+    );
     assert!(
         pieces_after >= pieces_initial - 4,
         "maior parte do arquivo deve permanecer em FilePieces: antes={pieces_initial}, depois={pieces_after}"
@@ -394,8 +411,8 @@ fn external_truncation_in_memory_reader_returns_clean_io_error_without_panic() {
         .with_sync_prefix_bytes(128 * 1024)
         .with_cache_budget_bytes(128 * 1024);
 
-    let mut buf = TextBuffer::open_reader(Arc::clone(&reader) as Arc<dyn PositionalReader>, config)
-        .unwrap();
+    let mut buf =
+        TextBuffer::open_reader(Arc::clone(&reader) as Arc<dyn PositionalReader>, config).unwrap();
     buf.wait_for_indexing().unwrap();
 
     // Trunca externamente o arquivo para 128 KiB (páginas acima de 128 KiB não estão no cache).
@@ -446,7 +463,10 @@ fn external_truncation_on_real_disk_file_returns_io_error_and_leaves_no_temp_fil
 
     let err = buf.save_to_file(&dst_path).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-    assert!(!dst_path.exists(), "arquivo de destino não deve ser criado em erro de gravação");
+    assert!(
+        !dst_path.exists(),
+        "arquivo de destino não deve ser criado em erro de gravação"
+    );
 
     drop(buf);
     let _ = fs::remove_file(&src_path);
@@ -625,4 +645,442 @@ fn nonblocking_navigation_and_byte_viewport_avoid_full_file_read_when_unindexed(
     assert_eq!(vp.rows.last().unwrap().logical_row, est_pt.row);
 
     gate.release();
+}
+
+#[test]
+fn completed_tier2_indexing_releases_index_state_and_published_root() {
+    const TOTAL_LINES: u64 = (10 * 1024 * 1024) / 64; // 10 MiB (> 8 MiB Tier 2 padrão)
+
+    // 1. Caminho sem edição concorrente: após `wait_for_indexing()`, libera `FileIndexState`
+    //    e `PublishedSnapshot.root`, preservando `indexing_progress().is_complete == true`.
+    let gate = WorkerGate::paused_from(256 * 1024);
+    let reader =
+        Arc::new(SyntheticPatternReader::new(TOTAL_LINES).with_worker_gate(Arc::clone(&gate)));
+    let mut buf = TextBuffer::open_reader(reader, OpenConfig::default()).unwrap();
+    assert!(
+        buf.is_tier2(),
+        "10 MiB deve abrir em Tier 2 sob limiar padrão de 8 MiB"
+    );
+    assert!(buf.has_retained_indexing_resources());
+
+    gate.release();
+    buf.wait_for_indexing().unwrap();
+    assert!(buf.is_fully_indexed());
+    assert!(
+        !buf.has_retained_indexing_resources(),
+        "FileIndexState e PublishedSnapshot.root devem ser liberados após conclusão"
+    );
+    let done = buf
+        .indexing_progress()
+        .expect("indexing_progress deve continuar reportando conclusão");
+    assert!(done.is_complete);
+    assert_eq!(done.indexed_pieces, done.total_pieces);
+
+    // 2. Caminho com edição concorrente durante a indexação: após conclusão e sync,
+    //    a árvore editada recebe os sumários restantes e libera todos os recursos auxiliares.
+    let gate_edit = WorkerGate::paused_from(256 * 1024);
+    let reader_edit =
+        Arc::new(SyntheticPatternReader::new(TOTAL_LINES).with_worker_gate(Arc::clone(&gate_edit)));
+    let mut edited_buf = TextBuffer::open_reader(reader_edit, OpenConfig::default()).unwrap();
+    edited_buf
+        .try_insert(ByteOffset::ZERO, "prefixo\n")
+        .unwrap();
+    assert!(edited_buf.has_retained_indexing_resources());
+
+    gate_edit.release();
+    edited_buf.wait_for_indexing().unwrap();
+    assert!(edited_buf.is_fully_indexed());
+    assert!(
+        !edited_buf.has_retained_indexing_resources(),
+        "buffer editado durante indexação também deve liberar FileIndexState e PublishedSnapshot.root"
+    );
+
+    // 3. Abertura Tier 2 100% síncrona (`sync_prefix_bytes >= file_len`) nasce sem `FileIndexState`.
+    let sync_reader = Arc::new(SyntheticPatternReader::new(16 * 1024)); // 1 MiB
+    let sync_cfg = OpenConfig::default()
+        .with_tier2_threshold(512 * 1024)
+        .with_sync_prefix_bytes(2 * 1024 * 1024);
+    let sync_buf = TextBuffer::open_reader(sync_reader, sync_cfg).unwrap();
+    assert!(sync_buf.is_tier2());
+    assert!(sync_buf.is_fully_indexed());
+    assert!(!sync_buf.has_retained_indexing_resources());
+
+    // 4. `save_to_file_reindexed` constrói geração G+1 100% indexada sem reter `FileIndexState`.
+    let dir = std::env::temp_dir().join(format!(
+        "koda_tier2_save_no_idx_state_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let save_path = dir.join("saved.txt");
+    let rebound = sync_buf
+        .save_to_file_reindexed(&save_path, sync_cfg)
+        .unwrap()
+        .expect("deve retornar geração G+1 Tier 2");
+    assert!(rebound.is_tier2());
+    assert!(rebound.is_fully_indexed());
+    assert!(
+        !rebound.has_retained_indexing_resources(),
+        "save_to_file_reindexed não deve alocar FileIndexState para geração já indexada"
+    );
+    drop(rebound);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn level1_default_memory_budgets_and_tier2_threshold_are_enforced() {
+    use koda_text::storage::DEFAULT_CACHE_BUDGET_BYTES;
+    use koda_text::{DEFAULT_HISTORY_RAM_BUDGET, TIER2_THRESHOLD_BYTES};
+
+    assert_eq!(TIER2_THRESHOLD_BYTES, 8 * 1024 * 1024);
+    assert_eq!(DEFAULT_CACHE_BUDGET_BYTES, 8 * 1024 * 1024);
+    assert_eq!(DEFAULT_HISTORY_RAM_BUDGET, 16 * 1024 * 1024);
+
+    // 4 MiB permanece em Tier 1 com OpenConfig::default().
+    let reader_4m = Arc::new(SyntheticPatternReader::new((4 * 1024 * 1024) / 64));
+    let buf_4m = TextBuffer::open_reader(reader_4m, OpenConfig::default()).unwrap();
+    assert!(!buf_4m.is_tier2());
+
+    // 9 MiB abre automaticamente em Tier 2 com cache de 8 MiB.
+    let reader_9m = Arc::new(SyntheticPatternReader::new((9 * 1024 * 1024) / 64));
+    let mut buf_9m = TextBuffer::open_reader(reader_9m, OpenConfig::default()).unwrap();
+    assert!(buf_9m.is_tier2());
+    assert_eq!(
+        buf_9m.storage_arc().expect("storage").cache_budget_bytes(),
+        8 * 1024 * 1024
+    );
+    buf_9m.wait_for_indexing().unwrap();
+    assert!(!buf_9m.has_retained_indexing_resources());
+}
+
+#[test]
+fn level2_adaptive_piece_sizing_multi_gb_virtual_files() {
+    use koda_text::{
+        ADAPTIVE_PIECE_1MIB_THRESHOLD, ADAPTIVE_PIECE_4MIB_THRESHOLD, FILE_PIECE_BYTES,
+        FILE_PIECE_LARGE_BYTES, FILE_PIECE_MEDIUM_BYTES, adaptive_piece_bytes,
+    };
+
+    assert_eq!(adaptive_piece_bytes(0), FILE_PIECE_BYTES);
+    assert_eq!(
+        adaptive_piece_bytes(ADAPTIVE_PIECE_1MIB_THRESHOLD),
+        FILE_PIECE_BYTES
+    );
+    assert_eq!(
+        adaptive_piece_bytes(ADAPTIVE_PIECE_1MIB_THRESHOLD + 1),
+        FILE_PIECE_MEDIUM_BYTES
+    );
+    assert_eq!(
+        adaptive_piece_bytes(ADAPTIVE_PIECE_4MIB_THRESHOLD),
+        FILE_PIECE_MEDIUM_BYTES
+    );
+    assert_eq!(
+        adaptive_piece_bytes(ADAPTIVE_PIECE_4MIB_THRESHOLD + 1),
+        FILE_PIECE_LARGE_BYTES
+    );
+
+    // 1. Arquivo virtual de 2 GiB -> peças adaptativas de 1 MiB (~16× menos peças que 64 KiB).
+    let lines_2g = (2u64 * 1024 * 1024 * 1024) / 64;
+    let reader_2g = Arc::new(SyntheticPatternReader::new(lines_2g));
+    let buf_2g = TextBuffer::open_reader(reader_2g, OpenConfig::default()).unwrap();
+    let (_, file_pieces_2g) = buf_2g.tier_counts();
+    assert_eq!(buf_2g.len(), 2 * 1024 * 1024 * 1024);
+    assert!(
+        file_pieces_2g <= 2_100,
+        "2 GiB deve usar peças de 1 MiB (~2052 peças), obtido {file_pieces_2g}"
+    );
+
+    // Leitura paginada cruzando a transição 64 KiB -> 1 MiB e uma borda interna de 64 KiB em 1 GiB.
+    for start in [256 * 1024 - 128, 1024 * 1024 * 1024 + 65_472] {
+        let end = start + 256;
+        assert!(buf_2g.try_is_char_boundary(ByteOffset(start)).unwrap());
+        assert!(buf_2g.try_is_char_boundary(ByteOffset(end)).unwrap());
+        let mut got = String::new();
+        for c in buf_2g
+            .try_chunks_in_range(ByteOffset(start)..ByteOffset(end))
+            .unwrap()
+        {
+            got.push_str(c.unwrap().as_str());
+        }
+        assert_eq!(got.len(), 256);
+        assert_eq!(got, PATTERN_LINE.repeat(4));
+    }
+
+    // Coordenadas exatas no prefixo síncrono inicial (sem indexar o restante dos 2 GiB).
+    let pt = buf_2g.try_byte_to_point(ByteOffset(64 * 10 + 5)).unwrap();
+    assert_eq!(pt, Point::new(10, 5));
+    assert_eq!(
+        buf_2g.try_point_to_byte(pt).unwrap(),
+        ByteOffset(64 * 10 + 5)
+    );
+    drop(buf_2g);
+
+    // 2. Arquivo virtual de 20 GiB -> peças adaptativas de 4 MiB (~64× menos peças que 64 KiB).
+    let lines_20g = (20u64 * 1024 * 1024 * 1024) / 64;
+    let reader_20g = Arc::new(SyntheticPatternReader::new(lines_20g));
+    let buf_20g = TextBuffer::open_reader(reader_20g, OpenConfig::default()).unwrap();
+    let (_, file_pieces_20g) = buf_20g.tier_counts();
+    assert_eq!(buf_20g.len(), 20 * 1024 * 1024 * 1024);
+    assert!(
+        file_pieces_20g <= 5_200,
+        "20 GiB deve usar peças de 4 MiB (~5124 peças), obtido {file_pieces_20g}"
+    );
+
+    let mid_start = 10 * 1024 * 1024 * 1024 + 65_472;
+    let mut mid_got = String::new();
+    for c in buf_20g
+        .try_chunks_in_range(ByteOffset(mid_start)..ByteOffset(mid_start + 128))
+        .unwrap()
+    {
+        mid_got.push_str(c.unwrap().as_str());
+    }
+    assert_eq!(mid_got, PATTERN_LINE.repeat(2));
+}
+
+#[test]
+fn level2_large_1mib_pieces_edit_split_seam_bulk_and_reindexed_save() {
+    use koda_text::FILE_PIECE_MEDIUM_BYTES;
+    use koda_text::edit::{ChangeSetBuilder, History, SelectionSet, apply_bulk_changeset};
+
+    // Constrói ~5,5 MiB com UTF-8 multibyte (2B/4B), `\r\n` e marcadores `TOK_BULK`
+    // cruzando bordas internas de 64 KiB e bordas de peças de 1 MiB.
+    let line = "café 🦀 linha_de_teste_nivel2_TOK_BULK_0123456789abcdef\r\n";
+    let mut oracle = String::with_capacity(6 * 1024 * 1024);
+    while oracle.len() < 5 * 1024 * 1024 + 512 * 1024 {
+        oracle.push_str(line);
+    }
+
+    let cfg = OpenConfig::default()
+        .with_tier2_threshold(64 * 1024)
+        .with_sync_prefix_bytes(256 * 1024)
+        .with_piece_size_bytes(FILE_PIECE_MEDIUM_BYTES);
+
+    let mut buf = TextBuffer::open_reader(Arc::new(MemoryReader::from_str(&oracle)), cfg).unwrap();
+    buf.wait_for_indexing().unwrap();
+    assert!(!buf.has_retained_indexing_resources());
+
+    let (_, initial_pieces) = buf.tier_counts();
+    assert!(
+        initial_pieces <= 12,
+        "esperado <= 12 peças (4×64KiB + ~6×1MiB), obtido {initial_pieces}"
+    );
+
+    // Verifica coordenadas Point / PointUtf16 / UTF-16 range e graphemes em borda interna de 64 KiB
+    // dentro de uma peça de 1 MiB (~1,5 MiB no arquivo).
+    let probe_raw = 1_500_000usize;
+    let probe = buf.try_floor_char_boundary(ByteOffset(probe_raw)).unwrap();
+    let expected_prefix = &oracle[..probe.0];
+    let expected_row = expected_prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+    let last_nl = expected_prefix.rfind('\n').map_or(0, |i| i + 1);
+    let expected_col = (probe.0 - last_nl) as u32;
+    let expected_utf16_col = expected_prefix[last_nl..].encode_utf16().count() as u32;
+
+    assert_eq!(
+        buf.try_byte_to_point(probe).unwrap(),
+        Point::new(expected_row, expected_col)
+    );
+    assert_eq!(
+        buf.try_point_to_byte(Point::new(expected_row, expected_col))
+            .unwrap(),
+        probe
+    );
+    assert_eq!(
+        buf.try_byte_to_point_utf16(probe).unwrap(),
+        PointUtf16::new(expected_row, expected_utf16_col)
+    );
+    assert_eq!(
+        buf.try_point_utf16_to_byte(PointUtf16::new(expected_row, expected_utf16_col))
+            .unwrap(),
+        probe
+    );
+
+    let probe_end = buf
+        .try_ceil_char_boundary(ByteOffset(probe.0 + 90_000))
+        .unwrap();
+    assert_eq!(
+        buf.try_utf16_units_in_range(probe.0, probe_end.0).unwrap(),
+        oracle[probe.0..probe_end.0].encode_utf16().count()
+    );
+
+    let next_g = try_next_grapheme_boundary(&buf, probe).unwrap().unwrap();
+    let prev_g = try_prev_grapheme_boundary(&buf, next_g).unwrap().unwrap();
+    assert_eq!(prev_g, probe);
+
+    // Edição cirúrgica no interior de uma peça de 1 MiB + costura `\r|\n`: não materializa 1 MiB.
+    let mid_crlf = oracle[1_600_000..].find("\r\n").unwrap() + 1_600_000;
+    buf.try_insert(ByteOffset(mid_crlf), "EDITADO\r").unwrap();
+    oracle.insert_str(mid_crlf, "EDITADO\r");
+    buf.try_remove(ByteOffset(mid_crlf + 7)..ByteOffset(mid_crlf + 8))
+        .unwrap();
+    oracle.drain(mid_crlf + 7..mid_crlf + 8);
+    assert!(
+        buf.summary().inline_bytes < 16 * 1024,
+        "edição em peça de 1 MiB não deve materializar a peça inteira: inline_bytes={}",
+        buf.summary().inline_bytes
+    );
+
+    // Edição em lote (`apply_bulk_changeset`, H = 24 > 16) distribuída em múltiplas peças de 1 MiB:
+    // sub-faixas intocadas > 2 KiB devem permanecer em disco sem inflar `inline_bytes`.
+    let mut csb = ChangeSetBuilder::with_capacity(64);
+    let mut cursor = 0usize;
+    let mut replaced = 0usize;
+    let step = 180_000usize;
+    let mut next_oracle = String::with_capacity(oracle.len());
+    while replaced < 24 && cursor + step < oracle.len() {
+        if let Some(rel) = oracle[cursor + step..].find("TOK_BULK") {
+            let hit = cursor + step + rel;
+            csb.retain(hit - cursor);
+            csb.delete("TOK_BULK".len());
+            csb.insert("REPLACED_OK");
+            next_oracle.push_str(&oracle[cursor..hit]);
+            next_oracle.push_str("REPLACED_OK");
+            cursor = hit + "TOK_BULK".len();
+            replaced += 1;
+        } else {
+            break;
+        }
+    }
+    csb.retain(oracle.len() - cursor);
+    next_oracle.push_str(&oracle[cursor..]);
+    let cs = csb.finish();
+    assert_eq!(replaced, 24);
+
+    let mut sel = SelectionSet::default();
+    let mut history = History::new(sel.clone());
+    apply_bulk_changeset(&mut buf, &cs, Some(&mut sel), Some(&mut history), None).unwrap();
+
+    assert!(
+        buf.summary().inline_bytes < 128 * 1024,
+        "bulk edit em peças de 1 MiB não deve materializar intervalos intocados: inline_bytes={}",
+        buf.summary().inline_bytes
+    );
+    assert_eq!(collect_try_chunks(&buf).unwrap(), next_oracle);
+
+    // Undo / Redo completos preservam conteúdo idêntico ao oráculo.
+    history.undo(&mut buf).unwrap().expect("undo");
+    assert_eq!(collect_try_chunks(&buf).unwrap(), oracle);
+    history.redo(&mut buf).unwrap().expect("redo");
+    assert_eq!(collect_try_chunks(&buf).unwrap(), next_oracle);
+
+    // `save_to_file_reindexed` preserva o tamanho adaptativo de 1 MiB e libera `FileIndexState`.
+    let dir = std::env::temp_dir().join(format!(
+        "koda_tier2_level2_1mib_save_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let save_path = dir.join("saved_1mib.txt");
+    let rebound = buf
+        .save_to_file_reindexed(&save_path, cfg)
+        .unwrap()
+        .expect("geração G+1 Tier 2");
+    assert!(rebound.is_tier2());
+    assert!(rebound.is_fully_indexed());
+    assert!(!rebound.has_retained_indexing_resources());
+    let (_, rebound_pieces) = rebound.tier_counts();
+    assert!(
+        rebound_pieces <= 12,
+        "save_to_file_reindexed deve manter peças de 1 MiB (<= 12), obtido {rebound_pieces}"
+    );
+    assert_eq!(collect_try_chunks(&rebound).unwrap(), next_oracle);
+    drop(rebound);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn level2_large_1mib_pieces_search_literal_regex_and_stream_replace_bypass_lru() {
+    use koda_text::FILE_PIECE_MEDIUM_BYTES;
+    use koda_text::search::{
+        SearchCancel, SearchOptions, SearchQuery, stream_replace_all_to_writer,
+    };
+
+    // Constrói ~3,2 MiB com emojis 4B e tokens sentinela posicionados exatamente
+    // cruzando sub-janelas canônicas de 65_532 B, bordas de 64 KiB e bordas de 1 MiB.
+    let mut oracle = String::with_capacity(3_400_000);
+    while oracle.len() < 3 * 1024 * 1024 + 200_000 {
+        let len = oracle.len();
+        if len % (65_532) > 65_515 {
+            oracle.push_str("🦀NEEDLE_64K🦀");
+        } else {
+            oracle.push_str("alpha12345beta_pad_linha_texto_utf8_é_\n");
+        }
+    }
+
+    let cfg = OpenConfig::default()
+        .with_tier2_threshold(64 * 1024)
+        .with_sync_prefix_bytes(64 * 1024)
+        .with_piece_size_bytes(FILE_PIECE_MEDIUM_BYTES);
+
+    let mut buf = TextBuffer::open_reader(Arc::new(MemoryReader::from_str(&oracle)), cfg).unwrap();
+    buf.wait_for_indexing().unwrap();
+    let (_, piece_count) = buf.tier_counts();
+    assert!(
+        piece_count <= 8,
+        "deve usar peças de 1 MiB, obtido {piece_count}"
+    );
+
+    let storage = buf.storage_arc().expect("storage Tier 2");
+    let misses_before = storage.cache_stats().misses;
+
+    // 1. Busca literal case-sensitive sobre peças de 1 MiB.
+    let q_lit = SearchQuery::literal("🦀NEEDLE_64K🦀");
+    let res_lit = q_lit
+        .search_buffer(&buf, SearchOptions::default(), SearchCancel::None)
+        .unwrap();
+    let expected_lit: Vec<usize> = oracle
+        .match_indices("🦀NEEDLE_64K🦀")
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!expected_lit.is_empty());
+    let got_lit: Vec<usize> = res_lit.matches.iter().map(|m| m.start_byte).collect();
+    assert_eq!(got_lit, expected_lit);
+    assert_eq!(
+        storage.cache_stats().misses,
+        misses_before,
+        "busca literal em peças de 1 MiB não pode tocar no LruPageCache"
+    );
+
+    // 2. Busca literal ASCII case-insensitive sobre peças de 1 MiB.
+    let q_ci = SearchQuery::literal_case_insensitive("ALPHA12345BETA");
+    let res_ci = q_ci
+        .search_buffer(&buf, SearchOptions::default(), SearchCancel::None)
+        .unwrap();
+    let expected_ci_count = oracle.match_indices("alpha12345beta").count();
+    assert_eq!(res_ci.matches.len(), expected_ci_count);
+    assert_eq!(storage.cache_stats().misses, misses_before);
+
+    // 3. Busca Regex com backtracking e emojis 4B cruzando sub-janelas de 65_532 B.
+    let q_re = SearchQuery::regex(r"🦀NEEDLE_64K🦀|alpha\d{5}beta", true).unwrap();
+    let res_re = q_re
+        .search_buffer(&buf, SearchOptions::default(), SearchCancel::None)
+        .unwrap();
+    assert_eq!(res_re.matches.len(), expected_lit.len() + expected_ci_count);
+    assert_eq!(
+        storage.cache_stats().misses,
+        misses_before,
+        "KodaSearchCursor em peças de 1 MiB não pode tocar no LruPageCache"
+    );
+
+    // 4. `stream_replace_all_to_writer` literal e regex com captura sobre peças de 1 MiB.
+    let mut lit_out = Vec::with_capacity(oracle.len());
+    let lit_rep =
+        stream_replace_all_to_writer(&buf, &q_lit, "[REPL]", &mut lit_out, SearchCancel::None)
+            .unwrap();
+    assert_eq!(lit_rep.replacement_count, expected_lit.len());
+    assert_eq!(
+        String::from_utf8(lit_out).unwrap(),
+        oracle.replace("🦀NEEDLE_64K🦀", "[REPL]")
+    );
+    assert_eq!(storage.cache_stats().misses, misses_before);
+
+    let q_re_cap = SearchQuery::regex(r"🦀(NEEDLE_64K)🦀", true).unwrap();
+    let mut re_out = Vec::with_capacity(oracle.len());
+    let re_rep =
+        stream_replace_all_to_writer(&buf, &q_re_cap, "<$1>", &mut re_out, SearchCancel::None)
+            .unwrap();
+    assert_eq!(re_rep.replacement_count, expected_lit.len());
+    assert_eq!(
+        String::from_utf8(re_out).unwrap(),
+        oracle.replace("🦀NEEDLE_64K🦀", "<NEEDLE_64K>")
+    );
+    assert_eq!(storage.cache_stats().misses, misses_before);
 }

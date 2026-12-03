@@ -52,7 +52,11 @@ pub fn compute_find_overlay_geometry(
         return None;
     }
     let lh = metrics.overlay_lh;
-    let row_h = if metrics.cell_mode { 1.0 } else { (lh + 8.0).round() };
+    let row_h = if metrics.cell_mode {
+        1.0
+    } else {
+        (lh + 8.0).round()
+    };
     let pad = metrics.overlay_pad;
     let gap = metrics.overlay_gap;
     let panel_w = (workspace_rect.width - if metrics.cell_mode { 4.0 } else { 24.0 })
@@ -120,7 +124,9 @@ pub fn compute_picker_overlay_geometry(
     let input_h = metrics.overlay_input_h;
     let item_h = metrics.overlay_item_h;
     let (w_margin, w_min, w_max) = metrics.picker_panel_w;
-    let panel_w = (workspace_rect.width - w_margin).clamp(w_min, w_max).round();
+    let panel_w = (workspace_rect.width - w_margin)
+        .clamp(w_min, w_max)
+        .round();
     let list_h = if visible_count > 0 {
         metrics.picker_list_gap + (visible_count as f32) * item_h
     } else {
@@ -167,7 +173,11 @@ pub fn compute_completion_bounds(
     has_footer: bool,
 ) -> (Rect, f32, f32, f32) {
     let lh = metrics.overlay_lh;
-    let item_h = if metrics.cell_mode { 1.0 } else { (lh + 4.0).round() };
+    let item_h = if metrics.cell_mode {
+        1.0
+    } else {
+        (lh + 4.0).round()
+    };
     let pad = if metrics.cell_mode { 1.0 } else { 6.0 };
     let footer_h = if has_footer {
         item_h + metrics.completion_footer_extra
@@ -175,7 +185,9 @@ pub fn compute_completion_bounds(
         0.0
     };
     let (w_margin, w_min, w_max) = metrics.completion_panel_w;
-    let panel_w = (workspace_rect.width - w_margin).clamp(w_min, w_max).round();
+    let panel_w = (workspace_rect.width - w_margin)
+        .clamp(w_min, w_max)
+        .round();
     let panel_h = (pad * 2.0 + (visible_count as f32) * item_h + footer_h)
         .min((workspace_rect.height - metrics.lsp_v_reserve).max(3.0));
     let panel_x = anchor
@@ -191,7 +203,12 @@ pub fn compute_completion_bounds(
             .max(workspace_rect.y + metrics.completion_top_margin)
     }
     .round();
-    (Rect::new(panel_x, panel_y, panel_w, panel_h), pad, item_h, footer_h)
+    (
+        Rect::new(panel_x, panel_y, panel_w, panel_h),
+        pad,
+        item_h,
+        footer_h,
+    )
 }
 
 /// Calcula limites de popup de documentação (`Hover` ou `SignatureHelp`).
@@ -249,7 +266,11 @@ pub fn compute_rename_bounds(
     anchor: Rect,
 ) -> (Rect, f32, f32, f32, f32) {
     let lh = metrics.overlay_lh;
-    let input_h = if metrics.cell_mode { 1.0 } else { (lh + 8.0).round() };
+    let input_h = if metrics.cell_mode {
+        1.0
+    } else {
+        (lh + 8.0).round()
+    };
     let pad = metrics.overlay_pad;
     let (margin, min_w, target_w) = metrics.rename_panel_w;
     let panel_w = target_w.min((workspace_rect.width - margin).max(min_w));
@@ -262,5 +283,11 @@ pub fn compute_rename_bounds(
     let panel_y = (anchor.bottom() + 4.0)
         .min((workspace_rect.bottom() - panel_h).max(workspace_rect.y + 4.0))
         .round();
-    (Rect::new(panel_x, panel_y, panel_w, panel_h), pad, lh, input_h, metrics.rename_title_gap)
+    (
+        Rect::new(panel_x, panel_y, panel_w, panel_h),
+        pad,
+        lh,
+        input_h,
+        metrics.rename_title_gap,
+    )
 }

@@ -14,12 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::uri::Uri as Url;
 use crossbeam_channel::{Receiver, Sender, after, never, select, unbounded};
 use serde_json::value::RawValue;
-use crate::uri::Uri as Url;
 
 use crate::LspError;
-use koda_process::IsolatedChild;
 use crate::proto::{
     CancelParams, InitializeParams, InitializeResult, InitializedParams, PositionEncodingKind,
     ProgressParams, ProgressToken, ServerCapabilities, ServerInfo, WorkDoneProgressCreateParams,
@@ -30,6 +29,7 @@ use crate::transport::{
     OutgoingMessageLspExt, RequestId, ResponseError, StderrRingBuffer, StdioTransport,
     TransportConfig, TransportEvent, WritePriority,
 };
+use koda_process::IsolatedChild;
 
 /// Intervalo de sondagem de `try_wait()` durante a janela curta de saída voluntária.
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -358,7 +358,10 @@ impl fmt::Debug for LspSupervisor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LspSupervisor")
             .field("running", &self.cmd_tx.is_some())
-            .field("next_request_id", &self.next_request_id.load(Ordering::Relaxed))
+            .field(
+                "next_request_id",
+                &self.next_request_id.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -1179,9 +1182,8 @@ impl Coordinator {
                 } => {
                     *reopen_after_shutdown = false;
                 }
-                InstanceState::Starting { .. }
-                | InstanceState::Stopped
-                | InstanceState::Failed => {}
+                InstanceState::Starting { .. } | InstanceState::Stopped | InstanceState::Failed => {
+                }
             }
         }
     }
@@ -1233,7 +1235,8 @@ impl Coordinator {
     }
 
     fn is_trusted(&self, cfg: &ServerConfig, workspace_root: &WorkspaceRoot) -> bool {
-        let points_into_workspace = command_points_inside_workspace(&cfg.command, workspace_root.as_path());
+        let points_into_workspace =
+            command_points_inside_workspace(&cfg.command, workspace_root.as_path());
         if points_into_workspace {
             return self.trust_map.get(workspace_root) == Some(&WorkspaceTrust::Trusted);
         }
@@ -1412,8 +1415,12 @@ impl Coordinator {
             ref error,
         } = msg
         {
-            if self.try_handle_initialize_response(server_key, id, result.as_deref(), error.as_ref())
-            {
+            if self.try_handle_initialize_response(
+                server_key,
+                id,
+                result.as_deref(),
+                error.as_ref(),
+            ) {
                 return;
             }
             if self.try_handle_shutdown_response(server_key, id) {
@@ -1480,7 +1487,8 @@ impl Coordinator {
             Some(raw) => match serde_json::from_str(raw.get()) {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    let reason = StopReason::SpawnFailed(format!("invalid InitializeResult: {err}"));
+                    let reason =
+                        StopReason::SpawnFailed(format!("invalid InitializeResult: {err}"));
                     self.initiate_shutdown(server_key, reason, false);
                     return true;
                 }
@@ -1562,7 +1570,8 @@ impl Coordinator {
         };
 
         if let Some(raw) = params
-            && let Ok(create_params) = serde_json::from_str::<WorkDoneProgressCreateParams>(raw.get())
+            && let Ok(create_params) =
+                serde_json::from_str::<WorkDoneProgressCreateParams>(raw.get())
         {
             inst.progress.register_token(create_params.token);
         }
@@ -1624,8 +1633,9 @@ impl Coordinator {
                 let _ = proc.child.wait_reap();
                 proc.transport.join_all();
                 let cleared_progress = inst.progress.clear_if_active();
-                let should_reopen =
-                    reopen_after_shutdown && !self.shutting_down_all && !inst.open_documents.is_empty();
+                let should_reopen = reopen_after_shutdown
+                    && !self.shutting_down_all
+                    && !inst.open_documents.is_empty();
                 if let Some(summary) = cleared_progress {
                     self.emit(SupervisorEvent::ProgressUpdate {
                         server_key: server_key.clone(),
@@ -1641,12 +1651,7 @@ impl Coordinator {
                 }
             }
             InstanceState::Starting { mut proc, .. } => {
-                let exit_code = proc
-                    .child
-                    .wait_reap()
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.code());
+                let exit_code = proc.child.wait_reap().ok().flatten().and_then(|s| s.code());
                 proc.transport.join_all();
                 self.handle_unexpected_crash(server_key, exit_code, None);
             }
@@ -1655,12 +1660,7 @@ impl Coordinator {
                 started_at,
                 ..
             } => {
-                let exit_code = proc
-                    .child
-                    .wait_reap()
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.code());
+                let exit_code = proc.child.wait_reap().ok().flatten().and_then(|s| s.code());
                 proc.transport.join_all();
                 self.handle_unexpected_crash(server_key, exit_code, Some(started_at));
             }
@@ -1754,7 +1754,8 @@ impl Coordinator {
         let prev = std::mem::replace(&mut inst.state, InstanceState::Stopped);
         match prev {
             InstanceState::Starting { proc, .. } | InstanceState::Running { proc, .. } => {
-                let msg = OutgoingMessage::request_empty(shutdown_req_id.clone(), methods::SHUTDOWN);
+                let msg =
+                    OutgoingMessage::request_empty(shutdown_req_id.clone(), methods::SHUTDOWN);
                 let _ = proc.transport.send(msg, WritePriority::High);
                 inst.state = InstanceState::ShuttingDown {
                     proc,
@@ -1830,9 +1831,8 @@ impl Coordinator {
             proc.transport.join_all();
 
             let cleared_progress = inst.progress.clear_if_active();
-            let should_reopen = reopen_after_shutdown
-                && !self.shutting_down_all
-                && !inst.open_documents.is_empty();
+            let should_reopen =
+                reopen_after_shutdown && !self.shutting_down_all && !inst.open_documents.is_empty();
 
             if let Some(summary) = cleared_progress {
                 self.emit(SupervisorEvent::ProgressUpdate {
@@ -1937,13 +1937,10 @@ impl Coordinator {
                     self.step_graceful_signal(&key, now);
                 }
                 Action::RestartFromBackoff => {
-                    let should_start = self
-                        .instances
-                        .get_mut(&key)
-                        .is_some_and(|inst| {
-                            inst.state = InstanceState::Stopped;
-                            !self.shutting_down_all && !inst.open_documents.is_empty()
-                        });
+                    let should_start = self.instances.get_mut(&key).is_some_and(|inst| {
+                        inst.state = InstanceState::Stopped;
+                        !self.shutting_down_all && !inst.open_documents.is_empty()
+                    });
                     if should_start {
                         self.ensure_started(&key);
                     }
@@ -2033,15 +2030,18 @@ pub fn compute_exponential_backoff(base: Duration, max: Duration, attempt: u32) 
     base.saturating_mul(factor).min(max)
 }
 
-fn command_points_inside_workspace(command: &std::path::Path, workspace_root: &std::path::Path) -> bool {
+fn command_points_inside_workspace(
+    command: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> bool {
     let raw = command.to_string_lossy();
     // Qualquer caminho relativo explícito (`./...`, `../...`, `sub/bin`) resolve contra o workspace.
     if command.is_relative() && (raw.contains('/') || raw.contains('\\')) {
         return true;
     }
     if command.is_absolute() {
-        let norm_ws = std::fs::canonicalize(workspace_root)
-            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let norm_ws =
+            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let norm_cmd = std::fs::canonicalize(command).unwrap_or_else(|_| command.to_path_buf());
         return norm_cmd.starts_with(&norm_ws);
     }

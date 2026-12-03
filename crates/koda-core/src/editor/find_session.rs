@@ -303,8 +303,8 @@ impl FindSession {
             .current_match_idx
             .and_then(|i| self.state.all_matches.get(i).copied());
 
-        let has_bg_coverage = !self.state.searching
-            && (!self.state.all_matches.is_empty() || !self.state.truncated);
+        let has_bg_coverage =
+            !self.state.searching && (!self.state.all_matches.is_empty() || !self.state.truncated);
         if has_bg_coverage {
             let start_idx = self
                 .state
@@ -336,14 +336,11 @@ impl EditorCore {
     }
 
     pub(crate) fn trigger_find_search(&mut self, effects: &mut Vec<CoreEffect>) {
-        let doc = self
-            .workspace
-            .active_document_id()
-            .and_then(|doc_id| {
-                self.workspace
-                    .document(doc_id)
-                    .map(|d| (doc_id, d.revision(), d.snapshot()))
-            });
+        let doc = self.workspace.active_document_id().and_then(|doc_id| {
+            self.workspace
+                .document(doc_id)
+                .map(|d| (doc_id, d.revision(), d.snapshot()))
+        });
         let max_matches = self.session.config().max_search_matches;
         self.find.trigger_search(doc, max_matches, effects);
     }
@@ -450,14 +447,11 @@ impl EditorCore {
     }
 
     pub(crate) fn trigger_replace_all(&mut self, effects: &mut Vec<CoreEffect>) {
-        let doc = self
-            .workspace
-            .active_document_id()
-            .and_then(|doc_id| {
-                self.workspace
-                    .document(doc_id)
-                    .map(|d| (doc_id, d.revision(), d.snapshot()))
-            });
+        let doc = self.workspace.active_document_id().and_then(|doc_id| {
+            self.workspace
+                .document(doc_id)
+                .map(|d| (doc_id, d.revision(), d.snapshot()))
+        });
         let budget = self.session.config().replace_all_ram_budget_bytes;
         self.find.trigger_replace_all(doc, budget, effects);
     }

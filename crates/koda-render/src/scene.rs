@@ -16,9 +16,8 @@ use koda_core::{
     PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, Rgba8, SidebarFrame,
     SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, TrustState,
     chrome_layout::{
-        CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX,
-        OVERLAY_CORNER_RADIUS_PX, compute_gutter_slots, compute_sidebar_row_geometry,
-        format_status_bar_segments,
+        CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX, OVERLAY_CORNER_RADIUS_PX,
+        compute_gutter_slots, compute_sidebar_row_geometry, format_status_bar_segments,
     },
 };
 use koda_text::VisualSpanKind;
@@ -412,10 +411,10 @@ impl SceneBuilder {
                     pane.gutter_fg
                 };
 
-                let num_width = text.shape_into(&self.scratch_left, style, &mut self.shaped_scratch);
-                let num_x =
-                    (fold_slots.fold_hit_x - GUTTER_RIGHT_PADDING_PX * 0.5 - num_width)
-                        .max(pane.gutter_rect.x + 2.0);
+                let num_width =
+                    text.shape_into(&self.scratch_left, style, &mut self.shaped_scratch);
+                let num_x = (fold_slots.fold_hit_x - GUTTER_RIGHT_PADDING_PX * 0.5 - num_width)
+                    .max(pane.gutter_rect.x + 2.0);
                 self.emit_shaped_glyphs(
                     num_x,
                     baseline_y,
@@ -431,9 +430,11 @@ impl SceneBuilder {
                         FoldIndicator::Expanded => "▾",
                         FoldIndicator::Collapsed => "▸",
                     };
-                    let ind_w = text.shape_into(glyph, FontStyleKey::default(), &mut self.shaped_scratch);
-                    let ind_x = (pane.gutter_rect.right() - fold_slots.fold_col_w * 0.5 - ind_w * 0.5)
-                        .max(pane.gutter_rect.x + 2.0);
+                    let ind_w =
+                        text.shape_into(glyph, FontStyleKey::default(), &mut self.shaped_scratch);
+                    let ind_x =
+                        (pane.gutter_rect.right() - fold_slots.fold_col_w * 0.5 - ind_w * 0.5)
+                            .max(pane.gutter_rect.x + 2.0);
                     self.emit_shaped_glyphs(
                         ind_x,
                         baseline_y,
@@ -661,16 +662,18 @@ impl SceneBuilder {
         {
             let style_key = FontStyleKey::from_style_attrs(preedit.style.attrs);
             let preedit_w = text.shape_into(&preedit.text, style_key, &mut self.shaped_scratch);
-            let row_h = pane
-                .rows
-                .first()
-                .map_or(metrics.line_height, |r| r.height);
+            let row_h = pane.rows.first().map_or(metrics.line_height, |r| r.height);
             let baseline_y =
                 compute_baseline_y(preedit.origin_y, row_h, metrics.ascent, metrics.descent);
 
             if let Some(bg) = preedit.style.bg
                 && let Some(clipped) = clip_rect(
-                    Rect::new(preedit.origin_x, preedit.origin_y, preedit_w.max(2.0), row_h),
+                    Rect::new(
+                        preedit.origin_x,
+                        preedit.origin_y,
+                        preedit_w.max(2.0),
+                        row_h,
+                    ),
                     pane.text_rect,
                 )
             {
@@ -761,7 +764,12 @@ impl SceneBuilder {
     ) {
         // Painel flutuante opaco com cantos arredondados e borda SDF.
         self.quads.push(QuadInstance::bordered(
-            [find.bounds.x, find.bounds.y, find.bounds.width, find.bounds.height],
+            [
+                find.bounds.x,
+                find.bounds.y,
+                find.bounds.width,
+                find.bounds.height,
+            ],
             find.bg,
             find.border_color,
             1.0,
@@ -805,27 +813,15 @@ impl SceneBuilder {
                 1.0,
                 CONTROL_CORNER_RADIUS_PX,
             ));
-            let baseline_y = compute_baseline_y(
-                btn.rect.y,
-                btn.rect.height,
-                metrics.ascent,
-                metrics.descent,
-            );
+            let baseline_y =
+                compute_baseline_y(btn.rect.y, btn.rect.height, metrics.ascent, metrics.descent);
             let style = FontStyleKey {
                 bold: btn.is_active,
                 italic: false,
             };
             let label_w = text.shape_into(&btn.label, style, &mut self.shaped_scratch);
             let lx = btn.rect.x + (btn.rect.width - label_w) * 0.5;
-            self.emit_shaped_glyphs(
-                lx,
-                baseline_y,
-                btn.fg,
-                btn.rect,
-                text,
-                subpixel_lcd,
-                false,
-            );
+            self.emit_shaped_glyphs(lx, baseline_y, btn.fg, btn.rect, text, subpixel_lcd, false);
         }
     }
 
@@ -924,7 +920,11 @@ impl SceneBuilder {
             }
 
             if item.match_indices.is_empty() {
-                text.shape_into(&item.label, FontStyleKey::default(), &mut self.shaped_scratch);
+                text.shape_into(
+                    &item.label,
+                    FontStyleKey::default(),
+                    &mut self.shaped_scratch,
+                );
                 self.emit_shaped_glyphs(
                     label_clip.x,
                     baseline_y,
@@ -957,7 +957,12 @@ impl SceneBuilder {
         subpixel_lcd: bool,
     ) {
         self.quads.push(QuadInstance::bordered(
-            [comp.bounds.x, comp.bounds.y, comp.bounds.width, comp.bounds.height],
+            [
+                comp.bounds.x,
+                comp.bounds.y,
+                comp.bounds.width,
+                comp.bounds.height,
+            ],
             comp.bg,
             comp.border_color,
             1.0,
@@ -986,8 +991,17 @@ impl SceneBuilder {
             );
 
             // Badge de categoria à esquerda (`fn`, `strc`, `mod`, ...).
-            let badge_clip = Rect::new(item.rect.x + 6.0, item.rect.y, badge_col_w, item.rect.height);
-            text.shape_into(&item.kind_badge, FontStyleKey::default(), &mut self.shaped_scratch);
+            let badge_clip = Rect::new(
+                item.rect.x + 6.0,
+                item.rect.y,
+                badge_col_w,
+                item.rect.height,
+            );
+            text.shape_into(
+                &item.kind_badge,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
+            );
             self.emit_shaped_glyphs(
                 badge_clip.x,
                 baseline_y,
@@ -1026,7 +1040,11 @@ impl SceneBuilder {
             );
             if !label_clip.is_empty() {
                 if item.match_indices.is_empty() {
-                    text.shape_into(&item.label, FontStyleKey::default(), &mut self.shaped_scratch);
+                    text.shape_into(
+                        &item.label,
+                        FontStyleKey::default(),
+                        &mut self.shaped_scratch,
+                    );
                     self.emit_shaped_glyphs(
                         label_clip.x,
                         baseline_y,
@@ -1066,7 +1084,11 @@ impl SceneBuilder {
                 metrics.ascent,
                 metrics.descent,
             );
-            text.shape_into(footer_text, FontStyleKey::default(), &mut self.shaped_scratch);
+            text.shape_into(
+                footer_text,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
+            );
             self.emit_shaped_glyphs(
                 footer_rect.x + 6.0,
                 baseline_y,
@@ -1086,7 +1108,12 @@ impl SceneBuilder {
         subpixel_lcd: bool,
     ) {
         self.quads.push(QuadInstance::bordered(
-            [hover.bounds.x, hover.bounds.y, hover.bounds.width, hover.bounds.height],
+            [
+                hover.bounds.x,
+                hover.bounds.y,
+                hover.bounds.width,
+                hover.bounds.height,
+            ],
             hover.bg,
             hover.border_color,
             1.0,
@@ -1114,7 +1141,11 @@ impl SceneBuilder {
                 metrics.ascent,
                 metrics.descent,
             );
-            text.shape_into(&line.text, FontStyleKey::default(), &mut self.shaped_scratch);
+            text.shape_into(
+                &line.text,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
+            );
             self.emit_shaped_glyphs(
                 line.rect.x,
                 baseline_y,
@@ -1134,7 +1165,12 @@ impl SceneBuilder {
         subpixel_lcd: bool,
     ) {
         self.quads.push(QuadInstance::bordered(
-            [sig.bounds.x, sig.bounds.y, sig.bounds.width, sig.bounds.height],
+            [
+                sig.bounds.x,
+                sig.bounds.y,
+                sig.bounds.width,
+                sig.bounds.height,
+            ],
             sig.bg,
             sig.border_color,
             1.0,
@@ -1167,7 +1203,10 @@ impl SceneBuilder {
                 }
                 let adv = text.shape_into(
                     seg,
-                    FontStyleKey { bold, italic: false },
+                    FontStyleKey {
+                        bold,
+                        italic: false,
+                    },
                     &mut self.shaped_scratch,
                 );
                 self.emit_shaped_glyphs(
@@ -1201,12 +1240,8 @@ impl SceneBuilder {
         if let (Some(doc_line), Some(doc_rect)) = (&sig.doc_line, sig.doc_rect)
             && !doc_line.is_empty()
         {
-            let doc_baseline = compute_baseline_y(
-                doc_rect.y,
-                doc_rect.height,
-                metrics.ascent,
-                metrics.descent,
-            );
+            let doc_baseline =
+                compute_baseline_y(doc_rect.y, doc_rect.height, metrics.ascent, metrics.descent);
             text.shape_into(doc_line, FontStyleKey::default(), &mut self.shaped_scratch);
             self.emit_shaped_glyphs(
                 doc_rect.x,
@@ -1246,7 +1281,11 @@ impl SceneBuilder {
             metrics.ascent,
             metrics.descent,
         );
-        text.shape_into(&rename.title, FontStyleKey::default(), &mut self.shaped_scratch);
+        text.shape_into(
+            &rename.title,
+            FontStyleKey::default(),
+            &mut self.shaped_scratch,
+        );
         self.emit_shaped_glyphs(
             rename.title_rect.x,
             baseline_y,
@@ -1416,7 +1455,8 @@ impl SceneBuilder {
                 } else {
                     "↪"
                 };
-                let marker_w = text.shape_into(marker, FontStyleKey::default(), &mut self.shaped_scratch);
+                let marker_w =
+                    text.shape_into(marker, FontStyleKey::default(), &mut self.shaped_scratch);
                 let mx = item_x + (chevron_slot_w - marker_w).max(0.0) * 0.5;
                 self.emit_shaped_glyphs(
                     mx,
@@ -1569,7 +1609,11 @@ impl SceneBuilder {
             metrics.ascent,
             metrics.descent,
         );
-        text.shape_into(&prompt.message, FontStyleKey::default(), &mut self.shaped_scratch);
+        text.shape_into(
+            &prompt.message,
+            FontStyleKey::default(),
+            &mut self.shaped_scratch,
+        );
         self.emit_shaped_glyphs(
             prompt.message_rect.x,
             msg_base,
@@ -1585,12 +1629,8 @@ impl SceneBuilder {
         }
 
         if let (Some(err_text), Some(err_rect)) = (&prompt.error, prompt.error_rect) {
-            let err_base = compute_baseline_y(
-                err_rect.y,
-                err_rect.height,
-                metrics.ascent,
-                metrics.descent,
-            );
+            let err_base =
+                compute_baseline_y(err_rect.y, err_rect.height, metrics.ascent, metrics.descent);
             text.shape_into(err_text, FontStyleKey::default(), &mut self.shaped_scratch);
             self.emit_shaped_glyphs(
                 err_rect.x,
@@ -1611,18 +1651,15 @@ impl SceneBuilder {
                 if btn.is_active { 1.5 } else { 1.0 },
                 CONTROL_CORNER_RADIUS_PX,
             ));
-            let bw = text.shape_into(&btn.label, FontStyleKey::default(), &mut self.shaped_scratch);
-            let bx = btn.rect.x + (btn.rect.width - bw).max(0.0) * 0.5;
-            let by = compute_baseline_y(btn.rect.y, btn.rect.height, metrics.ascent, metrics.descent);
-            self.emit_shaped_glyphs(
-                bx,
-                by,
-                btn.fg,
-                btn.rect,
-                text,
-                subpixel_lcd,
-                false,
+            let bw = text.shape_into(
+                &btn.label,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
             );
+            let bx = btn.rect.x + (btn.rect.width - bw).max(0.0) * 0.5;
+            let by =
+                compute_baseline_y(btn.rect.y, btn.rect.height, metrics.ascent, metrics.descent);
+            self.emit_shaped_glyphs(bx, by, btn.fg, btn.rect, text, subpixel_lcd, false);
         }
     }
 
@@ -1749,7 +1786,11 @@ impl SceneBuilder {
             (input.text.as_str(), input.fg)
         };
         if !display_str.is_empty() {
-            text.shape_into(display_str, FontStyleKey::default(), &mut self.shaped_scratch);
+            text.shape_into(
+                display_str,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
+            );
             self.emit_shaped_glyphs(
                 input.text_rect.x,
                 baseline_y,
@@ -1851,7 +1892,12 @@ impl SceneBuilder {
 
         let left_clip_w = (right_x - pad_x - status.rect.x).max(0.0);
         if left_clip_w > 0.0 {
-            let left_clip = Rect::new(status.rect.x, status.rect.y, left_clip_w, status.rect.height);
+            let left_clip = Rect::new(
+                status.rect.x,
+                status.rect.y,
+                left_clip_w,
+                status.rect.height,
+            );
             let mut cursor_x = status.rect.x + pad_x;
 
             // Indicador visual de Workspace Trust (`[⚠ Restricted]` / `[⚠ Stale Config]`),
@@ -1969,9 +2015,12 @@ impl SceneBuilder {
                 continue;
             }
 
-            if let Some((clipped_pos, clipped_uv)) =
-                clip_glyph_rect([quad_x, quad_y, quad_w, quad_h], cached.uv_rect, cached.kind, clip)
-            {
+            if let Some((clipped_pos, clipped_uv)) = clip_glyph_rect(
+                [quad_x, quad_y, quad_w, quad_h],
+                cached.uv_rect,
+                cached.kind,
+                clip,
+            ) {
                 self.glyphs.push(GlyphInstance::new(
                     clipped_pos,
                     clipped_uv,
@@ -2003,7 +2052,12 @@ pub(crate) fn compute_baseline_y(row_y: f32, row_height: f32, ascent: f32, desce
 #[inline]
 fn apply_dim(color: Rgba8, attrs: StyleAttrs) -> Rgba8 {
     if attrs.contains(StyleAttrs::DIM) {
-        Rgba8::rgba(color.r, color.g, color.b, ((u16::from(color.a) * 165) / 255) as u8)
+        Rgba8::rgba(
+            color.r,
+            color.g,
+            color.b,
+            ((u16::from(color.a) * 165) / 255) as u8,
+        )
     } else {
         color
     }

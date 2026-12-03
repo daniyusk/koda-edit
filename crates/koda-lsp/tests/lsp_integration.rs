@@ -12,8 +12,8 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,11 +35,6 @@ fn main() -> ExitCode {
     if let Ok(scenario) = env::var(ENV_SCENARIO) {
         return mock_server::run(&scenario);
     }
-
-    let filters: Vec<String> = env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .collect();
 
     let tests: &[(&str, fn())] = &[
         (
@@ -77,12 +72,66 @@ fn main() -> ExitCode {
         ),
     ];
 
+    run_libtest_harness("lsp_integration", tests)
+}
+
+fn run_libtest_harness(suite: &str, tests: &[(&str, fn())]) -> ExitCode {
+    let mut list = false;
+    let mut ignored_only = false;
+    let mut exact = false;
+    let mut filters = Vec::new();
+    let mut skips = Vec::new();
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--ignored" => ignored_only = true,
+            "--exact" => exact = true,
+            "--skip" => {
+                if let Some(v) = args.next() {
+                    skips.push(v);
+                }
+            }
+            "--format" | "--color" | "--test-threads" | "--logfile" => {
+                let _ = args.next();
+            }
+            "--" => {
+                filters.extend(args);
+                break;
+            }
+            a if a.starts_with('-') => {}
+            _ => filters.push(arg),
+        }
+    }
+
+    let matches = |name: &str, needle: &str| {
+        if exact {
+            name == needle
+        } else {
+            name.contains(needle)
+        }
+    };
+    let selected = |name: &str| {
+        !ignored_only
+            && (filters.is_empty() || filters.iter().any(|f| matches(name, f)))
+            && !skips.iter().any(|s| matches(name, s))
+    };
+
+    if list {
+        for &(name, _) in tests {
+            if selected(name) {
+                println!("{name}: test");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let mut executed = 0usize;
     for &(name, func) in tests {
-        if !filters.is_empty() && !filters.iter().any(|f| name.contains(f.as_str())) {
+        if !selected(name) {
             continue;
         }
-        print!("test lsp_integration::{name} ... ");
+        print!("test {suite}::{name} ... ");
         let _ = io::stdout().flush();
         let t0 = Instant::now();
         func();
@@ -101,11 +150,7 @@ fn main() -> ExitCode {
 fn temp_test_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!(
-        "koda-lsp-it-{}-{}-{n}",
-        std::process::id(),
-        tag
-    ));
+    let dir = env::temp_dir().join(format!("koda-lsp-it-{}-{}-{n}", std::process::id(), tag));
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -400,15 +445,19 @@ fn test_priority_lane_cancel_and_did_change() {
         matches!(ev, SupervisorEvent::ServerReady { .. }).then_some(())
     });
 
-    // Envia um payload grande (> buffer de pipe do SO) para ocupar brevemente a thread
+    // Envia um payload grande (> buffer de pipe do SO) para ocupar a thread
     // escritora enquanto enfileiramos requisições Normal seguidas de High (`$/cancelRequest` + `didChange`).
-    let big_blob = "x".repeat(512 * 1024);
+    let big_blob = "x".repeat(4 * 1024 * 1024);
     let blocker_id = sup
-        .send_request(key.clone(), "koda/blocker", &serde_json::json!({ "blob": big_blob }))
+        .send_request(
+            key.clone(),
+            "koda/blocker",
+            &serde_json::json!({ "blob": big_blob }),
+        )
         .expect("blocker");
 
     let mut normal_ids = Vec::new();
-    for i in 0..8 {
+    for i in 0..16 {
         let id = sup
             .send_request(key.clone(), "koda/normal", &serde_json::json!({ "seq": i }))
             .expect("normal");
@@ -616,7 +665,11 @@ fn test_work_done_progress_create_and_throttled_progress() {
     let mut progress_updates = Vec::new();
     let mut burst_ok = false;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !burst_ok || progress_updates.last().is_none_or(|p: &koda_lsp::ProgressSummary| p.active_count > 0) {
+    while !burst_ok
+        || progress_updates
+            .last()
+            .is_none_or(|p: &koda_lsp::ProgressSummary| p.active_count > 0)
+    {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             panic!("timed out waiting for progress burst completion; updates={progress_updates:?}");
@@ -691,7 +744,10 @@ fn test_workspace_trust_gate_blocks_until_trusted() {
         _ => None,
     });
     assert_eq!(blocked_key, key);
-    assert!(!marker.exists(), "marker file must not exist while untrusted");
+    assert!(
+        !marker.exists(),
+        "marker file must not exist while untrusted"
+    );
 
     // Aprovar o workspace inicia o servidor sob demanda imediatamente.
     sup.set_workspace_trust(root, WorkspaceTrust::Trusted)
@@ -700,7 +756,10 @@ fn test_workspace_trust_gate_blocks_until_trusted() {
         SupervisorEvent::ServerReady { server_key, .. } if server_key == key => Some(()),
         _ => None,
     });
-    assert!(marker.exists(), "marker file must exist once trusted and spawned");
+    assert!(
+        marker.exists(),
+        "marker file must exist once trusted and spawned"
+    );
 
     sup.shutdown();
     let _ = fs::remove_dir_all(&dir);
@@ -795,7 +854,11 @@ fn test_crash_backoff_and_unresponsive_force_reap() {
         }
     }
 
-    assert_eq!(stops.len(), 4, "expected 3 backoffs + MaxRestartsExceeded: {stops:?}");
+    assert_eq!(
+        stops.len(),
+        4,
+        "expected 3 backoffs + MaxRestartsExceeded: {stops:?}"
+    );
     assert_eq!(
         stops[0],
         StopReason::Crashed {
@@ -912,7 +975,10 @@ mod mock_server {
             let n = reader.read_line(&mut line)?;
             if n == 0 {
                 return if any_header {
-                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof in header"))
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "eof in header",
+                    ))
                 } else {
                     Ok(None)
                 };
@@ -927,9 +993,8 @@ mod mock_server {
                 content_length = v.trim().parse::<usize>().ok();
             }
         }
-        let len = content_length.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length")
-        })?;
+        let len = content_length
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length"))?;
         let mut body = vec![0u8; len];
         reader.read_exact(&mut body)?;
         Ok(Some(body))
@@ -1003,9 +1068,8 @@ mod mock_server {
                             "create_reply_unexpected"
                         };
                         let id_json = serde_json::to_string(&req_id).expect("id json");
-                        let reply = format!(
-                            r#"{{"jsonrpc":"2.0","id":{id_json},"result":"{label}"}}"#
-                        );
+                        let reply =
+                            format!(r#"{{"jsonrpc":"2.0","id":{id_json},"result":"{label}"}}"#);
                         let _ = write_raw_frame(&mut writer, &reply, false);
                     }
                 }
@@ -1114,7 +1178,8 @@ mod mock_server {
                 "$/cancelRequest" => {
                     priority_log.push("$/cancelRequest".to_owned());
                     if let Some(raw) = msg.params
-                        && let Ok(cancel) = serde_json::from_str::<koda_lsp::CancelParams>(raw.get())
+                        && let Ok(cancel) =
+                            serde_json::from_str::<koda_lsp::CancelParams>(raw.get())
                         && pending_cancel_id.as_ref() == Some(&cancel.id)
                     {
                         pending_cancel_id = None;

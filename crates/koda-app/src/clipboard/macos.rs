@@ -12,9 +12,7 @@ use std::io;
 
 use koda_core::ClipboardPayload;
 
-use super::{
-    IMMEDIATE_CLIPBOARD_THRESHOLD_BYTES, STREAMING_CHUNK_BYTES, should_mark_private,
-};
+use super::{IMMEDIATE_CLIPBOARD_THRESHOLD_BYTES, STREAMING_CHUNK_BYTES, should_mark_private};
 
 /// UTI padrão usada por gerenciadores de clipboard do macOS para ignorar itens transientes/sensíveis.
 pub(crate) const MACOS_TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
@@ -84,24 +82,24 @@ mod os {
     use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::Mutex;
 
-    use compact_str::CompactString;
     use koda_core::ClipboardPayload;
     use koda_runtime::{ClipboardPasteSender, ClipboardWriteOutcome};
     use koda_text::TIER2_THRESHOLD_BYTES;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
-    use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+    use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
     use objc2_app_kit::{
         NSApplicationWillTerminateNotification, NSPasteboard, NSPasteboardContentsOptions,
         NSPasteboardItem, NSPasteboardItemDataProvider, NSPasteboardType, NSPasteboardTypeString,
         NSPasteboardWriting,
     };
     use objc2_foundation::{
-        NSArray, NSData, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
-        NSString,
+        NSArray, NSData, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSString,
     };
 
-    use super::super::{ClipboardError, IMMEDIATE_CLIPBOARD_THRESHOLD_BYTES, limit_exceeded_notice};
+    use super::super::{
+        ClipboardError, IMMEDIATE_CLIPBOARD_THRESHOLD_BYTES, limit_exceeded_notice,
+    };
     use super::{
         MACOS_TRANSIENT_TYPE, macos_publish_policy, should_clear_promised_on_exit,
         stream_payload_to_utf8_vec,
@@ -270,7 +268,8 @@ mod os {
             let new_provider = if policy.use_data_provider {
                 let provider = KodaPasteboardProvider::new(payload.clone(), max_os_bytes);
                 let types = NSArray::from_slice(&[string_type]);
-                let ok = item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &types);
+                let ok =
+                    item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &types);
                 if !ok {
                     return Err(ClipboardError::new(
                         "NSPasteboardItem::setDataProvider_forTypes falhou",
@@ -302,7 +301,8 @@ mod os {
                 None
             };
 
-            let writing: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*item);
+            let writing: &ProtocolObject<dyn NSPasteboardWriting> =
+                ProtocolObject::from_ref(&*item);
             let objs = NSArray::from_slice(&[writing]);
             if !pb.writeObjects(&objs) {
                 if let Some(ref provider) = new_provider {

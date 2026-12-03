@@ -135,7 +135,10 @@ mod tests {
     #[test]
     fn trust_state_defaults_fail_closed_and_formats_status_badges() {
         assert_eq!(TrustState::default(), TrustState::Restricted);
-        assert_eq!(TrustState::Restricted.status_badge(), Some("[⚠ Restricted]"));
+        assert_eq!(
+            TrustState::Restricted.status_badge(),
+            Some("[⚠ Restricted]")
+        );
         assert_eq!(
             TrustState::StaleConfig.status_badge(),
             Some("[⚠ Stale Config]")
@@ -154,7 +157,15 @@ mod tests {
             "plugin.install",
         ] {
             assert!(is_privileged_command_id(cmd), "should be privileged: {cmd}");
-            assert!(authorize_command(cmd, CommandOrigin::UserDirect, false, TrustState::Restricted).is_ok());
+            assert!(
+                authorize_command(
+                    cmd,
+                    CommandOrigin::UserDirect,
+                    false,
+                    TrustState::Restricted
+                )
+                .is_ok()
+            );
             for untrusted in [
                 CommandOrigin::ClickableLink,
                 CommandOrigin::LspResponse,

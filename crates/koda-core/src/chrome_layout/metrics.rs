@@ -261,7 +261,11 @@ impl ChromeMetrics {
             cell_w,
             pane_divider: config.pane_divider_px.max(0.0),
             status_bar_height: config.status_bar_height_px.max(0.0),
-            status_bar_pad_x: if cell_mode { 1.0 } else { STATUS_BAR_PADDING_X_PX },
+            status_bar_pad_x: if cell_mode {
+                1.0
+            } else {
+                STATUS_BAR_PADDING_X_PX
+            },
             status_bar_badge_gap: if cell_mode { 0.0 } else { 12.0 },
             status_bar_err_gap: if cell_mode { 2.0 } else { 16.0 },
             tab_bar_height: config.tab_bar_height_px.max(0.0),
@@ -274,7 +278,11 @@ impl ChromeMetrics {
             cursor_width: config.cursor_width_px.max(1.0),
 
             tab_cell_w,
-            tab_pad_x: if cell_mode { 1.0 } else { (tab_cell_w * 1.4).round() },
+            tab_pad_x: if cell_mode {
+                1.0
+            } else {
+                (tab_cell_w * 1.4).round()
+            },
             tab_label_inset_x: if cell_mode { 1.0 } else { 8.0 },
             tab_close_gap: if cell_mode { 1.0 } else { 10.0 },
             tab_close_w: if cell_mode {
@@ -358,10 +366,26 @@ impl ChromeMetrics {
             },
             overlay_pad: if cell_mode { 1.0 } else { 8.0 },
             overlay_gap: if cell_mode { 1.0 } else { 6.0 },
-            overlay_input_h: if cell_mode { 1.0 } else { (overlay_lh + 10.0).round() },
-            overlay_item_h: if cell_mode { 1.0 } else { (overlay_lh + 6.0).round() },
-            find_min_viewport: if cell_mode { (40.0, 4.0) } else { (180.0, 60.0) },
-            find_panel_w_bounds: if cell_mode { (36.0, 64.0) } else { (260.0, 520.0) },
+            overlay_input_h: if cell_mode {
+                1.0
+            } else {
+                (overlay_lh + 10.0).round()
+            },
+            overlay_item_h: if cell_mode {
+                1.0
+            } else {
+                (overlay_lh + 6.0).round()
+            },
+            find_min_viewport: if cell_mode {
+                (40.0, 4.0)
+            } else {
+                (180.0, 60.0)
+            },
+            find_panel_w_bounds: if cell_mode {
+                (36.0, 64.0)
+            } else {
+                (260.0, 520.0)
+            },
             find_right_inset: if cell_mode { 1.0 } else { 18.0 },
             find_left_margin: if cell_mode { 1.0 } else { 8.0 },
             find_top_offset: config.tab_bar_height_px.max(0.0) + if cell_mode { 0.0 } else { 8.0 },
@@ -387,7 +411,11 @@ impl ChromeMetrics {
                 (overlay_lh * 2.2).max(40.0).round()
             },
 
-            picker_min_viewport: if cell_mode { (36.0, 6.0) } else { (200.0, 100.0) },
+            picker_min_viewport: if cell_mode {
+                (36.0, 6.0)
+            } else {
+                (200.0, 100.0)
+            },
             picker_panel_w: if cell_mode {
                 (8.0, 32.0, 72.0)
             } else {
@@ -425,10 +453,18 @@ impl ChromeMetrics {
                 (16.0, 160.0, 300.0)
             },
             rename_title_gap: if cell_mode { 0.0 } else { 4.0 },
-            file_op_min_viewport: if cell_mode { (36.0, 7.0) } else { (220.0, 120.0) },
+            file_op_min_viewport: if cell_mode {
+                (36.0, 7.0)
+            } else {
+                (220.0, 120.0)
+            },
             file_op_pad: if cell_mode { 1.0 } else { 12.0 },
             file_op_gap: if cell_mode { 1.0 } else { 8.0 },
-            file_op_btn_h: if cell_mode { 1.0 } else { (overlay_lh + 8.0).round() },
+            file_op_btn_h: if cell_mode {
+                1.0
+            } else {
+                (overlay_lh + 8.0).round()
+            },
             file_op_panel_w: if cell_mode {
                 (4.0, 32.0, 60.0)
             } else {

@@ -2,8 +2,8 @@
 //! (`QuadInstance` 32 B com coalescência horizontal RLE + `GlyphInstance` 32 B).
 
 use koda_core::{
-    BottomDockFrame, CellFlags, Rect, Rgba8, ScreenCell, TermPaneRenderFrame,
-    TerminalCursorShape, chrome_layout::ChromeMetrics,
+    BottomDockFrame, CellFlags, Rect, Rgba8, ScreenCell, TermPaneRenderFrame, TerminalCursorShape,
+    chrome_layout::ChromeMetrics,
 };
 
 use crate::primitives::QuadInstance;
@@ -285,15 +285,7 @@ impl SceneBuilder {
                 };
                 text.shape_into(text_slice, style_key, &mut self.shaped_scratch);
                 let cell_x = clip.x + (c as f32) * cell_w;
-                self.emit_shaped_glyphs(
-                    cell_x,
-                    baseline_y,
-                    fg,
-                    clip,
-                    text,
-                    subpixel_lcd,
-                    true,
-                );
+                self.emit_shaped_glyphs(cell_x, baseline_y, fg, clip, text, subpixel_lcd, true);
             }
         }
     }
@@ -429,9 +421,19 @@ impl SceneBuilder {
 }
 
 #[inline]
-fn resolve_term_cell_colors(cell: ScreenCell, default_fg: Rgba8, default_bg: Rgba8) -> (Rgba8, Rgba8) {
-    let fg = cell.fg.to_rgb().map_or(default_fg, |(r, g, b)| Rgba8::rgb(r, g, b));
-    let bg = cell.bg.to_rgb().map_or(default_bg, |(r, g, b)| Rgba8::rgb(r, g, b));
+fn resolve_term_cell_colors(
+    cell: ScreenCell,
+    default_fg: Rgba8,
+    default_bg: Rgba8,
+) -> (Rgba8, Rgba8) {
+    let fg = cell
+        .fg
+        .to_rgb()
+        .map_or(default_fg, |(r, g, b)| Rgba8::rgb(r, g, b));
+    let bg = cell
+        .bg
+        .to_rgb()
+        .map_or(default_bg, |(r, g, b)| Rgba8::rgb(r, g, b));
     if cell.flags.contains(CellFlags::REVERSE) {
         (bg, fg)
     } else {

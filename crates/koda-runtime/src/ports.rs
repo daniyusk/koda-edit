@@ -83,7 +83,8 @@ pub trait ProgrammablePluginEngine: Send + 'static {
     /// Remove instâncias em cache pertencentes a `plugin_id`.
     fn evict_plugin(&mut self, plugin_id: &str);
     /// Executa um comando programável no runtime correspondente.
-    fn invoke(&mut self, req: PluginEngineRequest<'_>) -> Result<PluginEngineOutput, CompactString>;
+    fn invoke(&mut self, req: PluginEngineRequest<'_>)
+    -> Result<PluginEngineOutput, CompactString>;
 }
 
 /// Fábrica injetada pelo host para criar o [`ProgrammablePluginEngine`] dentro do
@@ -116,7 +117,10 @@ impl ProgrammablePluginEngine for NoopPluginEngine {
 
     fn evict_plugin(&mut self, _plugin_id: &str) {}
 
-    fn invoke(&mut self, req: PluginEngineRequest<'_>) -> Result<PluginEngineOutput, CompactString> {
+    fn invoke(
+        &mut self,
+        req: PluginEngineRequest<'_>,
+    ) -> Result<PluginEngineOutput, CompactString> {
         let msg = match req.runtime {
             PluginRuntime::Wasm => {
                 "Wasm plugin runtime requires building koda with feature 'wasm-plugins'"

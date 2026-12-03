@@ -22,11 +22,10 @@ use koda_core::{
 };
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, TextSystem,
-    WgpuBackend,
 };
 use koda_runtime::{
-    ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome,
-    CoalescedWaker, HostDirtyHint, SessionConfig, SessionDriver, UiHost, WorkerHub,
+    ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome, CoalescedWaker,
+    HostDirtyHint, SessionConfig, SessionDriver, UiHost, WorkerHub,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -39,6 +38,7 @@ use crate::dirty::{CursorBlinkState, DirtyFlags, WakeUp};
 use crate::input::{
     SmoothScroller, translate_ime_event, translate_keyboard_event, translate_modifiers,
 };
+use crate::present_sw::{ActiveSurfaceBackend, RenderBackendChoice};
 
 /// Largura inicial da janela em pixels lógicos.
 const INITIAL_WINDOW_WIDTH: f64 = 1280.0;
@@ -74,6 +74,8 @@ pub struct LaunchOptions {
     pub initial_file: Option<PathBuf>,
     /// Imprime métricas locais de cold-start no stdout (exclusivamente local, zero telemetria).
     pub print_metrics: bool,
+    /// Preferência de backend de renderização (`auto`, `dx12`, `vulkan`, `software`).
+    pub(crate) backend_choice: RenderBackendChoice,
     /// Instante de entrada em `main()` para medição exata de cold-start até o 1º frame.
     pub process_start: Instant,
 }
@@ -117,7 +119,7 @@ impl StartupMetrics {
         let _ = std::io::stdout().flush();
     }
 
-    fn on_frame_presented(&mut self, backend: &WgpuBackend, editor: &EditorCore) {
+    fn on_frame_presented(&mut self, backend: &ActiveSurfaceBackend, editor: &EditorCore) {
         if !self.enabled {
             return;
         }
@@ -125,11 +127,23 @@ impl StartupMetrics {
 
         if !self.first_frame_reported {
             self.first_frame_reported = true;
-            println!(
-                "koda_metric first_frame_ms={elapsed_ms:.3} backend={:?} format={:?}",
-                backend.active_backend(),
-                backend.surface_format()
-            );
+            if let Some(alloc) = backend.allocator_report() {
+                println!(
+                    "koda_metric first_frame_ms={elapsed_ms:.3} backend={} format={} gpu_alloc_kib={} gpu_reserved_kib={} gpu_blocks={} gpu_allocs={}",
+                    backend.backend_label(),
+                    backend.surface_format_label(),
+                    alloc.allocated_bytes / 1024,
+                    alloc.reserved_bytes / 1024,
+                    alloc.block_count,
+                    alloc.allocation_count,
+                );
+            } else {
+                println!(
+                    "koda_metric first_frame_ms={elapsed_ms:.3} backend={} format={}",
+                    backend.backend_label(),
+                    backend.surface_format_label()
+                );
+            }
             let _ = std::io::stdout().flush();
         }
 
@@ -277,8 +291,7 @@ impl UiHost for DesktopHost {
 
     #[inline]
     fn clipboard_sequence_token(&mut self) -> u64 {
-        self.ensure_clipboard()
-            .map_or(0, |cb| cb.sequence_token())
+        self.ensure_clipboard().map_or(0, |cb| cb.sequence_token())
     }
 
     #[inline]
@@ -334,7 +347,8 @@ impl UiHost for DesktopHost {
 pub struct KodaApp {
     session: SessionDriver<DesktopHost>,
     scene: SceneBuilder,
-    backend: Option<WgpuBackend>,
+    backend: Option<ActiveSurfaceBackend>,
+    backend_choice: RenderBackendChoice,
 
     app_start: Instant,
     blink: CursorBlinkState,
@@ -372,7 +386,8 @@ impl KodaApp {
         let mut editor = EditorCore::new();
         editor.config_mut().line_height_px = text_system.metrics().line_height.max(12.0);
 
-        let workers = WorkerHub::start_with_ports(wake.clone(), crate::ports::desktop_runtime_ports());
+        let workers =
+            WorkerHub::start_with_ports(wake.clone(), crate::ports::desktop_runtime_ports());
 
         let workspace_root = opts
             .initial_file
@@ -424,6 +439,7 @@ impl KodaApp {
             session,
             scene: SceneBuilder::new(),
             backend: None,
+            backend_choice: opts.backend_choice,
             app_start: opts.process_start,
             blink: CursorBlinkState::new(now),
             scroller: SmoothScroller::default(),
@@ -477,8 +493,7 @@ impl KodaApp {
             host.dirty = DirtyFlags::empty();
         }
 
-        let cursor_vis =
-            !self.session.host().base_config.cursor_blink || self.blink.is_visible();
+        let cursor_vis = !self.session.host().base_config.cursor_blink || self.blink.is_visible();
         self.scene.set_cursor_visible(cursor_vis);
 
         let Some(ref mut backend) = self.backend else {
@@ -486,9 +501,10 @@ impl KodaApp {
         };
 
         let render_result = {
-            let (frame, host) = self
-                .session
-                .build_render_frame_and_host_mut((self.viewport_px.0 as f32, self.viewport_px.1 as f32));
+            let (frame, host) = self.session.build_render_frame_and_host_mut((
+                self.viewport_px.0 as f32,
+                self.viewport_px.1 as f32,
+            ));
             self.scene
                 .render_to_backend(frame, &mut host.text_system, backend)
         };
@@ -549,7 +565,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
 
         let attrs = WindowAttributes::default()
             .with_title("koda-edit")
-            .with_inner_size(LogicalSize::new(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT));
+            .with_inner_size(LogicalSize::new(
+                INITIAL_WINDOW_WIDTH,
+                INITIAL_WINDOW_HEIGHT,
+            ));
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -579,7 +598,8 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             host.apply_scale_factor(editor, scale);
         }
 
-        match WgpuBackend::new(
+        match ActiveSurfaceBackend::new(
+            self.backend_choice,
             Arc::clone(&window),
             size.width,
             size.height,
@@ -589,7 +609,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 self.backend = Some(backend);
             }
             Err(err) => {
-                eprintln!("koda: falha ao inicializar backend GPU wgpu: {err}");
+                eprintln!(
+                    "koda: falha ao inicializar backend gráfico ({:?}): {err}",
+                    self.backend_choice
+                );
                 event_loop.exit();
                 return;
             }
@@ -659,13 +682,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     let (host, editor) = self.session.host_and_editor_mut();
                     host.apply_scale_factor(editor, scale_factor as f32);
                 }
-                if let Some(size) = self
-                    .session
-                    .host()
-                    .window
-                    .as_ref()
-                    .map(|w| w.inner_size())
-                {
+                if let Some(size) = self.session.host().window.as_ref().map(|w| w.inner_size()) {
                     self.handle_resize(size.width, size.height);
                 }
             }
@@ -942,7 +959,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             .flatten();
         let shared_due = self.session.next_shared_deadline();
 
-        let next_due = [scroll_due, blink_due, shared_due].into_iter().flatten().min();
+        let next_due = [scroll_due, blink_due, shared_due]
+            .into_iter()
+            .flatten()
+            .min();
         match next_due {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),

@@ -139,12 +139,7 @@ impl KeyboardDecoder {
     /// Alimenta bytes crus não pertencentes a Bracketed Paste no decodificador.
     ///
     /// Retorna eventos completos (`Key`, `Mouse`, `Focus`, `Resize`) via callback.
-    pub fn decode_bytes(
-        &mut self,
-        bytes: &[u8],
-        now: Instant,
-        mut emit: impl FnMut(Event),
-    ) {
+    pub fn decode_bytes(&mut self, bytes: &[u8], now: Instant, mut emit: impl FnMut(Event)) {
         if bytes.is_empty() {
             return;
         }
@@ -495,9 +490,11 @@ mod tests {
         assert_eq!(k_neg.enable_sequence(), ENABLE_KITTY_KEYBOARD);
         assert!(k_neg.kitty_flag1_active());
         assert!(!k_neg.needs_local_shift_normalization());
-        assert!(!core::str::from_utf8(k_neg.enable_sequence())
-            .unwrap()
-            .contains("9001"));
+        assert!(
+            !core::str::from_utf8(k_neg.enable_sequence())
+                .unwrap()
+                .contains("9001")
+        );
 
         let legacy_caps = TerminalCapabilities {
             kitty_flags: 0,
@@ -607,7 +604,10 @@ mod tests {
         );
 
         // Antes do timeout de 35 ms ainda não dispara Escape.
-        assert!(dec.poll_esc_timeout(t0 + Duration::from_millis(34)).is_none());
+        assert!(
+            dec.poll_esc_timeout(t0 + Duration::from_millis(34))
+                .is_none()
+        );
         // Ao vencer 35 ms, emite Escape.
         let esc = dec
             .poll_esc_timeout(t0 + Duration::from_millis(35))

@@ -450,7 +450,7 @@ mod platform {
             let ptr = sa.as_mut_ptr();
             libc::sigemptyset(&mut (*ptr).sa_mask);
             (*ptr).sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND;
-            (*ptr).sa_sigaction = unix_fault_handler as usize;
+            (*ptr).sa_sigaction = unix_fault_handler as *const () as usize;
             let sa_val = sa.assume_init();
             for sig in [
                 libc::SIGSEGV,

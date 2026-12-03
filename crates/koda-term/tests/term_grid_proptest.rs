@@ -132,7 +132,11 @@ fn apply_op(engine: &mut VteGridEngine, op: &VtOp) {
             engine.advance_bytes(seq.as_bytes());
         }
         VtOp::AltScreen(enter) => {
-            engine.advance_bytes(if *enter { b"\x1b[?1049h" } else { b"\x1b[?1049l" });
+            engine.advance_bytes(if *enter {
+                b"\x1b[?1049h"
+            } else {
+                b"\x1b[?1049l"
+            });
         }
         VtOp::ScrollMargins(t, b) => {
             let seq = format!("\x1b[{t};{b}r");
@@ -277,7 +281,10 @@ proptest! {
 #[test]
 fn hard_8_mib_scrollback_cap_holds_under_flood() {
     let mut engine = VteGridEngine::new(80, 24);
-    assert_eq!(engine.grid().max_scrollback_bytes(), DEFAULT_MAX_SCROLLBACK_BYTES);
+    assert_eq!(
+        engine.grid().max_scrollback_bytes(),
+        DEFAULT_MAX_SCROLLBACK_BYTES
+    );
 
     // Gera ~200k linhas (~10-16 MiB sem teto) e verifica teto estrito <= 8 MiB.
     let line = b"0123456789abcdef0123456789abcdef0123456789abcdef\r\n";

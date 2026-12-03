@@ -46,7 +46,11 @@ impl PositionalReader for ProceduralShortTier1Reader {
         let avail = (total - offset).min(buf.len() as u64) as usize;
         let start_odd = (offset & 1) == 1;
         for (i, b) in buf[..avail].iter_mut().enumerate() {
-            let is_nl = if start_odd { (i & 1) == 0 } else { (i & 1) == 1 };
+            let is_nl = if start_odd {
+                (i & 1) == 0
+            } else {
+                (i & 1) == 1
+            };
             *b = if is_nl { b'\n' } else { b'a' };
         }
         Ok(avail)
@@ -259,7 +263,9 @@ fn bench_etapa3_cr4_cr5_cr6_cr7_targets() {
         let final_retained = final_stats.curr_bytes.saturating_sub(baseline.curr_bytes);
 
         println!("\n=== CR-6: Close tab during Tier 2 indexing (Weak IndexingObserver) ===");
-        println!("  Retained bytes after close: {final_retained} B (target: 0 B, before: 10.06 MiB)");
+        println!(
+            "  Retained bytes after close: {final_retained} B (target: 0 B, before: 10.06 MiB)"
+        );
         assert_eq!(
             final_retained, 0,
             "vazamento detectado após fechar documento durante indexação: {final_retained} B"
@@ -273,7 +279,8 @@ fn bench_etapa3_cr4_cr5_cr6_cr7_targets() {
         let before = dhat::HeapStats::get();
         let t0 = Instant::now();
         let reader = Arc::new(ProceduralShortTier1Reader);
-        let buf = TextBuffer::open_reader(reader, OpenConfig::default()).unwrap();
+        let tier1_cfg = OpenConfig::default().with_tier2_threshold(64 * 1024 * 1024);
+        let buf = TextBuffer::open_reader(reader, tier1_cfg).unwrap();
         let elapsed = t0.elapsed();
         let after = dhat::HeapStats::get();
 

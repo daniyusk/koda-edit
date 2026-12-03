@@ -238,7 +238,12 @@ fn peak_memory_30m_lines_plus_active_terminal_stays_within_16mib() {
         }
     }
     assert!(core.has_unchanged_internal_clipboard(tui_cb.sequence_token()));
-    core.dispatch(InputEvent::Action(Action::DocStart { extend_selection: false }), &measurer);
+    core.dispatch(
+        InputEvent::Action(Action::DocStart {
+            extend_selection: false,
+        }),
+        &measurer,
+    );
     core.dispatch(InputEvent::ClipboardPasteInternal, &measurer);
 
     if let Some(peak_bytes) = read_peak_working_set_bytes() {

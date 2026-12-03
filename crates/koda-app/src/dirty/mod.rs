@@ -99,7 +99,11 @@ pub struct CursorBlinkState {
 impl CursorBlinkState {
     /// Cria uma máquina de piscar com os intervalos padrão do editor.
     pub fn new(now: Instant) -> Self {
-        Self::with_timings(now, CURSOR_BLINK_HALF_PERIOD, CURSOR_BLINK_INACTIVITY_TIMEOUT)
+        Self::with_timings(
+            now,
+            CURSOR_BLINK_HALF_PERIOD,
+            CURSOR_BLINK_INACTIVITY_TIMEOUT,
+        )
     }
 
     /// Cria uma máquina de piscar com semiperíodo e timeout configuráveis.

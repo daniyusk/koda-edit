@@ -539,9 +539,10 @@ impl InlayHintStore {
     #[inline]
     pub fn covers(&self, lsp_version: i32, visible_lines: &Range<u32>) -> bool {
         self.covered_lsp_version == lsp_version
-            && self.covered_lines.as_ref().is_some_and(|cov| {
-                visible_lines.start >= cov.start && visible_lines.end <= cov.end
-            })
+            && self
+                .covered_lines
+                .as_ref()
+                .is_some_and(|cov| visible_lines.start >= cov.start && visible_lines.end <= cov.end)
     }
 
     /// Invalida a marcação de cobertura (ex.: após edição ou mudança de config).
@@ -580,9 +581,7 @@ impl InlayHintStore {
             if payload.label.is_empty() {
                 continue;
             }
-            let bias = payload
-                .kind
-                .map_or(Bias::Left, LspInlayHintKind::mark_bias);
+            let bias = payload.kind.map_or(Bias::Left, LspInlayHintKind::mark_bias);
             if let Ok(mark_id) =
                 marks.insert(byte_offset..byte_offset, MARK_LAYER_LSP_INLAYS, bias, bias)
             {
@@ -888,7 +887,9 @@ impl DiagnosticCounts {
         match severity {
             DiagnosticSeverity::Error => self.errors = self.errors.saturating_add(1),
             DiagnosticSeverity::Warning => self.warnings = self.warnings.saturating_add(1),
-            DiagnosticSeverity::Information => self.information = self.information.saturating_add(1),
+            DiagnosticSeverity::Information => {
+                self.information = self.information.saturating_add(1)
+            }
             DiagnosticSeverity::Hint => self.hints = self.hints.saturating_add(1),
         }
     }
@@ -898,7 +899,9 @@ impl DiagnosticCounts {
         match severity {
             DiagnosticSeverity::Error => self.errors = self.errors.saturating_sub(1),
             DiagnosticSeverity::Warning => self.warnings = self.warnings.saturating_sub(1),
-            DiagnosticSeverity::Information => self.information = self.information.saturating_sub(1),
+            DiagnosticSeverity::Information => {
+                self.information = self.information.saturating_sub(1)
+            }
             DiagnosticSeverity::Hint => self.hints = self.hints.saturating_sub(1),
         }
     }
@@ -1535,7 +1538,10 @@ mod tests {
         // digitar imediatamente após o erro (end_bias: Left) não expande o span.
         let cs3 = ChangeSet::from_edits(
             buf.len(),
-            [(ByteOffset(projected.start)..ByteOffset(projected.start), "/*p*/")],
+            [(
+                ByteOffset(projected.start)..ByteOffset(projected.start),
+                "/*p*/",
+            )],
         )
         .expect("cs3");
         cs3.apply(&mut buf).expect("apply cs3");

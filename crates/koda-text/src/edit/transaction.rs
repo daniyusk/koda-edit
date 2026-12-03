@@ -360,7 +360,9 @@ mod tests {
         let mut history = History::new(sel.clone());
 
         let tx = Transaction::delete_backward(&buf, &sel).expect("backspace");
-        let res = tx.apply(&mut buf, &mut sel, Some(&mut history)).expect("apply");
+        let res = tx
+            .apply(&mut buf, &mut sel, Some(&mut history))
+            .expect("apply");
         assert_eq!(buf.to_string(), "ab ab");
         assert_eq!(res.events.len(), 2);
         assert_eq!(

@@ -3,15 +3,15 @@
 
 use std::io;
 
-use crate::storage::Tier2Storage;
 use crate::storage::reader::FileId;
+use crate::storage::{PAGE_SIZE_BYTES, Tier2Storage};
 use crate::unicode::swar::{
     byte_prefix_lines_and_last_cols, count_utf16_units, find_nth_newline_start, line_content_end,
     utf16_offset_to_byte,
 };
 
 use super::super::node::{ChildArray, FilePiece, InternalNode, LeafNode, floor_char_boundary};
-use super::super::summary::{ByteOffset, Point, PointUtf16, TextSummary};
+use super::super::summary::{ByteOffset, PieceSummary, Point, PointUtf16, TextSummary};
 use super::Root;
 
 #[inline]
@@ -50,6 +50,30 @@ pub(super) fn find_piece_in_slice(pieces: &[FilePiece], mut offset: usize) -> (&
     unreachable!("LeafNode::FilePieces nunca é vazia")
 }
 
+fn count_span_utf16_bypass_lru(
+    storage: &Tier2Storage,
+    file_id: FileId,
+    file_offset: u64,
+    total_len: usize,
+) -> io::Result<usize> {
+    if total_len == 0 {
+        return Ok(0);
+    }
+    let reader = storage.get_reader(file_id)?;
+    let mut buf = vec![0u8; total_len.min(PAGE_SIZE_BYTES)];
+    let mut acc = 0usize;
+    let mut pos = 0usize;
+    while pos < total_len {
+        let take = (total_len - pos).min(buf.len());
+        reader.read_exact_at(file_offset + pos as u64, &mut buf[..take])?;
+        // `count_utf16_units` avalia cada byte de forma independente (líderes/continuações),
+        // portanto o somatório em blocos fixos de 64 KiB é matematicamente exato.
+        acc += count_utf16_units(&buf[..take]);
+        pos += take;
+    }
+    Ok(acc)
+}
+
 pub(super) fn sum_piece_utf16_bypass_lru(
     piece: &FilePiece,
     storage: &Tier2Storage,
@@ -60,10 +84,12 @@ pub(super) fn sum_piece_utf16_bypass_lru(
     if let Some(cached) = storage.lookup_cached_piece_summary(piece) {
         return Ok(cached.utf16_units);
     }
-    let reader = storage.get_reader(FileId(piece.file_id))?;
-    let mut buf = vec![0u8; piece.len()];
-    reader.read_exact_at(piece.file_offset, &mut buf)?;
-    Ok(count_utf16_units(&buf))
+    count_span_utf16_bypass_lru(
+        storage,
+        FileId(piece.file_id),
+        piece.file_offset,
+        piece.len(),
+    )
 }
 
 fn sum_leaf_utf16_bypass_lru(leaf: &LeafNode, storage: &Tier2Storage) -> io::Result<usize> {
@@ -227,7 +253,8 @@ pub(super) fn walk_offset_metrics(
     }
 
     let require_storage = || {
-        storage.ok_or_else(|| io::Error::other("Tier2Storage ausente para folha LeafNode::FilePieces"))
+        storage
+            .ok_or_else(|| io::Error::other("Tier2Storage ausente para folha LeafNode::FilePieces"))
     };
 
     let mut remaining = offset.0;
@@ -287,17 +314,27 @@ pub(super) fn walk_offset_metrics(
                     return Ok(Some((row, col_byte, col_utf16)));
                 }
                 if remaining < piece.len() || (!allow_io_resolve && i + 1 == pieces.len()) {
-                    let chunk = storage.read_piece_text(piece)?;
-                    let text = chunk.as_str();
-                    if !text.is_char_boundary(remaining) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("offset {} não é uma fronteira UTF-8 válida", offset.0),
-                        ));
+                    if remaining < piece.len() {
+                        let b = storage.read_single_byte(
+                            FileId(piece.file_id),
+                            piece.file_offset + remaining as u64,
+                        )?;
+                        if (b & 0xC0) == 0x80 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("offset {} não é uma fronteira UTF-8 válida", offset.0),
+                            ));
+                        }
                     }
-                    let (dl, lb, lu) =
-                        byte_prefix_lines_and_last_cols(&text.as_bytes()[..remaining]);
-                    return Ok(Some(combine_metrics(row, col_byte, col_utf16, dl, lb, lu)));
+                    let mut cur = 0usize;
+                    while cur < remaining {
+                        let chunk = storage.read_piece_next_chunk(piece, cur, remaining)?;
+                        let (dl, lb, lu) = byte_prefix_lines_and_last_cols(chunk.as_bytes());
+                        (row, col_byte, col_utf16) =
+                            combine_metrics(row, col_byte, col_utf16, dl, lb, lu);
+                        cur += chunk.len();
+                    }
+                    return Ok(Some((row, col_byte, col_utf16)));
                 }
                 remaining -= piece.len();
                 let exact = if (indexed_mask & (1u16 << i)) != 0 {
@@ -328,7 +365,8 @@ pub(super) fn utf16_units_prefix_bypass_lru(
         return Ok(root.summary().utf16_units);
     }
     let require_storage = || {
-        storage.ok_or_else(|| io::Error::other("Tier2Storage ausente para folha LeafNode::FilePieces"))
+        storage
+            .ok_or_else(|| io::Error::other("Tier2Storage ausente para folha LeafNode::FilePieces"))
     };
 
     let mut acc = 0usize;
@@ -401,9 +439,12 @@ pub(super) fn utf16_units_prefix_bypass_lru(
                             ));
                         }
                     }
-                    let mut scratch = vec![0u8; remaining];
-                    reader.read_exact_at(piece.file_offset, &mut scratch)?;
-                    acc += count_utf16_units(&scratch);
+                    acc += count_span_utf16_bypass_lru(
+                        storage,
+                        FileId(piece.file_id),
+                        piece.file_offset,
+                        remaining,
+                    )?;
                     return Ok(acc);
                 }
                 remaining -= piece.len();
@@ -576,9 +617,9 @@ fn find_target_in_leaf(
                 Some(Some(exact)) => Ok(Some(exact)),
                 Some(None) => {
                     let text = leaf.as_inline_str().expect("variante Inline");
-                    Ok(Some(target.scan_in_str(
-                        text, *cur_bytes, *cur_row, *cur_col,
-                    )))
+                    Ok(Some(
+                        target.scan_in_str(text, *cur_bytes, *cur_row, *cur_col),
+                    ))
                 }
                 None => Ok(None),
             }
@@ -599,13 +640,34 @@ fn find_target_in_leaf(
                 match target.test_against_summary(s, cur_bytes, cur_row, cur_col) {
                     Some(Some(exact)) => return Ok(Some(exact)),
                     Some(None) => {
-                        let chunk = storage.read_piece_text(piece)?;
-                        return Ok(Some(target.scan_in_str(
-                            chunk.as_str(),
-                            *cur_bytes,
-                            *cur_row,
-                            *cur_col,
-                        )));
+                        let piece_len = piece.len();
+                        let mut local_pos = 0usize;
+                        while local_pos < piece_len {
+                            let chunk =
+                                storage.read_piece_next_chunk(piece, local_pos, piece_len)?;
+                            let sub_summary =
+                                PieceSummary::from_str_slice(chunk.as_str()).to_text_summary();
+                            match target.test_against_summary(
+                                sub_summary,
+                                cur_bytes,
+                                cur_row,
+                                cur_col,
+                            ) {
+                                Some(Some(exact)) => return Ok(Some(exact)),
+                                Some(None) => {
+                                    return Ok(Some(target.scan_in_str(
+                                        chunk.as_str(),
+                                        *cur_bytes,
+                                        *cur_row,
+                                        *cur_col,
+                                    )));
+                                }
+                                None => {
+                                    local_pos += chunk.len();
+                                }
+                            }
+                        }
+                        return Ok(Some(ByteOffset(*cur_bytes)));
                     }
                     None => continue,
                 }

@@ -132,7 +132,14 @@ impl DockState {
     /// Retira quaisquer efeitos de redimensionamento de terminal detectados durante o layout.
     pub(crate) fn drain_pending_terminal_resizes(&mut self, out: &mut Vec<CoreEffect>) {
         for (term_id, cols, rows) in self.pending_term_resizes.drain(..) {
-            out.push(RuntimeEffect::TermResize { term_id, cols, rows }.into());
+            out.push(
+                RuntimeEffect::TermResize {
+                    term_id,
+                    cols,
+                    rows,
+                }
+                .into(),
+            );
         }
     }
 
@@ -142,7 +149,12 @@ impl DockState {
         effects: &mut Vec<CoreEffect>,
     ) {
         for req in requests {
-            effects.push(RuntimeEffect::FileTreeWatchDir { path: req.path.clone() }.into());
+            effects.push(
+                RuntimeEffect::FileTreeWatchDir {
+                    path: req.path.clone(),
+                }
+                .into(),
+            );
             effects.push(
                 RuntimeEffect::FileTreeReadDir {
                     node_id: req.node_id.0,
@@ -189,7 +201,9 @@ impl DockState {
         let pad_x = metrics.term_pad_x * 2.0;
         let pad_y = metrics.term_pad_y * 2.0;
         let tab_h = if self.bottom_dock.tabs.is_empty() {
-            metrics.bottom_dock_tab_h.max(if metrics.cell_mode { 1.0 } else { 24.0 })
+            metrics
+                .bottom_dock_tab_h
+                .max(if metrics.cell_mode { 1.0 } else { 24.0 })
         } else {
             metrics.tab_bar_height
         };
@@ -474,9 +488,7 @@ impl EditorCore {
                     .into(),
                 );
             }
-        } else if !chevron_only
-            && let Some(path) = self.dock.file_tree().full_path(node_id)
-        {
+        } else if !chevron_only && let Some(path) = self.dock.file_tree().full_path(node_id) {
             self.dock.file_tree_mut().clear_filter();
             self.input.set_focus(FocusTarget::Editor);
             effects.push(RuntimeEffect::OpenFile { path }.into());
@@ -666,7 +678,10 @@ impl EditorCore {
                 }
             }
             ImeEvent::Disabled => {
-                self.dock.file_tree_mut().filter_input_mut().set_preedit(None);
+                self.dock
+                    .file_tree_mut()
+                    .filter_input_mut()
+                    .set_preedit(None);
             }
             ImeEvent::Enabled => {}
         }
@@ -697,9 +712,7 @@ impl EditorCore {
                     }
             )
         });
-        if accepts_text
-            && let Some(prompt) = self.overlays.file_op_prompt_mut()
-        {
+        if accepts_text && let Some(prompt) = self.overlays.file_op_prompt_mut() {
             let (changed, clipboard_eff) = apply_mini_input_key(&mut prompt.input, stroke, text);
             if changed {
                 prompt.error = None;
@@ -925,19 +938,22 @@ impl EditorCore {
     ) {
         let row = line.saturating_sub(1);
         let lh = self.session.config().line_height_px;
-        let offset = self.workspace.document(doc_id).map_or(ByteOffset::ZERO, |doc| {
-            let max_row = doc.buffer().line_count().saturating_sub(1);
-            let clamped_row = row.min(max_row);
-            let line_start = doc
-                .buffer()
-                .try_line_byte_range(clamped_row)
-                .map_or(ByteOffset::ZERO, |r| r.start);
-            let col_offset = col.unwrap_or(1).saturating_sub(1) as usize;
-            let candidate = ByteOffset(line_start.0.saturating_add(col_offset));
-            doc.buffer()
-                .try_floor_char_boundary(candidate.min(ByteOffset(doc.buffer().len())))
-                .unwrap_or(line_start)
-        });
+        let offset = self
+            .workspace
+            .document(doc_id)
+            .map_or(ByteOffset::ZERO, |doc| {
+                let max_row = doc.buffer().line_count().saturating_sub(1);
+                let clamped_row = row.min(max_row);
+                let line_start = doc
+                    .buffer()
+                    .try_line_byte_range(clamped_row)
+                    .map_or(ByteOffset::ZERO, |r| r.start);
+                let col_offset = col.unwrap_or(1).saturating_sub(1) as usize;
+                let candidate = ByteOffset(line_start.0.saturating_add(col_offset));
+                doc.buffer()
+                    .try_floor_char_boundary(candidate.min(ByteOffset(doc.buffer().len())))
+                    .unwrap_or(line_start)
+            });
         self.reveal_offset_in_document(doc_id, offset);
         if let Some(view) = self.workspace.view_mut(view_id) {
             view.selections = SelectionSet::point(offset);
@@ -970,7 +986,9 @@ impl EditorCore {
         let config = self.session.config_arc();
         if self.dock.bottom_dock().tabs.is_empty() {
             let (cols, rows) = self.dock.estimate_dock_term_size(&metrics, viewport_px);
-            let term_id = self.dock.spawn_terminal_session(cols, rows, &config, effects);
+            let term_id = self
+                .dock
+                .spawn_terminal_session(cols, rows, &config, effects);
             self.dock.bottom_dock_mut().tabs.push(term_id);
             self.dock.bottom_dock_mut().active_tab = 0;
         }
@@ -1003,7 +1021,9 @@ impl EditorCore {
         let viewport_px = self.input.viewport_px();
         let config = self.session.config_arc();
         let (cols, rows) = self.dock.estimate_dock_term_size(&metrics, viewport_px);
-        let term_id = self.dock.spawn_terminal_session(cols, rows, &config, effects);
+        let term_id = self
+            .dock
+            .spawn_terminal_session(cols, rows, &config, effects);
         if self
             .workspace
             .split_active_pane_with_terminal(SplitAxis::Vertical, 0.5, term_id)
@@ -1023,7 +1043,13 @@ impl EditorCore {
     /// Fecha a aba/sessão do terminal `term_id`, emitindo `RuntimeEffect::TermClose` e restaurando foco.
     pub(crate) fn close_terminal(&mut self, term_id: TermId, effects: &mut Vec<CoreEffect>) {
         self.dock.terminals.remove(term_id);
-        if let Some(pos) = self.dock.bottom_dock.tabs.iter().position(|&t| t == term_id) {
+        if let Some(pos) = self
+            .dock
+            .bottom_dock
+            .tabs
+            .iter()
+            .position(|&t| t == term_id)
+        {
             self.dock.bottom_dock.tabs.remove(pos);
             if self.dock.bottom_dock.tabs.is_empty() {
                 self.dock.bottom_dock.active_tab = 0;
@@ -1033,7 +1059,9 @@ impl EditorCore {
             }
         }
         let _ = self.workspace.close_terminal_tab(term_id);
-        self.dock.pending_term_resizes.retain(|(id, _, _)| *id != term_id);
+        self.dock
+            .pending_term_resizes
+            .retain(|(id, _, _)| *id != term_id);
         if matches!(
             &self.dock.hovered_term_link,
             Some(
@@ -1074,7 +1102,13 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        if self.session.config().terminal.intercept_strokes.contains(&stroke) {
+        if self
+            .session
+            .config()
+            .terminal
+            .intercept_strokes
+            .contains(&stroke)
+        {
             let ctx = self.key_context();
             let resolved = self.input.resolve_key(stroke, text, ctx);
             if let KeyResolution::Action(action) = resolved {
@@ -1164,7 +1198,11 @@ impl EditorCore {
         self.input.set_focus(FocusTarget::TerminalCopyMode(term_id));
     }
 
-    pub(crate) fn exit_terminal_copy_mode(&mut self, term_id: TermId, effects: &mut Vec<CoreEffect>) {
+    pub(crate) fn exit_terminal_copy_mode(
+        &mut self,
+        term_id: TermId,
+        effects: &mut Vec<CoreEffect>,
+    ) {
         let Some(sess) = self.dock.terminals_mut().get_mut(term_id) else {
             return;
         };
@@ -1193,7 +1231,12 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        if self.session.config().terminal.intercept_strokes.contains(&stroke)
+        if self
+            .session
+            .config()
+            .terminal
+            .intercept_strokes
+            .contains(&stroke)
             && matches!(stroke.key, CoreKey::Character('`'))
         {
             self.toggle_terminal(measurer, effects);
@@ -1574,12 +1617,13 @@ impl EditorCore {
                 head: (abs, col),
             });
         }
-        self.input.set_drag_state(Some(DragState::TerminalSelection {
-            term_id,
-            content_rect,
-            cell_w,
-            cell_h,
-        }));
+        self.input
+            .set_drag_state(Some(DragState::TerminalSelection {
+                term_id,
+                content_rect,
+                cell_w,
+                cell_h,
+            }));
     }
 
     pub(crate) fn handle_terminal_pointer_drag(
@@ -1712,7 +1756,8 @@ impl EditorCore {
         };
         if sess.copy_mode.is_none() && snapshot.scrollback_offset != sess.snapshot.scrollback_offset
         {
-            snapshot.scrollback_offset = sess.snapshot.scrollback_offset.min(snapshot.scrollback_len);
+            snapshot.scrollback_offset =
+                sess.snapshot.scrollback_offset.min(snapshot.scrollback_len);
         }
         if let Some(ref mut copy) = sess.copy_mode {
             copy.recompute_matches(&snapshot);

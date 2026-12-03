@@ -18,6 +18,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   resolve-meta:
@@ -41,11 +42,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             ext: so
             cc: gcc
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             ext: so
             cc: aarch64-linux-gnu-gcc
           - target: x86_64-pc-windows-msvc
@@ -57,7 +58,7 @@ jobs:
             ext: dylib
             cc: clang
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-15-intel
             ext: dylib
             cc: clang
     runs-on: ${{ matrix.os }}
@@ -70,6 +71,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Setup MSVC environment for Windows C11 grammar builds
+        if: matrix.os == 'windows-latest'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Stage C11 grammar artifacts & generate checksums.sha256
         shell: bash
@@ -115,12 +120,12 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             family: linux
             max_koda_mb: 38
             max_tui_mb: 24
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             family: linux
             max_koda_mb: 38
             max_tui_mb: 24
@@ -135,7 +140,7 @@ jobs:
             max_koda_mb: 38
             max_tui_mb: 24
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-15-intel
             family: macos
             max_koda_mb: 38
             max_tui_mb: 24
@@ -147,34 +152,57 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@8cbdedb5103daa674dcf46d3590fe06a76645684 # v2.8.0
+        with:
+          key: dist-${{ matrix.target }}
+          cache-on-failure: true
 
-      - name: Install Linux packaging & cross-compile tools
+      - name: Install Linux packaging & symbol tools
         if: matrix.family == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev \
-            pkg-config squashfs-tools binutils
+          sudo apt-get install -y --no-install-recommends squashfs-tools binutils
           if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
-            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+            sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu
           fi
 
-      - name: Install cargo-deb & cargo-generate-rpm (Linux)
+      - name: Setup Zig for glibc 2.28 Linux cross-linking
+        if: matrix.family == 'linux'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+
+      - name: Install cargo-zigbuild, cargo-deb & cargo-generate-rpm (Linux)
         if: matrix.family == 'linux'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-deb@3.8.0,cargo-generate-rpm@0.21.0
+          tool: cargo-zigbuild,cargo-deb@3.8.0,cargo-generate-rpm@0.21.0
 
-      - name: Build dist binaries (koda & koda-tui)
+      - name: Build dist binaries for Linux with glibc 2.28 floor (koda & koda-tui)
+        if: matrix.family == 'linux'
         shell: bash
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          CARGO_PROFILE_DIST_SPLIT_DEBUGINFO=off \
+          CARGO_PROFILE_DIST_STRIP=none \
+          cargo zigbuild --profile dist --target "${{ matrix.target }}.2.28" -p koda-app -p koda-tui
+
+          BIN_DIR="target/${{ matrix.target }}/dist"
+          OBJCOPY="objcopy"
+          if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
+            OBJCOPY="aarch64-linux-gnu-objcopy"
+          fi
+          for bin in "$BIN_DIR/koda" "$BIN_DIR/koda-tui"; do
+            "$OBJCOPY" --only-keep-debug "$bin" "${bin}.debug"
+            "$OBJCOPY" --strip-unneeded "$bin"
+            "$OBJCOPY" --add-gnu-debuglink="${bin}.debug" "$bin"
+          done
+
+      - name: Build dist binaries for Windows/macOS (koda & koda-tui)
+        if: matrix.family != 'linux'
+        shell: bash
         run: |
           cargo build --profile dist --target ${{ matrix.target }} -p koda-app -p koda-tui
 

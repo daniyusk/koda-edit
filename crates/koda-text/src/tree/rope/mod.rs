@@ -270,7 +270,7 @@ impl TextBuffer {
     }
 
     /// Abre um arquivo do disco de forma transparente no Tier 1 ou Tier 2
-    /// usando a configuração padrão (`TIER2_THRESHOLD_BYTES = 64 MiB`).
+    /// usando a configuração padrão (`TIER2_THRESHOLD_BYTES = 8 MiB`).
     pub fn open_file(path: impl AsRef<Path>) -> io::Result<Self> {
         open_file_with_config(path, OpenConfig::default())
     }
@@ -315,10 +315,7 @@ impl TextBuffer {
 
     /// Abre qualquer [`PositionalReader`] (arquivo em disco, `MemoryReader` ou mock)
     /// com [`OpenConfig`] customizada.
-    pub fn open_reader(
-        reader: Arc<dyn PositionalReader>,
-        config: OpenConfig,
-    ) -> io::Result<Self> {
+    pub fn open_reader(reader: Arc<dyn PositionalReader>, config: OpenConfig) -> io::Result<Self> {
         open_reader_with_config(reader, config)
     }
 
@@ -397,11 +394,10 @@ impl TextBuffer {
     pub(super) fn active_root(&self) -> RootRef<'_> {
         if !self.edited
             && let Some(ref indexer) = self.indexer
+            && let Some((latest, version)) = indexer.latest_snapshot()
+            && version > self.applied_version
         {
-            let (latest, version) = indexer.latest_snapshot();
-            if version > self.applied_version {
-                return RootRef::Owned(latest);
-            }
+            return RootRef::Owned(latest);
         }
         RootRef::Borrowed(&self.root)
     }
@@ -411,13 +407,13 @@ impl TextBuffer {
     pub(super) fn pull_latest_for_mutation(&mut self) {
         if !self.edited
             && let Some(ref indexer) = self.indexer
+            && let Some((latest, version)) = indexer.latest_snapshot()
+            && version > self.applied_version
         {
-            let (latest, version) = indexer.latest_snapshot();
-            if version > self.applied_version {
-                self.root = latest;
-                self.applied_version = version;
-            }
+            self.root = latest;
+            self.applied_version = version;
         }
+        self.release_completed_indexing_resources();
         self.edited = true;
     }
 
@@ -480,10 +476,7 @@ impl TextBuffer {
             return exact;
         }
         let indexed_lines = self.summary().lines;
-        let indexed_bytes = self
-            .indexer
-            .as_ref()
-            .map_or(0, |idx| idx.indexed_bytes());
+        let indexed_bytes = self.indexer.as_ref().map_or(0, |idx| idx.indexed_bytes());
         if indexed_lines == 0 || indexed_bytes == 0 {
             return exact;
         }
@@ -495,6 +488,21 @@ impl TextBuffer {
             .round()
             .clamp(f64::from(indexed_lines), f64::from(u32::MAX - 1)) as u32;
         est.saturating_add(1).max(exact)
+    }
+
+    /// Indica se este buffer ainda retém estruturas temporárias de indexação
+    /// (`FileIndexState` em [`Tier2Storage`] ou `Root` publicado no indexador).
+    #[inline]
+    pub fn has_retained_indexing_resources(&self) -> bool {
+        let has_published = self
+            .indexer
+            .as_ref()
+            .is_some_and(|idx| idx.has_published_root());
+        let has_index_state = self
+            .storage
+            .as_ref()
+            .is_some_and(|st| st.has_retained_index_state());
+        has_published || has_index_state
     }
 
     /// Retorna estatísticas do [`LruPageCache`] se o buffer possuir armazenamento Tier 2.

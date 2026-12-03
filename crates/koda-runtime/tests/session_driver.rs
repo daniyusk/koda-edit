@@ -172,10 +172,7 @@ fn session_driver_mock_ui_host_routes_effects_workers_clipboard_and_trust() {
         },
         HostDirtyHint::CONTENT,
     );
-    assert_eq!(
-        driver.host().last_copied.as_deref(),
-        Some("fn main() {}\n")
-    );
+    assert_eq!(driver.host().last_copied.as_deref(), Some("fn main() {}\n"));
 
     // Externa sobrescreve token de sequência -> SessionDriver aciona request_clipboard_paste.
     driver.host_mut().seq_token += 1;
@@ -203,7 +200,11 @@ fn session_driver_mock_ui_host_routes_effects_workers_clipboard_and_trust() {
     assert_eq!(frame.viewport_px, (80.0, 24.0));
     driver.schedule_hover_dwell(Instant::now());
     assert!(driver.next_shared_deadline().is_some());
-    driver.process_due_timers(Instant::now() + Duration::from_secs(1), Some((5.0, 5.0)), true);
+    driver.process_due_timers(
+        Instant::now() + Duration::from_secs(1),
+        Some((5.0, 5.0)),
+        true,
+    );
     assert!(driver.next_shared_deadline().is_none());
 
     // 4. Aplica catálogo declarativo + transição Trusted no SessionDriver.

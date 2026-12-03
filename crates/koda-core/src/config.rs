@@ -1112,7 +1112,9 @@ fn parse_tui_section(
                 Some(other) => push_diag(
                     source,
                     item.span(),
-                    &format!("unknown tui.undercurl '{other}' (expected \"auto\", \"force\", or \"off\")"),
+                    &format!(
+                        "unknown tui.undercurl '{other}' (expected \"auto\", \"force\", or \"off\")"
+                    ),
                     diagnostics,
                 ),
                 None => push_diag(
@@ -1138,7 +1140,9 @@ fn parse_tui_section(
                 Some(other) => push_diag(
                     source,
                     item.span(),
-                    &format!("unknown tui.color_mode '{other}' (expected \"auto\", \"truecolor\", \"256\", or \"16\")"),
+                    &format!(
+                        "unknown tui.color_mode '{other}' (expected \"auto\", \"truecolor\", \"256\", or \"16\")"
+                    ),
                     diagnostics,
                 ),
                 None => push_diag(
@@ -1217,7 +1221,9 @@ fn parse_tui_section(
                 Some(other) => push_diag(
                     source,
                     item.span(),
-                    &format!("unknown tui.osc52_tmux_passthrough '{other}' (expected \"auto\", \"raw\", or \"dcs\")"),
+                    &format!(
+                        "unknown tui.osc52_tmux_passthrough '{other}' (expected \"auto\", \"raw\", or \"dcs\")"
+                    ),
                     diagnostics,
                 ),
                 None => push_diag(
@@ -1316,7 +1322,9 @@ fn parse_terminal_section(
                                 None => push_diag(
                                     source,
                                     elem.span(),
-                                    &format!("invalid key stroke '{raw}' in terminal.intercept_keys"),
+                                    &format!(
+                                        "invalid key stroke '{raw}' in terminal.intercept_keys"
+                                    ),
                                     diagnostics,
                                 ),
                             },
@@ -1579,7 +1587,10 @@ osc52_tmux_passthrough = "wrap"
         let defaults = EditorConfig::default();
         assert_eq!(defaults.recovery.mode, RecoveryMode::Off);
         assert!(!defaults.recovery.mode.is_enabled());
-        assert_eq!(defaults.recovery.flush_interval_ms, DEFAULT_WAL_FLUSH_INTERVAL_MS);
+        assert_eq!(
+            defaults.recovery.flush_interval_ms,
+            DEFAULT_WAL_FLUSH_INTERVAL_MS
+        );
 
         let valid_local = r#"
 [recovery]
@@ -1600,7 +1611,8 @@ mode = "keychain"
         let kc_cfg = parse_editor_config_toml(valid_kc).config.expect("keychain");
         assert_eq!(kc_cfg.recovery.mode, RecoveryMode::Keychain);
 
-        let bad = parse_editor_config_toml("[recovery]\nmode = \"plain\"\nflush_interval_ms = 10\n");
+        let bad =
+            parse_editor_config_toml("[recovery]\nmode = \"plain\"\nflush_interval_ms = 10\n");
         assert!(bad.config.is_none());
         assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
     }

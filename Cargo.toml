@@ -36,6 +36,7 @@ edition = "2024"
 rust-version = "1.90"
 license = "MIT"
 authors = ["koda-edit authors"]
+publish = false
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

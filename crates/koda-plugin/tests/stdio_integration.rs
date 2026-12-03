@@ -25,14 +25,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use koda_process::{
-    DEFAULT_MAX_PAYLOAD_BYTES, IncomingMessage, OutgoingMessage, RequestId, ResponseError,
-    read_message, write_message,
-};
 use koda_plugin::stdio::methods;
 use koda_plugin::{
     MAX_READ_BUDGET_PER_CALL, PluginCapabilities, StdioBackend, StdioCommandRequest,
     StdioPluginError, StdioProtocol, WorkspaceTrustState,
+};
+use koda_process::{
+    DEFAULT_MAX_PAYLOAD_BYTES, IncomingMessage, OutgoingMessage, RequestId, ResponseError,
+    read_message, write_message,
 };
 use koda_text::{
     BufferSnapshot, ByteOffset, ChangeSet, MarkTree, OpenConfig, PluginId, PositionalReader,
@@ -62,18 +62,112 @@ fn main() {
         return;
     }
 
-    test_persistent_warm_reuse_reverse_hostcalls_and_marktree();
-    test_untrusted_workspace_forbidden_exec_and_sha256_pinning();
-    test_env_sanitization_strips_secrets_in_child();
-    test_tier2_520mib_read_budget_with_zero_lru_pollution();
-    test_capability_guard_blocks_git_config_and_shell_in_reverse_hostcalls();
-    test_timeout_kills_hung_plugin_and_grandchild_zero_orphans();
-    test_idle_recycle_and_graceful_shutdown_sequence();
-    test_stderr_flood_no_pipe_deadlock();
-    #[cfg(feature = "stdio-msgpack")]
-    test_msgpack_persistent_warm_reuse_and_reverse_hostcalls();
+    let tests: &[(&str, fn())] = &[
+        (
+            "persistent_warm_reuse_reverse_hostcalls_and_marktree",
+            test_persistent_warm_reuse_reverse_hostcalls_and_marktree,
+        ),
+        (
+            "untrusted_workspace_forbidden_exec_and_sha256_pinning",
+            test_untrusted_workspace_forbidden_exec_and_sha256_pinning,
+        ),
+        (
+            "env_sanitization_strips_secrets_in_child",
+            test_env_sanitization_strips_secrets_in_child,
+        ),
+        (
+            "tier2_520mib_read_budget_with_zero_lru_pollution",
+            test_tier2_520mib_read_budget_with_zero_lru_pollution,
+        ),
+        (
+            "capability_guard_blocks_git_config_and_shell_in_reverse_hostcalls",
+            test_capability_guard_blocks_git_config_and_shell_in_reverse_hostcalls,
+        ),
+        (
+            "timeout_kills_hung_plugin_and_grandchild_zero_orphans",
+            test_timeout_kills_hung_plugin_and_grandchild_zero_orphans,
+        ),
+        (
+            "idle_recycle_and_graceful_shutdown_sequence",
+            test_idle_recycle_and_graceful_shutdown_sequence,
+        ),
+        (
+            "stderr_flood_no_pipe_deadlock",
+            test_stderr_flood_no_pipe_deadlock,
+        ),
+        #[cfg(feature = "stdio-msgpack")]
+        (
+            "msgpack_persistent_warm_reuse_and_reverse_hostcalls",
+            test_msgpack_persistent_warm_reuse_and_reverse_hostcalls,
+        ),
+    ];
 
-    println!("stdio_integration: all tests passed");
+    run_libtest_harness("stdio_integration", &args[1..], tests);
+}
+
+fn run_libtest_harness(suite: &str, raw_args: &[String], tests: &[(&str, fn())]) {
+    let mut list = false;
+    let mut ignored_only = false;
+    let mut exact = false;
+    let mut filters = Vec::new();
+    let mut skips = Vec::new();
+    let mut iter = raw_args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--ignored" => ignored_only = true,
+            "--exact" => exact = true,
+            "--skip" => {
+                if let Some(v) = iter.next() {
+                    skips.push(v.as_str());
+                }
+            }
+            "--format" | "--color" | "--test-threads" | "--logfile" => {
+                let _ = iter.next();
+            }
+            "--" => {
+                filters.extend(iter.map(String::as_str));
+                break;
+            }
+            a if a.starts_with('-') => {}
+            _ => filters.push(arg.as_str()),
+        }
+    }
+
+    let matches = |name: &str, needle: &str| {
+        if exact {
+            name == needle
+        } else {
+            name.contains(needle)
+        }
+    };
+    let selected = |name: &str| {
+        !ignored_only
+            && (filters.is_empty() || filters.iter().any(|f| matches(name, f)))
+            && !skips.iter().any(|s| matches(name, s))
+    };
+
+    if list {
+        for &(name, _) in tests {
+            if selected(name) {
+                println!("{name}: test");
+            }
+        }
+        return;
+    }
+
+    let mut passed = 0usize;
+    for &(name, func) in tests {
+        if !selected(name) {
+            continue;
+        }
+        print!("test {suite}::{name} ... ");
+        let _ = io::stdout().flush();
+        func();
+        println!("ok");
+        passed += 1;
+    }
+    println!("test result: ok. {passed} passed; 0 failed");
 }
 
 // ============================================================================
@@ -363,8 +457,8 @@ fn handle_mock_jsonrpc_command(
             .filter(|k| std::env::var_os(k).is_some())
             .collect();
             let has_path = std::env::var_os("PATH").is_some();
-            let has_allowed_custom = std::env::var("KODA_SAFE_CUSTOM_VAR").ok().as_deref()
-                == Some("allowed-value");
+            let has_allowed_custom =
+                std::env::var("KODA_SAFE_CUSTOM_VAR").ok().as_deref() == Some("allowed-value");
             let msg = format!(
                 "leaked={};path={has_path};custom={has_allowed_custom}",
                 leaked.join(",")
@@ -735,7 +829,10 @@ fn test_untrusted_workspace_forbidden_exec_and_sha256_pinning() {
     let mut backend = StdioBackend::new();
     let buf = TextBuffer::from_str("hello");
 
-    for bad_trust in [WorkspaceTrustState::Restricted, WorkspaceTrustState::StaleConfig] {
+    for bad_trust in [
+        WorkspaceTrustState::Restricted,
+        WorkspaceTrustState::StaleConfig,
+    ] {
         let err = backend
             .invoke(StdioCommandRequest {
                 plugin_id: "priv-stdio",
@@ -1147,10 +1244,10 @@ fn test_msgpack_persistent_warm_reuse_and_reverse_hostcalls() {
     backend.shutdown_all();
 }
 
-
 fn run_stdio_latency_bench() {
     let exe = std::env::current_exe().expect("current_exe");
-    let doc = "fn café() {\n    // TODO: 🦀 benchmark\n    let x = 1; // TODO: check\n}\n".repeat(40);
+    let doc =
+        "fn café() {\n    // TODO: 🦀 benchmark\n    let x = 1; // TODO: check\n}\n".repeat(40);
     let buf = TextBuffer::from_str(&doc);
     let snap = BufferSnapshot::from_buffer(&buf, 1);
     let caps = PluginCapabilities {

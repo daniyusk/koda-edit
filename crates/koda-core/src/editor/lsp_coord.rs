@@ -177,7 +177,11 @@ impl LspCoordinator {
     }
 
     #[inline]
-    pub(crate) fn update_progress(&mut self, server_id: CompactString, status_text: Option<CompactString>) -> bool {
+    pub(crate) fn update_progress(
+        &mut self,
+        server_id: CompactString,
+        status_text: Option<CompactString>,
+    ) -> bool {
         match status_text {
             Some(text) if !text.is_empty() => {
                 self.progress.insert(server_id, text);
@@ -256,22 +260,21 @@ impl EditorCore {
                 return;
             };
             let vp_rows = &view.viewport().rows;
-            let (vis_start, vis_end) = if let (Some(first), Some(last)) =
-                (vp_rows.first(), vp_rows.last())
-            {
-                (
-                    first.logical_row,
-                    last.logical_row.saturating_add(1).min(total_lines),
-                )
-            } else {
-                let lh = line_height_px.max(1.0);
-                let first = view.scroll.anchor_row.min(u64::from(u32::MAX)) as u32;
-                let count = ((view.last_text_area_px().1 / lh).ceil() as u32).max(24);
-                (
-                    first.min(total_lines.saturating_sub(1)),
-                    first.saturating_add(count).min(total_lines),
-                )
-            };
+            let (vis_start, vis_end) =
+                if let (Some(first), Some(last)) = (vp_rows.first(), vp_rows.last()) {
+                    (
+                        first.logical_row,
+                        last.logical_row.saturating_add(1).min(total_lines),
+                    )
+                } else {
+                    let lh = line_height_px.max(1.0);
+                    let first = view.scroll.anchor_row.min(u64::from(u32::MAX)) as u32;
+                    let count = ((view.last_text_area_px().1 / lh).ceil() as u32).max(24);
+                    (
+                        first.min(total_lines.saturating_sub(1)),
+                        first.saturating_add(count).min(total_lines),
+                    )
+                };
             let vis_range = vis_start..vis_end.max(vis_start.saturating_add(1)).min(total_lines);
             if doc.inlays().covers(doc.lsp_version(), &vis_range) {
                 return;
@@ -289,7 +292,9 @@ impl EditorCore {
             return;
         };
 
-        let req_start = visible_lines.start.saturating_sub(INLAY_HINT_OVERSCAN_LINES);
+        let req_start = visible_lines
+            .start
+            .saturating_sub(INLAY_HINT_OVERSCAN_LINES);
         let req_end = visible_lines
             .end
             .saturating_add(INLAY_HINT_OVERSCAN_LINES)
@@ -750,7 +755,11 @@ impl EditorCore {
     }
 
     /// Move a seleção do popup de completion e dispara `completionItem/resolve` sob demanda.
-    pub(crate) fn move_completion_selection(&mut self, delta: isize, effects: &mut Vec<CoreEffect>) {
+    pub(crate) fn move_completion_selection(
+        &mut self,
+        delta: isize,
+        effects: &mut Vec<CoreEffect>,
+    ) {
         if let Some(session) = self.overlays.completion_mut() {
             session.move_selection(delta);
         }
@@ -866,10 +875,7 @@ impl EditorCore {
         self.exit_snippet_session();
 
         let shared_views = self.count_views_for_document(doc_id) > 1;
-        let before_buf = self
-            .workspace
-            .document(doc_id)
-            .map(|d| d.buffer().clone());
+        let before_buf = self.workspace.document(doc_id).map(|d| d.buffer().clone());
 
         let applied = if let Some(doc) = self.workspace.document_mut(doc_id) {
             doc.break_history_coalesce();
@@ -1066,7 +1072,8 @@ impl EditorCore {
                 if let Some(doc) = self.workspace.document_mut(doc_id)
                     && doc.apply_lsp_inlay_hints(covered_lines, lsp_version, encoding, hints)
                 {
-                    self.workspace.sync_inlays_for_document(doc_id, max_b, max_l);
+                    self.workspace
+                        .sync_inlays_for_document(doc_id, max_b, max_l);
                 }
             }
             LspResponsePayload::FoldingRanges(candidates) => {
@@ -1186,7 +1193,8 @@ impl EditorCore {
                 }
             }
             LspResponsePayload::PrepareRename(prep_opt) => {
-                let Some((anchor_doc, view_id, anchor_off, lsp_pos)) = self.lsp.pending_rename_anchor
+                let Some((anchor_doc, view_id, anchor_off, lsp_pos)) =
+                    self.lsp.pending_rename_anchor
                 else {
                     return;
                 };
@@ -1195,8 +1203,9 @@ impl EditorCore {
                 }
                 match prep_opt {
                     None => {
-                        self.session
-                            .set_status_notice(CompactString::const_new("LSP: Cannot rename symbol"));
+                        self.session.set_status_notice(CompactString::const_new(
+                            "LSP: Cannot rename symbol",
+                        ));
                     }
                     Some(prep) => {
                         let initial = prep.placeholder.or_else(|| {
@@ -1270,7 +1279,8 @@ impl EditorCore {
                 let vid = self.workspace.active_view_id()?;
                 let v = self.workspace.view(vid)?;
                 let doc = self.workspace.document(doc_id)?;
-                let off = completion_anchor_before_cursor(doc.buffer(), v.selections.primary().head);
+                let off =
+                    completion_anchor_before_cursor(doc.buffer(), v.selections.primary().head);
                 Some((vid, off))
             })
         else {
@@ -1296,14 +1306,8 @@ impl EditorCore {
         {
             existing.replace_list(lsp_version, list, &prefix);
         } else {
-            let session = CompletionSession::new(
-                doc_id,
-                view_id,
-                trigger_offset,
-                lsp_version,
-                list,
-                &prefix,
-            );
+            let session =
+                CompletionSession::new(doc_id, view_id, trigger_offset, lsp_version, list, &prefix);
             self.overlays.set_completion(Some(session));
         }
 
@@ -1327,8 +1331,7 @@ impl EditorCore {
         if let Some(doc_id) = self.workspace.find_document_by_path(&loc.path) {
             self.focus_document_at_position(doc_id, loc.range.start, loc.encoding, measurer);
         } else {
-            self.lsp.pending_navigation =
-                Some((loc.path.clone(), loc.range.start, loc.encoding));
+            self.lsp.pending_navigation = Some((loc.path.clone(), loc.range.start, loc.encoding));
             effects.push(
                 RuntimeEffect::OpenFile {
                     path: loc.path.clone(),
@@ -1511,7 +1514,10 @@ impl EditorCore {
         let Some(picker) = self.overlays.picker_mut() else {
             return;
         };
-        if !matches!(picker.kind, PickerKind::LspLocations | PickerKind::CodeActions) {
+        if !matches!(
+            picker.kind,
+            PickerKind::LspLocations | PickerKind::CodeActions
+        ) {
             return;
         }
         let filtered = filter_picker_items_local(
@@ -1675,8 +1681,9 @@ impl EditorCore {
         let mut open_plans: Vec<OpenDocEditPlan> = Vec::with_capacity(open_grouped.len());
         for (doc_id, expected_version, edits) in open_grouped {
             let Some(doc) = self.workspace.document(doc_id) else {
-                self.session
-                    .set_status_notice(CompactString::const_new("WorkspaceEdit aborted: document closed"));
+                self.session.set_status_notice(CompactString::const_new(
+                    "WorkspaceEdit aborted: document closed",
+                ));
                 return;
             };
             if let Some(expected_ver) = expected_version
@@ -1751,9 +1758,8 @@ impl EditorCore {
         };
 
         if let Err(err) = result {
-            self.session.set_status_notice(CompactString::new(format!(
-                "WorkspaceEdit aborted: {err}"
-            )));
+            self.session
+                .set_status_notice(CompactString::new(format!("WorkspaceEdit aborted: {err}")));
             return;
         }
 
@@ -1787,10 +1793,7 @@ impl EditorCore {
                 continue;
             }
             let doc_id = plan.doc_id;
-            let before_buf = self
-                .workspace
-                .document(doc_id)
-                .map(|d| d.buffer().clone());
+            let before_buf = self.workspace.document(doc_id).map(|d| d.buffer().clone());
 
             let primary_view_id = self
                 .workspace
@@ -1874,7 +1877,11 @@ impl EditorCore {
         out
     }
 
-    fn diagnostic_summary_at_offset(&self, doc_id: DocumentId, offset: ByteOffset) -> Option<String> {
+    fn diagnostic_summary_at_offset(
+        &self,
+        doc_id: DocumentId,
+        offset: ByteOffset,
+    ) -> Option<String> {
         let doc = self.workspace.document(doc_id)?;
         let mut spans: Vec<ResolvedSpan> = Vec::new();
         doc.marks().query_overlapping(
@@ -2287,16 +2294,14 @@ pub(crate) fn extract_bounded_str(buf: &TextBuffer, range: Range<ByteOffset>) ->
 }
 
 fn paths_eq_loose(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
+        a == b
+            || a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }

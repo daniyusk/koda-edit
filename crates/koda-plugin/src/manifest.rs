@@ -495,9 +495,12 @@ pub fn parse_plugin_manifest(source: &str) -> ManifestParseOutcome {
                     for elem in arr {
                         match elem.as_table() {
                             Some(table) => {
-                                if let Some(lang) =
-                                    parse_language_entry(source, elem.span(), table, &mut diagnostics)
-                                {
+                                if let Some(lang) = parse_language_entry(
+                                    source,
+                                    elem.span(),
+                                    table,
+                                    &mut diagnostics,
+                                ) {
                                     languages.push(lang);
                                 }
                             }
@@ -544,9 +547,12 @@ pub fn parse_plugin_manifest(source: &str) -> ManifestParseOutcome {
                     for elem in arr {
                         match elem.as_table() {
                             Some(table) => {
-                                if let Some(cmd) =
-                                    parse_command_entry(source, elem.span(), table, &mut diagnostics)
-                                {
+                                if let Some(cmd) = parse_command_entry(
+                                    source,
+                                    elem.span(),
+                                    table,
+                                    &mut diagnostics,
+                                ) {
                                     commands.push(cmd);
                                 }
                             }
@@ -571,9 +577,13 @@ pub fn parse_plugin_manifest(source: &str) -> ManifestParseOutcome {
                     for elem in arr {
                         match elem.as_table() {
                             Some(table) => {
-                                if let Some(theme) =
-                                    parse_theme_entry(source, elem.span(), None, table, &mut diagnostics)
-                                {
+                                if let Some(theme) = parse_theme_entry(
+                                    source,
+                                    elem.span(),
+                                    None,
+                                    table,
+                                    &mut diagnostics,
+                                ) {
                                     themes.push(theme);
                                 }
                             }
@@ -650,9 +660,12 @@ pub fn parse_plugin_manifest(source: &str) -> ManifestParseOutcome {
                     for elem in arr {
                         match elem.as_table() {
                             Some(table) => {
-                                if let Some(sn) =
-                                    parse_snippet_entry(source, elem.span(), table, &mut diagnostics)
-                                {
+                                if let Some(sn) = parse_snippet_entry(
+                                    source,
+                                    elem.span(),
+                                    table,
+                                    &mut diagnostics,
+                                ) {
                                     snippets.push(sn);
                                 }
                             }
@@ -737,22 +750,12 @@ pub fn parse_language_config_toml(source: &str) -> LanguageConfigOutcome {
     for (key, item) in root {
         match key.name {
             "extensions" => {
-                cfg.extensions = parse_string_array(
-                    source,
-                    item,
-                    "extensions",
-                    true,
-                    &mut diagnostics,
-                );
+                cfg.extensions =
+                    parse_string_array(source, item, "extensions", true, &mut diagnostics);
             }
             "filenames" => {
-                cfg.filenames = parse_string_array(
-                    source,
-                    item,
-                    "filenames",
-                    false,
-                    &mut diagnostics,
-                );
+                cfg.filenames =
+                    parse_string_array(source, item, "filenames", false, &mut diagnostics);
             }
             "first_line_pattern" => match item.as_str() {
                 Some(s) if !s.is_empty() => cfg.first_line_pattern = Some(s.to_owned()),
@@ -779,20 +782,11 @@ pub fn parse_language_config_toml(source: &str) -> LanguageConfigOutcome {
                 ),
             },
             "block_comment" => {
-                cfg.block_comment = parse_string_pair(
-                    source,
-                    item,
-                    "block_comment",
-                    &mut diagnostics,
-                );
+                cfg.block_comment =
+                    parse_string_pair(source, item, "block_comment", &mut diagnostics);
             }
             "brackets" => {
-                cfg.brackets = parse_string_pair_array(
-                    source,
-                    item,
-                    "brackets",
-                    &mut diagnostics,
-                );
+                cfg.brackets = parse_string_pair_array(source, item, "brackets", &mut diagnostics);
             }
             "off_side" => parse_bool_field(
                 source,
@@ -956,12 +950,27 @@ fn parse_plugin_section(
                     &format!("invalid plugin.id '{s}' (must match [a-z0-9][a-z0-9._-]*)"),
                     diagnostics,
                 ),
-                None => push_err(source, item.span(), "plugin.id must be a string", diagnostics),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "plugin.id must be a string",
+                    diagnostics,
+                ),
             },
             "name" => match item.as_str() {
                 Some(s) if !s.trim().is_empty() => name = Some(CompactString::new(s.trim())),
-                Some(_) => push_err(source, item.span(), "plugin.name must not be empty", diagnostics),
-                None => push_err(source, item.span(), "plugin.name must be a string", diagnostics),
+                Some(_) => push_err(
+                    source,
+                    item.span(),
+                    "plugin.name must not be empty",
+                    diagnostics,
+                ),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "plugin.name must be a string",
+                    diagnostics,
+                ),
             },
             "version" => match item.as_str() {
                 Some(s) if !s.trim().is_empty() => version = Some(CompactString::new(s.trim())),
@@ -1106,10 +1115,20 @@ fn parse_plugin_section(
     }
 
     if id.is_none() {
-        push_err(source, section_span, "missing required field 'plugin.id'", diagnostics);
+        push_err(
+            source,
+            section_span,
+            "missing required field 'plugin.id'",
+            diagnostics,
+        );
     }
     if name.is_none() {
-        push_err(source, section_span, "missing required field 'plugin.name'", diagnostics);
+        push_err(
+            source,
+            section_span,
+            "missing required field 'plugin.name'",
+            diagnostics,
+        );
     }
     if version.is_none() {
         push_err(
@@ -1153,15 +1172,59 @@ fn parse_capabilities_section(
 ) {
     for (key, item) in table {
         match key.name {
-            "buffer_read" => parse_bool_field(source, item, "capabilities.buffer_read", &mut caps.buffer_read, diagnostics),
-            "buffer_edit" => parse_bool_field(source, item, "capabilities.buffer_edit", &mut caps.buffer_edit, diagnostics),
-            "marks_write" => parse_bool_field(source, item, "capabilities.marks_write", &mut caps.marks_write, diagnostics),
-            "fs_read_workspace" => parse_bool_field(source, item, "capabilities.fs_read_workspace", &mut caps.fs_read_workspace, diagnostics),
-            "fs_write_workspace" => parse_bool_field(source, item, "capabilities.fs_write_workspace", &mut caps.fs_write_workspace, diagnostics),
-            "lsp_register" => parse_bool_field(source, item, "capabilities.lsp_register", &mut caps.lsp_register, diagnostics),
-            "network" => parse_bool_field(source, item, "capabilities.network", &mut caps.network, diagnostics),
+            "buffer_read" => parse_bool_field(
+                source,
+                item,
+                "capabilities.buffer_read",
+                &mut caps.buffer_read,
+                diagnostics,
+            ),
+            "buffer_edit" => parse_bool_field(
+                source,
+                item,
+                "capabilities.buffer_edit",
+                &mut caps.buffer_edit,
+                diagnostics,
+            ),
+            "marks_write" => parse_bool_field(
+                source,
+                item,
+                "capabilities.marks_write",
+                &mut caps.marks_write,
+                diagnostics,
+            ),
+            "fs_read_workspace" => parse_bool_field(
+                source,
+                item,
+                "capabilities.fs_read_workspace",
+                &mut caps.fs_read_workspace,
+                diagnostics,
+            ),
+            "fs_write_workspace" => parse_bool_field(
+                source,
+                item,
+                "capabilities.fs_write_workspace",
+                &mut caps.fs_write_workspace,
+                diagnostics,
+            ),
+            "lsp_register" => parse_bool_field(
+                source,
+                item,
+                "capabilities.lsp_register",
+                &mut caps.lsp_register,
+                diagnostics,
+            ),
+            "network" => parse_bool_field(
+                source,
+                item,
+                "capabilities.network",
+                &mut caps.network,
+                diagnostics,
+            ),
             "exec_commands" => match item.as_table() {
-                Some(t) => parse_exec_commands_section(source, t, &mut caps.exec_commands, diagnostics),
+                Some(t) => {
+                    parse_exec_commands_section(source, t, &mut caps.exec_commands, diagnostics)
+                }
                 None => push_err(
                     source,
                     item.span(),
@@ -1382,7 +1445,12 @@ fn parse_language_entry(
                     &format!("invalid languages.id '{s}'"),
                     diagnostics,
                 ),
-                None => push_err(source, item.span(), "languages.id must be a string", diagnostics),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "languages.id must be a string",
+                    diagnostics,
+                ),
             },
             "config" => match item.as_str() {
                 Some(s) => match validate_relative_manifest_path(s) {
@@ -1443,22 +1511,12 @@ fn parse_language_entry(
                 diagnostics,
             ),
             "extensions" => {
-                extensions = parse_string_array(
-                    source,
-                    item,
-                    "languages.extensions",
-                    true,
-                    diagnostics,
-                );
+                extensions =
+                    parse_string_array(source, item, "languages.extensions", true, diagnostics);
             }
             "filenames" => {
-                filenames = parse_string_array(
-                    source,
-                    item,
-                    "languages.filenames",
-                    false,
-                    diagnostics,
-                );
+                filenames =
+                    parse_string_array(source, item, "languages.filenames", false, diagnostics);
             }
             "first_line_pattern" => match item.as_str() {
                 Some(s) if !s.is_empty() => first_line_pattern = Some(s.to_owned()),
@@ -1590,7 +1648,10 @@ fn parse_lsp_table(
                                 None => push_err(
                                     source,
                                     ev.span(),
-                                    &format!("lsp.{}.env.{} must be a string", server_key.name, ek.name),
+                                    &format!(
+                                        "lsp.{}.env.{} must be a string",
+                                        server_key.name, ek.name
+                                    ),
                                     diagnostics,
                                 ),
                             }
@@ -1646,7 +1707,10 @@ fn parse_lsp_table(
             push_err(
                 source,
                 server_item.span(),
-                &format!("lsp.{} must declare at least one language_id", server_key.name),
+                &format!(
+                    "lsp.{} must declare at least one language_id",
+                    server_key.name
+                ),
                 diagnostics,
             );
         }
@@ -1797,7 +1861,10 @@ fn parse_formatters_table(
             push_err(
                 source,
                 fmt_item.span(),
-                &format!("missing required field 'formatters.{}.command'", fmt_key.name),
+                &format!(
+                    "missing required field 'formatters.{}.command'",
+                    fmt_key.name
+                ),
                 diagnostics,
             );
         }
@@ -1847,9 +1914,7 @@ fn parse_command_entry(
                         push_err(
                             source,
                             item.span(),
-                            &format!(
-                                "commands.id '{s}' is reserved for privileged core commands"
-                            ),
+                            &format!("commands.id '{s}' is reserved for privileged core commands"),
                             diagnostics,
                         );
                     } else {
@@ -1862,7 +1927,12 @@ fn parse_command_entry(
                     "commands.id must not be empty",
                     diagnostics,
                 ),
-                None => push_err(source, item.span(), "commands.id must be a string", diagnostics),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "commands.id must be a string",
+                    diagnostics,
+                ),
             },
             "title" => match item.as_str() {
                 Some(s) if !s.trim().is_empty() => title = Some(CompactString::new(s.trim())),
@@ -1897,7 +1967,12 @@ fn parse_command_entry(
     }
 
     if id.is_none() {
-        push_err(source, entry_span, "missing required field 'commands.id'", diagnostics);
+        push_err(
+            source,
+            entry_span,
+            "missing required field 'commands.id'",
+            diagnostics,
+        );
     }
     if title.is_none() {
         push_err(
@@ -1938,23 +2013,47 @@ fn parse_theme_entry(
                     &format!("invalid themes.id '{s}'"),
                     diagnostics,
                 ),
-                None => push_err(source, item.span(), "themes.id must be a string", diagnostics),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "themes.id must be a string",
+                    diagnostics,
+                ),
             },
             "name" => match item.as_str() {
                 Some(s) if !s.trim().is_empty() => name = Some(CompactString::new(s.trim())),
-                Some(_) => push_err(source, item.span(), "themes.name must not be empty", diagnostics),
-                None => push_err(source, item.span(), "themes.name must be a string", diagnostics),
+                Some(_) => push_err(
+                    source,
+                    item.span(),
+                    "themes.name must not be empty",
+                    diagnostics,
+                ),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "themes.name must be a string",
+                    diagnostics,
+                ),
             },
             "base" => match item.as_str() {
-                Some(s) if s.eq_ignore_ascii_case("dark") => base = CompactString::const_new("dark"),
-                Some(s) if s.eq_ignore_ascii_case("light") => base = CompactString::const_new("light"),
+                Some(s) if s.eq_ignore_ascii_case("dark") => {
+                    base = CompactString::const_new("dark")
+                }
+                Some(s) if s.eq_ignore_ascii_case("light") => {
+                    base = CompactString::const_new("light")
+                }
                 Some(other) => push_err(
                     source,
                     item.span(),
                     &format!("invalid themes.base '{other}' (expected \"dark\" or \"light\")"),
                     diagnostics,
                 ),
-                None => push_err(source, item.span(), "themes.base must be a string", diagnostics),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "themes.base must be a string",
+                    diagnostics,
+                ),
             },
             "path" => match item.as_str() {
                 Some(s) => match validate_relative_manifest_path(s) {
@@ -1966,7 +2065,12 @@ fn parse_theme_entry(
                         diagnostics,
                     ),
                 },
-                None => push_err(source, item.span(), "themes.path must be a string", diagnostics),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "themes.path must be a string",
+                    diagnostics,
+                ),
             },
             "colors" => match item.as_table() {
                 Some(t) => collect_color_table(source, "", t, &mut colors, diagnostics),
@@ -1997,7 +2101,12 @@ fn parse_theme_entry(
     }
 
     if id.is_none() {
-        push_err(source, entry_span, "missing required field 'themes.id'", diagnostics);
+        push_err(
+            source,
+            entry_span,
+            "missing required field 'themes.id'",
+            diagnostics,
+        );
     }
     let resolved_id = id?;
     let resolved_name = name.unwrap_or_else(|| resolved_id.clone());
@@ -2026,8 +2135,18 @@ fn parse_keymap_entry(
         match key.name {
             "keys" => match item.as_str() {
                 Some(s) if !s.trim().is_empty() => keys = Some(CompactString::new(s.trim())),
-                Some(_) => push_err(source, item.span(), "keymaps.keys must not be empty", diagnostics),
-                None => push_err(source, item.span(), "keymaps.keys must be a string", diagnostics),
+                Some(_) => push_err(
+                    source,
+                    item.span(),
+                    "keymaps.keys must not be empty",
+                    diagnostics,
+                ),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "keymaps.keys must be a string",
+                    diagnostics,
+                ),
             },
             "action" | "command" => match item.as_str() {
                 Some(s) if !s.trim().is_empty() => {
@@ -2060,7 +2179,12 @@ fn parse_keymap_entry(
             "when" => match item.as_str() {
                 Some(s) if !s.trim().is_empty() => when = Some(CompactString::new(s.trim())),
                 Some(_) => {}
-                None => push_err(source, item.span(), "keymaps.when must be a string", diagnostics),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "keymaps.when must be a string",
+                    diagnostics,
+                ),
             },
             "unbind" => parse_bool_field(source, item, "keymaps.unbind", &mut unbind, diagnostics),
             other => push_diag(
@@ -2074,7 +2198,12 @@ fn parse_keymap_entry(
     }
 
     if keys.is_none() {
-        push_err(source, entry_span, "missing required field 'keymaps.keys'", diagnostics);
+        push_err(
+            source,
+            entry_span,
+            "missing required field 'keymaps.keys'",
+            diagnostics,
+        );
     }
     if !unbind && action.is_none() {
         push_err(
@@ -2138,7 +2267,12 @@ fn parse_snippet_entry(
             },
             "body" => match item.as_str() {
                 Some(s) => body = Some(s.to_owned()),
-                None => push_err(source, item.span(), "snippets.body must be a string", diagnostics),
+                None => push_err(
+                    source,
+                    item.span(),
+                    "snippets.body must be a string",
+                    diagnostics,
+                ),
             },
             "description" => match item.as_str() {
                 Some(s) => description = Some(CompactString::new(s)),
@@ -2430,9 +2564,7 @@ fn is_valid_plugin_id(id: &str) -> bool {
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return false;
     }
-    bytes.all(|b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
-    })
+    bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn is_valid_sha256_hex(raw: &str) -> bool {
@@ -2456,12 +2588,7 @@ pub(crate) fn is_forbidden_shell_or_batch(command: &str) -> bool {
     )
 }
 
-fn push_err(
-    source: &str,
-    span: Span,
-    message: &str,
-    diagnostics: &mut Vec<ManifestDiagnostic>,
-) {
+fn push_err(source: &str, span: Span, message: &str, diagnostics: &mut Vec<ManifestDiagnostic>) {
     push_diag(
         source,
         span,
@@ -2595,7 +2722,11 @@ description = "Define a function"
 "##;
 
         let out = parse_plugin_manifest(toml);
-        assert!(out.diagnostics.is_empty(), "diagnostics: {:?}", out.diagnostics);
+        assert!(
+            out.diagnostics.is_empty(),
+            "diagnostics: {:?}",
+            out.diagnostics
+        );
         let manifest = out.manifest.expect("valid manifest");
         assert_eq!(manifest.plugin.id, "koda.python-pack");
         assert_eq!(manifest.plugin.runtime, PluginRuntime::None);
@@ -2603,7 +2734,10 @@ description = "Define a function"
         assert!(manifest.capabilities.lsp_register);
         assert!(!manifest.capabilities.network);
         assert_eq!(manifest.capabilities.exec_commands.allowed.len(), 2);
-        assert_eq!(manifest.capabilities.limits.max_memory_bytes, 8 * 1024 * 1024);
+        assert_eq!(
+            manifest.capabilities.limits.max_memory_bytes,
+            8 * 1024 * 1024
+        );
         assert_eq!(manifest.languages.len(), 1);
         assert_eq!(manifest.languages[0].id, "python");
         assert!(!manifest.languages[0].highlights_only);
@@ -2653,11 +2787,31 @@ title = \"Hijack Trust\"
         );
         assert!(out.diagnostics.iter().any(|d| d.line == 2 && d.col >= 6));
         assert!(out.diagnostics.iter().any(|d| d.line == 5));
-        assert!(out.diagnostics.iter().any(|d| d.line == 6 && d.message.contains("traversal")));
-        assert!(out.diagnostics.iter().any(|d| d.line == 7 && d.message.contains("64 hex")));
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.line == 6 && d.message.contains("traversal"))
+        );
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.line == 7 && d.message.contains("64 hex"))
+        );
         assert!(out.diagnostics.iter().any(|d| d.line == 10));
-        assert!(out.diagnostics.iter().any(|d| d.line == 13 && d.message.contains("forbidden")));
-        assert!(out.diagnostics.iter().any(|d| d.line == 16 && d.message.contains("16 MiB")));
-        assert!(out.diagnostics.iter().any(|d| d.line == 19 && d.message.contains("reserved")));
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.line == 13 && d.message.contains("forbidden"))
+        );
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.line == 16 && d.message.contains("16 MiB"))
+        );
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.line == 19 && d.message.contains("reserved"))
+        );
     }
 }

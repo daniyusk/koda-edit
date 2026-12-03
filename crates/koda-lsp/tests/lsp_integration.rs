@@ -445,9 +445,9 @@ fn test_priority_lane_cancel_and_did_change() {
         matches!(ev, SupervisorEvent::ServerReady { .. }).then_some(())
     });
 
-    // Envia um payload grande (> buffer de pipe do SO) para ocupar brevemente a thread
+    // Envia um payload grande (> buffer de pipe do SO) para ocupar a thread
     // escritora enquanto enfileiramos requisições Normal seguidas de High (`$/cancelRequest` + `didChange`).
-    let big_blob = "x".repeat(512 * 1024);
+    let big_blob = "x".repeat(4 * 1024 * 1024);
     let blocker_id = sup
         .send_request(
             key.clone(),
@@ -457,7 +457,7 @@ fn test_priority_lane_cancel_and_did_change() {
         .expect("blocker");
 
     let mut normal_ids = Vec::new();
-    for i in 0..8 {
+    for i in 0..16 {
         let id = sup
             .send_request(key.clone(), "koda/normal", &serde_json::json!({ "seq": i }))
             .expect("normal");

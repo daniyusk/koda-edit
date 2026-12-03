@@ -1,4 +1,4 @@
-# cargo-deny 0.20.x configuration for koda-edit
+# cargo-deny 0.22.x configuration for koda-edit
 # Enforce permissive OSS licenses, RustSec advisories, crates.io-only sources,
 # and strict duplicate-crate hygiene (AGENTS.md §1, Phase 6C).
 
@@ -61,6 +61,8 @@ deny = [
 
 # Documented upstream transitive version splits required by existing crates.io graphs:
 skip = [
+    { crate = "bit-set@0.10", reason = "naga/wgpu-core 30.0.2 depend on bit-set 0.10 while proptest 1.12 dev-dependency uses 0.11" },
+    { crate = "bit-vec@0.9", reason = "wgpu-core/bit-set 0.10 depend on bit-vec 0.9 while proptest 1.12 dev-dependency uses 0.10" },
     { crate = "bitflags@1", reason = "core-graphics 0.23 on macOS requires bitflags 1.x while workspace uses 2.x" },
     { crate = "block-buffer@0.10", reason = "sha2 0.10 -> digest 0.10 uses block-buffer 0.10 while chacha20poly1305 0.11 uses 0.12" },
     { crate = "block2@0.5", reason = "winit 0.30.13 on macOS requires objc2 0.5 -> block2 0.5 while wgpu-hal/koda-app use 0.6" },
@@ -78,7 +80,6 @@ skip = [
     { crate = "thiserror@1", reason = "winit 0.30.13 -> calloop/smithay-client-toolkit on Linux requires thiserror 1.x while wgpu uses 2.x" },
     { crate = "thiserror-impl@1", reason = "thiserror 1.x transitive proc-macro dependency" },
     { crate = "windows-sys@0.52", reason = "winit 0.30.13 on Windows requires windows-sys 0.52 while runtime/term/termina use 0.61" },
-    { crate = "windows-sys@0.59", reason = "rustix 0.38.44 (via winit -> calloop/smithay-client-toolkit) depends on windows-sys 0.59 alongside 0.52 and 0.61" },
 ]
 
 [sources]

@@ -23,7 +23,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
@@ -89,7 +89,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - name: Restore Cargo cache
@@ -117,7 +117,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - name: Restore Cargo cache

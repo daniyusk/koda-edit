@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koda_core::{
-    ClipboardPayload, CoreEffect, EditorConfig, EditorCore, HitTarget, InputEvent, Modifiers, Rect,
-    SplitAxis, SyntaxMode, Tier2IndexingState,
+    ClipboardPayload, CoreEffect, EditorConfig, EditorCore, FileDialogRequest, HitTarget,
+    HostCapabilities, InputEvent, Modifiers, Rect, SplitAxis, SyntaxMode, Tier2IndexingState,
 };
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, TextSystem,
@@ -38,6 +38,7 @@ use crate::dirty::{CursorBlinkState, DirtyFlags, WakeUp};
 use crate::input::{
     SmoothScroller, translate_ime_event, translate_keyboard_event, translate_modifiers,
 };
+use crate::platform::dialog::NativeDialogController;
 use crate::present_sw::{ActiveSurfaceBackend, RenderBackendChoice};
 
 /// Largura inicial da janela em pixels lógicos.
@@ -198,6 +199,8 @@ struct DesktopHost {
     redraw_in_flight: bool,
     last_ime_rect: Option<Rect>,
     metrics: StartupMetrics,
+    dialogs: NativeDialogController,
+    exit_requested: Option<i32>,
 }
 
 impl DesktopHost {
@@ -326,6 +329,23 @@ impl UiHost for DesktopHost {
         self.dirty |= DirtyFlags::all();
     }
 
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            native_file_dialogs: true,
+            supports_window_close_cancel: true,
+        }
+    }
+
+    fn show_file_dialog(&mut self, req: FileDialogRequest) {
+        let window = self.window.as_deref();
+        self.dialogs.show_dialog(window, req);
+    }
+
+    fn exit_app(&mut self, exit_code: i32) {
+        self.exit_requested = Some(exit_code);
+        self.dirty |= DirtyFlags::CONTENT;
+    }
+
     fn on_update_ime_area(&mut self, rect: Rect) {
         self.apply_ime_cursor_area(rect);
     }
@@ -421,6 +441,8 @@ impl KodaApp {
             redraw_in_flight: false,
             last_ime_rect: None,
             metrics,
+            dialogs: NativeDialogController::new(wake.clone()),
+            exit_requested: None,
         };
         let session = SessionDriver::new(
             editor,
@@ -451,9 +473,47 @@ impl KodaApp {
         }
     }
 
+    /// Retorna o código de saída solicitado por [`HostEffect::ExitApp`], ou `0`.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        self.session.host().exit_requested.unwrap_or(0)
+    }
+
     fn dispatch_core_event(&mut self, event: InputEvent, dirty: DirtyFlags) {
         self.session
             .dispatch(event, HostDirtyHint::from_bits_truncate(dirty.bits()));
+    }
+
+    fn process_dialog_completions(&mut self) {
+        let completions = self.session.host_mut().dialogs.drain_completions();
+        for item in completions {
+            self.dispatch_core_event(
+                InputEvent::FileDialogCompleted {
+                    req_id: item.req_id,
+                    outcome: item.outcome,
+                },
+                DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+            );
+        }
+        if self.session.host().exit_requested.is_none()
+            && self
+                .session
+                .host_mut()
+                .dialogs
+                .take_deferred_close_requested()
+        {
+            self.dispatch_core_event(InputEvent::CloseRequested, DirtyFlags::CONTENT);
+        }
+    }
+
+    fn check_exit(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.session.host().exit_requested.is_some() {
+            self.cleanup_resources();
+            event_loop.exit();
+            true
+        } else {
+            false
+        }
     }
 
     fn sync_window_title(&mut self) {
@@ -527,7 +587,9 @@ impl KodaApp {
     }
 
     fn cleanup_resources(&mut self) {
-        self.session.host_mut().clipboard = None;
+        let host = self.session.host_mut();
+        host.dialogs.cancel_active_on_exit();
+        host.clipboard = None;
         self.session.shutdown();
     }
 
@@ -624,8 +686,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         self.sync_window_title();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: WakeUp) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: WakeUp) {
+        self.process_dialog_completions();
         self.session.drain_worker_events();
+        let _ = self.check_exit(event_loop);
     }
 
     fn window_event(
@@ -638,8 +702,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.cleanup_resources();
-                event_loop.exit();
+                if !self
+                    .session
+                    .host_mut()
+                    .dialogs
+                    .defer_close_if_win32_modal_open()
+                {
+                    self.dispatch_core_event(InputEvent::CloseRequested, DirtyFlags::CONTENT);
+                }
             }
             WindowEvent::Occluded(occluded) => {
                 {
@@ -658,7 +728,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 }
             }
             WindowEvent::Focused(focused) => {
-                self.session.host_mut().focused = focused;
+                let host = self.session.host_mut();
+                host.focused = focused;
+                host.dialogs.on_win32_focus_or_resize();
                 if !focused && self.left_button_down {
                     self.left_button_down = false;
                     self.session.cancel_auto_scroll();
@@ -676,6 +748,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
             WindowEvent::Resized(size) => {
                 self.handle_resize(size.width, size.height);
+                self.session.host().dialogs.on_win32_focus_or_resize();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 {
@@ -878,10 +951,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
             _ => {}
         }
+        let _ = self.check_exit(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.process_dialog_completions();
         self.session.drain_worker_events();
+        if self.check_exit(event_loop) {
+            return;
+        }
 
         if self.session.host().occluded {
             event_loop.set_control_flow(ControlFlow::Wait);

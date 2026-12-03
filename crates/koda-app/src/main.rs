@@ -14,6 +14,7 @@ mod app;
 mod clipboard;
 mod dirty;
 mod input;
+mod platform;
 mod ports;
 mod present_sw;
 
@@ -139,11 +140,16 @@ fn main() -> ExitCode {
     let mut app = KodaApp::new(opts, wake);
 
     let run_res = event_loop.run_app(&mut app);
+    let app_exit_code = app.exit_code();
     release_session_lock(&lock_path);
 
     if let Err(err) = run_res {
         eprintln!("koda: erro no loop de eventos: {err}");
         return ExitCode::FAILURE;
+    }
+
+    if app_exit_code != 0 {
+        return ExitCode::from(u8::try_from(app_exit_code).unwrap_or(1));
     }
 
     ExitCode::SUCCESS

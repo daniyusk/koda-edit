@@ -33,6 +33,7 @@ script-luau = ["koda-plugin/script-luau"]
 bitflags = { workspace = true }
 compact_str = { workspace = true }
 koda-core = { path = "../koda-core" }
+koda-lsp = { path = "../koda-lsp" }
 koda-plugin = { path = "../koda-plugin", default-features = false }
 koda-render = { path = "../koda-render" }
 koda-runtime = { path = "../koda-runtime" }
@@ -45,25 +46,36 @@ winit = "0.30.13"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+rustix = { version = "1", features = ["event", "process"] }
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = "0.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
+    "NSOpenPanel",
+    "NSPanel",
     "NSPasteboard",
     "NSPasteboardItem",
+    "NSSavePanel",
+    "NSView",
+    "NSWindow",
 ] }
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
@@ -71,6 +83,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSNotification",
     "NSObject",
     "NSString",
+    "NSURL",
 ] }
 
 [package.metadata.deb]

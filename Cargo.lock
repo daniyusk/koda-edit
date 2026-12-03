@@ -1372,8 +1372,10 @@ name = "koda-app"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "compact_str",
  "koda-core",
+ "koda-lsp",
  "koda-plugin",
  "koda-render",
  "koda-runtime",
@@ -1382,6 +1384,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "rustix 1.1.6",
  "trash",
  "wayland-client",
  "wayland-protocols",

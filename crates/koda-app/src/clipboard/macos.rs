@@ -87,7 +87,7 @@ mod os {
     use koda_text::TIER2_THRESHOLD_BYTES;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
-    use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+    use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
     use objc2_app_kit::{
         NSApplicationWillTerminateNotification, NSPasteboard, NSPasteboardContentsOptions,
         NSPasteboardItem, NSPasteboardItemDataProvider, NSPasteboardType, NSPasteboardTypeString,

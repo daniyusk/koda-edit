@@ -22,7 +22,7 @@ pub struct HostCapabilities {
 }
 
 /// Modality of a file or directory selection request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileDialogKind {
     /// Pick one or more existing files to open.
     OpenFile {

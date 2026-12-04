@@ -420,6 +420,7 @@ fn handle_load_session(
     event_tx: &Sender<WorkerEvent>,
     wake: &CoalescedWaker,
 ) {
+    let workspace_root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
     match store.open_workspace_session(&workspace_root) {
         Ok(outcome) => {
             let _ = event_tx.send(WorkerEvent::SessionLoaded {

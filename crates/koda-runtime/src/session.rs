@@ -188,15 +188,17 @@ impl<H: UiHost> SessionDriver<H> {
         cfg: SessionConfig<'_>,
         host: H,
     ) -> Self {
+        let workspace_root =
+            std::fs::canonicalize(&cfg.workspace_root).unwrap_or(cfg.workspace_root);
         workers.submit(WorkerJob::SetWorkspaceRoot {
-            root: cfg.workspace_root.clone(),
+            root: workspace_root.clone(),
         });
         workers.submit(WorkerJob::FileTreeSetRoot {
-            root: cfg.workspace_root.clone(),
+            root: workspace_root.clone(),
             open_sidebar: cfg.open_sidebar,
         });
         workers.submit(WorkerJob::EvaluateWorkspaceTrust {
-            workspace_root: cfg.workspace_root.clone(),
+            workspace_root: workspace_root.clone(),
         });
 
         let config_path = resolve_config_path();
@@ -266,12 +268,12 @@ impl<H: UiHost> SessionDriver<H> {
             let max_entries = editor.config().session.max_recent_workspaces;
             workers.submit(WorkerJob::RecordRecentWorkspace {
                 store: session_store.clone(),
-                workspace_root: cfg.workspace_root.clone(),
+                workspace_root: workspace_root.clone(),
                 max_entries,
             });
             workers.submit(WorkerJob::LoadSession {
                 store: session_store.clone(),
-                workspace_root: cfg.workspace_root.clone(),
+                workspace_root: workspace_root.clone(),
             });
         }
 
@@ -284,7 +286,7 @@ impl<H: UiHost> SessionDriver<H> {
             wake,
             #[cfg(feature = "syntax")]
             syntax_ui: SyntaxUiCache::default(),
-            workspace_root: cfg.workspace_root,
+            workspace_root,
             workspace_trust: WorkspaceTrustState::Restricted,
             formatters: FormatterRegistry::with_builtin_defaults(),
             config_path,
@@ -783,11 +785,13 @@ impl<H: UiHost> SessionDriver<H> {
                 }
             }
             RuntimeEffect::SyncExplorerCwd { path, open_sidebar } => {
-                self.workspace_root = path.clone();
-                self.workers
-                    .submit(WorkerJob::SetWorkspaceRoot { root: path.clone() });
+                let norm_path = std::fs::canonicalize(&path).unwrap_or(path);
+                self.workspace_root = norm_path.clone();
+                self.workers.submit(WorkerJob::SetWorkspaceRoot {
+                    root: norm_path.clone(),
+                });
                 self.workers.submit(WorkerJob::FileTreeSetRoot {
-                    root: path,
+                    root: norm_path,
                     open_sidebar,
                 });
             }
@@ -1105,9 +1109,13 @@ impl<H: UiHost> SessionDriver<H> {
                 record,
                 error,
             } => {
-                if !self.editor.is_session_enabled()
-                    || crate::session_store::normalize_workspace_key(&workspace_root)
-                        != crate::session_store::normalize_workspace_key(&self.workspace_root)
+                let loaded_key = crate::session_store::normalize_workspace_key(&workspace_root);
+                let driver_key =
+                    crate::session_store::normalize_workspace_key(&self.workspace_root);
+                let editor_mismatch = self.editor.workspace_root().is_some_and(|cur| {
+                    crate::session_store::normalize_workspace_key(cur) != loaded_key
+                });
+                if !self.editor.is_session_enabled() || loaded_key != driver_key || editor_mismatch
                 {
                     drop(lock_guard);
                     return;
@@ -1117,14 +1125,22 @@ impl<H: UiHost> SessionDriver<H> {
                     self.host
                         .log_message(&format!("koda: sessão anterior ignorada: {err}"));
                 }
+                let dispatch_root = self
+                    .editor
+                    .workspace_root()
+                    .map(Path::to_path_buf)
+                    .unwrap_or(workspace_root);
                 self.dispatch(
                     InputEvent::SessionLoaded {
-                        workspace_root,
+                        workspace_root: dispatch_root,
                         snapshot: record.map(record_to_snapshot),
                         session_writer,
                     },
                     HostDirtyHint::all(),
                 );
+                if !self.editor.is_session_writer() {
+                    self.session_lock_guard = None;
+                }
             }
             WorkerEvent::RecentWorkspacesLoaded {
                 generation,

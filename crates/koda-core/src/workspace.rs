@@ -1641,16 +1641,13 @@ impl Workspace {
 
 /// Compara dois caminhos considerando case-insensitivity e prefixos verbatim (`\\?\`) no Windows.
 pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
-        normalize_windows_cmp_key(a) == normalize_windows_cmp_key(b)
+        a == b || normalize_windows_cmp_key(a) == normalize_windows_cmp_key(b)
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 

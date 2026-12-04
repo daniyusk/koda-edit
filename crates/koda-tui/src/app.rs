@@ -1016,11 +1016,9 @@ mod tests {
         )
         .unwrap();
 
-        for _ in 0..50 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !app1.session.is_session_writer() {
             app1.session.drain_worker_events();
-            if app1.session.is_session_writer() {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(app1.session.is_session_writer());
@@ -1052,7 +1050,8 @@ mod tests {
         )
         .unwrap();
 
-        for _ in 0..80 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
             app2.session.drain_worker_events();
             if app2
                 .editor()

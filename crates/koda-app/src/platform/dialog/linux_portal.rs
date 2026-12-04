@@ -156,6 +156,9 @@ pub(crate) mod native {
         wake: CoalescedWaker,
     ) -> PortalActiveHandle {
         let (parent_handle, wayland_guard) = export_parent_handle(raw_display, raw_window);
+        let req_id = req.req_id;
+        let reply_tx_bg = reply_tx.clone();
+        let wake_bg = wake.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let close_state = Arc::new(Mutex::new(None));
         let handle = PortalActiveHandle {
@@ -177,16 +180,13 @@ pub(crate) mod native {
             if let Ok(mut guard) = close_state.lock() {
                 *guard = None;
             }
-            let _ = reply_tx.send(DialogCompletion {
-                req_id: req.req_id,
-                outcome,
-            });
-            wake.wake();
+            let _ = reply_tx_bg.send(DialogCompletion { req_id, outcome });
+            wake_bg.wake();
         });
 
         if spawn_res.is_err() {
             let _ = reply_tx.send(DialogCompletion {
-                req_id: req.req_id,
+                req_id,
                 outcome: FileDialogOutcome::Unavailable,
             });
             wake.wake();
@@ -486,16 +486,16 @@ pub(crate) mod native {
                 let Some(rem) = dl.checked_duration_since(Instant::now()) else {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "portal timeout"));
                 };
-                Some(rem)
+                rem
             }
-            None => Some(Duration::from_millis(250)),
+            None => Duration::from_millis(250),
         };
-        let ts = timeout_dur.map(|d| Timespec {
-            tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-            tv_nsec: d.subsec_nanos() as _,
-        });
+        let ts = Timespec {
+            tv_sec: i64::try_from(timeout_dur.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: timeout_dur.subsec_nanos() as _,
+        };
         let mut pfd = [PollFd::new(stream, flags)];
-        let ready = poll(&mut pfd, ts.as_ref())
+        let ready = poll(&mut pfd, Some(&ts))
             .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
         if ready == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
             return Err(io::Error::new(

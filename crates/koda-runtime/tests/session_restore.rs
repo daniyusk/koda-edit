@@ -489,3 +489,55 @@ fn ephemeral_no_session_flag_and_config_disable_all_session_and_recent_io() {
         "session.enabled = false must create zero files"
     );
 }
+
+#[test]
+fn non_canonical_workspace_root_alias_acquires_lock_and_restores_session() {
+    let tmp = TempDirGuard::new("non_canon_alias");
+    let real_ws = tmp.path().join("real_project");
+    let decoy_dir = tmp.path().join("decoy");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&real_ws).unwrap();
+    fs::create_dir_all(&decoy_dir).unwrap();
+
+    let file_a = real_ws.join("lib.rs");
+    fs::write(&file_a, "pub fn alias_restored() {}\n").unwrap();
+
+    // Alias não-canônico garantido em todas as plataformas (`decoy/../real_project`),
+    // reproduzindo divergência entre caminho cru e `fs::canonicalize()` (como `RUNNER~1`
+    // no Windows CI e `/var` -> `/private/var` no macOS).
+    let non_canon_ws = decoy_dir.join("..").join("real_project");
+
+    #[cfg(unix)]
+    let alias_ws = {
+        let link = tmp.path().join("symlink_project");
+        std::os::unix::fs::symlink(&real_ws, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let alias_ws = non_canon_ws.clone();
+
+    let mut d1 = spawn_driver(non_canon_ws, state.clone(), false, None);
+    wait_until(&mut d1, |d| {
+        d.is_session_writer() && d.editor().workspace_root().is_some()
+    });
+    d1.dispatch(
+        InputEvent::FileLoaded {
+            path: file_a.clone(),
+            buffer: koda_text::TextBuffer::from_str("pub fn alias_restored() {}\n"),
+        },
+        HostDirtyHint::CONTENT,
+    );
+    d1.shutdown();
+
+    // Reabre usando o alias alternativo (symlink no Unix / caminho relativo no Windows)
+    // garantindo restauração mesmo quando `FileTreeRootLoaded` canonicaliza antes de `SessionLoaded`.
+    let mut d2 = spawn_driver(alias_ws, state, false, None);
+    wait_until(&mut d2, |d| {
+        d.is_session_writer()
+            && d.editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+    });
+    d2.shutdown();
+}

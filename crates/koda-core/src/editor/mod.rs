@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use koda_text::{ByteOffset, SelectionSet, TextMeasurer, WrapMode};
+use koda_text::{TextMeasurer, WrapMode};
 
 use crate::action::{Action, KeyStroke};
 use crate::arena::{Arena, DocumentId, TermId};
@@ -882,6 +882,16 @@ impl EditorCore {
             InputEvent::WindowFocused(focused) => {
                 self.handle_window_focused(focused, effects);
             }
+            InputEvent::StdinStreamingStarted => {
+                self.handle_stdin_streaming_started();
+            }
+            InputEvent::StdinLoaded { buffer } => {
+                self.handle_stdin_loaded(buffer, effects);
+            }
+            InputEvent::StdinFailed { message } => {
+                self.session
+                    .set_status_notice(format!("stdin error: {message}"));
+            }
             InputEvent::SearchResults {
                 generation,
                 doc_id,
@@ -1447,7 +1457,22 @@ impl EditorCore {
         {
             doc.set_disk_fingerprint(Some(fp));
         }
-        let (tab_size, word_wrap, lh, recovery_enabled) = {
+        {
+            let st = self.session.session_state_mut();
+            if st.wait_mode {
+                let matched_idx = st
+                    .pending_wait_paths
+                    .iter()
+                    .position(|p| crate::workspace::paths_match(p, &path));
+                if let Some(idx) = matched_idx {
+                    st.pending_wait_paths.remove(idx);
+                    if !st.wait_doc_ids.contains(&doc_id) {
+                        st.wait_doc_ids.push(doc_id);
+                    }
+                }
+            }
+        }
+        let (tab_size, word_wrap, _lh, recovery_enabled) = {
             let cfg = self.session.config();
             (
                 cfg.tab_size,
@@ -1470,34 +1495,8 @@ impl EditorCore {
         self.emit_git_refresh_document(doc_id, true, effects);
         self.maybe_open_document_lsp(doc_id, effects);
         self.apply_pending_navigation_if_matches(doc_id, &path, measurer);
-        if let Some((target_path, line, col)) = self.dock.take_pending_open_at() {
-            if target_path == path {
-                let row = line.saturating_sub(1);
-                let offset = self
-                    .workspace
-                    .document(doc_id)
-                    .map_or(ByteOffset::ZERO, |doc| {
-                        let max_row = doc.buffer().line_count().saturating_sub(1);
-                        let clamped_row = row.min(max_row);
-                        let line_start = doc
-                            .buffer()
-                            .try_line_byte_range(clamped_row)
-                            .map_or(ByteOffset::ZERO, |r| r.start);
-                        let col_offset = col.unwrap_or(1).saturating_sub(1) as usize;
-                        let candidate = ByteOffset(line_start.0.saturating_add(col_offset));
-                        doc.buffer()
-                            .try_floor_char_boundary(candidate.min(ByteOffset(doc.buffer().len())))
-                            .unwrap_or(line_start)
-                    });
-                self.reveal_offset_in_document(doc_id, offset);
-                if let Some(view) = self.workspace.view_mut(view_id) {
-                    view.selections = SelectionSet::point(offset);
-                    view.preferred_x = None;
-                    view.ensure_primary_cursor_visible(lh, measurer);
-                }
-            } else {
-                self.dock.set_pending_open_at(target_path, line, col);
-            }
+        if let Some((line, col)) = self.dock.take_pending_open_at_for(&path) {
+            self.jump_view_to_line_col(doc_id, view_id, line, col, measurer);
         }
         self.request_visible_inlay_hints(effects);
         if self.find.is_open() {
@@ -1506,6 +1505,67 @@ impl EditorCore {
         if recovery_enabled {
             effects.push(RuntimeEffect::WalRecoverDocument { doc_id, path }.into());
         }
+    }
+
+    fn handle_stdin_streaming_started(&mut self) {
+        if let Some(doc_id) = self.workspace.active_document_id()
+            && let Some(doc) = self.workspace.document_mut(doc_id)
+            && doc.path().is_none()
+            && !doc.is_modified()
+            && doc.buffer().is_empty()
+        {
+            doc.set_display_title(Some(CompactString::const_new("[stdin]")));
+        } else {
+            let (doc_id, view_id, _) = self.workspace.open_empty_document();
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.set_display_title(Some(CompactString::const_new("[stdin]")));
+            }
+            let tab_size = self.session.config().tab_size;
+            if let Some(v) = self.workspace.view_mut(view_id) {
+                v.set_tab_size(tab_size);
+            }
+        }
+        self.session
+            .set_status_notice(CompactString::const_new("Reading stdin..."));
+    }
+
+    fn handle_stdin_loaded(
+        &mut self,
+        buffer: koda_text::TextBuffer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let placeholder_doc = self.workspace.documents().iter().find_map(|(id, doc)| {
+            (doc.path().is_none() && doc.display_title() == Some("[stdin]") && !doc.is_modified())
+                .then_some(id)
+        });
+        let doc_id = if let Some(doc_id) = placeholder_doc {
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.reload_from_buffer_with_fingerprint(buffer, None);
+                doc.set_display_title(Some(CompactString::const_new("[stdin]")));
+            }
+            let lh = self.session.config().line_height_px;
+            self.workspace.clamp_views_after_reload(doc_id, lh);
+            doc_id
+        } else {
+            let (doc_id, view_id, _) = self.workspace.open_buffer(buffer, None);
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.set_display_title(Some(CompactString::const_new("[stdin]")));
+            }
+            let (tab_size, word_wrap) = {
+                let cfg = self.session.config();
+                (cfg.tab_size, cfg.word_wrap)
+            };
+            if let Some(v) = self.workspace.view_mut(view_id) {
+                v.set_tab_size(tab_size);
+                if word_wrap {
+                    let w = v.last_text_area_px().0.max(200.0);
+                    v.set_wrap_mode(WrapMode::Width(w));
+                }
+            }
+            doc_id
+        };
+        self.session.clear_status_notice();
+        self.emit_update_syntax(doc_id, Vec::new(), true, effects);
     }
 
     fn handle_replace_all_ready(

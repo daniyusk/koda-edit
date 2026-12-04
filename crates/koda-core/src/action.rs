@@ -367,6 +367,8 @@ pub enum Action {
     CloseTab,
     /// Solicita encerramento da aplicação com confirmação de abas sujas (`Ctrl+Q`).
     QuitRequested,
+    /// Encerra imediatamente com código de saída `1` (`:cq` — aborto explícito para `--wait`).
+    QuitWithErrorCode,
     /// Alterna para a próxima aba no painel focado (`Ctrl+Tab`).
     NextTab,
     /// Alterna para a aba anterior no painel focado (`Ctrl+Shift+Tab`).

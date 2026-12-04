@@ -680,4 +680,16 @@ pub enum InputEvent {
         /// Conteúdo formatado em unified diff.
         diff_text: String,
     },
+    /// Sinaliza início de drenagem assíncrona de `stdin` em worker enquanto a UI inicia.
+    StdinStreamingStarted,
+    /// Conclusão do streaming de `stdin` (Tier 1 até `64 MiB` ou Tier 2 `BackingStore` cifrado acima disso).
+    StdinLoaded {
+        /// Buffer carregado do stream `stdin`.
+        buffer: TextBuffer,
+    },
+    /// Erro durante leitura do stream `stdin`.
+    StdinFailed {
+        /// Descrição do erro reportado pelo worker.
+        message: String,
+    },
 }

@@ -798,6 +798,9 @@ impl EditorCore {
             }
             Action::CloseTab => self.request_close_active_tab(effects),
             Action::QuitRequested => self.request_close_app(effects),
+            Action::QuitWithErrorCode => {
+                effects.push(HostEffect::ExitApp { exit_code: 1 }.into());
+            }
             Action::NextTab => {
                 self.cancel_active_doc_lsp_requests(effects);
                 let _ = self.workspace.next_tab_item();
@@ -2335,6 +2338,14 @@ impl EditorCore {
                 }
             }
         }
+        if !emitted.is_empty() {
+            let st = self.session.session_state_mut();
+            let had_wait_docs = !st.wait_doc_ids.is_empty();
+            st.wait_doc_ids.retain(|id| !emitted.contains(id));
+            if st.wait_mode && had_wait_docs && st.wait_doc_ids.is_empty() {
+                effects.push(HostEffect::ExitApp { exit_code: 0 }.into());
+            }
+        }
     }
 
     pub(crate) fn clear_syntax_caches_for_document(&mut self, doc_id: DocumentId) {
@@ -2955,6 +2966,7 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "file.close_tab" => Action::CloseTab,
         "view.close_pane" => Action::ClosePane,
         "app.quit" => Action::QuitRequested,
+        "app.quit_error" => Action::QuitWithErrorCode,
         "file.quick_open" => Action::OpenQuickOpen,
         "file.open_config" => Action::OpenConfig,
         "edit.find" => Action::OpenFind,

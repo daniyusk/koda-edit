@@ -305,6 +305,52 @@ impl<H: UiHost> SessionDriver<H> {
         }
     }
 
+    /// Aplica parâmetros pós-inicialização de [`crate::cli::CliLaunchPlan`]:
+    /// saltos `arquivo:linha:coluna` / `+linha`, arquivos extras, modo `--wait` e streaming `stdin`.
+    pub fn apply_cli_plan(&mut self, plan: &crate::cli::CliLaunchPlan) {
+        if plan.wait {
+            self.editor.set_wait_mode(true);
+        }
+        for (idx, target) in plan.files.iter().enumerate() {
+            if let Some(line) = target.line {
+                self.editor
+                    .set_pending_open_at(target.path.clone(), line, target.col);
+            }
+            if idx == 0 {
+                if plan.wait {
+                    if target.path.is_file() {
+                        self.editor.queue_wait_file_path(target.path.clone());
+                    } else if let Some(doc_id) = self.editor.workspace().active_document_id() {
+                        self.editor.register_wait_doc(doc_id);
+                    }
+                }
+            } else if target.path.is_file() {
+                if plan.wait {
+                    self.editor.queue_wait_file_path(target.path.clone());
+                }
+                self.workers.submit(WorkerJob::OpenFile {
+                    path: target.path.clone(),
+                });
+            } else if !target.path.exists() {
+                let (doc_id, view_id, _) = self
+                    .editor
+                    .workspace_mut()
+                    .open_buffer(koda_text::TextBuffer::new(), Some(target.path.clone()));
+                let tab_size = self.editor.config().tab_size;
+                if let Some(v) = self.editor.workspace_mut().view_mut(view_id) {
+                    v.set_tab_size(tab_size);
+                }
+                if plan.wait {
+                    self.editor.register_wait_doc(doc_id);
+                }
+            }
+        }
+        if plan.read_stdin {
+            self.dispatch(InputEvent::StdinStreamingStarted, HostDirtyHint::CONTENT);
+            self.workers.submit(WorkerJob::StartStdinStream);
+        }
+    }
+
     /// Referência somente-leitura ao [`EditorCore`] ativo.
     #[inline]
     pub const fn editor(&self) -> &EditorCore {
@@ -2021,6 +2067,8 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
             },
             edit,
         ),
+        WorkerEvent::StdinLoaded { buffer } => (InputEvent::StdinLoaded { buffer }, edit),
+        WorkerEvent::StdinFailed { message } => (InputEvent::StdinFailed { message }, content),
         _ => return None,
     })
 }

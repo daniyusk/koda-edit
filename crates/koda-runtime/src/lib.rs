@@ -9,6 +9,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod cli;
 pub mod cli_tools;
 #[allow(unsafe_code)]
 pub mod crash;

@@ -97,6 +97,9 @@ pub(super) fn run_io_worker(
             } => {
                 handle_compute_external_diff(doc_id, &path, &local_snapshot, &event_tx, &wake);
             }
+            WorkerJob::StartStdinStream => {
+                super::stdin_worker::spawn_stdin_stream_reader(event_tx.clone(), wake.clone());
+            }
             WorkerJob::ListDirectoryForPicker {
                 req_id,
                 dir,

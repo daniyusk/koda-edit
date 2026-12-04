@@ -26,6 +26,9 @@ pub(crate) struct PendingRestoredTab {
 #[derive(Debug, Default)]
 pub(crate) struct CoreSessionRuntimeState {
     pub(crate) force_no_session: bool,
+    pub(crate) wait_mode: bool,
+    pub(crate) wait_doc_ids: Vec<DocumentId>,
+    pub(crate) pending_wait_paths: Vec<PathBuf>,
     pub(crate) session_writer: bool,
     pub(crate) session_layout_restored: bool,
     pub(crate) cli_explicit_file: Option<PathBuf>,
@@ -35,6 +38,41 @@ pub(crate) struct CoreSessionRuntimeState {
 }
 
 impl EditorCore {
+    /// Ativa ou desativa o modo foreground `--wait` (`-w`) com `--no-session` implícito.
+    pub fn set_wait_mode(&mut self, wait: bool) {
+        self.session.session_state_mut().wait_mode = wait;
+        if wait {
+            self.set_force_no_session(true);
+        }
+    }
+
+    /// Enfileira um caminho de arquivo da CLI para rastreamento em `--wait`.
+    pub fn queue_wait_file_path(&mut self, path: PathBuf) {
+        let st = self.session.session_state_mut();
+        st.wait_mode = true;
+        if !st
+            .pending_wait_paths
+            .iter()
+            .any(|p| crate::workspace::paths_match(p, &path))
+        {
+            st.pending_wait_paths.push(path);
+        }
+    }
+
+    /// Registra um documento aberto via CLI como alvo rastreado em `--wait`.
+    pub fn register_wait_doc(&mut self, doc_id: DocumentId) {
+        let st = self.session.session_state_mut();
+        if st.wait_mode && !st.wait_doc_ids.contains(&doc_id) {
+            st.wait_doc_ids.push(doc_id);
+        }
+    }
+
+    /// Retorna `true` se o núcleo está executando sob `--wait`.
+    #[inline]
+    #[must_use]
+    pub fn is_wait_mode(&self) -> bool {
+        self.session.session_state().wait_mode
+    }
     /// Força modo estritamente efêmero (`--no-session`), bloqueando sessão e WAL em definitivo.
     pub fn set_force_no_session(&mut self, force: bool) {
         self.session.session_state_mut().force_no_session = force;

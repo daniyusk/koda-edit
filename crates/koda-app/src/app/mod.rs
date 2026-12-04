@@ -83,6 +83,8 @@ pub struct LaunchOptions {
     pub no_session: bool,
     /// Raiz explícita de estado (opcional, para testes isolados).
     pub session_state_root: Option<PathBuf>,
+    /// Plano completo extraído por `koda_runtime::cli` (diretório, `file:line:col`, `--wait`, `stdin`).
+    pub cli_plan: Option<koda_runtime::cli::CliLaunchPlan>,
 }
 
 #[derive(Debug)]
@@ -413,22 +415,39 @@ impl KodaApp {
         let workers =
             WorkerHub::start_with_ports(wake.clone(), crate::ports::desktop_runtime_ports());
 
-        let workspace_root = opts
-            .initial_file
-            .as_deref()
-            .and_then(|p| {
-                if p.is_dir() {
-                    Some(p.to_path_buf())
-                } else {
-                    p.parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .map(Path::to_path_buf)
-                }
-            })
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let workspace_root = if let Some(ref plan) = opts.cli_plan {
+            plan.resolve_workspace_root()
+        } else {
+            opts.initial_file
+                .as_deref()
+                .and_then(|p| {
+                    if p.is_dir() {
+                        Some(p.to_path_buf())
+                    } else {
+                        p.parent()
+                            .filter(|parent| !parent.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                    }
+                })
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
 
-        let expects_initial_file = opts.initial_file.as_deref().is_some_and(Path::is_file);
+        let primary_initial_file = opts
+            .cli_plan
+            .as_ref()
+            .and_then(|p| p.primary_file())
+            .map(|f| f.path.as_path())
+            .or(opts.initial_file.as_deref());
+        let open_sidebar =
+            opts.cli_plan.as_ref().is_some_and(|p| p.open_sidebar) || base_config.sidebar_visible;
+        let effective_no_session = opts.no_session
+            || opts
+                .cli_plan
+                .as_ref()
+                .is_some_and(koda_runtime::cli::CliLaunchPlan::effective_no_session);
+
+        let expects_initial_file = primary_initial_file.is_some_and(Path::is_file);
         let metrics = StartupMetrics::new(&opts, expects_initial_file);
         let now = Instant::now();
 
@@ -448,20 +467,23 @@ impl KodaApp {
             dialogs: NativeDialogController::new(wake.clone()),
             exit_requested: None,
         };
-        let session = SessionDriver::new(
+        let mut session = SessionDriver::new(
             editor,
             workers,
             wake,
             SessionConfig {
                 workspace_root,
-                initial_file: opts.initial_file.as_deref(),
-                open_sidebar: base_config.sidebar_visible,
+                initial_file: primary_initial_file,
+                open_sidebar,
                 watch_and_load_config: true,
-                no_session: opts.no_session,
+                no_session: effective_no_session,
                 session_state_root: opts.session_state_root,
             },
             host,
         );
+        if let Some(ref plan) = opts.cli_plan {
+            session.apply_cli_plan(plan);
+        }
 
         Self {
             session,
@@ -1119,6 +1141,7 @@ mod session_tests {
                 process_start: Instant::now(),
                 no_session: false,
                 session_state_root: Some(state.clone()),
+                cli_plan: None,
             },
             wake.clone(),
         );
@@ -1148,6 +1171,7 @@ mod session_tests {
                 process_start: Instant::now(),
                 no_session: false,
                 session_state_root: Some(state.clone()),
+                cli_plan: None,
             },
             wake.clone(),
         );
@@ -1184,6 +1208,7 @@ mod session_tests {
                 process_start: Instant::now(),
                 no_session: true,
                 session_state_root: Some(clean_state.clone()),
+                cli_plan: None,
             },
             wake,
         );

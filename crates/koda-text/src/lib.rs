@@ -55,7 +55,7 @@ pub use storage::{
     BackingStore, CacheStats, FileId, IndexingNotifier, IndexingObserver, IndexingProgress,
     LruPageCache, MemoryReader, OpenConfig, OsFileReader, PositionalReader,
     SPILL_FRAME_HEADER_BYTES, SPILL_FRAME_SIZE_BYTES, SpillFrameHeader, SpillFrameRef,
-    SpillStreamReader, TempFileGuard, TextChunk, Tier2Storage,
+    SpillStreamReader, TempFileGuard, TextChunk, Tier2Storage, write_str_chunks_to_spill,
 };
 pub use tree::{
     ADAPTIVE_PIECE_1MIB_THRESHOLD, ADAPTIVE_PIECE_4MIB_THRESHOLD, ByteOffset, Chunks,

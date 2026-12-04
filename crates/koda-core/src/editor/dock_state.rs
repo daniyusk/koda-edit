@@ -40,7 +40,7 @@ pub(crate) struct DockState {
     terminals: Arena<TermId, TerminalSessionState>,
     hovered_term_link: Option<TerminalHoverLink>,
     pending_term_resizes: Vec<(TermId, u16, u16)>,
-    pending_open_at: Option<(PathBuf, u32, Option<u32>)>,
+    pending_open_at: Vec<(PathBuf, u32, Option<u32>)>,
     file_tree: FileTreeState,
     workspace_search: WorkspaceSearchState,
 }
@@ -60,7 +60,7 @@ impl DockState {
             terminals: Arena::new(),
             hovered_term_link: None,
             pending_term_resizes: Vec::new(),
-            pending_open_at: None,
+            pending_open_at: Vec::new(),
             file_tree: FileTreeState::new(),
             workspace_search: WorkspaceSearchState::new(),
         }
@@ -123,12 +123,26 @@ impl DockState {
 
     #[inline]
     pub(crate) fn set_pending_open_at(&mut self, path: PathBuf, line: u32, col: Option<u32>) {
-        self.pending_open_at = Some((path, line, col));
+        if let Some(entry) = self
+            .pending_open_at
+            .iter_mut()
+            .find(|(p, _, _)| crate::workspace::paths_match(p, &path))
+        {
+            entry.1 = line;
+            entry.2 = col;
+        } else {
+            self.pending_open_at.push((path, line, col));
+        }
     }
 
     #[inline]
-    pub(crate) fn take_pending_open_at(&mut self) -> Option<(PathBuf, u32, Option<u32>)> {
-        self.pending_open_at.take()
+    pub(crate) fn take_pending_open_at_for(&mut self, path: &Path) -> Option<(u32, Option<u32>)> {
+        let idx = self
+            .pending_open_at
+            .iter()
+            .position(|(p, _, _)| crate::workspace::paths_match(p, path))?;
+        let (_, line, col) = self.pending_open_at.remove(idx);
+        Some((line, col))
     }
 
     #[inline]
@@ -969,17 +983,46 @@ impl EditorCore {
             .workspace
             .document(doc_id)
             .map_or(ByteOffset::ZERO, |doc| {
-                let max_row = doc.buffer().line_count().saturating_sub(1);
+                let buf = doc.buffer();
+                let max_row = buf.line_count().saturating_sub(1);
                 let clamped_row = row.min(max_row);
-                let line_start = doc
-                    .buffer()
-                    .try_line_byte_range(clamped_row)
-                    .map_or(ByteOffset::ZERO, |r| r.start);
-                let col_offset = col.unwrap_or(1).saturating_sub(1) as usize;
-                let candidate = ByteOffset(line_start.0.saturating_add(col_offset));
-                doc.buffer()
-                    .try_floor_char_boundary(candidate.min(ByteOffset(doc.buffer().len())))
-                    .unwrap_or(line_start)
+                let Ok(line_range) = buf.try_line_byte_range(clamped_row) else {
+                    return ByteOffset::ZERO;
+                };
+                let target_chars = col.unwrap_or(1).saturating_sub(1) as usize;
+                let line_len = line_range.end.0.saturating_sub(line_range.start.0);
+                if target_chars == 0 {
+                    return line_range.start;
+                }
+                if line_len <= 32 * 1024
+                    && let Ok(chunks) = buf.try_chunks_in_range(line_range.clone())
+                {
+                    let mut chars_seen = 0usize;
+                    let mut byte_pos = line_range.start.0;
+                    for chunk in chunks.flatten() {
+                        let s = chunk.as_str().trim_end_matches(['\r', '\n']);
+                        for ch in s.chars() {
+                            if chars_seen == target_chars {
+                                return ByteOffset(byte_pos);
+                            }
+                            chars_seen += 1;
+                            byte_pos += ch.len_utf8();
+                        }
+                        if s.len() < chunk.as_str().len() {
+                            return ByteOffset(byte_pos);
+                        }
+                    }
+                    return ByteOffset(byte_pos);
+                }
+                let candidate = ByteOffset(
+                    line_range
+                        .start
+                        .0
+                        .saturating_add(target_chars)
+                        .min(line_range.end.0),
+                );
+                buf.try_floor_char_boundary(candidate)
+                    .unwrap_or(line_range.start)
             });
         self.reveal_offset_in_document(doc_id, offset);
         if let Some(view) = self.workspace.view_mut(view_id) {

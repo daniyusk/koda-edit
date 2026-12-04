@@ -550,6 +550,11 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         shortcut: "Ctrl+Q",
     },
     CommandSpec {
+        id: "app.quit_error",
+        label: "Application: Quit with Error Code (:cq)",
+        shortcut: "",
+    },
+    CommandSpec {
         id: "file.quick_open",
         label: "File: Quick Open",
         shortcut: "Ctrl+P",

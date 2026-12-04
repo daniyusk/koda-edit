@@ -42,6 +42,8 @@ pub struct TuiLaunchOptions {
     pub no_session: bool,
     /// Raiz explícita de estado (opcional, para testes isolados).
     pub session_state_root: Option<PathBuf>,
+    /// Plano completo extraído por `koda_runtime::cli` (diretório, `file:line:col`, `--wait`, streaming `stdin`).
+    pub cli_plan: Option<koda_runtime::cli::CliLaunchPlan>,
 }
 
 /// Implementação enxuta de [`UiHost`] para o frontend terminal (`koda-tui`).
@@ -248,21 +250,25 @@ impl TuiApp {
         }
         editor.configure_tui_cell_metrics();
 
-        let workspace_root = opts
-            .initial_file
-            .as_deref()
-            .and_then(|p| {
-                if p.is_dir() {
-                    Some(p.to_path_buf())
-                } else {
-                    p.parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .map(Path::to_path_buf)
-                }
-            })
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let workspace_root = if let Some(ref plan) = opts.cli_plan {
+            plan.resolve_workspace_root()
+        } else {
+            opts.initial_file
+                .as_deref()
+                .and_then(|p| {
+                    if p.is_dir() {
+                        Some(p.to_path_buf())
+                    } else {
+                        p.parent()
+                            .filter(|parent| !parent.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                    }
+                })
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
 
+        let has_inline_stdin = opts.piped_stdin.is_some();
         let initial_file = if let Some(raw_stdin) = opts.piped_stdin {
             let text = String::from_utf8_lossy(&raw_stdin);
             let buffer = TextBuffer::from_str(&text);
@@ -272,9 +278,19 @@ impl TuiApp {
                 v.set_tab_size(tab_size);
             }
             None
+        } else if let Some(ref plan) = opts.cli_plan {
+            plan.primary_file().map(|f| f.path.as_path())
         } else {
             opts.initial_file.as_deref()
         };
+
+        let open_sidebar =
+            opts.cli_plan.as_ref().is_some_and(|p| p.open_sidebar) || base_config.sidebar_visible;
+        let effective_no_session = opts.no_session
+            || opts
+                .cli_plan
+                .as_ref()
+                .is_some_and(koda_runtime::cli::CliLaunchPlan::effective_no_session);
 
         let resize_effs = editor.dispatch(
             InputEvent::Resize {
@@ -310,20 +326,27 @@ impl TuiApp {
             indexing_metric_emitted: false,
             exit_requested: None,
         };
-        let session = SessionDriver::new(
+        let mut session = SessionDriver::new(
             editor,
             workers,
             wake,
             SessionConfig {
                 workspace_root,
                 initial_file,
-                open_sidebar: base_config.sidebar_visible,
+                open_sidebar,
                 watch_and_load_config: true,
-                no_session: opts.no_session,
+                no_session: effective_no_session,
                 session_state_root: opts.session_state_root,
             },
             host,
         );
+        if let Some(ref plan) = opts.cli_plan {
+            let mut effective_plan = plan.clone();
+            if has_inline_stdin {
+                effective_plan.read_stdin = false;
+            }
+            session.apply_cli_plan(&effective_plan);
+        }
 
         let mut front = CellGrid::new(size.cols, size.rows);
         front.invalidate_for_full_redraw();
@@ -371,6 +394,13 @@ impl TuiApp {
             }
         }
         Ok(())
+    }
+
+    /// Retorna o código de saída solicitado por [`koda_core::HostEffect::ExitApp`] (`0` ou `1`).
+    #[inline]
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        self.session.host().exit_requested.unwrap_or(0)
     }
 
     /// Executa um ciclo completo do loop de eventos (`drain workers -> timers -> render -> wait`),
@@ -761,6 +791,7 @@ mod tests {
             metrics: false,
             no_session: true,
             session_state_root: None,
+            ..TuiLaunchOptions::default()
         };
 
         let mut app = TuiApp::start(opts, &mut backend, caps, None).unwrap();
@@ -842,6 +873,7 @@ mod tests {
             metrics: false,
             no_session: true,
             session_state_root: None,
+            ..TuiLaunchOptions::default()
         };
         let mut app = TuiApp::start(opts, &mut backend, caps, None).unwrap();
         assert!(!app.editor().host_capabilities().native_file_dialogs);
@@ -976,6 +1008,7 @@ mod tests {
                 metrics: false,
                 no_session: false,
                 session_state_root: Some(state_dir.clone()),
+                ..TuiLaunchOptions::default()
             },
             &mut backend1,
             caps.clone(),
@@ -1011,6 +1044,7 @@ mod tests {
                 metrics: false,
                 no_session: false,
                 session_state_root: Some(state_dir.clone()),
+                ..TuiLaunchOptions::default()
             },
             &mut backend2,
             caps.clone(),
@@ -1056,6 +1090,7 @@ mod tests {
                 metrics: false,
                 no_session: true,
                 session_state_root: Some(clean_state.clone()),
+                ..TuiLaunchOptions::default()
             },
             &mut backend3,
             caps,
@@ -1065,6 +1100,119 @@ mod tests {
         assert!(!app3.editor().is_session_enabled());
         app3.shutdown();
         assert!(!clean_state.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_plan_opens_directory_sidebar_jumps_line_col_and_handles_wait_cq() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "koda_tui_cli_plan_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ws_dir = tmp_dir.join("repo");
+        let file_a = ws_dir.join("lib.rs");
+        let state_dir = tmp_dir.join("state");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(&file_a, "first line\nsecond line\nthird line\n").unwrap();
+
+        let caps = TerminalCapabilities {
+            kitty_flags: 5,
+            synchronized_output: true,
+            grapheme_clustering: true,
+            osc5522_supported: false,
+            undercurl: true,
+            color_mode: ResolvedColorMode::Truecolor,
+            osc52_tmux_dcs: false,
+            xtversion: Some("wezterm".into()),
+            da1_received: true,
+            is_ssh: false,
+        };
+
+        let plan = koda_runtime::cli::CliLaunchPlan {
+            workspace_root: Some(ws_dir),
+            open_sidebar: true,
+            files: vec![koda_runtime::cli::CliTarget {
+                path: file_a.clone(),
+                is_dir: false,
+                line: Some(2),
+                col: Some(4),
+            }],
+            wait: true,
+            ..koda_runtime::cli::CliLaunchPlan::default()
+        };
+
+        let mut backend = MockBackend::new(100, 30);
+        let mut app = TuiApp::start(
+            TuiLaunchOptions {
+                session_state_root: Some(state_dir.clone()),
+                cli_plan: Some(plan),
+                ..TuiLaunchOptions::default()
+            },
+            &mut backend,
+            caps,
+            Some(Arc::new(koda_core::EditorConfig {
+                sidebar_visible: false,
+                ..koda_core::EditorConfig::default()
+            })),
+        )
+        .unwrap();
+
+        assert!(
+            !app.editor().is_session_enabled(),
+            "--wait must implicitly enforce --no-session"
+        );
+
+        for _ in 0..80 {
+            app.session.drain_worker_events();
+            if app.editor().sidebar_dock().visible
+                && app
+                    .editor()
+                    .workspace()
+                    .find_document_by_path(&file_a)
+                    .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.editor().sidebar_dock().visible,
+            "directory / cli_plan.open_sidebar must open Explorer sidebar"
+        );
+        let doc_id = app
+            .editor()
+            .workspace()
+            .find_document_by_path(&file_a)
+            .expect("lib.rs opened");
+        let view_id = app.editor().workspace().active_view_id().expect("view");
+        assert_eq!(
+            app.editor()
+                .workspace()
+                .view(view_id)
+                .expect("view")
+                .selections
+                .primary()
+                .head,
+            koda_text::ByteOffset("first line\nsec".len()),
+            "cursor should jump to 1-based line 2, col 4"
+        );
+        let _ = doc_id;
+
+        // Dispara `:cq` (`Action::QuitWithErrorCode`) e valida saída 1 via `step()`.
+        app.session.dispatch(
+            InputEvent::Action(Action::QuitWithErrorCode),
+            HostDirtyHint::empty(),
+        );
+        assert!(!app.step(&mut backend).unwrap());
+        assert!(app.should_quit);
+        assert_eq!(app.exit_code(), 1);
+        app.shutdown();
+        assert!(!state_dir.exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

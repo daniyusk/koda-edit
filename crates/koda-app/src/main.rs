@@ -9,6 +9,7 @@
 //! para os invariantes arquiteturais obrigatórios da Fase 2.
 
 #![deny(unsafe_code)]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod app;
 mod clipboard;
@@ -19,13 +20,15 @@ mod ports;
 mod present_sw;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use koda_runtime::cli::{
+    CliAction, CliLaunchPlan, format_cli_help, parse_cli_args_with, stdin_effectively_terminal,
+};
 use koda_runtime::{
     CrashReporterConfig, acquire_session_lock, default_koda_data_dir, install_crash_reporter,
-    release_session_lock, session_lock_path_from, try_run_shared_cli,
+    release_session_lock, session_lock_path_from,
 };
 use winit::event_loop::{ControlFlow, EventLoop};
 
@@ -33,89 +36,56 @@ use app::{KodaApp, LaunchOptions};
 use dirty::{WakeUp, winit_waker};
 use present_sw::RenderBackendChoice;
 
-fn parse_launch_options(args: &[OsString], process_start: Instant) -> LaunchOptions {
-    let mut initial_file: Option<PathBuf> = None;
-    let mut print_metrics = false;
-    let mut no_session = false;
-    let mut backend_choice: Option<RenderBackendChoice> = None;
-
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let arg = &args[idx];
-        if arg == "--metrics" {
-            print_metrics = true;
-        } else if arg == "--no-session" {
-            no_session = true;
-        } else if arg == "--backend" {
-            if let Some(val) = args.get(idx + 1).and_then(|s| s.to_str()) {
-                if let Some(parsed) = RenderBackendChoice::parse(val) {
-                    backend_choice = Some(parsed);
-                } else {
-                    eprintln!(
-                        "koda: backend desconhecido '{val}' (use auto|dx12|vulkan|software); usando padrão"
-                    );
-                }
-                idx += 1;
-            }
-        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--backend=")) {
-            if let Some(parsed) = RenderBackendChoice::parse(val) {
-                backend_choice = Some(parsed);
-            } else {
-                eprintln!(
-                    "koda: backend desconhecido '{val}' (use auto|dx12|vulkan|software); usando padrão"
-                );
-            }
-        } else if initial_file.is_none() {
-            initial_file = Some(PathBuf::from(arg));
-        }
-        idx += 1;
-    }
-
+fn build_launch_options(plan: CliLaunchPlan, process_start: Instant) -> LaunchOptions {
+    let backend_choice = plan
+        .backend
+        .as_deref()
+        .and_then(RenderBackendChoice::parse)
+        .unwrap_or_else(RenderBackendChoice::from_env);
     LaunchOptions {
-        initial_file,
-        print_metrics,
-        backend_choice: backend_choice.unwrap_or_else(RenderBackendChoice::from_env),
+        initial_file: plan.primary_file().map(|f| f.path.clone()),
+        print_metrics: plan.metrics,
+        backend_choice,
         process_start,
-        no_session,
+        no_session: plan.effective_no_session(),
         session_state_root: None,
+        cli_plan: Some(plan),
     }
+}
+
+fn parse_desktop_args<I>(args: I, stdin_is_tty: bool) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    parse_cli_args_with("koda", args, stdin_is_tty, true, |p| std::fs::metadata(p))
 }
 
 fn main() -> ExitCode {
     let process_start = Instant::now();
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let stdin_is_tty = stdin_effectively_terminal();
 
-    if let Some(first) = args.first().and_then(|a| a.to_str()) {
-        match first {
-            "-h" | "--help" => {
-                println!(
-                    "koda {} — editor GPU nativo de alto desempenho",
-                    env!("CARGO_PKG_VERSION")
-                );
-                println!("Uso:");
-                println!(
-                    "  koda [--metrics] [--no-session] [--backend <auto|dx12|vulkan|software>] [ARQUIVO | DIRETORIO]"
-                );
-                println!("  koda --print-shell-integration <bash|zsh|pwsh>");
-                println!("  koda grammar verify [DIR...]");
-                println!("  koda grammar import <arquivo.tar.zst>");
-                return ExitCode::SUCCESS;
-            }
-            "-V" | "--version" => {
-                println!("koda {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
-            _ => {}
+    let plan = match parse_desktop_args(std::env::args_os().skip(1), stdin_is_tty) {
+        Ok(CliAction::ShowHelp) => {
+            print!("{}", format_cli_help("koda", true));
+            return ExitCode::SUCCESS;
         }
-    }
-
-    if let Some(code) = try_run_shared_cli("koda", &args) {
-        return if code == 0 {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(code as u8)
-        };
-    }
+        Ok(CliAction::ShowVersion) => {
+            println!("koda {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::SharedTool(code)) => {
+            return if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(u8::try_from(code).unwrap_or(1))
+            };
+        }
+        Ok(CliAction::Run(plan)) => plan,
+        Err(err) => {
+            eprintln!("koda: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let data_dir = default_koda_data_dir();
     let lock_path = session_lock_path_from(&data_dir);
@@ -129,7 +99,7 @@ fn main() -> ExitCode {
         session_lock_path: Some(lock_path.clone()),
     });
 
-    let opts = parse_launch_options(&args, process_start);
+    let opts = build_launch_options(plan, process_start);
 
     let event_loop = match EventLoop::<WakeUp>::with_user_event().build() {
         Ok(el) => el,
@@ -163,23 +133,38 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
-    fn cli_parses_no_session_alongside_metrics_and_path() {
+    fn cli_parses_no_session_alongside_metrics_path_wait_and_backend() {
         let now = Instant::now();
-        let opts = parse_launch_options(
-            &[
+        let act = parse_desktop_args(
+            [
                 OsString::from("--no-session"),
                 OsString::from("--metrics"),
-                OsString::from("src/main.rs"),
+                OsString::from("--backend=software"),
+                OsString::from("src/main.rs:12:4"),
             ],
-            now,
-        );
+            true,
+        )
+        .expect("parse");
+        let CliAction::Run(plan) = act else {
+            panic!("expected Run");
+        };
+        let opts = build_launch_options(plan, now);
         assert!(opts.no_session);
         assert!(opts.print_metrics);
+        assert_eq!(opts.backend_choice, RenderBackendChoice::Software);
         assert_eq!(opts.initial_file, Some(PathBuf::from("src/main.rs")));
 
-        let default_opts = parse_launch_options(&[], now);
-        assert!(!default_opts.no_session);
+        let wait_act =
+            parse_desktop_args([OsString::from("--wait"), OsString::from("msg.txt")], true)
+                .expect("parse wait");
+        let CliAction::Run(wait_plan) = wait_act else {
+            panic!("expected Run");
+        };
+        let wait_opts = build_launch_options(wait_plan, now);
+        assert!(wait_opts.no_session, "--wait must enforce --no-session");
+        assert!(wait_opts.cli_plan.as_ref().is_some_and(|p| p.wait));
     }
 }

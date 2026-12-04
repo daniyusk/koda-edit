@@ -21,6 +21,7 @@ mod pool;
 mod protocol;
 mod search_worker;
 mod spill_worker;
+mod stdin_worker;
 #[cfg(feature = "syntax")]
 mod syntax_worker;
 mod wal;

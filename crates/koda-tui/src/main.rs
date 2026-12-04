@@ -1,34 +1,56 @@
-//! Ponto de entrada executável (`bin koda-tui`) do editor `koda-edit` em terminal.
+//! Binário de entrada terminal nativo (`koda-tui`) para SSH, TTY e contêineres.
 
 #![forbid(unsafe_code)]
 
-use std::ffi::OsString;
-use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::io;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use koda_core::{EditorConfig, parse_editor_config_toml};
+use koda_runtime::cli::{
+    CliAction, CliLaunchPlan, format_cli_help, parse_cli_args, stdin_effectively_terminal,
+};
 use koda_runtime::{
     CrashReporterConfig, acquire_session_lock, default_koda_data_dir, install_crash_reporter,
-    release_session_lock, resolve_config_path, session_lock_path_from, try_run_shared_cli,
+    release_session_lock, resolve_config_path, session_lock_path_from,
 };
 use koda_tui::app::{TuiApp, TuiLaunchOptions};
 use koda_tui::backend::{self, TerminaBackend, TtyBackend};
 use koda_tui::probe::probe_capabilities;
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if let Some(code) = try_run_shared_cli("koda-tui", &args) {
-        return if code == 0 {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(code as u8)
-        };
-    }
+    let stdin_is_tty = stdin_effectively_terminal();
+    let plan = match parse_cli_args("koda-tui", stdin_is_tty, false) {
+        Ok(CliAction::ShowHelp) => {
+            print!("{}", format_cli_help("koda-tui", false));
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::ShowVersion) => {
+            println!("koda-tui {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::SharedTool(code)) => {
+            return if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(u8::try_from(code).unwrap_or(1))
+            };
+        }
+        Ok(CliAction::Run(plan)) => plan,
+        Err(err) => {
+            eprintln!("koda-tui: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+    match run_tui(plan) {
+        Ok(code) => {
+            if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(u8::try_from(code).unwrap_or(1))
+            }
+        }
         Err(err) => {
             eprintln!("koda-tui: {err}");
             ExitCode::FAILURE
@@ -36,59 +58,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[OsString]) -> io::Result<()> {
-    let mut initial_file: Option<PathBuf> = None;
-    let mut metrics = false;
-    let mut no_session = false;
-    let mut force_stdin = false;
-
-    for arg in args {
-        if let Some(s) = arg.to_str() {
-            match s {
-                "-h" | "--help" => {
-                    println!(
-                        "koda-tui {} — editor terminal de alto desempenho",
-                        env!("CARGO_PKG_VERSION")
-                    );
-                    println!("Uso:");
-                    println!("  koda-tui [--metrics] [--no-session] [ARQUIVO | -]");
-                    println!("  koda-tui --print-shell-integration <bash|zsh|pwsh>");
-                    println!("  koda-tui grammar verify [DIR...]");
-                    println!("  koda-tui grammar import <arquivo.tar.zst>");
-                    return Ok(());
-                }
-                "-V" | "--version" => {
-                    println!("koda-tui {}", env!("CARGO_PKG_VERSION"));
-                    return Ok(());
-                }
-                "--metrics" => {
-                    metrics = true;
-                    continue;
-                }
-                "--no-session" => {
-                    no_session = true;
-                    continue;
-                }
-                "-" => {
-                    force_stdin = true;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if initial_file.is_none() {
-            initial_file = Some(PathBuf::from(arg));
-        }
-    }
-
-    let piped_stdin = if force_stdin || !io::stdin().is_terminal() {
-        let mut buf = Vec::new();
-        io::stdin().read_to_end(&mut buf)?;
-        Some(buf)
-    } else {
-        None
-    };
-
+fn run_tui(plan: CliLaunchPlan) -> io::Result<i32> {
     backend::install_panic_hook();
     backend::install_signal_handlers();
 
@@ -128,18 +98,20 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
     };
     let opts = TuiLaunchOptions {
-        initial_file,
-        piped_stdin,
-        metrics,
-        no_session,
+        initial_file: plan.primary_file().map(|f| f.path.clone()),
+        piped_stdin: None,
+        metrics: plan.metrics,
+        no_session: plan.effective_no_session(),
         session_state_root: None,
+        cli_plan: Some(plan),
     };
 
     let res = match TuiApp::start(opts, &mut tty, caps, initial_config) {
         Ok(mut app) => {
             let r = app.run(&mut tty);
+            let exit_code = app.exit_code();
             app.shutdown();
-            r
+            r.map(|()| exit_code)
         }
         Err(err) => Err(err),
     };

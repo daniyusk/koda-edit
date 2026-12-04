@@ -43,6 +43,7 @@ pub struct TerminaBackend {
     wake_signal: Arc<TerminaWakeSignal>,
     legacy_windows_input: bool,
     guard: TerminalGuard,
+    _keepalive_handles: Vec<std::fs::File>,
 }
 
 impl core::fmt::Debug for TerminaBackend {
@@ -64,14 +65,20 @@ impl TerminaBackend {
         #[cfg(not(windows))]
         let (terminal, legacy_windows_input) = (PlatformTerminal::new()?, false);
 
+        let mut keepalive_handles = Vec::new();
+
         #[cfg(unix)]
         {
+            use std::fs::OpenOptions;
             use std::io::IsTerminal;
+            use std::os::fd::AsRawFd;
             let fd = if io::stdout().is_terminal() {
                 libc::STDOUT_FILENO
+            } else if let Ok(tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") {
+                let raw = tty.as_raw_fd();
+                keepalive_handles.push(tty);
+                raw
             } else {
-                // Caso stdout não seja um TTY, `termina` abriu `/dev/tty`, mas ainda
-                // protegemos o descritor padrão caso o chamador redirecione ou compartilhe fd.
                 libc::STDOUT_FILENO
             };
             teardown::register_unix_tty(fd);
@@ -79,15 +86,31 @@ impl TerminaBackend {
 
         #[cfg(windows)]
         {
+            use std::fs::OpenOptions;
+            use std::io::IsTerminal;
+            use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::System::Console::{
                 GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
             };
-            // SAFETY: `GetStdHandle` apenas consulta os handles padrão do console do processo.
-            let (in_h, out_h) = unsafe {
-                (
-                    GetStdHandle(STD_INPUT_HANDLE) as isize,
-                    GetStdHandle(STD_OUTPUT_HANDLE) as isize,
-                )
+            let in_h = if !io::stdin().is_terminal()
+                && let Ok(f) = OpenOptions::new().read(true).write(true).open("CONIN$")
+            {
+                let h = f.as_raw_handle() as isize;
+                keepalive_handles.push(f);
+                h
+            } else {
+                // SAFETY: `GetStdHandle` apenas consulta handle padrão do console do processo.
+                unsafe { GetStdHandle(STD_INPUT_HANDLE) as isize }
+            };
+            let out_h = if !io::stdout().is_terminal()
+                && let Ok(f) = OpenOptions::new().read(true).write(true).open("CONOUT$")
+            {
+                let h = f.as_raw_handle() as isize;
+                keepalive_handles.push(f);
+                h
+            } else {
+                // SAFETY: `GetStdHandle` apenas consulta handle padrão do console do processo.
+                unsafe { GetStdHandle(STD_OUTPUT_HANDLE) as isize }
             };
             teardown::register_windows_console(in_h, out_h);
         }
@@ -104,6 +127,7 @@ impl TerminaBackend {
             wake_signal,
             legacy_windows_input,
             guard,
+            _keepalive_handles: keepalive_handles,
         })
     }
 

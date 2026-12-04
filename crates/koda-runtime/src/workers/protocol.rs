@@ -646,6 +646,8 @@ pub enum WorkerJob {
         /// Snapshot atual do buffer local em memória.
         local_snapshot: BufferSnapshot,
     },
+    /// Inicia drenagem em streaming de `stdin` (FD 0) com promoção Tier 2 cifrada `> 64 MiB`.
+    StartStdinStream,
     /// Descarrega imediatamente o lote pendente do WAL (uso exclusivo em testes).
     #[cfg(test)]
     WalFlushNow(crossbeam_channel::Sender<()>),
@@ -1186,5 +1188,15 @@ pub enum WorkerEvent {
         title: CompactString,
         /// Texto formatado em unified diff.
         diff_text: String,
+    },
+    /// Conclusão do streaming de `stdin` em background (Tier 1 ou Tier 2 `BackingStore` cifrado).
+    StdinLoaded {
+        /// Buffer carregado do stream `stdin`.
+        buffer: TextBuffer,
+    },
+    /// Falha ao ler fluxo `stdin`.
+    StdinFailed {
+        /// Descrição do erro reportado pelo worker.
+        message: String,
     },
 }

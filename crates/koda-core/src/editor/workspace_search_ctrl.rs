@@ -770,6 +770,7 @@ impl EditorCore {
         let ws = self.dock.workspace_search();
         let mut open_docs = Vec::new();
         let mut disk_files = Vec::new();
+        let mut pre_stale_indices = Vec::new();
 
         for (file_idx, group) in ws.files().iter().enumerate() {
             if group.selected_count == 0 {
@@ -794,6 +795,10 @@ impl EditorCore {
             if let Some(doc_id) = group.doc_id()
                 && let Some(doc) = self.workspace.document(doc_id)
             {
+                if doc.revision() != guard.expected_rev {
+                    pre_stale_indices.push(file_idx);
+                    continue;
+                }
                 open_docs.push(OpenDocReplaceTarget {
                     file_idx: file_idx as u32,
                     doc_id,
@@ -815,10 +820,21 @@ impl EditorCore {
             }
         }
 
+        let pre_stale_count = pre_stale_indices.len();
+        for idx in pre_stale_indices {
+            self.dock.workspace_search_mut().mark_file_stale(idx);
+        }
+
         if open_docs.is_empty() && disk_files.is_empty() {
+            let msg = if pre_stale_count > 0 {
+                CompactString::new(format!("Replaced 0 ({pre_stale_count} stale skipped)"))
+            } else {
+                CompactString::const_new("No eligible targets selected")
+            };
             self.dock
                 .workspace_search_mut()
-                .set_status_note("No eligible targets selected", false);
+                .set_status_note(msg.clone(), false);
+            self.session.set_status_notice(msg.as_str());
             return;
         }
 
@@ -826,6 +842,9 @@ impl EditorCore {
         let replacement = self.dock.workspace_search().replace.text().to_owned();
         let case_sensitive = self.dock.workspace_search().case_sensitive;
         let use_regex = self.dock.workspace_search().use_regex;
+        self.dock
+            .workspace_search_mut()
+            .set_pending_pre_stale_count(pre_stale_count);
         self.dock.workspace_search_mut().set_replacing(true);
         effects.push(
             RuntimeEffect::ApplyWorkspaceReplace(Box::new(WorkspaceReplaceRequest {
@@ -849,22 +868,30 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
+        self.dock.workspace_search_mut().set_replacing(false);
+        let ui_matches_search = report.search_gen == self.dock.workspace_search().search_gen();
+        let pre_stale = self
+            .dock
+            .workspace_search_mut()
+            .take_pending_pre_stale_count();
         let mut applied_open_matches = 0usize;
-        let mut stale_files = report.issues.iter().filter(|i| i.is_stale).count();
+        let mut stale_files = pre_stale + report.issues.iter().filter(|i| i.is_stale).count();
 
         for patch in report.open_patches {
             let Some(doc) = self.workspace.document(patch.doc_id) else {
+                if ui_matches_search {
+                    self.dock
+                        .workspace_search_mut()
+                        .mark_file_stale(patch.file_idx as usize);
+                }
                 stale_files += 1;
                 continue;
             };
             if doc.revision() != patch.expected_rev {
-                if let Some(g) = self
-                    .dock
-                    .workspace_search_mut()
-                    .files_mut()
-                    .get_mut(patch.file_idx as usize)
-                {
-                    g.flags.insert(SearchFileFlags::STALE);
+                if ui_matches_search {
+                    self.dock
+                        .workspace_search_mut()
+                        .mark_file_stale(patch.file_idx as usize);
                 }
                 stale_files += 1;
                 continue;
@@ -886,6 +913,11 @@ impl EditorCore {
                 &patch.changeset,
             ) {
                 applied_open_matches += patch.replaced_count;
+                if ui_matches_search {
+                    self.dock
+                        .workspace_search_mut()
+                        .mark_file_selected_replaced(patch.file_idx as usize);
+                }
                 self.workspace.reset_views_for_document(patch.doc_id);
                 let lh = self.session.config().line_height_px;
                 if let Some(vid) = active_view
@@ -901,15 +933,18 @@ impl EditorCore {
             }
         }
 
-        for issue in &report.issues {
-            if issue.is_stale
-                && let Some(g) = self
-                    .dock
+        if ui_matches_search {
+            for &file_idx in &report.replaced_disk_file_indices {
+                self.dock
                     .workspace_search_mut()
-                    .files_mut()
-                    .get_mut(issue.file_idx as usize)
-            {
-                g.flags.insert(SearchFileFlags::STALE);
+                    .mark_file_selected_replaced(file_idx as usize);
+            }
+            for issue in &report.issues {
+                if issue.is_stale {
+                    self.dock
+                        .workspace_search_mut()
+                        .mark_file_stale(issue.file_idx as usize);
+                }
             }
         }
 
@@ -921,9 +956,11 @@ impl EditorCore {
         } else {
             CompactString::new(format!("Replaced {total_replaced}"))
         };
-        self.dock
-            .workspace_search_mut()
-            .set_status_note(msg.clone(), false);
+        if ui_matches_search {
+            self.dock
+                .workspace_search_mut()
+                .set_status_note(msg.clone(), false);
+        }
         self.session.set_status_notice(msg.as_str());
     }
 }

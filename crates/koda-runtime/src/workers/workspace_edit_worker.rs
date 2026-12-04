@@ -21,11 +21,16 @@ use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
-use koda_core::{LspPositionEncoding, LspResourceOp, LspTextDocumentEdit, lsp_range_to_byte_range};
+use koda_core::{
+    LspPositionEncoding, LspResourceOp, LspTextDocumentEdit, WorkspaceReplaceRequest,
+    lsp_range_to_byte_range,
+};
 use koda_text::TextBuffer;
 
 use crate::CoalescedWaker;
 use crate::workers::{SelfSaveMap, WorkerEvent, record_self_save};
+
+use super::workspace_replace::execute_workspace_replace;
 
 /// Comandos submetidos à thread `koda-ws-edit-worker`.
 #[derive(Debug)]
@@ -41,6 +46,8 @@ pub(super) enum WorkspaceEditJob {
     Commit { tx_id: u64 },
     /// Descarta temporários preparados de `tx_id` sem tocar arquivos originais.
     Abort { tx_id: u64 },
+    /// Executa transação completa de `Replace All in Workspace` (buffers vivos + disco).
+    ApplyWorkspaceReplace(Box<WorkspaceReplaceRequest>),
     /// Encerra a thread limpando quaisquer transações pendentes.
     Shutdown,
 }
@@ -117,6 +124,11 @@ pub(super) fn run_workspace_edit_worker(
                 if let Some(mut tx) = staged.remove(&tx_id) {
                     tx.cleanup_temps();
                 }
+            }
+            WorkspaceEditJob::ApplyWorkspaceReplace(req) => {
+                let report = execute_workspace_replace(*req, &self_saves);
+                let _ = event_tx.send(WorkerEvent::WorkspaceReplaceFinished(report));
+                wake.wake();
             }
             WorkspaceEditJob::Shutdown => {
                 for (_, mut tx) in staged.drain() {

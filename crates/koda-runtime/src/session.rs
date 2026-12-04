@@ -1498,6 +1498,7 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         RuntimeEffect::CancelWorkspaceSearch { search_gen } => {
             WorkerJob::CancelWorkspaceSearch { search_gen }
         }
+        RuntimeEffect::ApplyWorkspaceReplace(req) => WorkerJob::ApplyWorkspaceReplace(req),
         RuntimeEffect::StartWorkspaceSearch(_)
         | RuntimeEffect::CloseSyntax { .. }
         | RuntimeEffect::TrustWorkspace
@@ -1511,8 +1512,7 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         | RuntimeEffect::SaveSession { .. }
         | RuntimeEffect::RecordRecentWorkspace { .. }
         | RuntimeEffect::LoadRecentWorkspaces { .. }
-        | RuntimeEffect::PruneRecentWorkspaces { .. }
-        | RuntimeEffect::ApplyWorkspaceReplace(_) => return None,
+        | RuntimeEffect::PruneRecentWorkspaces { .. } => return None,
     })
 }
 
@@ -1909,6 +1909,13 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
                 regex_error,
             },
             HostDirtyHint::CONTENT,
+        ),
+        WorkerEvent::WorkspaceReplaceFinished(report) => (
+            InputEvent::WorkspaceReplaceFinished(report),
+            HostDirtyHint::CONTENT
+                | HostDirtyHint::SELECTION
+                | HostDirtyHint::CURSOR
+                | HostDirtyHint::LAYOUT,
         ),
         _ => return None,
     })

@@ -25,6 +25,7 @@ mod syntax_worker;
 mod wal;
 mod watcher_worker;
 mod workspace_edit_worker;
+mod workspace_replace;
 mod workspace_search;
 
 pub use plugin_worker::RegisteredPlugin;
@@ -290,6 +291,9 @@ impl WorkerHub {
             }
             WorkerJob::AbortWorkspaceEdit { tx_id } => {
                 self.send_ws_edit(WorkspaceEditJob::Abort { tx_id }, false);
+            }
+            WorkerJob::ApplyWorkspaceReplace(req) => {
+                self.send_ws_edit(WorkspaceEditJob::ApplyWorkspaceReplace(req), true);
             }
             #[cfg(feature = "syntax")]
             WorkerJob::RegisterSyntaxLanguages { languages } => {

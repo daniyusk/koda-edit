@@ -222,6 +222,7 @@ pub struct WorkspaceSearchState {
     regex_error: Option<CompactString>,
     status_note: CompactString,
     total_selected_matches: usize,
+    pending_pre_stale_count: usize,
     selected_row: Option<usize>,
     hovered_row: Option<usize>,
     scroll: VerticalScroll,
@@ -264,6 +265,7 @@ impl WorkspaceSearchState {
             regex_error: None,
             status_note: CompactString::default(),
             total_selected_matches: 0,
+            pending_pre_stale_count: 0,
             selected_row: None,
             hovered_row: None,
             scroll: VerticalScroll::default(),
@@ -379,6 +381,7 @@ impl WorkspaceSearchState {
         self.preview_arena.clear();
         self.file_guards.clear();
         self.total_selected_matches = 0;
+        self.pending_pre_stale_count = 0;
         self.truncated = false;
         self.regex_error = None;
         self.status_note.clear();
@@ -897,6 +900,62 @@ impl WorkspaceSearchState {
     #[inline]
     pub fn set_replacing(&mut self, replacing: bool) {
         self.replacing = replacing;
+    }
+
+    /// Registra quantidade de alvos abertos já obsoletos detectados no disparo da transação.
+    #[inline]
+    pub fn set_pending_pre_stale_count(&mut self, count: usize) {
+        self.pending_pre_stale_count = count;
+    }
+
+    /// Consome a contagem pendente de alvos obsoletos pré-filtrados no disparo.
+    #[inline]
+    pub fn take_pending_pre_stale_count(&mut self) -> usize {
+        core::mem::take(&mut self.pending_pre_stale_count)
+    }
+
+    /// Marca ocorrências selecionadas de `file_idx` como substituídas (`REPLACED`) e desmarca seleção.
+    pub fn mark_file_selected_replaced(&mut self, file_idx: usize) {
+        let Some(group) = self.files.get(file_idx).copied() else {
+            return;
+        };
+        let start = group.first_match as usize;
+        let end = start
+            .saturating_add(group.match_count as usize)
+            .min(self.matches.len());
+        let mut unselected = 0usize;
+        let mut remaining_selected = 0u32;
+        for row in &mut self.matches[start..end] {
+            if row.is_selected() {
+                row.flags.remove(SearchMatchFlags::SELECTED | SearchMatchFlags::STALE);
+                row.flags.insert(SearchMatchFlags::REPLACED);
+                unselected += 1;
+            } else if row.flags.contains(SearchMatchFlags::SELECTED) {
+                remaining_selected = remaining_selected.saturating_add(1);
+            }
+        }
+        self.total_selected_matches = self.total_selected_matches.saturating_sub(unselected);
+        if let Some(g) = self.files.get_mut(file_idx) {
+            g.selected_count = remaining_selected;
+            g.flags.remove(SearchFileFlags::STALE);
+        }
+    }
+
+    /// Marca grupo `file_idx` e suas ocorrências selecionadas como `STALE`.
+    pub fn mark_file_stale(&mut self, file_idx: usize) {
+        let Some(group) = self.files.get_mut(file_idx) else {
+            return;
+        };
+        group.flags.insert(SearchFileFlags::STALE);
+        let start = group.first_match as usize;
+        let end = start
+            .saturating_add(group.match_count as usize)
+            .min(self.matches.len());
+        for row in &mut self.matches[start..end] {
+            if row.is_selected() {
+                row.flags.insert(SearchMatchFlags::STALE);
+            }
+        }
     }
 
     // --- Acessores de leitura para renderização e workers ---

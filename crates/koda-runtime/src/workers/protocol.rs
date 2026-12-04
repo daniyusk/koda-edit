@@ -15,7 +15,7 @@ use koda_core::{
     LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
     LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerDirEntry, PickerItem, PickerKind,
     PluginMarkBatch, RecoveryMode, SearchFileBatch, TermId, TermViewportSnapshot, TrustState,
-    WorkspaceSearchRequest,
+    WorkspaceReplaceReport, WorkspaceReplaceRequest, WorkspaceSearchRequest,
 };
 use koda_plugin::{DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState};
 #[cfg(feature = "syntax")]
@@ -618,6 +618,8 @@ pub enum WorkerJob {
         /// Nova geração canceladora.
         search_gen: u64,
     },
+    /// Executa transacionalmente `Replace All in Workspace` (documentos vivos + disco seguro).
+    ApplyWorkspaceReplace(Box<WorkspaceReplaceRequest>),
     /// Descarrega imediatamente o lote pendente do WAL (uso exclusivo em testes).
     #[cfg(test)]
     WalFlushNow(crossbeam_channel::Sender<()>),
@@ -1106,4 +1108,6 @@ pub enum WorkerEvent {
         /// Erro de sintaxe em regex/glob, se houver.
         regex_error: Option<String>,
     },
+    /// Relatório final da substituição global no workspace.
+    WorkspaceReplaceFinished(WorkspaceReplaceReport),
 }

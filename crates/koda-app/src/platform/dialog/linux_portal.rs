@@ -199,7 +199,11 @@ pub(crate) mod native {
         raw_window: Option<RawWindowHandle>,
     ) -> (String, Option<wayland_foreign::WaylandExportGuard>) {
         match (raw_display, raw_window) {
-            (_, Some(RawWindowHandle::Xlib(h))) => (format_x11_parent(h.window as u64), None),
+            (_, Some(RawWindowHandle::Xlib(h))) => {
+                #[allow(clippy::unnecessary_cast)]
+                let win_id = h.window as u64;
+                (format_x11_parent(win_id), None)
+            }
             (_, Some(RawWindowHandle::Xcb(h))) => {
                 (format_x11_parent(u64::from(h.window.get())), None)
             }

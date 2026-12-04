@@ -10,22 +10,30 @@
 //! - An RAII [`Win32ParentEnableGuard`] guarantees `EnableWindow(parent_hwnd, TRUE)` runs
 //!   before closing the dialog resources or sending the completion event (including on unwind).
 
+#[cfg(any(target_os = "windows", test))]
 use std::path::PathBuf;
 
+#[cfg(any(target_os = "windows", test))]
 use koda_core::FileDialogKind;
 
 /// Mandatory Win32 `FILEOPENDIALOGOPTIONS` base flags (`FOS_DONTADDTORECENT | FOS_NOCHANGEDIR`).
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WIN32_BASE_DIALOG_OPTIONS: u32 = 0x0200_0000 | 0x0000_0008;
 /// `FOS_PICKFOLDERS` (`0x0000_0020`).
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WIN32_FOS_PICKFOLDERS: u32 = 0x0000_0020;
 /// `FOS_ALLOWMULTISELECT` (`0x0000_0200`).
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WIN32_FOS_ALLOWMULTISELECT: u32 = 0x0000_0200;
 /// `FOS_OVERWRITEPROMPT` (`0x0000_0002`) | `FOS_PATHMUSTEXIST` (`0x0000_0800`).
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WIN32_FOS_SAVE_FLAGS: u32 = 0x0000_0002 | 0x0000_0800;
 /// `FOS_FILEMUSTEXIST` (`0x0000_1000`) | `FOS_PATHMUSTEXIST` (`0x0000_0800`).
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WIN32_FOS_OPEN_FLAGS: u32 = 0x0000_1000 | 0x0000_0800;
 
 /// Computes exact `FILEOPENDIALOGOPTIONS` bitmask for a [`FileDialogKind`].
+#[cfg(any(target_os = "windows", test))]
 #[inline]
 #[must_use]
 pub(crate) const fn build_file_dialog_options(kind: &FileDialogKind) -> u32 {
@@ -44,6 +52,7 @@ pub(crate) const fn build_file_dialog_options(kind: &FileDialogKind) -> u32 {
 }
 
 /// Encodes a Rust string into null-terminated UTF-16 for Win32 wide APIs.
+#[cfg(any(target_os = "windows", test))]
 #[must_use]
 pub(crate) fn encode_wide_nul(s: &str) -> Vec<u16> {
     let mut wide: Vec<u16> = s.encode_utf16().collect();
@@ -53,6 +62,7 @@ pub(crate) fn encode_wide_nul(s: &str) -> Vec<u16> {
 
 /// Preserves `WS_DISABLED` (`0x0800_0000`) when a modal dialog is active against external
 /// style rewrites such as `winit`'s `WindowFlags::apply_diff`.
+#[cfg(any(target_os = "windows", test))]
 #[inline]
 #[must_use]
 pub(crate) const fn preserve_ws_disabled_style(style: isize, modal_active: bool) -> isize {
@@ -65,6 +75,7 @@ pub(crate) const fn preserve_ws_disabled_style(style: isize, modal_active: bool)
 }
 
 /// Normalizes a filesystem path into a canonical Win32 display string for `SHCreateItemFromParsingName`.
+#[cfg(any(target_os = "windows", test))]
 #[must_use]
 pub(crate) fn path_to_wide_nul(path: &std::path::Path) -> Vec<u16> {
     #[cfg(windows)]
@@ -81,6 +92,7 @@ pub(crate) fn path_to_wide_nul(path: &std::path::Path) -> Vec<u16> {
 }
 
 /// Normalizes selected paths, discarding empty entries.
+#[cfg(any(target_os = "windows", test))]
 #[must_use]
 pub(crate) fn normalize_selected_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths
@@ -527,5 +539,13 @@ mod tests {
         assert_ne!(guarded & 0x0800_0000, 0);
         assert_eq!(preserve_ws_disabled_style(base_style, false), base_style);
         assert_eq!(encode_wide_nul("Koda"), vec![75, 111, 100, 97, 0]);
+        assert_eq!(
+            path_to_wide_nul(std::path::Path::new("a.rs")),
+            vec![97, 46, 114, 115, 0]
+        );
+        assert_eq!(
+            normalize_selected_paths(vec![PathBuf::new(), PathBuf::from("main.rs")]),
+            vec![PathBuf::from("main.rs")]
+        );
     }
 }

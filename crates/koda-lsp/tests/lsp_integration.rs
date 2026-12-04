@@ -456,10 +456,15 @@ fn test_priority_lane_cancel_and_did_change() {
         )
         .expect("blocker");
 
+    let normal_pad = "n".repeat(64 * 1024);
     let mut normal_ids = Vec::new();
     for i in 0..16 {
         let id = sup
-            .send_request(key.clone(), "koda/normal", &serde_json::json!({ "seq": i }))
+            .send_request(
+                key.clone(),
+                "koda/normal",
+                &serde_json::json!({ "seq": i, "pad": normal_pad }),
+            )
             .expect("normal");
         normal_ids.push(id);
     }

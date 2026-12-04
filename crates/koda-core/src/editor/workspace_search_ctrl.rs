@@ -342,7 +342,9 @@ impl EditorCore {
 
         let shift = stroke.mods.contains(Modifiers::SHIFT);
         match stroke.normalized_key() {
-            CoreKey::Named(NamedKey::Enter) if ctrl && !alt && field == SearchPanelField::Replace => {
+            CoreKey::Named(NamedKey::Enter)
+                if ctrl && !alt && field == SearchPanelField::Replace =>
+            {
                 self.trigger_workspace_replace_all(effects);
                 return;
             }
@@ -417,7 +419,12 @@ impl EditorCore {
             }
             CoreKey::Named(NamedKey::ArrowRight) => {
                 if let Some(vis_i) = self.dock.workspace_search().selected_row()
-                    && let Some(vis) = self.dock.workspace_search().visible_rows().get(vis_i).copied()
+                    && let Some(vis) = self
+                        .dock
+                        .workspace_search()
+                        .visible_rows()
+                        .get(vis_i)
+                        .copied()
                     && vis.kind == SearchRowKind::FileHeader
                 {
                     let f_idx = vis.index as usize;
@@ -428,7 +435,12 @@ impl EditorCore {
             }
             CoreKey::Named(NamedKey::ArrowLeft) => {
                 if let Some(vis_i) = self.dock.workspace_search().selected_row()
-                    && let Some(vis) = self.dock.workspace_search().visible_rows().get(vis_i).copied()
+                    && let Some(vis) = self
+                        .dock
+                        .workspace_search()
+                        .visible_rows()
+                        .get(vis_i)
+                        .copied()
                 {
                     match vis.kind {
                         SearchRowKind::FileHeader => {
@@ -438,16 +450,23 @@ impl EditorCore {
                             }
                         }
                         SearchRowKind::MatchRow => {
-                            let f_idx = self.dock.workspace_search().matches()[vis.index as usize].file_idx;
+                            let f_idx =
+                                self.dock.workspace_search().matches()[vis.index as usize].file_idx;
                             if let Some(hdr_idx) = self
                                 .dock
                                 .workspace_search()
                                 .visible_rows()
                                 .iter()
-                                .position(|r| r.kind == SearchRowKind::FileHeader && r.index == f_idx)
+                                .position(|r| {
+                                    r.kind == SearchRowKind::FileHeader && r.index == f_idx
+                                })
                             {
-                                self.dock.workspace_search_mut().set_selected_row(Some(hdr_idx));
-                                self.dock.workspace_search_mut().ensure_row_visible(hdr_idx, rh);
+                                self.dock
+                                    .workspace_search_mut()
+                                    .set_selected_row(Some(hdr_idx));
+                                self.dock
+                                    .workspace_search_mut()
+                                    .ensure_row_visible(hdr_idx, rh);
                             }
                         }
                     }
@@ -564,7 +583,9 @@ impl EditorCore {
                 let frac = (f64::from(y - track_rect.y) / f64::from(track_rect.height.max(1.0)))
                     .clamp(0.0, 1.0);
                 let rh = self.sidebar_row_height_px();
-                self.dock.workspace_search_mut().scroll_to_fraction(frac, rh);
+                self.dock
+                    .workspace_search_mut()
+                    .scroll_to_fraction(frac, rh);
                 true
             }
             _ => false,
@@ -664,7 +685,8 @@ impl EditorCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         let rh = self.sidebar_row_height_px();
-        let Some((_file_idx, match_idx)) = self.dock.workspace_search_mut().step_match(forward, rh) else {
+        let Some((_file_idx, match_idx)) = self.dock.workspace_search_mut().step_match(forward, rh)
+        else {
             return;
         };
         self.open_workspace_search_match(match_idx as usize, measurer, effects);
@@ -676,14 +698,24 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        let Some(row) = self.dock.workspace_search().matches().get(match_idx).copied() else {
+        let Some(row) = self
+            .dock
+            .workspace_search()
+            .matches()
+            .get(match_idx)
+            .copied()
+        else {
             return;
         };
         let file_idx = row.file_idx as usize;
         let Some(group) = self.dock.workspace_search().files().get(file_idx).copied() else {
             return;
         };
-        let full_path = self.dock.workspace_search().file_full_path(file_idx).to_owned();
+        let full_path = self
+            .dock
+            .workspace_search()
+            .file_full_path(file_idx)
+            .to_owned();
 
         // Se o documento já estiver aberto (inclusive `[untitled]` sem path), foca e seleciona intervalo exato.
         if let Some(doc_id) = group.doc_id()
@@ -705,7 +737,13 @@ impl EditorCore {
             if let Some(doc_id) = self.workspace.find_document_by_path(&path)
                 && let Some((_p, _t, vid)) = self.find_tab_for_doc(doc_id)
             {
-                self.select_byte_match_in_view(doc_id, vid, row.byte_start, row.match_len, measurer);
+                self.select_byte_match_in_view(
+                    doc_id,
+                    vid,
+                    row.byte_start,
+                    row.match_len,
+                    measurer,
+                );
             }
             self.input.set_focus(FocusTarget::Editor);
         } else {
@@ -713,7 +751,10 @@ impl EditorCore {
         }
     }
 
-    fn find_tab_for_doc(&self, doc_id: DocumentId) -> Option<(PaneId, usize, crate::arena::ViewId)> {
+    fn find_tab_for_doc(
+        &self,
+        doc_id: DocumentId,
+    ) -> Option<(PaneId, usize, crate::arena::ViewId)> {
         self.workspace.panes().iter().find_map(|(pane_id, pane)| {
             pane.tabs.iter().enumerate().find_map(|(tab_idx, &item)| {
                 let vid = item.view_id()?;
@@ -777,7 +818,9 @@ impl EditorCore {
                 continue;
             }
             let start = group.first_match as usize;
-            let end = start.saturating_add(group.match_count as usize).min(ws.matches().len());
+            let end = start
+                .saturating_add(group.match_count as usize)
+                .min(ws.matches().len());
             let mut spans = Vec::with_capacity(group.selected_count as usize);
             for (rel_idx, row) in ws.matches()[start..end].iter().enumerate() {
                 if row.is_selected() {
@@ -928,7 +971,13 @@ impl EditorCore {
                 self.emit_update_syntax(patch.doc_id, Vec::new(), true, effects);
                 self.schedule_git_diff_debounce(patch.doc_id, effects);
                 if let Some(before) = before_buf {
-                    self.on_document_edited_lsp(patch.doc_id, &before, &patch.changeset, None, effects);
+                    self.on_document_edited_lsp(
+                        patch.doc_id,
+                        &before,
+                        &patch.changeset,
+                        None,
+                        effects,
+                    );
                 }
             }
         }

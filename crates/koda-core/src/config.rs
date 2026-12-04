@@ -1766,7 +1766,8 @@ mode = "keychain"
         assert!(cfg.session.persist_search_history);
         assert_eq!(cfg.session.max_recent_workspaces, 35);
 
-        let bad = parse_editor_config_toml("[session]\nenabled = \"yes\"\nmax_recent_workspaces = 500\n");
+        let bad =
+            parse_editor_config_toml("[session]\nenabled = \"yes\"\nmax_recent_workspaces = 500\n");
         assert!(bad.config.is_none());
         assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
     }

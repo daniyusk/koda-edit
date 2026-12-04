@@ -1486,6 +1486,7 @@ dependencies = [
  "frizbee",
  "globset",
  "ignore",
+ "imara-diff",
  "koda-core",
  "koda-git",
  "koda-lsp",

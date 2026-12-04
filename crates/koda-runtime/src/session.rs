@@ -244,7 +244,8 @@ impl<H: UiHost> SessionDriver<H> {
                 .map(Path::to_path_buf),
         );
 
-        let defer_session_load = !cfg.no_session && cfg.watch_and_load_config && config_path.exists();
+        let defer_session_load =
+            !cfg.no_session && cfg.watch_and_load_config && config_path.exists();
         let initial_enabled = !cfg.no_session && editor.is_session_enabled();
         let session_store = match cfg.session_state_root {
             Some(ref root) => SessionStore::with_state_root(root.clone(), initial_enabled),
@@ -852,10 +853,18 @@ impl<H: UiHost> SessionDriver<H> {
 
     fn handle_worker_event(&mut self, ev: WorkerEvent) {
         match ev {
-            WorkerEvent::FileLoaded { path, buffer } => {
+            WorkerEvent::FileLoaded {
+                path,
+                buffer,
+                fingerprint,
+            } => {
                 self.host.on_file_loaded(buffer.len());
                 self.dispatch(
-                    InputEvent::FileLoaded { path, buffer },
+                    InputEvent::FileLoadedWithFingerprint {
+                        path,
+                        buffer,
+                        fingerprint,
+                    },
                     HostDirtyHint::all() ^ HostDirtyHint::RESIZE,
                 );
             }
@@ -867,13 +876,19 @@ impl<H: UiHost> SessionDriver<H> {
                 self.host.on_indexing_polled(&self.editor);
             }
             WorkerEvent::ExternalFileChanged { doc_id, path } => {
-                let can_reload = self
-                    .editor
-                    .workspace()
-                    .document(doc_id)
-                    .is_some_and(|doc| !doc.is_modified());
-                if can_reload {
-                    self.workers.submit(WorkerJob::ReloadFile { doc_id, path });
+                if let Some(doc) = self.editor.workspace().document(doc_id) {
+                    let is_dirty = doc.is_dirty();
+                    let clean_snapshot =
+                        (!is_dirty && doc.is_tier1_diff_eligible()).then(|| doc.snapshot());
+                    self.workers.submit(WorkerJob::CheckExternalModifications {
+                        targets: vec![koda_core::ExternalCheckTarget {
+                            doc_id,
+                            path,
+                            expected_fingerprint: doc.disk_fingerprint(),
+                            is_dirty,
+                            clean_snapshot,
+                        }],
+                    });
                 }
             }
             WorkerEvent::ConfigReloaded { config } => {
@@ -1499,6 +1514,28 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
             WorkerJob::CancelWorkspaceSearch { search_gen }
         }
         RuntimeEffect::ApplyWorkspaceReplace(req) => WorkerJob::ApplyWorkspaceReplace(req),
+        RuntimeEffect::CheckExternalModifications(targets) => {
+            WorkerJob::CheckExternalModifications { targets }
+        }
+        RuntimeEffect::ReloadDocumentFromDisk {
+            doc_id,
+            path,
+            snapshot,
+        } => WorkerJob::ReloadDocumentWithDiff {
+            doc_id,
+            path,
+            snapshot,
+            force_reload: true,
+        },
+        RuntimeEffect::ComputeExternalDiff {
+            doc_id,
+            path,
+            local_snapshot,
+        } => WorkerJob::ComputeExternalDiff {
+            doc_id,
+            path,
+            local_snapshot,
+        },
         RuntimeEffect::StartWorkspaceSearch(_)
         | RuntimeEffect::CloseSyntax { .. }
         | RuntimeEffect::TrustWorkspace
@@ -1523,18 +1560,31 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
         | HostDirtyHint::CURSOR
         | HostDirtyHint::LAYOUT;
     Some(match ev {
-        WorkerEvent::FileReloaded { doc_id, buffer } => {
-            (InputEvent::ExternalFileReloaded { doc_id, buffer }, edit)
-        }
+        WorkerEvent::FileReloaded {
+            doc_id,
+            buffer,
+            fingerprint,
+            force_reload,
+        } => (
+            InputEvent::ExternalFileReloadedWithFingerprint {
+                doc_id,
+                buffer,
+                fingerprint,
+                force_reload,
+            },
+            edit,
+        ),
         WorkerEvent::SaveCompleted {
             doc_id,
             rev,
             rebound_buffer,
+            fingerprint,
         } => (
-            InputEvent::SaveCompleted {
+            InputEvent::SaveCompletedWithFingerprint {
                 doc_id,
                 rev,
                 rebound_buffer,
+                fingerprint,
             },
             content,
         ),
@@ -1917,6 +1967,60 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
                 | HostDirtyHint::CURSOR
                 | HostDirtyHint::LAYOUT,
         ),
+        WorkerEvent::ExternalFileDiffReload {
+            doc_id,
+            expected_revision,
+            changeset,
+            fingerprint,
+            line_ending,
+            force_clean_on_dirty,
+        } => (
+            InputEvent::ExternalFileDiffReload {
+                doc_id,
+                expected_revision,
+                changeset,
+                fingerprint,
+                line_ending,
+                force_clean_on_dirty,
+            },
+            edit,
+        ),
+        WorkerEvent::ExternalFileFingerprintSynced {
+            doc_id,
+            fingerprint,
+        } => (
+            InputEvent::ExternalFileFingerprintSynced {
+                doc_id,
+                fingerprint,
+            },
+            HostDirtyHint::empty(),
+        ),
+        WorkerEvent::ExternalFileConflict {
+            doc_id,
+            fingerprint,
+        } => (
+            InputEvent::ExternalFileConflict {
+                doc_id,
+                fingerprint,
+            },
+            content | HostDirtyHint::LAYOUT,
+        ),
+        WorkerEvent::ExternalFileDeleted { doc_id } => (
+            InputEvent::ExternalFileDeleted { doc_id },
+            content | HostDirtyHint::LAYOUT,
+        ),
+        WorkerEvent::ExternalDiffReady {
+            doc_id,
+            title,
+            diff_text,
+        } => (
+            InputEvent::ExternalDiffReady {
+                doc_id,
+                title,
+                diff_text,
+            },
+            edit,
+        ),
         _ => return None,
     })
 }
@@ -2080,7 +2184,10 @@ mod session_wal_tests {
             },
             DummyHost(koda_text::MonospaceMeasurer::terminal(4)),
         );
-        d_eph.dispatch(InputEvent::Paste("ephemeral\n".into()), HostDirtyHint::CONTENT);
+        d_eph.dispatch(
+            InputEvent::Paste("ephemeral\n".into()),
+            HostDirtyHint::CONTENT,
+        );
         d_eph.shutdown();
         assert!(!state_eph.exists());
         assert!(!wal_dir_eph.exists());

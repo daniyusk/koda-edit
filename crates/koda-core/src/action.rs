@@ -562,6 +562,8 @@ pub enum Action {
     WorkspaceSearchExecute,
     /// Executa substituição transacional em massa sobre arquivos/ocorrências marcados.
     WorkspaceSearchReplaceAll,
+    /// Executa ação do banner não bloqueante de conflito externo (`Reload from Disk` / `Keep Local` / `View Diff`).
+    ResolveExternalConflict(crate::render_frame::ConflictBannerAction),
 
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).

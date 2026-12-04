@@ -11,6 +11,7 @@
 mod actions;
 mod close_queue;
 mod dock_state;
+mod external_conflict;
 mod find_session;
 mod input_ctrl;
 mod lsp_coord;
@@ -776,7 +777,13 @@ impl EditorCore {
                 doc_id,
                 rev,
                 rebound_buffer,
-            } => self.handle_save_completed(doc_id, rev, rebound_buffer, effects),
+            } => self.handle_save_completed(doc_id, rev, rebound_buffer, None, effects),
+            InputEvent::SaveCompletedWithFingerprint {
+                doc_id,
+                rev,
+                rebound_buffer,
+                fingerprint,
+            } => self.handle_save_completed(doc_id, rev, rebound_buffer, fingerprint, effects),
             InputEvent::SaveFailed {
                 doc_id,
                 rev,
@@ -799,23 +806,81 @@ impl EditorCore {
             }
             InputEvent::CloseRequested => self.request_close_app(effects),
             InputEvent::FileLoaded { path, buffer } => {
-                self.handle_file_loaded(path, buffer, measurer, effects);
+                self.handle_file_loaded(path, buffer, None, measurer, effects);
+            }
+            InputEvent::FileLoadedWithFingerprint {
+                path,
+                buffer,
+                fingerprint,
+            } => {
+                self.handle_file_loaded(path, buffer, fingerprint, measurer, effects);
             }
             InputEvent::ExternalFileReloaded { doc_id, buffer } => {
-                let should_reload = self
-                    .workspace
-                    .document(doc_id)
-                    .is_some_and(|doc| !doc.is_modified());
-                if should_reload && let Some(doc) = self.workspace.document_mut(doc_id) {
-                    doc.reload_from_buffer(buffer);
-                    self.workspace.reset_views_for_document(doc_id);
-                    self.emit_update_syntax(doc_id, Vec::new(), true, effects);
-                    self.emit_git_refresh_document(doc_id, true, effects);
-                    self.on_document_full_replaced_lsp(doc_id, effects);
-                    if self.find.is_open() && self.find.target_doc() == Some(doc_id) {
-                        self.trigger_find_search(effects);
+                self.handle_external_file_reloaded(doc_id, buffer, None, false, effects);
+            }
+            InputEvent::ExternalFileReloadedWithFingerprint {
+                doc_id,
+                buffer,
+                fingerprint,
+                force_reload,
+            } => {
+                self.handle_external_file_reloaded(
+                    doc_id,
+                    buffer,
+                    fingerprint,
+                    force_reload,
+                    effects,
+                );
+            }
+            InputEvent::ExternalFileDiffReload {
+                doc_id,
+                expected_revision,
+                changeset,
+                fingerprint,
+                line_ending,
+                force_clean_on_dirty,
+            } => {
+                self.handle_external_file_diff_reload(
+                    external_conflict::ExternalDiffReloadArgs {
+                        doc_id,
+                        expected_revision,
+                        changeset,
+                        fingerprint,
+                        line_ending,
+                        force_clean_on_dirty,
+                    },
+                    effects,
+                );
+            }
+            InputEvent::ExternalFileFingerprintSynced {
+                doc_id,
+                fingerprint,
+            } => {
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.set_disk_fingerprint(Some(fingerprint));
+                    if !doc.is_dirty() {
+                        doc.set_external_conflict(None);
                     }
                 }
+            }
+            InputEvent::ExternalFileConflict {
+                doc_id,
+                fingerprint,
+            } => {
+                self.handle_external_file_conflict(doc_id, fingerprint);
+            }
+            InputEvent::ExternalFileDeleted { doc_id } => {
+                self.handle_external_file_deleted(doc_id);
+            }
+            InputEvent::ExternalDiffReady {
+                doc_id: _,
+                title,
+                diff_text,
+            } => {
+                self.handle_external_diff_ready(title, diff_text);
+            }
+            InputEvent::WindowFocused(focused) => {
+                self.handle_window_focused(focused, effects);
             }
             InputEvent::SearchResults {
                 generation,
@@ -1307,11 +1372,12 @@ impl EditorCore {
         doc_id: DocumentId,
         rev: u64,
         rebound_buffer: Option<koda_text::TextBuffer>,
+        disk_fingerprint: Option<crate::FileFingerprint>,
         effects: &mut Vec<CoreEffect>,
     ) {
         self.apply_pending_save_as_on_complete(doc_id, rev, effects);
         if let Some(doc) = self.workspace.document_mut(doc_id) {
-            doc.apply_save_completed(rev, rebound_buffer);
+            doc.apply_save_completed_with_fingerprint(rev, rebound_buffer, disk_fingerprint);
         }
         if self
             .workspace
@@ -1351,15 +1417,15 @@ impl EditorCore {
         &mut self,
         path: PathBuf,
         buffer: koda_text::TextBuffer,
+        fingerprint: Option<crate::FileFingerprint>,
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
         let pending_restore = self.take_pending_session_file(&path);
         let (doc_id, view_id, _pane_id) = match pending_restore {
             Some((target_pane, tab, set_active, slot_order)) => {
-                let mut orders = core::mem::take(
-                    &mut self.session.session_state_mut().restored_tab_orders,
-                );
+                let mut orders =
+                    core::mem::take(&mut self.session.session_state_mut().restored_tab_orders);
                 let (did, vid, pid) = self.workspace.attach_restored_view_in_pane(
                     target_pane,
                     buffer,
@@ -1376,6 +1442,11 @@ impl EditorCore {
             }
             None => self.workspace.open_buffer(buffer, Some(path.clone())),
         };
+        if let Some(fp) = fingerprint
+            && let Some(doc) = self.workspace.document_mut(doc_id)
+        {
+            doc.set_disk_fingerprint(Some(fp));
+        }
         let (tab_size, word_wrap, lh, recovery_enabled) = {
             let cfg = self.session.config();
             (
@@ -1481,9 +1552,7 @@ impl EditorCore {
             if self.session.config().recovery.mode.is_enabled() && self.is_session_enabled() {
                 let doc_opt = self.workspace.document(doc_id);
                 let path = doc_opt.and_then(|d| d.path().map(Path::to_path_buf));
-                let wal_uuid = doc_opt
-                    .filter(|_| path.is_none())
-                    .map(|d| d.wal_uuid());
+                let wal_uuid = doc_opt.filter(|_| path.is_none()).map(|d| d.wal_uuid());
                 effects.push(
                     RuntimeEffect::WalAppend {
                         doc_id,

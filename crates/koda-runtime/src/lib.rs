@@ -12,6 +12,8 @@
 pub mod cli_tools;
 #[allow(unsafe_code)]
 pub mod crash;
+#[allow(unsafe_code)]
+pub mod fingerprint;
 pub mod ports;
 pub mod session;
 mod session_bridge;

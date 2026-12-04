@@ -68,14 +68,20 @@ pub fn compute_workspace_search_chrome(
     total_rows: usize,
 ) -> WorkspaceSearchChromeGeometry {
     let pad = metrics.sidebar_pad_x;
-    let gap_y = metrics.sidebar_filter_gap_y.max(if metrics.cell_mode { 0.0 } else { 2.0 });
+    let gap_y = metrics
+        .sidebar_filter_gap_y
+        .max(if metrics.cell_mode { 0.0 } else { 2.0 });
     let gap_x = if metrics.cell_mode { 1.0 } else { 4.0 };
     let input_h = metrics.sidebar_filter_h.max(1.0);
     let btn_w = metrics.find_btn_w.max(1.0);
     let close_w = if metrics.cell_mode { 3.0 } else { btn_w };
     let dock_w = if metrics.cell_mode { 6.0 } else { btn_w * 1.9 };
     let rep_toggle_w = if metrics.cell_mode { 4.0 } else { btn_w * 1.4 };
-    let rep_all_w = if metrics.cell_mode { 5.0 } else { metrics.find_all_btn_w.max(36.0) };
+    let rep_all_w = if metrics.cell_mode {
+        5.0
+    } else {
+        metrics.find_all_btn_w.max(36.0)
+    };
 
     let header_h = if is_bottom_dock {
         metrics.bottom_dock_tab_h.min(bounds.height)
@@ -101,11 +107,12 @@ pub fn compute_workspace_search_chrome(
     if hr > bounds.x + pad + dock_w + gap_x {
         hr -= gap_x + dock_w;
     }
-    let dock_toggle_rect = if hr >= bounds.x + pad && bounds.width >= close_w + dock_w + pad * 2.0 && header_h > 0.0 {
-        Rect::new(hr, bounds.y, dock_w, header_h)
-    } else {
-        Rect::ZERO
-    };
+    let dock_toggle_rect =
+        if hr >= bounds.x + pad && bounds.width >= close_w + dock_w + pad * 2.0 && header_h > 0.0 {
+            Rect::new(hr, bounds.y, dock_w, header_h)
+        } else {
+            Rect::ZERO
+        };
 
     let tab0_x = bounds.x + pad;
     let tab0_w = mode_w0.min((hr - gap_x - tab0_x).max(0.0));
@@ -132,41 +139,47 @@ pub fn compute_workspace_search_chrome(
     let toggle_group_w = btn_w * 2.0 + rep_toggle_w + gap_x * 3.0;
 
     // Linha 1: Query (+ filtros na mesma linha se BottomDock largo) + Aa + .* + Rep.
-    let (query_rect, case_btn_rect, regex_btn_rect, replace_toggle_rect, mut include_rect, mut exclude_rect) =
-        if cur_y + input_h <= bounds.bottom() && inner_w > toggle_group_w + 4.0 {
-            if wide_dock && show_filters {
-                let filters_w = (inner_w * 0.34).min(metrics.tab_cell_w * 36.0);
-                let q_w = (inner_w - toggle_group_w - filters_w - gap_x * 2.0).max(4.0);
-                let qr = Rect::new(inner_x, cur_y, q_w, input_h);
-                let bx0 = qr.right() + gap_x;
-                let cb = Rect::new(bx0, cur_y, btn_w, input_h);
-                let rb = Rect::new(cb.right() + gap_x, cur_y, btn_w, input_h);
-                let rt = Rect::new(rb.right() + gap_x, cur_y, rep_toggle_w, input_h);
-                let fx = rt.right() + gap_x;
-                let fw_each = ((bounds.right() - pad - fx - gap_x) * 0.5).max(0.0);
-                let (inc, exc) = if fw_each >= 4.0 {
-                    (
-                        Some(Rect::new(fx, cur_y, fw_each, input_h)),
-                        Some(Rect::new(fx + fw_each + gap_x, cur_y, fw_each, input_h)),
-                    )
-                } else {
-                    (None, None)
-                };
-                cur_y += input_h + gap_y;
-                (qr, cb, rb, rt, inc, exc)
+    let (
+        query_rect,
+        case_btn_rect,
+        regex_btn_rect,
+        replace_toggle_rect,
+        mut include_rect,
+        mut exclude_rect,
+    ) = if cur_y + input_h <= bounds.bottom() && inner_w > toggle_group_w + 4.0 {
+        if wide_dock && show_filters {
+            let filters_w = (inner_w * 0.34).min(metrics.tab_cell_w * 36.0);
+            let q_w = (inner_w - toggle_group_w - filters_w - gap_x * 2.0).max(4.0);
+            let qr = Rect::new(inner_x, cur_y, q_w, input_h);
+            let bx0 = qr.right() + gap_x;
+            let cb = Rect::new(bx0, cur_y, btn_w, input_h);
+            let rb = Rect::new(cb.right() + gap_x, cur_y, btn_w, input_h);
+            let rt = Rect::new(rb.right() + gap_x, cur_y, rep_toggle_w, input_h);
+            let fx = rt.right() + gap_x;
+            let fw_each = ((bounds.right() - pad - fx - gap_x) * 0.5).max(0.0);
+            let (inc, exc) = if fw_each >= 4.0 {
+                (
+                    Some(Rect::new(fx, cur_y, fw_each, input_h)),
+                    Some(Rect::new(fx + fw_each + gap_x, cur_y, fw_each, input_h)),
+                )
             } else {
-                let q_w = (inner_w - toggle_group_w).max(4.0);
-                let qr = Rect::new(inner_x, cur_y, q_w, input_h);
-                let bx0 = qr.right() + gap_x;
-                let cb = Rect::new(bx0, cur_y, btn_w, input_h);
-                let rb = Rect::new(cb.right() + gap_x, cur_y, btn_w, input_h);
-                let rt = Rect::new(rb.right() + gap_x, cur_y, rep_toggle_w, input_h);
-                cur_y += input_h + gap_y;
-                (qr, cb, rb, rt, None, None)
-            }
+                (None, None)
+            };
+            cur_y += input_h + gap_y;
+            (qr, cb, rb, rt, inc, exc)
         } else {
-            (Rect::ZERO, Rect::ZERO, Rect::ZERO, Rect::ZERO, None, None)
-        };
+            let q_w = (inner_w - toggle_group_w).max(4.0);
+            let qr = Rect::new(inner_x, cur_y, q_w, input_h);
+            let bx0 = qr.right() + gap_x;
+            let cb = Rect::new(bx0, cur_y, btn_w, input_h);
+            let rb = Rect::new(cb.right() + gap_x, cur_y, btn_w, input_h);
+            let rt = Rect::new(rb.right() + gap_x, cur_y, rep_toggle_w, input_h);
+            cur_y += input_h + gap_y;
+            (qr, cb, rb, rt, None, None)
+        }
+    } else {
+        (Rect::ZERO, Rect::ZERO, Rect::ZERO, Rect::ZERO, None, None)
+    };
 
     // Linha 2: Replace + botão Replace All (quando show_replace == true).
     let (replace_rect, replace_all_rect) = if show_replace
@@ -196,7 +209,9 @@ pub fn compute_workspace_search_chrome(
     }
 
     // Faixa compacta de resumo (status).
-    let status_h = metrics.sidebar_row_h.min((bounds.bottom() - cur_y).max(0.0));
+    let status_h = metrics
+        .sidebar_row_h
+        .min((bounds.bottom() - cur_y).max(0.0));
     let status_rect = Rect::new(inner_x, cur_y, inner_w, status_h);
     cur_y += status_h;
 
@@ -251,7 +266,11 @@ pub fn compute_search_row_geometry(
     } else {
         0.0
     };
-    let check_w = if metrics.cell_mode { 4.0 } else { metrics.sidebar_chevron_w.max(16.0) };
+    let check_w = if metrics.cell_mode {
+        4.0
+    } else {
+        metrics.sidebar_chevron_w.max(16.0)
+    };
 
     let x0 = list_rect.x + pad + indent;
     let chevron_rect = Rect::new(x0, row_rect.y, chevron_w, row_rect.height);

@@ -12,8 +12,8 @@ use koda_core::{
     Modifiers, RuntimeEffect, SearchFileFlags, WORKSPACE_SEARCH_DEBOUNCE_MS,
 };
 use koda_runtime::{
-    ClipboardPasteSender, ClipboardPortError, ClipboardWriteOutcome, CoalescedWaker,
-    HostDirtyHint, SessionConfig, SessionDriver, UiHost, WakeSignal, WorkerHub,
+    ClipboardPasteSender, ClipboardPortError, ClipboardWriteOutcome, CoalescedWaker, HostDirtyHint,
+    SessionConfig, SessionDriver, UiHost, WakeSignal, WorkerHub,
 };
 use koda_text::MonospaceMeasurer;
 
@@ -234,15 +234,25 @@ fn stage1_live_dirty_buffer_and_untitled_override_stale_disk_and_respect_filters
     let live_idx = (0..st.files().len())
         .find(|&i| st.file_display_path(i).contains("live.rs"))
         .unwrap();
-    assert!(st.files()[live_idx].flags.contains(SearchFileFlags::OPEN_BUFFER));
-    assert!(st.files()[live_idx].flags.contains(SearchFileFlags::DIRTY_BUFFER));
+    assert!(
+        st.files()[live_idx]
+            .flags
+            .contains(SearchFileFlags::OPEN_BUFFER)
+    );
+    assert!(
+        st.files()[live_idx]
+            .flags
+            .contains(SearchFileFlags::DIRTY_BUFFER)
+    );
 
     let normal_idx = (0..st.files().len())
         .find(|&i| st.file_display_path(i).contains("normal.rs"))
         .unwrap();
-    assert!(st.files()[normal_idx]
-        .flags
-        .contains(SearchFileFlags::LINE_ENDING_CRLF));
+    assert!(
+        st.files()[normal_idx]
+            .flags
+            .contains(SearchFileFlags::LINE_ENDING_CRLF)
+    );
     assert!(st.file_guards()[normal_idx].fingerprint.is_some());
 
     // Verifica preview clamped <= 160 B e alinhamento UTF-8 em `utf8_long.rs`.
@@ -258,8 +268,16 @@ fn stage1_live_dirty_buffer_and_untitled_override_stale_disk_and_respect_filters
     assert_eq!(&preview[ps..pe], "find_me_here");
 
     // Busca por `stale_disk_token` NÃO deve retornar `src/live.rs` em disco (pois foi suplantado por open_canonical_set).
-    driver.editor_mut().workspace_search_mut().include_glob.set_text("", false);
-    driver.editor_mut().workspace_search_mut().exclude_glob.set_text("", false);
+    driver
+        .editor_mut()
+        .workspace_search_mut()
+        .include_glob
+        .set_text("", false);
+    driver
+        .editor_mut()
+        .workspace_search_mut()
+        .exclude_glob
+        .set_text("", false);
     driver
         .editor_mut()
         .workspace_search_mut()

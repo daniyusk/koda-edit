@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 pub use codec::{
     KODASESS_HEADER_BYTES, KODASESS_MAGIC, KODASESS_VERSION, MAX_FIND_HISTORY_TERMS,
     MAX_HISTORY_TERM_BYTES, MAX_REPLACE_HISTORY_TERMS, SessionCodecError, TAB_FLAG_ACTIVE,
-    TAB_FLAG_HAS_PATH, TAB_FLAG_HAS_WAL_UUID, TAB_FLAG_PINNED, TLV_FIND_HIST, TLV_LAYOUT,
-    TLV_TABS, decode_session, encode_session, sanitize_history_list,
+    TAB_FLAG_HAS_PATH, TAB_FLAG_HAS_WAL_UUID, TAB_FLAG_PINNED, TLV_FIND_HIST, TLV_LAYOUT, TLV_TABS,
+    decode_session, encode_session, sanitize_history_list,
 };
 pub use locking::{
     SessionLockGuard, acquire_blocking_lock, atomic_write_file, default_koda_state_dir,
@@ -154,10 +154,11 @@ impl SessionStore {
 
         let record = match read_file_capped(&ksess_path) {
             Ok(Some(bytes)) => {
-                let decoded = decode_session(&bytes).map_err(|source| SessionStoreError::Codec {
-                    path: ksess_path,
-                    source,
-                })?;
+                let decoded =
+                    decode_session(&bytes).map_err(|source| SessionStoreError::Codec {
+                        path: ksess_path,
+                        source,
+                    })?;
                 Some(decoded)
             }
             Ok(None) => None,

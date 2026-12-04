@@ -146,7 +146,11 @@ pub(super) fn run_disk_parallel_stage(
                 return WalkState::Continue;
             }
 
-            let dev_ino = super::super::file_tree_worker::file_identity(path);
+            let dev_ino = super::super::file_tree_worker::file_identity(path).map(|(d, i)| {
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&i.to_le_bytes());
+                (d, bytes)
+            });
             if open_set.contains_path(path, dev_ino) {
                 return WalkState::Continue;
             }
@@ -415,12 +419,8 @@ fn try_reserve_match_slot(total: &AtomicUsize, max_matches: usize) -> bool {
         if current >= max_matches {
             return false;
         }
-        match total.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
+        match total.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
+        {
             Ok(_) => return true,
             Err(observed) => current = observed,
         }
@@ -477,7 +477,11 @@ mod tests {
         )
         .expect("deve encontrar match na emenda");
 
-        assert_eq!(batch.matches.len(), 2, "match pré-emenda sem duplicata + match na emenda");
+        assert_eq!(
+            batch.matches.len(),
+            2,
+            "match pré-emenda sem duplicata + match na emenda"
+        );
         assert_eq!(batch.matches[0].line_number, 1);
         assert_eq!(batch.matches[1].line_number, 1);
         assert!(batch.matches[1].preview.len() <= MAX_WORKSPACE_SEARCH_PREVIEW_BYTES);

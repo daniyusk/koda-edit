@@ -32,7 +32,9 @@ pub(crate) fn record_to_snapshot(record: SessionRecord) -> SessionSnapshotData {
     }
 }
 
-pub(crate) fn recent_entries_to_core(entries: Vec<RecentWorkspaceEntry>) -> Vec<RecentWorkspaceItem> {
+pub(crate) fn recent_entries_to_core(
+    entries: Vec<RecentWorkspaceEntry>,
+) -> Vec<RecentWorkspaceItem> {
     entries
         .into_iter()
         .map(|e| RecentWorkspaceItem {

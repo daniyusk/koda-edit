@@ -12,8 +12,8 @@ use koda_core::{
     SearchFileFlags, SearchMatchFlags,
 };
 use koda_runtime::{
-    ClipboardPasteSender, ClipboardPortError, ClipboardWriteOutcome, CoalescedWaker,
-    HostDirtyHint, SessionConfig, SessionDriver, UiHost, WakeSignal, WorkerHub,
+    ClipboardPasteSender, ClipboardPortError, ClipboardWriteOutcome, CoalescedWaker, HostDirtyHint,
+    SessionConfig, SessionDriver, UiHost, WakeSignal, WorkerHub,
 };
 use koda_text::MonospaceMeasurer;
 
@@ -111,7 +111,12 @@ fn new_driver(root: &Path) -> SessionDriver<TestHost> {
     )
 }
 
-fn run_search_and_wait(driver: &mut SessionDriver<TestHost>, query: &str, replace: &str, regex: bool) {
+fn run_search_and_wait(
+    driver: &mut SessionDriver<TestHost>,
+    query: &str,
+    replace: &str,
+    regex: bool,
+) {
     {
         let st = driver.editor_mut().workspace_search_mut();
         st.use_regex = regex;
@@ -187,9 +192,16 @@ fn replace_mixed_open_doc_undo_selective_disk_crlf_and_permissions() {
 
     // Desmarca a segunda ocorrência de `disk_crlf.rs` para validar substituição seletiva `[x]`.
     let disk_idx = (0..driver.editor().workspace_search().files().len())
-        .find(|&i| driver.editor().workspace_search().file_display_path(i).contains("disk_crlf.rs"))
+        .find(|&i| {
+            driver
+                .editor()
+                .workspace_search()
+                .file_display_path(i)
+                .contains("disk_crlf.rs")
+        })
         .expect("disk_crlf nos resultados");
-    let second_match = driver.editor().workspace_search().files()[disk_idx].first_match as usize + 1;
+    let second_match =
+        driver.editor().workspace_search().files()[disk_idx].first_match as usize + 1;
     assert!(
         driver
             .editor_mut()
@@ -206,7 +218,10 @@ fn replace_mixed_open_doc_undo_selective_disk_crlf_and_permissions() {
         .find_document_by_path(&open_path)
         .unwrap();
     let after_open = doc_text(&driver, doc_id);
-    assert_eq!(after_open, "let new_1\r\n// tag = 1;\nlet new_2\r\n// tag = 2;\n");
+    assert_eq!(
+        after_open,
+        "let new_1\r\n// tag = 1;\nlet new_2\r\n// tag = 2;\n"
+    );
 
     driver.dispatch(InputEvent::Action(Action::Undo), HostDirtyHint::CONTENT);
     let after_undo = doc_text(&driver, doc_id);
@@ -214,10 +229,7 @@ fn replace_mixed_open_doc_undo_selective_disk_crlf_and_permissions() {
 
     // 2. Arquivo CRLF preserva `\r\n`; arquivo LF converte `\r\n` do template em `\n`.
     let disk_raw = fs::read(&disk_crlf).unwrap();
-    assert_eq!(
-        disk_raw,
-        b"fn new_10\r\n// tag() {}\r\nfn old_20() {}\r\n"
-    );
+    assert_eq!(disk_raw, b"fn new_10\r\n// tag() {}\r\nfn old_20() {}\r\n");
     let disk_lf_raw = fs::read(&disk_lf).unwrap();
     assert_eq!(disk_lf_raw, b"fn new_30\n// tag() {}\n");
 
@@ -231,12 +243,16 @@ fn replace_mixed_open_doc_undo_selective_disk_crlf_and_permissions() {
     let st = driver.editor().workspace_search();
     assert!(!st.is_replacing());
     let first_disk_match = st.files()[disk_idx].first_match as usize;
-    assert!(st.matches()[first_disk_match]
-        .flags
-        .contains(SearchMatchFlags::REPLACED));
-    assert!(!st.matches()[second_match]
-        .flags
-        .contains(SearchMatchFlags::REPLACED));
+    assert!(
+        st.matches()[first_disk_match]
+            .flags
+            .contains(SearchMatchFlags::REPLACED)
+    );
+    assert!(
+        !st.matches()[second_match]
+            .flags
+            .contains(SearchMatchFlags::REPLACED)
+    );
 }
 
 #[test]
@@ -326,7 +342,9 @@ fn inflight_open_doc_mutation_after_trigger_is_rejected_by_expected_rev_guard() 
     );
     // Simula edição em voo no buffer antes da resposta do worker chegar.
     driver.dispatch(
-        InputEvent::Action(Action::InsertText(CompactString::const_new("// concurrent\n"))),
+        InputEvent::Action(Action::InsertText(CompactString::const_new(
+            "// concurrent\n",
+        ))),
         HostDirtyHint::CONTENT,
     );
 
@@ -386,9 +404,11 @@ fn symlink_destination_is_updated_in_real_dir_preserving_symlink_node() {
         .set_text("real/**", false);
     run_search_and_wait(&mut driver, "old_link_val", "new_link_val", false);
     assert_eq!(driver.editor().workspace_search().files().len(), 1);
-    assert!(driver.editor().workspace_search().files()[0]
-        .flags
-        .contains(SearchFileFlags::SYMLINK));
+    assert!(
+        driver.editor().workspace_search().files()[0]
+            .flags
+            .contains(SearchFileFlags::SYMLINK)
+    );
 
     run_replace_and_wait(&mut driver);
 

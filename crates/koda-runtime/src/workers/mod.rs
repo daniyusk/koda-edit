@@ -6,8 +6,9 @@
 //! - [`io_worker`]: abertura/reload/save em streaming e notificações *push* do `BackgroundIndexer`.
 //! - [`watcher_worker`]: `notify 9.0.0` no diretório pai com debounce explícito.
 
+mod external_diff_worker;
 mod file_tree_worker;
-mod fingerprint;
+pub(crate) use crate::fingerprint;
 mod format_worker;
 #[cfg(feature = "git")]
 mod git_worker;
@@ -905,7 +906,9 @@ mod tests {
 
         pool.submit(WorkerJob::OpenFile { path: path.clone() });
         let mut buf = wait_for_event(&pool, Duration::from_secs(5), |ev| match ev {
-            WorkerEvent::FileLoaded { path: p, buffer } if p == path => Some(buffer),
+            WorkerEvent::FileLoaded {
+                path: p, buffer, ..
+            } if p == path => Some(buffer),
             _ => None,
         })
         .expect("FileLoaded");
@@ -958,7 +961,9 @@ mod tests {
         pool.submit(WorkerJob::OpenFile { path: path.clone() });
 
         let buf = wait_for_event(&pool, Duration::from_secs(5), |ev| match ev {
-            WorkerEvent::FileLoaded { path: p, buffer } if p == path => Some(buffer),
+            WorkerEvent::FileLoaded {
+                path: p, buffer, ..
+            } if p == path => Some(buffer),
             _ => None,
         })
         .expect("FileLoaded");

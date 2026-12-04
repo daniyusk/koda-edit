@@ -117,12 +117,7 @@ impl EditorCore {
                 if is_bottom_dock { "Side" } else { "Dock" },
                 false,
             ),
-            (
-                WorkspaceSearchButtonId::Close,
-                geom.close_rect,
-                "×",
-                false,
-            ),
+            (WorkspaceSearchButtonId::Close, geom.close_rect, "×", false),
             (
                 WorkspaceSearchButtonId::CaseSensitive,
                 geom.case_btn_rect,
@@ -179,7 +174,11 @@ impl EditorCore {
 
         // Inputs reciclados in-place (`[0]=Query, [1]=Replace, [2]=Include, [3]=Exclude`).
         let input_specs: [(usize, SearchPanelField, Option<Rect>); 4] = [
-            (0, SearchPanelField::Query, (!geom.query_rect.is_empty()).then_some(geom.query_rect)),
+            (
+                0,
+                SearchPanelField::Query,
+                (!geom.query_rect.is_empty()).then_some(geom.query_rect),
+            ),
             (1, SearchPanelField::Replace, geom.replace_rect),
             (2, SearchPanelField::Include, geom.include_rect),
             (3, SearchPanelField::Exclude, geom.exclude_rect),
@@ -378,7 +377,10 @@ impl EditorCore {
             let content_h = (total_rows as f64) * f64::from(row_h);
             let thumb_h = ((f64::from(list_rect.height) / content_h.max(1.0))
                 * f64::from(list_rect.height))
-            .clamp(f64::from(metrics.sidebar_min_thumb), f64::from(list_rect.height))
+            .clamp(
+                f64::from(metrics.sidebar_min_thumb),
+                f64::from(list_rect.height),
+            )
             .round() as f32;
             let frac = ws.scroll_fraction(row_h) as f32;
             let thumb_y = track_rect.y + frac * (list_rect.height - thumb_h).max(0.0);

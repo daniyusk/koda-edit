@@ -1019,6 +1019,11 @@ impl EditorCore {
             }
             Action::WorkspaceSearchExecute => self.dispatch_workspace_search(effects),
             Action::WorkspaceSearchReplaceAll => self.trigger_workspace_replace_all(effects),
+            Action::ResolveExternalConflict(banner_action) => {
+                if let Some(doc_id) = self.workspace.active_document_id() {
+                    self.handle_conflict_banner_action(doc_id, banner_action, effects);
+                }
+            }
             Action::Dynamic(name) => self.execute_dynamic_action(name, effects),
         }
     }
@@ -1429,9 +1434,7 @@ impl EditorCore {
         if self.session.config().recovery.mode.is_enabled() && self.is_session_enabled() {
             let doc_opt = self.workspace.document(doc_id);
             let path = doc_opt.and_then(|d| d.path().map(Path::to_path_buf));
-            let wal_uuid = doc_opt
-                .filter(|_| path.is_none())
-                .map(|d| d.wal_uuid());
+            let wal_uuid = doc_opt.filter(|_| path.is_none()).map(|d| d.wal_uuid());
             effects.push(
                 RuntimeEffect::WalAppend {
                     doc_id,
@@ -1471,6 +1474,14 @@ impl EditorCore {
         let Some(doc_id) = self.workspace.view(view_id).map(|v| v.doc_id()) else {
             return;
         };
+        if self
+            .workspace
+            .document(doc_id)
+            .is_some_and(crate::Document::is_read_only)
+        {
+            self.session.set_status_notice("Document is read-only");
+            return;
+        }
 
         let shared_views = self.count_views_for_document(doc_id) > 1;
         let wal_enabled =
@@ -1559,6 +1570,14 @@ impl EditorCore {
         let Some(doc_id) = self.workspace.view(view_id).map(|v| v.doc_id()) else {
             return;
         };
+        if self
+            .workspace
+            .document(doc_id)
+            .is_some_and(crate::Document::is_read_only)
+        {
+            self.session.set_status_notice("Document is read-only");
+            return;
+        }
 
         let lh = self.session.config().line_height_px;
         let wal_enabled =

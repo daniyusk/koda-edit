@@ -5,9 +5,7 @@ use core::fmt::{self, Write as _};
 
 use koda_core::{
     Rect, Rgba8, WorkspaceSearchPanelFrame,
-    chrome_layout::{
-        CONTROL_CORNER_RADIUS_PX, ChromeMetrics, compute_search_row_geometry,
-    },
+    chrome_layout::{CONTROL_CORNER_RADIUS_PX, ChromeMetrics, compute_search_row_geometry},
 };
 
 use crate::primitives::QuadInstance;
@@ -71,7 +69,8 @@ impl SceneBuilder {
             ));
             let bw = text.shape_into(btn.label, FontStyleKey::default(), &mut self.shaped_scratch);
             let bx = btn.rect.x + (btn.rect.width - bw).max(0.0) * 0.5;
-            let by = compute_baseline_y(btn.rect.y, btn.rect.height, metrics.ascent, metrics.descent);
+            let by =
+                compute_baseline_y(btn.rect.y, btn.rect.height, metrics.ascent, metrics.descent);
             self.emit_shaped_glyphs(
                 bx,
                 by,
@@ -86,7 +85,12 @@ impl SceneBuilder {
         // 3. Caixas `MiniInputVisual` recicladas (`Query`, `Replace`, `Include`, `Exclude`).
         for (idx, visible) in panel.visible_inputs.iter().enumerate() {
             if *visible {
-                self.emit_mini_input_occluded(&panel.inputs[idx], text, subpixel_lcd, occlude_overlays);
+                self.emit_mini_input_occluded(
+                    &panel.inputs[idx],
+                    text,
+                    subpixel_lcd,
+                    occlude_overlays,
+                );
             }
         }
 
@@ -145,12 +149,8 @@ impl SceneBuilder {
 
             let row_geom =
                 compute_search_row_geometry(chrome, panel.list_rect, row.rect, row.is_file_header);
-            let baseline_y = compute_baseline_y(
-                row.rect.y,
-                row.rect.height,
-                metrics.ascent,
-                metrics.descent,
-            );
+            let baseline_y =
+                compute_baseline_y(row.rect.y, row.rect.height, metrics.ascent, metrics.descent);
 
             // Chevron `▸`/`▾` em cabeçalhos de arquivo.
             if row.is_file_header && !row_geom.chevron_rect.is_empty() {
@@ -171,12 +171,19 @@ impl SceneBuilder {
             // Checkbox `[x]` / `[-]` / `[ ]` via Quad SDF sem alocações.
             if !row_geom.checkbox_rect.is_empty() {
                 let cb_size = (row_geom.checkbox_rect.height * 0.62).clamp(9.0, 14.0);
-                let cb_x = row_geom.checkbox_rect.x + ((row_geom.checkbox_rect.width - cb_size) * 0.5).max(0.0);
-                let cb_y = row_geom.checkbox_rect.y + ((row_geom.checkbox_rect.height - cb_size) * 0.5).max(0.0);
+                let cb_x = row_geom.checkbox_rect.x
+                    + ((row_geom.checkbox_rect.width - cb_size) * 0.5).max(0.0);
+                let cb_y = row_geom.checkbox_rect.y
+                    + ((row_geom.checkbox_rect.height - cb_size) * 0.5).max(0.0);
                 let cb_fill = if row.is_checked {
                     panel.accent_color
                 } else if row.is_indeterminate {
-                    Rgba8::rgba(panel.accent_color.r, panel.accent_color.g, panel.accent_color.b, 120)
+                    Rgba8::rgba(
+                        panel.accent_color.r,
+                        panel.accent_color.g,
+                        panel.accent_color.b,
+                        120,
+                    )
                 } else {
                     Rgba8::TRANSPARENT
                 };
@@ -313,7 +320,12 @@ impl SceneBuilder {
                         &mut self.shaped_scratch,
                     );
                     if let Some(bg_hl) = clip_rect(
-                        Rect::new(pen_x, clipped_row.y + 1.0, m_adv, (clipped_row.height - 2.0).max(1.0)),
+                        Rect::new(
+                            pen_x,
+                            clipped_row.y + 1.0,
+                            m_adv,
+                            (clipped_row.height - 2.0).max(1.0),
+                        ),
                         text_clip,
                     ) {
                         self.quads.push(QuadInstance::solid(
@@ -337,11 +349,8 @@ impl SceneBuilder {
                 }
 
                 if has_replace && pen_x < row_geom.text_limit_x {
-                    let arrow_adv = text.shape_into(
-                        " → ",
-                        FontStyleKey::default(),
-                        &mut self.shaped_scratch,
-                    );
+                    let arrow_adv =
+                        text.shape_into(" → ", FontStyleKey::default(), &mut self.shaped_scratch);
                     self.emit_shaped_glyphs(
                         pen_x,
                         baseline_y,

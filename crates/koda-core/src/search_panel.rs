@@ -12,9 +12,7 @@ use compact_str::CompactString;
 
 use crate::arena::{ArenaKey, DocumentId};
 use crate::overlay::MiniInput;
-use crate::search_protocol::{
-    FileFingerprint, SearchFileBatch, SearchFileFlags, SearchMatchFlags,
-};
+use crate::search_protocol::{FileFingerprint, SearchFileBatch, SearchFileFlags, SearchMatchFlags};
 use crate::view::VerticalScroll;
 
 /// Largura máxima em bytes dos previews armazenados em `preview_arena`.
@@ -432,7 +430,8 @@ impl WorkspaceSearchState {
             let raw_path_bytes = bf.full_path.as_bytes();
             let capped_len = raw_path_bytes.len().min(u16::MAX as usize);
             let valid_len = floor_char_boundary_bytes(raw_path_bytes, capped_len);
-            self.path_arena.extend_from_slice(&raw_path_bytes[..valid_len]);
+            self.path_arena
+                .extend_from_slice(&raw_path_bytes[..valid_len]);
             let path_len = valid_len as u16;
             let display_prefix_len = (bf.display_prefix_len as usize).min(valid_len) as u16;
 
@@ -448,7 +447,8 @@ impl WorkspaceSearchState {
                 let preview_len = p_valid as u16;
                 let p_start = (bm.preview_match_start as usize).min(p_valid) as u16;
                 let p_len = (bm.preview_match_len as usize)
-                    .min(p_valid.saturating_sub(p_start as usize)) as u16;
+                    .min(p_valid.saturating_sub(p_start as usize))
+                    as u16;
 
                 self.matches.push(SearchMatchRow {
                     byte_start: bm.byte_start,
@@ -532,7 +532,9 @@ impl WorkspaceSearchState {
 
     /// Reconstrói `visible_rows` in-place preservando a capacidade já alocada.
     pub fn rebuild_visible_rows(&mut self) {
-        let prev_selected = self.selected_row.and_then(|i| self.visible_rows.get(i).copied());
+        let prev_selected = self
+            .selected_row
+            .and_then(|i| self.visible_rows.get(i).copied());
         self.visible_rows.clear();
         for (file_idx, group) in self.files.iter().enumerate() {
             let f_idx = file_idx as u32;
@@ -583,7 +585,9 @@ impl WorkspaceSearchState {
         };
         let target_select = !group.is_all_selected();
         let start = group.first_match as usize;
-        let end = start.saturating_add(group.match_count as usize).min(self.matches.len());
+        let end = start
+            .saturating_add(group.match_count as usize)
+            .min(self.matches.len());
         let mut selected = 0u32;
         for row in &mut self.matches[start..end] {
             let was = row.is_selected();
@@ -620,7 +624,10 @@ impl WorkspaceSearchState {
         } else {
             self.total_selected_matches = self.total_selected_matches.saturating_add(1);
             if let Some(group) = self.files.get_mut(file_idx) {
-                group.selected_count = group.selected_count.saturating_add(1).min(group.match_count);
+                group.selected_count = group
+                    .selected_count
+                    .saturating_add(1)
+                    .min(group.match_count);
             }
         }
         true
@@ -645,7 +652,9 @@ impl WorkspaceSearchState {
             return "";
         };
         let start = group.path_offset as usize;
-        let end = start.saturating_add(group.path_len as usize).min(self.path_arena.len());
+        let end = start
+            .saturating_add(group.path_len as usize)
+            .min(self.path_arena.len());
         core::str::from_utf8(&self.path_arena[start..end]).unwrap_or("")
     }
 
@@ -676,7 +685,9 @@ impl WorkspaceSearchState {
             return "";
         };
         let start = m.preview_offset as usize;
-        let end = start.saturating_add(m.preview_len as usize).min(self.preview_arena.len());
+        let end = start
+            .saturating_add(m.preview_len as usize)
+            .min(self.preview_arena.len());
         core::str::from_utf8(&self.preview_arena[start..end]).unwrap_or("")
     }
 
@@ -927,7 +938,8 @@ impl WorkspaceSearchState {
         let mut remaining_selected = 0u32;
         for row in &mut self.matches[start..end] {
             if row.is_selected() {
-                row.flags.remove(SearchMatchFlags::SELECTED | SearchMatchFlags::STALE);
+                row.flags
+                    .remove(SearchMatchFlags::SELECTED | SearchMatchFlags::STALE);
                 row.flags.insert(SearchMatchFlags::REPLACED);
                 unselected += 1;
             } else if row.flags.contains(SearchMatchFlags::SELECTED) {

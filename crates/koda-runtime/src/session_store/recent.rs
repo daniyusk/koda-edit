@@ -82,7 +82,8 @@ pub fn record_recent_workspace_file(
     })?;
 
     let cap = effective_cap(max_entries);
-    let canonical = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let normalized_target = normalize_workspace_key(&canonical);
 
     let mut entries = match load_recent_workspaces_file(toml_path, cap) {
@@ -149,7 +150,11 @@ pub fn prune_recent_workspaces_file(
         Err(err) => return Err(err),
     };
     let before = fresh.len();
-    fresh.retain(|entry| !dead_keys.iter().any(|k| k == &normalize_path_lossy(&entry.path)));
+    fresh.retain(|entry| {
+        !dead_keys
+            .iter()
+            .any(|k| k == &normalize_path_lossy(&entry.path))
+    });
     if fresh.len() != before {
         normalize_and_truncate(&mut fresh, cap);
         let rendered = format_recent_workspaces_toml(&fresh);
@@ -259,7 +264,11 @@ fn format_recent_workspaces_toml(entries: &[RecentWorkspaceEntry]) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "[[workspaces]]");
         let _ = writeln!(out, "path = \"{escaped}\"");
-        let _ = writeln!(out, "last_opened_unix_secs = {}", entry.last_opened_unix_secs);
+        let _ = writeln!(
+            out,
+            "last_opened_unix_secs = {}",
+            entry.last_opened_unix_secs
+        );
     }
     out
 }

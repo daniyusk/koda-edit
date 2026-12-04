@@ -137,11 +137,12 @@ fn build_open_doc_patch(
         return Ok(None);
     }
 
-    let spans = normalize_and_validate_spans(&target.spans).map_err(|msg| WorkspaceReplaceIssue {
-        file_idx: target.file_idx,
-        is_stale: true,
-        reason: msg,
-    })?;
+    let spans =
+        normalize_and_validate_spans(&target.spans).map_err(|msg| WorkspaceReplaceIssue {
+            file_idx: target.file_idx,
+            is_stale: true,
+            reason: msg,
+        })?;
 
     let buf = target.snapshot.buffer();
     let doc_len = buf.len();
@@ -218,11 +219,12 @@ fn replace_disk_file(
         return Ok(0);
     }
 
-    let spans = normalize_and_validate_spans(&target.spans).map_err(|msg| WorkspaceReplaceIssue {
-        file_idx: target.file_idx,
-        is_stale: true,
-        reason: msg,
-    })?;
+    let spans =
+        normalize_and_validate_spans(&target.spans).map_err(|msg| WorkspaceReplaceIssue {
+            file_idx: target.file_idx,
+            is_stale: true,
+            reason: msg,
+        })?;
 
     // Resolve symlinks antes de abrir para escrever via temporário no diretório do alvo real.
     let sym_meta = fs::symlink_metadata(&target.path).map_err(|err| WorkspaceReplaceIssue {
@@ -371,7 +373,11 @@ fn create_sibling_temp_file(real_target: &Path) -> io::Result<(PathBuf, File)> {
     for _ in 0..32 {
         let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".koda_rep_{pid}_{seq}.tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
             Ok(f) => return Ok((candidate, f)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),

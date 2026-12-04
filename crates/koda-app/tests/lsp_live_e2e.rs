@@ -119,7 +119,7 @@ fn pump_worker_events(
     let mut received_kinds = Vec::new();
     while let Some(ev) = pool.try_recv() {
         match ev {
-            WorkerEvent::FileLoaded { path, buffer } => {
+            WorkerEvent::FileLoaded { path, buffer, .. } => {
                 let effs = editor.dispatch(InputEvent::FileLoaded { path, buffer }, measurer);
                 forward_core_effects(pool, effs);
             }

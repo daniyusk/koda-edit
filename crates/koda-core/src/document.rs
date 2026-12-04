@@ -108,6 +108,23 @@ impl Tier2IndexingState {
     }
 }
 
+/// Limite máximo (`4 MiB`) para diff incremental Tier 1 com `imara-diff`.
+pub const TIER1_EXTERNAL_DIFF_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Limite máximo (`32 KiB`) de comprimento de linha lógica para diff incremental Tier 1.
+pub const TIER1_EXTERNAL_DIFF_MAX_LINE_BYTES: usize = 32 * 1024;
+
+/// Estado de conflito externo detectado entre o buffer em memória e o arquivo em disco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalConflict {
+    /// O arquivo em disco foi modificado externamente enquanto havia edições locais.
+    ModifiedOnDisk {
+        /// Fingerprint observado em disco no instante da detecção (`None` quando indisponível).
+        disk_fingerprint: Option<crate::FileFingerprint>,
+    },
+    /// O arquivo em disco foi removido ou renomeado externamente; documento foi forçado a sujo.
+    DeletedOnDisk,
+}
+
 /// Documento gerenciado pelo [`crate::Workspace`].
 #[derive(Debug)]
 pub struct Document {
@@ -134,6 +151,10 @@ pub struct Document {
     git_hunks: Option<GitHunkIndex>,
     inline_blame: Option<(u32, GitBlameInfo)>,
     wal_uuid: [u8; 16],
+    disk_fingerprint: Option<crate::FileFingerprint>,
+    external_conflict: Option<ExternalConflict>,
+    read_only: bool,
+    display_title: Option<CompactString>,
 }
 
 impl Document {
@@ -175,6 +196,10 @@ impl Document {
             git_hunks: None,
             inline_blame: None,
             wal_uuid: next_wal_uuid(),
+            disk_fingerprint: None,
+            external_conflict: None,
+            read_only: false,
+            display_title: None,
         }
     }
 
@@ -254,16 +279,13 @@ impl Document {
             } else {
                 &f.placeholder
             };
-            if self
-                .folds
-                .restore_manual_fold(
-                    &self.buffer,
-                    &mut self.marks,
-                    ByteOffset(start)..ByteOffset(end),
-                    placeholder,
-                    FoldOrigin::User,
-                )
-            {
+            if self.folds.restore_manual_fold(
+                &self.buffer,
+                &mut self.marks,
+                ByteOffset(start)..ByteOffset(end),
+                placeholder,
+                FoldOrigin::User,
+            ) {
                 any_inserted = true;
             }
         }
@@ -965,6 +987,17 @@ impl Document {
     /// (`self.revision > saved_rev`), os `ChangeSet`s intermediários são reaplicados
     /// diretamente sobre `G+1`, mantendo no máximo `1` geração pré-save viva no [`History`].
     pub fn apply_save_completed(&mut self, saved_rev: u64, rebound_buffer: Option<TextBuffer>) {
+        self.apply_save_completed_with_fingerprint(saved_rev, rebound_buffer, None);
+    }
+
+    /// Versão estendida de [`Self::apply_save_completed`] que atualiza atomicamente o
+    /// [`crate::FileFingerprint`] em disco, evitando falsos positivos no próprio `Ctrl+S`.
+    pub fn apply_save_completed_with_fingerprint(
+        &mut self,
+        saved_rev: u64,
+        rebound_buffer: Option<TextBuffer>,
+        disk_fingerprint: Option<crate::FileFingerprint>,
+    ) {
         let saved_hist_rev = self
             .pending_saves
             .iter()
@@ -1008,19 +1041,36 @@ impl Document {
             }
         }
 
+        if let Some(fp) = disk_fingerprint {
+            self.disk_fingerprint = Some(fp);
+        }
+
         if self.revision == saved_rev {
             self.saved_history_rev = Some(self.history.current_revision());
             self.modified = false;
+            self.external_conflict = None;
             self.history.break_coalesce();
         } else if let Some(from_hrev) = saved_hist_rev {
             self.saved_history_rev = Some(from_hrev);
             self.refresh_modified_from_history();
+            if !self.modified {
+                self.external_conflict = None;
+            }
         }
     }
 
     /// Substitui o conteúdo do documento a partir de um novo [`TextBuffer`]
     /// recarregado do disco, reiniciando o histórico e incrementando `revision` e `lsp_version`.
     pub fn reload_from_buffer(&mut self, buffer: TextBuffer) {
+        self.reload_from_buffer_with_fingerprint(buffer, None);
+    }
+
+    /// Recarrega conteúdo completo (ex.: arquivo grande / Tier 2) registrando novo [`crate::FileFingerprint`].
+    pub fn reload_from_buffer_with_fingerprint(
+        &mut self,
+        buffer: TextBuffer,
+        fingerprint: Option<crate::FileFingerprint>,
+    ) {
         self.line_ending = detect_line_ending(&buffer);
         self.indexing_state = Tier2IndexingState::from_buffer(&buffer);
         self.buffer = buffer;
@@ -1039,6 +1089,118 @@ impl Document {
         self.modified = false;
         self.git_hunks = None;
         self.inline_blame = None;
+        self.disk_fingerprint = fingerprint;
+        self.external_conflict = None;
+    }
+
+    /// Aplica recarga incremental via `imara-diff` preservando [`History`], [`MarkTree`],
+    /// seleções e scroll, marcando o estado resultante como sincronizado com o disco.
+    pub fn apply_external_diff_reload(
+        &mut self,
+        changeset: &ChangeSet,
+        selection: &mut SelectionSet,
+        fingerprint: crate::FileFingerprint,
+        new_line_ending: Option<LineEnding>,
+    ) -> Result<BulkApplyResult, EditError> {
+        let result = if !changeset.is_identity() {
+            self.history.break_coalesce();
+            self.apply_bulk_changeset(changeset, selection)?
+        } else {
+            BulkApplyResult {
+                edit_span: None,
+                hunks_applied: 0,
+                revision: None,
+            }
+        };
+        if let Some(le) = new_line_ending {
+            self.line_ending = le;
+        }
+        self.disk_fingerprint = Some(fingerprint);
+        self.external_conflict = None;
+        self.saved_history_rev = Some(self.history.current_revision());
+        self.refresh_modified_from_history();
+        self.history.break_coalesce();
+        Ok(result)
+    }
+
+    /// Último [`crate::FileFingerprint`] conhecido correspondente ao estado em disco.
+    #[inline]
+    pub const fn disk_fingerprint(&self) -> Option<crate::FileFingerprint> {
+        self.disk_fingerprint
+    }
+
+    /// Atualiza o [`crate::FileFingerprint`] conhecido em disco.
+    #[inline]
+    pub fn set_disk_fingerprint(&mut self, fingerprint: Option<crate::FileFingerprint>) {
+        self.disk_fingerprint = fingerprint;
+    }
+
+    /// Estado atual de conflito externo em disco deste documento.
+    #[inline]
+    pub const fn external_conflict(&self) -> Option<ExternalConflict> {
+        self.external_conflict
+    }
+
+    /// Define ou limpa o estado de conflito externo em disco.
+    #[inline]
+    pub fn set_external_conflict(&mut self, conflict: Option<ExternalConflict>) {
+        self.external_conflict = conflict;
+    }
+
+    /// Dispensa o aviso de conflito externo mantendo o conteúdo local (`Keep Local`).
+    ///
+    /// Quando havia um `disk_fingerprint` associado a `ModifiedOnDisk`, promove-o para o
+    /// baseline conhecido evitando novos alertas para a mesma revisão em disco.
+    pub fn clear_external_conflict(&mut self) {
+        if let Some(ExternalConflict::ModifiedOnDisk {
+            disk_fingerprint: Some(fp),
+        }) = self.external_conflict
+        {
+            self.disk_fingerprint = Some(fp);
+        }
+        self.external_conflict = None;
+    }
+
+    /// Marca remoção externa em disco (`ExternalConflict::DeletedOnDisk`) e força `is_dirty = true`.
+    pub fn mark_deleted_on_disk(&mut self) {
+        self.external_conflict = Some(ExternalConflict::DeletedOnDisk);
+        self.saved_history_rev = None;
+        self.modified = true;
+    }
+
+    /// Indica se este documento está bloqueado para edições (ex.: aba read-only `[Diff: ...]`).
+    #[inline]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Define se este documento opera em modo somente-leitura.
+    #[inline]
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    /// Título explícito opcional exibido quando o buffer não possui caminho em disco.
+    #[inline]
+    pub fn display_title(&self) -> Option<&str> {
+        self.display_title.as_deref()
+    }
+
+    /// Define um título explícito para buffers virtuais (`[Diff: ...]`, `[stdin]`).
+    #[inline]
+    pub fn set_display_title(&mut self, title: Option<CompactString>) {
+        self.display_title = title;
+    }
+
+    /// Indica se o documento é elegível para diff incremental Tier 1 via `imara-diff`
+    /// (`<= 4 MiB` total e maior linha `<= 32 KiB`, fora de Tier 2).
+    #[inline]
+    #[must_use]
+    pub fn is_tier1_diff_eligible(&self) -> bool {
+        let s = self.buffer.summary();
+        !self.buffer.is_tier2()
+            && s.bytes <= TIER1_EXTERNAL_DIFF_MAX_BYTES
+            && (s.longest_row_bytes as usize) <= TIER1_EXTERNAL_DIFF_MAX_LINE_BYTES
     }
 
     /// Aplica um [`ChangeSet`] em lote (`Replace All`) em passagem única atômica
@@ -1145,7 +1307,9 @@ impl Document {
     pub fn display_name_cow(&self) -> std::borrow::Cow<'_, str> {
         match self.path.as_deref().and_then(Path::file_name) {
             Some(name) => name.to_string_lossy(),
-            None => std::borrow::Cow::Borrowed("[untitled]"),
+            None => {
+                std::borrow::Cow::Borrowed(self.display_title.as_deref().unwrap_or("[untitled]"))
+            }
         }
     }
 

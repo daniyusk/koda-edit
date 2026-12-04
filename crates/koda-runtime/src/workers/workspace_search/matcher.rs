@@ -20,7 +20,11 @@ pub(super) enum CompiledMatcher {
 }
 
 impl CompiledMatcher {
-    pub(super) fn compile(query: &str, case_sensitive: bool, use_regex: bool) -> Result<Self, String> {
+    pub(super) fn compile(
+        query: &str,
+        case_sensitive: bool,
+        use_regex: bool,
+    ) -> Result<Self, String> {
         if !use_regex && case_sensitive {
             return Ok(Self::LiteralCaseSensitive(Arc::new(
                 Finder::new(query.as_bytes()).into_owned(),
@@ -70,11 +74,11 @@ impl CompiledMatcher {
 
 pub(super) struct OpenCanonicalSet {
     pub(super) paths: HashSet<PathBuf>,
-    pub(super) dev_inos: HashSet<(u64, u64)>,
+    pub(super) dev_inos: HashSet<(u64, [u8; 16])>,
 }
 
 impl OpenCanonicalSet {
-    pub(super) fn contains_path(&self, path: &Path, dev_ino: Option<(u64, u64)>) -> bool {
+    pub(super) fn contains_path(&self, path: &Path, dev_ino: Option<(u64, [u8; 16])>) -> bool {
         if let Some(di) = dev_ino
             && self.dev_inos.contains(&di)
         {
@@ -102,10 +106,7 @@ impl GlobFilter {
 
     pub(super) fn matches(&self, rel_path: &Path, full_path: &Path) -> bool {
         let rel_norm = to_slash_string(rel_path);
-        let file_name = full_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let file_name = full_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if let Some(ref exc) = self.exclude
             && (exc.is_match(&rel_norm) || (!file_name.is_empty() && exc.is_match(file_name)))
         {

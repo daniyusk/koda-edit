@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use koda_text::{ByteOffset, TextMeasurer, VisualSpanKind};
 
-use crate::arena::{BspNodeId, PaneId, TermId, ViewId};
+use crate::arena::{BspNodeId, DocumentId, PaneId, TermId, ViewId};
 use crate::overlay::FindField;
 use crate::render_frame::Rect;
 use crate::search_panel::SearchPanelField;
@@ -245,6 +245,20 @@ pub enum HitTarget {
     TabBar {
         /// Painel folha dono da barra.
         pane_id: PaneId,
+    },
+    /// Barra de aviso não bloqueante de conflito externo em disco no topo do painel.
+    PaneConflictBanner {
+        /// Painel que exibe o banner.
+        pane_id: PaneId,
+    },
+    /// Botão interativo do banner não bloqueante de conflito externo (`Reload` / `Keep` / `View Diff`).
+    PaneConflictButton {
+        /// Painel clicado.
+        pane_id: PaneId,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Ação do botão clicado.
+        action: crate::render_frame::ConflictBannerAction,
     },
     /// Divisor entre sub-árvores BSP.
     PaneDivider {

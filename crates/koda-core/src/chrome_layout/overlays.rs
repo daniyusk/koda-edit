@@ -351,7 +351,12 @@ pub fn compute_dirty_confirm_overlay_geometry(
         .round();
     let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
-    let title_rect = Rect::new(panel_x + pad, panel_y + pad, (panel_w - pad * 2.0).max(1.0), lh);
+    let title_rect = Rect::new(
+        panel_x + pad,
+        panel_y + pad,
+        (panel_w - pad * 2.0).max(1.0),
+        lh,
+    );
     let message_rect = Rect::new(
         panel_x + pad,
         title_rect.bottom() + title_gap,
@@ -432,7 +437,10 @@ pub fn compute_path_picker_overlay_geometry(
 
     let (w_margin, w_min, w_max) = metrics.picker_panel_w;
     let panel_w = (workspace_rect.width - w_margin)
-        .clamp(w_min, w_max.max(if metrics.cell_mode { 76.0 } else { 700.0 }))
+        .clamp(
+            w_min,
+            w_max.max(if metrics.cell_mode { 76.0 } else { 700.0 }),
+        )
         .min(workspace_rect.width)
         .round();
 
@@ -456,7 +464,12 @@ pub fn compute_path_picker_overlay_geometry(
         .round();
     let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
-    let title_rect = Rect::new(panel_x + pad, panel_y + pad, (panel_w - pad * 2.0).max(1.0), lh);
+    let title_rect = Rect::new(
+        panel_x + pad,
+        panel_y + pad,
+        (panel_w - pad * 2.0).max(1.0),
+        lh,
+    );
     let input_y = title_rect.bottom() + title_gap;
     let input_box = Rect::new(
         panel_x + pad,
@@ -468,7 +481,9 @@ pub fn compute_path_picker_overlay_geometry(
     let status_rect = Rect::new(
         input_box.right() + metrics.picker_header_gap,
         input_y,
-        metrics.picker_status_w.min((bounds.right() - pad - input_box.right()).max(0.0)),
+        metrics
+            .picker_status_w
+            .min((bounds.right() - pad - input_box.right()).max(0.0)),
         input_h,
     );
     let error_rect = has_error.then(|| {

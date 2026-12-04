@@ -5,8 +5,7 @@ use super::codec::{
     TAB_FLAG_PINNED, sanitize_f32, write_str_u16, write_str_u32,
 };
 use super::{
-    SessionBspNode, SessionFold, SessionLayout, SessionSelectionRange, SessionSplitAxis,
-    SessionTab,
+    SessionBspNode, SessionFold, SessionLayout, SessionSelectionRange, SessionSplitAxis, SessionTab,
 };
 
 const MAX_BSP_DEPTH: usize = 64;
@@ -35,7 +34,9 @@ fn encode_bsp_node(
     out: &mut Vec<u8>,
 ) -> Result<(), SessionCodecError> {
     if depth >= MAX_BSP_DEPTH {
-        return Err(SessionCodecError::CorruptPayload("BSP depth limit exceeded"));
+        return Err(SessionCodecError::CorruptPayload(
+            "BSP depth limit exceeded",
+        ));
     }
     match node {
         SessionBspNode::Leaf {
@@ -91,7 +92,9 @@ pub(super) fn decode_layout_block(block: &[u8]) -> Result<SessionLayout, Session
 
 fn decode_bsp_node(r: &mut Reader<'_>, depth: usize) -> Result<SessionBspNode, SessionCodecError> {
     if depth >= MAX_BSP_DEPTH {
-        return Err(SessionCodecError::CorruptPayload("BSP depth limit exceeded"));
+        return Err(SessionCodecError::CorruptPayload(
+            "BSP depth limit exceeded",
+        ));
     }
     match r.read_u8()? {
         0 => {
@@ -160,7 +163,11 @@ fn encode_single_tab(tab: &SessionTab, out: &mut Vec<u8>) -> Result<(), SessionC
     }
 
     out.extend_from_slice(&tab.anchor_row.to_le_bytes());
-    out.extend_from_slice(&sanitize_f32(tab.subpixel_offset_px, 0.0).max(0.0).to_le_bytes());
+    out.extend_from_slice(
+        &sanitize_f32(tab.subpixel_offset_px, 0.0)
+            .max(0.0)
+            .to_le_bytes(),
+    );
     out.extend_from_slice(&sanitize_f32(tab.scroll_x, 0.0).max(0.0).to_le_bytes());
 
     let primary_idx = if tab.selections.is_empty() {
@@ -224,7 +231,9 @@ fn decode_single_tab(r: &mut Reader<'_>) -> Result<SessionTab, SessionCodecError
     let primary_selection_idx = r.read_u32()?;
     let sel_count = r.read_u32()? as usize;
     if sel_count > MAX_SELECTIONS_PER_TAB {
-        return Err(SessionCodecError::CorruptPayload("excessive selection count"));
+        return Err(SessionCodecError::CorruptPayload(
+            "excessive selection count",
+        ));
     }
     if sel_count > 0 && primary_selection_idx as usize >= sel_count {
         return Err(SessionCodecError::CorruptPayload(

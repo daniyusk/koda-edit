@@ -170,7 +170,11 @@ impl fmt::Display for SessionStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => {
-                write!(f, "session store I/O error at '{}': {source}", path.display())
+                write!(
+                    f,
+                    "session store I/O error at '{}': {source}",
+                    path.display()
+                )
             }
             Self::Codec { path, source } => {
                 write!(f, "session codec error at '{}': {source}", path.display())

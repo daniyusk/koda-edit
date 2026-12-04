@@ -548,8 +548,7 @@ impl WalEngine {
         if !wal_path.exists() {
             return Ok(WalRecoveryOutcome::NotFound);
         }
-        let (outcome, tail_info) =
-            recover_wal_detailed(&wal_path, None, self.key_store.as_ref())?;
+        let (outcome, tail_info) = recover_wal_detailed(&wal_path, None, self.key_store.as_ref())?;
         if matches!(outcome, WalRecoveryOutcome::Recovered { .. })
             && let Some(info) = tail_info
             && info.mode == self.mode

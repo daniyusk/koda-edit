@@ -765,7 +765,9 @@ impl WorkspaceSearchPanelFrame {
     #[must_use]
     pub fn row_text(&self, row: &WorkspaceSearchRowVisual) -> &str {
         let start = row.text_range.0 as usize;
-        let end = start.saturating_add(row.text_range.1 as usize).min(self.text_arena.len());
+        let end = start
+            .saturating_add(row.text_range.1 as usize)
+            .min(self.text_arena.len());
         self.text_arena.get(start..end).unwrap_or("")
     }
 
@@ -910,8 +912,74 @@ pub struct PaneRenderFrame {
     pub cursors: Vec<CursorVisual>,
     /// Composição IME ativa neste painel, quando presente.
     pub ime_preedit: Option<ImePreeditVisual>,
+    /// Banner não bloqueante de conflito externo em disco no topo do painel, quando ativo.
+    pub conflict_banner: Option<PaneConflictBannerFrame>,
     /// Barra de rolagem vertical do painel, quando habilitada.
     pub scrollbar_v: Option<ScrollbarVisual>,
+}
+
+/// Ação de botão no banner não bloqueante de conflito externo em disco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConflictBannerAction {
+    /// Recarregar conteúdo do disco via `ChangeSet` reversível no topo do `History`.
+    ReloadFromDisk,
+    /// Manter alterações locais e dispensar o aviso.
+    KeepLocal,
+    /// Abrir aba somente-leitura com diff unificado `imara-diff`.
+    ViewDiff,
+}
+
+impl ConflictBannerAction {
+    /// Rótulo curto exibido no botão do banner.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReloadFromDisk => "Reload from Disk",
+            Self::KeepLocal => "Keep Local",
+            Self::ViewDiff => "View Diff",
+        }
+    }
+}
+
+/// Botão clicável dentro de [`PaneConflictBannerFrame`] (sem alocações na heap).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConflictBannerButtonVisual {
+    /// Ação executada ao clicar neste botão.
+    pub action: ConflictBannerAction,
+    /// Retângulo delimitador do botão em pixels/células.
+    pub rect: Rect,
+    /// Texto curto do botão.
+    pub label: &'static str,
+    /// Cor de fundo do botão.
+    pub bg: Rgba8,
+    /// Cor da borda do botão.
+    pub border_color: Rgba8,
+    /// Cor do texto do botão.
+    pub fg: Rgba8,
+}
+
+/// Banner não bloqueante no topo do `Pane` para resolução de conflito externo em disco.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneConflictBannerFrame {
+    /// Documento associado ao banner.
+    pub doc_id: DocumentId,
+    /// Retângulo completo da barra de aviso.
+    pub bounds: Rect,
+    /// Retângulo da mensagem informativa à esquerda.
+    pub message_rect: Rect,
+    /// Texto curto descritivo estático (zero alocações).
+    pub message: &'static str,
+    /// Cor de fundo da faixa de aviso.
+    pub bg: Rgba8,
+    /// Cor da borda inferior separadora.
+    pub border_color: Rgba8,
+    /// Cor do texto da mensagem.
+    pub fg: Rgba8,
+    /// Botões visíveis à direita (`0..button_count as usize`).
+    pub buttons: [ConflictBannerButtonVisual; 3],
+    /// Quantidade de botões ativos em `buttons` (`1..=3`).
+    pub button_count: u8,
 }
 
 /// Quadro semântico da barra de status na base do viewport.

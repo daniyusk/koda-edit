@@ -78,8 +78,14 @@ fn sample_session() -> SessionRecord {
                 scroll_x: 16.0,
                 primary_selection_idx: 1,
                 selections: vec![
-                    SessionSelectionRange { anchor: 10, head: 10 },
-                    SessionSelectionRange { anchor: 42, head: 58 },
+                    SessionSelectionRange {
+                        anchor: 10,
+                        head: 10,
+                    },
+                    SessionSelectionRange {
+                        anchor: 42,
+                        head: 58,
+                    },
                 ],
                 folds: vec![SessionFold {
                     start: 100,
@@ -171,7 +177,10 @@ fn blake3_detects_bitflip_and_truncation_before_decoding() {
         decode_session(truncated),
         Err(SessionCodecError::LengthMismatch { .. })
     ));
-    assert_eq!(decode_session(&encoded[..12]), Err(SessionCodecError::TooShort));
+    assert_eq!(
+        decode_session(&encoded[..12]),
+        Err(SessionCodecError::TooShort)
+    );
 }
 
 #[test]
@@ -210,7 +219,11 @@ fn unknown_future_tlv_tags_are_skipped_without_failing() {
 fn find_history_respects_privacy_flag_line_and_count_limits() {
     let mut record = sample_session();
     let too_many_searches: Vec<String> = (0..45).map(|i| format!("term_{i}")).collect();
-    let mut searches = vec!["multi\nline".to_owned(), "x".repeat(257), "cr\rterm".to_owned()];
+    let mut searches = vec![
+        "multi\nline".to_owned(),
+        "x".repeat(257),
+        "cr\rterm".to_owned(),
+    ];
     searches.extend(too_many_searches);
     let replaces: Vec<String> = (0..25).map(|i| format!("rep_{i}")).collect();
 
@@ -242,10 +255,11 @@ fn find_history_respects_privacy_flag_line_and_count_limits() {
     let hist = decoded.find_history.expect("find history present");
     assert_eq!(hist.search_terms.len(), MAX_FIND_HISTORY_TERMS);
     assert_eq!(hist.replace_terms.len(), MAX_REPLACE_HISTORY_TERMS);
-    assert!(hist
-        .search_terms
-        .iter()
-        .all(|t| t.len() <= MAX_HISTORY_TERM_BYTES && !t.contains(['\n', '\r'])));
+    assert!(
+        hist.search_terms
+            .iter()
+            .all(|t| t.len() <= MAX_HISTORY_TERM_BYTES && !t.contains(['\n', '\r']))
+    );
     assert_eq!(hist.search_terms[0], "term_0");
 }
 
@@ -439,16 +453,15 @@ fn ephemeral_mode_never_reads_or_creates_any_state_files() {
     assert!(res.lock_guard.is_none());
     assert!(res.record.is_none());
     assert!(
-        !eph
-            .save_workspace_session(
-                &ws_dir,
-                &sample_session(),
-                SessionWriteOptions {
-                    persist_search_history: true,
-                },
-                true,
-            )
-            .expect("ephemeral save returns false")
+        !eph.save_workspace_session(
+            &ws_dir,
+            &sample_session(),
+            SessionWriteOptions {
+                persist_search_history: true,
+            },
+            true,
+        )
+        .expect("ephemeral save returns false")
     );
     assert!(
         eph.record_recent_workspace(&ws_dir, 20)

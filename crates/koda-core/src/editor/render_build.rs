@@ -11,12 +11,13 @@ use koda_text::{
     VisualSpan, VisualSpanKind, WrapMode,
 };
 
-use crate::arena::{ArenaKey, PaneId, TermId, ViewId};
+use crate::arena::{ArenaKey, DocumentId, PaneId, TermId, ViewId};
 use crate::chrome_layout::{
-    ChromeMetrics, compute_card_bounds, compute_completion_bounds, compute_find_overlay_geometry,
-    compute_pane_sub_rects, compute_picker_overlay_geometry, compute_rename_bounds,
-    compute_sidebar_chrome, compute_sidebar_row_geometry, compute_tab_slot,
-    split_bottom_dock_rects, split_pane_tab_bar_rect, split_workspace_and_status_rects,
+    ChromeMetrics, compute_card_bounds, compute_completion_bounds,
+    compute_conflict_banner_geometry, compute_find_overlay_geometry, compute_pane_sub_rects,
+    compute_picker_overlay_geometry, compute_rename_bounds, compute_sidebar_chrome,
+    compute_sidebar_row_geometry, compute_tab_slot, split_bottom_dock_rects,
+    split_pane_conflict_banner_rect, split_pane_tab_bar_rect, split_workspace_and_status_rects,
 };
 use crate::completion::MAX_COMPLETION_VISIBLE_ROWS;
 use crate::git::{
@@ -32,10 +33,10 @@ use crate::render_frame::{
     BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, CursorVisual,
     DiagnosticUndercurlRect, FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind,
     GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, Rect,
-    RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual, SearchHighlightRect,
-    SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame,
-    TabBarFrame, TabItemVisual, TermPaneRenderFrame, WorkspaceSearchButtonVisual,
+    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame,
+    PickerItemVisual, Rect, RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual,
+    SearchHighlightRect, SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame,
+    StatusBarFrame, TabBarFrame, TabItemVisual, TermPaneRenderFrame, WorkspaceSearchButtonVisual,
 };
 use crate::syntax::{HighlightSpan, SyntaxHighlighter};
 use crate::terminal::{TerminalCursorShape, TerminalHoverLink};
@@ -208,7 +209,9 @@ impl EditorCore {
         out.bottom_dock = if let (Some(bd_rect), Some(bd_div_rect)) =
             (bottom_dock_rect, bottom_dock_divider_rect)
         {
-            self.input.hit_layout_mut().set_bottom_dock_bounds(Some(bd_rect));
+            self.input
+                .hit_layout_mut()
+                .set_bottom_dock_bounds(Some(bd_rect));
             let right_x = sidebar_divider_rect.map_or(workspace_rect.x, |r| r.right());
             let area_bounds = Rect::new(
                 right_x,
@@ -250,8 +253,14 @@ impl EditorCore {
         let view_id = layout.view_id()?;
         let (_, content_rect) = split_pane_tab_bar_rect(&metrics, layout.rect);
         let doc_id = self.workspace.view(view_id)?.doc_id();
-        let total_lines = self.workspace.document(doc_id)?.buffer().line_count();
-        let (_, text_rect, _) = compute_pane_sub_rects(&metrics, content_rect, total_lines);
+        let doc = self.workspace.document(doc_id)?;
+        let total_lines = doc.buffer().line_count();
+        let (_, body_rect) = split_pane_conflict_banner_rect(
+            &metrics,
+            content_rect,
+            doc.external_conflict().is_some(),
+        );
+        let (_, text_rect, _) = compute_pane_sub_rects(&metrics, body_rect, total_lines);
 
         let lh = metrics.line_height;
         let cursor_w = metrics.cursor_width;
@@ -389,13 +398,19 @@ impl EditorCore {
     ) -> Option<(PaneRenderFrame, Point)> {
         let view_id = layout.view_id()?;
         let doc_id = self.workspace.view(view_id)?.doc_id();
-        let (doc_rev, total_logical_lines) = {
+        let (doc_rev, total_logical_lines, conflict) = {
             let doc = self.workspace.document_mut(doc_id)?;
             doc.ensure_fold_candidates();
-            (doc.revision(), doc.buffer().line_count())
+            (
+                doc.revision(),
+                doc.buffer().line_count(),
+                doc.external_conflict(),
+            )
         };
+        let (banner_rect_opt, body_rect) =
+            split_pane_conflict_banner_rect(metrics, content_rect, conflict.is_some());
         let (gutter_rect, text_rect, scrollbar_track) =
-            compute_pane_sub_rects(metrics, content_rect, total_logical_lines);
+            compute_pane_sub_rects(metrics, body_rect, total_logical_lines);
         let lh = metrics.line_height;
         let cursor_w = metrics.cursor_width;
         let theme = self.session.theme();
@@ -941,9 +956,91 @@ impl EditorCore {
         pane_frame.gutter_active_fg = gutter_active_fg;
         pane_frame.active_line_bg = active_line_bg;
         pane_frame.total_logical_lines = total_logical_lines;
+        pane_frame.conflict_banner = banner_rect_opt.and_then(|banner_rect| {
+            conflict.map(|c| {
+                self.build_pane_conflict_banner_frame(
+                    metrics,
+                    layout.pane_id,
+                    doc_id,
+                    c,
+                    banner_rect,
+                )
+            })
+        });
         pane_frame.scrollbar_v = scrollbar_v;
 
         Some((pane_frame, primary_point))
+    }
+
+    fn build_pane_conflict_banner_frame(
+        &mut self,
+        metrics: &ChromeMetrics,
+        pane_id: PaneId,
+        doc_id: DocumentId,
+        conflict: crate::document::ExternalConflict,
+        banner_rect: Rect,
+    ) -> PaneConflictBannerFrame {
+        use crate::document::ExternalConflict;
+        use crate::render_frame::{ConflictBannerAction, ConflictBannerButtonVisual};
+
+        let is_deleted = matches!(conflict, ExternalConflict::DeletedOnDisk);
+        let geom = compute_conflict_banner_geometry(metrics, banner_rect, is_deleted);
+        let (bg, border_color, fg, btn_bg, btn_border) = self.conflict_banner_palette(is_deleted);
+
+        let hit_layout = self.input.hit_layout_mut();
+        hit_layout.push_tab(banner_rect, HitTarget::PaneConflictBanner { pane_id });
+
+        let placeholder_btn = ConflictBannerButtonVisual {
+            action: ConflictBannerAction::KeepLocal,
+            rect: Rect::ZERO,
+            label: ConflictBannerAction::KeepLocal.label(),
+            bg: btn_bg,
+            border_color: btn_border,
+            fg,
+        };
+        let mut buttons = [placeholder_btn; 3];
+        let count = usize::from(geom.button_count).min(3);
+        for (i, &(action, rect)) in geom.buttons.iter().take(count).enumerate() {
+            let btn_bdr = if matches!(action, ConflictBannerAction::ReloadFromDisk) {
+                border_color
+            } else {
+                btn_border
+            };
+            hit_layout.push_tab(
+                rect,
+                HitTarget::PaneConflictButton {
+                    pane_id,
+                    doc_id,
+                    action,
+                },
+            );
+            buttons[i] = ConflictBannerButtonVisual {
+                action,
+                rect,
+                label: action.label(),
+                bg: btn_bg,
+                border_color: btn_bdr,
+                fg,
+            };
+        }
+
+        let message = if is_deleted {
+            "File deleted on disk"
+        } else {
+            "File modified externally on disk"
+        };
+
+        PaneConflictBannerFrame {
+            doc_id,
+            bounds: geom.bounds,
+            message_rect: geom.message_rect,
+            message,
+            bg,
+            border_color,
+            fg,
+            buttons,
+            button_count: geom.button_count,
+        }
     }
 
     fn build_overlays_into(
@@ -970,8 +1067,7 @@ impl EditorCore {
             overlays.push(prompt_overlay);
         }
 
-        if let Some(pp_overlay) =
-            self.build_path_picker_overlay(metrics, workspace_rect, measurer)
+        if let Some(pp_overlay) = self.build_path_picker_overlay(metrics, workspace_rect, measurer)
         {
             overlays.push(pp_overlay);
         }
@@ -1332,7 +1428,9 @@ impl EditorCore {
     ) -> SidebarFrame {
         let mode = self.dock.sidebar_dock().mode;
         if mode == SidebarMode::Search {
-            self.input.hit_layout_mut().set_sidebar_bounds(Some(sidebar_rect));
+            self.input
+                .hit_layout_mut()
+                .set_sidebar_bounds(Some(sidebar_rect));
             self.input
                 .hit_layout_mut()
                 .push_sidebar_divider(divider_rect, workspace_bounds);
@@ -1377,7 +1475,8 @@ impl EditorCore {
         } else {
             metrics.find_btn_w * 2.2
         };
-        let search_tab_rect = if sb_geom.header_rect.width >= search_btn_w + metrics.sidebar_pad_x * 2.0
+        let search_tab_rect = if sb_geom.header_rect.width
+            >= search_btn_w + metrics.sidebar_pad_x * 2.0
             && sb_geom.header_rect.height > 0.0
         {
             let pad = metrics.sidebar_pad_x;
@@ -1542,7 +1641,9 @@ impl EditorCore {
                 recycled.label.clear();
                 recycled.label.push_str(disp.label.as_str());
                 recycled.match_indices.clear();
-                recycled.match_indices.extend_from_slice(&disp.match_indices);
+                recycled
+                    .match_indices
+                    .extend_from_slice(&disp.match_indices);
                 recycled
             } else {
                 SidebarRowVisual {
@@ -2124,8 +2225,14 @@ impl EditorCore {
         let layout = layouts.into_iter().find(|l| l.view_id() == Some(view_id))?;
         let (_, content_rect) = split_pane_tab_bar_rect(metrics, layout.rect);
         let doc_id = workspace.view(view_id)?.doc_id();
-        let total_lines = workspace.document(doc_id)?.buffer().line_count();
-        let (_, text_rect, _) = compute_pane_sub_rects(metrics, content_rect, total_lines);
+        let doc = workspace.document(doc_id)?;
+        let total_lines = doc.buffer().line_count();
+        let (_, body_rect) = split_pane_conflict_banner_rect(
+            metrics,
+            content_rect,
+            doc.external_conflict().is_some(),
+        );
+        let (_, text_rect, _) = compute_pane_sub_rects(metrics, body_rect, total_lines);
         let lh = metrics.overlay_lh;
         let view = workspace.view_mut(view_id)?;
         let dp = view.buffer_to_display(anchor_offset, measurer).ok()?;
@@ -2527,7 +2634,9 @@ pub(crate) fn build_recycled_picker_item_visual(
             (_, None) => recycled.detail = None,
         }
         recycled.match_indices.clear();
-        recycled.match_indices.extend_from_slice(&item.match_indices);
+        recycled
+            .match_indices
+            .extend_from_slice(&item.match_indices);
         recycled.is_selected = is_selected;
         recycled.bg = is_selected.then_some(sel_bg);
         recycled.fg = fg;

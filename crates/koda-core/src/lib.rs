@@ -47,6 +47,11 @@ pub mod trust;
 pub mod view;
 pub mod workspace;
 
+pub use crate::session_types::{
+    DEFAULT_MAX_RECENT_WORKSPACES, MAX_FIND_HISTORY_TERMS, MAX_HISTORY_TERM_BYTES,
+    MAX_REPLACE_HISTORY_TERMS, RecentWorkspaceItem, SessionBspNodeData, SessionFindHistoryData,
+    SessionFoldData, SessionLayoutData, SessionSnapshotData, SessionTabData,
+};
 pub use action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey, PhysicalCode};
 pub use arena::{Arena, ArenaKey, BspNodeId, DocumentId, PaneId, TermId, ViewId};
 pub use cell::{CellFlags, CellStyle, OVERFLOW_LEN_SENTINEL, PackedColor, ScreenCell, blend_over};
@@ -63,11 +68,18 @@ pub use config::{
     TerminalConfig, ThemePreset, TuiColorMode, TuiConfig, TuiUndercurlMode,
     default_config_toml_template, parse_editor_config_toml, span_to_line_col,
 };
-pub use document::{Document, LineEnding, Tier2IndexingState};
+pub use dialog::{
+    FileDialogKind, FileDialogOutcome, FileDialogRequest, HostCapabilities, PathPickerPurpose,
+    PickerDirEntry,
+};
+pub use document::{
+    Document, ExternalConflict, LineEnding, TIER1_EXTERNAL_DIFF_MAX_BYTES,
+    TIER1_EXTERNAL_DIFF_MAX_LINE_BYTES, Tier2IndexingState,
+};
 pub use editor::{AcceptedLspResponse, EditorCore, MAX_REGEX_REPLACE_SELECTION_BYTES};
 pub use effect::{
-    CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, HostEffect,
-    InlineRanges, InlineRangesIter, PluginMarkBatch, RuntimeEffect,
+    CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, ExternalCheckTarget,
+    FormatTrigger, HostEffect, InlineRanges, InlineRangesIter, PluginMarkBatch, RuntimeEffect,
 };
 pub use file_tree::{
     DirEntryData, DirReadRequest, FileTreeState, FilteredTreeRow, NodeId, TreeNode,
@@ -120,19 +132,16 @@ pub use overlay::{
     PickerItem, PickerKind, PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
     filter_picker_items_local,
 };
-pub use dialog::{
-    FileDialogKind, FileDialogOutcome, FileDialogRequest, HostCapabilities, PathPickerPurpose,
-    PickerDirEntry,
-};
 pub use path_picker::PathPickerState;
 pub use pending_close::{
     CloseScope, DirtyConfirmChoice, DirtyConfirmState, PendingCloseEntry, PendingCloseQueue,
 };
 pub use render_frame::{
-    BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, CursorVisual,
-    DiagnosticUndercurlRect, DirtyConfirmOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame,
-    GitGutterMarkerKind, GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual,
-    InlineBlameVisual, MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame,
+    BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, ConflictBannerAction,
+    ConflictBannerButtonVisual, CursorVisual, DiagnosticUndercurlRect, DirtyConfirmOverlayFrame,
+    FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind, GitGutterMarkerVisual,
+    HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual,
+    OverlayButtonVisual, OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame,
     PathPickerOverlayFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame,
     RenderFrame, RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect,
     SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame,
@@ -140,8 +149,8 @@ pub use render_frame::{
     WorkspaceSearchRowVisual,
 };
 pub use search_panel::{
-    MAX_WORKSPACE_SEARCH_MATCH_CAP, MAX_WORKSPACE_SEARCH_PREVIEW_BYTES, SearchFileGuard,
-    SearchFileGroup, SearchMatchRow, SearchPanelField, SearchRowKind, SearchVisibleRow,
+    MAX_WORKSPACE_SEARCH_MATCH_CAP, MAX_WORKSPACE_SEARCH_PREVIEW_BYTES, SearchFileGroup,
+    SearchFileGuard, SearchMatchRow, SearchPanelField, SearchRowKind, SearchVisibleRow,
     WORKSPACE_SEARCH_DEBOUNCE_MS, WorkspaceSearchLocation, WorkspaceSearchState,
 };
 pub use search_protocol::{
@@ -149,11 +158,6 @@ pub use search_protocol::{
     LiveSearchBuffer, OpenDocReplacePatch, OpenDocReplaceTarget, SearchBatchMatch, SearchFileBatch,
     SearchFileFlags, SearchMatchFlags, WorkspaceReplaceIssue, WorkspaceReplaceReport,
     WorkspaceReplaceRequest, WorkspaceReplaceSpan, WorkspaceSearchRequest,
-};
-pub use crate::session_types::{
-    DEFAULT_MAX_RECENT_WORKSPACES, MAX_FIND_HISTORY_TERMS, MAX_HISTORY_TERM_BYTES,
-    MAX_REPLACE_HISTORY_TERMS, RecentWorkspaceItem, SessionBspNodeData, SessionFindHistoryData,
-    SessionFoldData, SessionLayoutData, SessionSnapshotData, SessionTabData,
 };
 pub use snippet::{
     DeclarativeSnippet, ParsedSnippet, ParsedTabStopGroup, SnippetCatalog, SnippetSession,

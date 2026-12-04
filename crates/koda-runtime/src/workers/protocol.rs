@@ -10,12 +10,13 @@ use compact_str::CompactString;
 #[cfg(feature = "syntax")]
 use koda_core::SyntaxMode;
 use koda_core::{
-    ConfigDiagnostic, DirEntryData, DocumentId, EditorConfig, FormatTrigger, GitBlameInfo,
-    GitHeadInfo, GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding,
-    LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
-    LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerDirEntry, PickerItem, PickerKind,
-    PluginMarkBatch, RecoveryMode, SearchFileBatch, TermId, TermViewportSnapshot, TrustState,
-    WorkspaceReplaceReport, WorkspaceReplaceRequest, WorkspaceSearchRequest,
+    ConfigDiagnostic, DirEntryData, DocumentId, EditorConfig, ExternalCheckTarget, FileFingerprint,
+    FormatTrigger, GitBlameInfo, GitHeadInfo, GitHunkIndex, LineEnding, LspContentChange,
+    LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp,
+    LspResponsePayload, LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerDirEntry,
+    PickerItem, PickerKind, PluginMarkBatch, RecoveryMode, SearchFileBatch, TermId,
+    TermViewportSnapshot, TrustState, WorkspaceReplaceReport, WorkspaceReplaceRequest,
+    WorkspaceSearchRequest,
 };
 use koda_plugin::{DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState};
 #[cfg(feature = "syntax")]
@@ -620,6 +621,31 @@ pub enum WorkerJob {
     },
     /// Executa transacionalmente `Replace All in Workspace` (documentos vivos + disco seguro).
     ApplyWorkspaceReplace(Box<WorkspaceReplaceRequest>),
+    /// Verifica modificações externas em disco comparando [`FileFingerprint`] (`112 B`).
+    CheckExternalModifications {
+        /// Lista de documentos com caminho em disco para checar.
+        targets: Vec<ExternalCheckTarget>,
+    },
+    /// Recarrega explicitamente um arquivo do disco, usando diff incremental se Tier 1.
+    ReloadDocumentWithDiff {
+        /// Documento destino.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
+        /// Snapshot atual quando elegível para diff reversível Tier 1 (`<= 4 MiB`).
+        snapshot: Option<BufferSnapshot>,
+        /// `true` quando disparado explicitamente pelo usuário (`Reload from Disk`).
+        force_reload: bool,
+    },
+    /// Calcula unified diff `imara-diff` entre disco e `local_snapshot` para `View Diff`.
+    ComputeExternalDiff {
+        /// Documento em conflito.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
+        /// Snapshot atual do buffer local em memória.
+        local_snapshot: BufferSnapshot,
+    },
     /// Descarrega imediatamente o lote pendente do WAL (uso exclusivo em testes).
     #[cfg(test)]
     WalFlushNow(crossbeam_channel::Sender<()>),
@@ -634,6 +660,8 @@ pub enum WorkerEvent {
         path: PathBuf,
         /// Buffer carregado (Tier 1 ou Tier 2).
         buffer: TextBuffer,
+        /// [`FileFingerprint`] (`112 B`) calculado no instante da abertura.
+        fingerprint: Option<FileFingerprint>,
     },
     /// Recarregamento externo concluído com sucesso.
     FileReloaded {
@@ -641,6 +669,10 @@ pub enum WorkerEvent {
         doc_id: DocumentId,
         /// Novo conteúdo carregado do disco.
         buffer: TextBuffer,
+        /// [`FileFingerprint`] (`112 B`) do novo conteúdo em disco.
+        fingerprint: Option<FileFingerprint>,
+        /// `true` quando disparado pelo usuário em documento com alterações locais.
+        force_reload: bool,
     },
     /// Progresso incremental ou conclusão da indexação Tier 2 em background (notificação *push*).
     IndexingUpdated,
@@ -653,6 +685,8 @@ pub enum WorkerEvent {
         /// Nova geração imutável (`G+1`) já 100% indexada em passagem única,
         /// quando o documento usa armazenamento Tier 2 / excede o limiar.
         rebound_buffer: Option<TextBuffer>,
+        /// [`FileFingerprint`] (`112 B`) recalculado imediatamente após gravação.
+        fingerprint: Option<FileFingerprint>,
     },
     /// Alteração externa confirmada após debounce no diretório pai.
     ExternalFileChanged {
@@ -1110,4 +1144,47 @@ pub enum WorkerEvent {
     },
     /// Relatório final da substituição global no workspace.
     WorkspaceReplaceFinished(WorkspaceReplaceReport),
+    /// Recarga incremental via `imara-diff` preservando cursores, scroll, `MarkTree` e `History`.
+    ExternalFileDiffReload {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante de captura do snapshot base.
+        expected_revision: u64,
+        /// `ChangeSet` mínimo calculado fora da thread principal.
+        changeset: ChangeSet,
+        /// Novo [`FileFingerprint`] observado em disco.
+        fingerprint: FileFingerprint,
+        /// Terminação de linha detectada na versão do disco.
+        line_ending: Option<LineEnding>,
+        /// `true` quando escolhido explicitamente via `Reload from Disk`.
+        force_clean_on_dirty: bool,
+    },
+    /// Atualiza apenas o [`FileFingerprint`] quando mtime mudou sem alteração textual.
+    ExternalFileFingerprintSynced {
+        /// Documento sincronizado.
+        doc_id: DocumentId,
+        /// Novo [`FileFingerprint`] em disco.
+        fingerprint: FileFingerprint,
+    },
+    /// Modificação externa detectada em documento sujo (`ExternalConflict::ModifiedOnDisk`).
+    ExternalFileConflict {
+        /// Documento afetado.
+        doc_id: DocumentId,
+        /// [`FileFingerprint`] observado no arquivo modificado em disco.
+        fingerprint: Option<FileFingerprint>,
+    },
+    /// Arquivo em disco foi removido ou renomeado externamente (`ExternalConflict::DeletedOnDisk`).
+    ExternalFileDeleted {
+        /// Documento afetado.
+        doc_id: DocumentId,
+    },
+    /// Unified diff gerado via `imara-diff` pronto para abertura em aba somente-leitura.
+    ExternalDiffReady {
+        /// Documento origem em conflito.
+        doc_id: DocumentId,
+        /// Título da aba somente-leitura.
+        title: CompactString,
+        /// Texto formatado em unified diff.
+        diff_text: String,
+    },
 }

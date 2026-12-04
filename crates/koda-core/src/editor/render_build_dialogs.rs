@@ -233,4 +233,5 @@ impl EditorCore {
 }
 
 /// Garante alinhamento com [`OverlayKind::DirtyConfirm`] / [`OverlayKind::PathPicker`].
-const _: fn(OverlayKind) -> bool = |k| matches!(k, OverlayKind::DirtyConfirm | OverlayKind::PathPicker);
+const _: fn(OverlayKind) -> bool =
+    |k| matches!(k, OverlayKind::DirtyConfirm | OverlayKind::PathPicker);

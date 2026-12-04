@@ -13,9 +13,9 @@ use core::fmt::Write;
 use koda_core::{
     CompletionOverlayFrame, DirtyConfirmOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame,
     FoldIndicator, GitGutterMarkerKind, HoverCardFrame, MiniInputVisual, OverlayButtonVisual,
-    OverlayFrame, PaneRenderFrame, PathPickerOverlayFrame, PickerItemVisual, PickerOverlayFrame,
-    Rect, RenameOverlayFrame, RenderFrame, Rgba8, SidebarFrame, SignatureHelpCardFrame,
-    StatusBarFrame, StyleAttrs, TabBarFrame, TrustState,
+    OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame, PathPickerOverlayFrame,
+    PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, Rgba8,
+    SidebarFrame, SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, TrustState,
     chrome_layout::{
         CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX, OVERLAY_CORNER_RADIUS_PX,
         compute_gutter_slots, compute_sidebar_row_geometry, format_status_bar_segments,
@@ -380,6 +380,10 @@ impl SceneBuilder {
                 pane.gutter_rect.height,
                 divider_color,
             ));
+        }
+
+        if let Some(ref banner) = pane.conflict_banner {
+            self.emit_pane_conflict_banner(banner, text, subpixel_lcd);
         }
 
         let metrics = text.metrics();
@@ -1425,7 +1429,8 @@ impl SceneBuilder {
             ));
             let bw = text.shape_into(tab.label, FontStyleKey::default(), &mut self.shaped_scratch);
             let bx = tab.rect.x + (tab.rect.width - bw).max(0.0) * 0.5;
-            let by = compute_baseline_y(tab.rect.y, tab.rect.height, metrics.ascent, metrics.descent);
+            let by =
+                compute_baseline_y(tab.rect.y, tab.rect.height, metrics.ascent, metrics.descent);
             self.emit_shaped_glyphs(bx, by, tab.fg, tab.rect, text, subpixel_lcd, true);
         }
 
@@ -1838,6 +1843,77 @@ impl SceneBuilder {
         }
 
         self.emit_overlay_buttons(&pp.buttons, text, subpixel_lcd);
+    }
+
+    fn emit_pane_conflict_banner(
+        &mut self,
+        banner: &PaneConflictBannerFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        if banner.bounds.is_empty() {
+            return;
+        }
+        self.quads.push(QuadInstance::solid(
+            banner.bounds.x,
+            banner.bounds.y,
+            banner.bounds.width,
+            banner.bounds.height,
+            banner.bg,
+        ));
+        self.quads.push(QuadInstance::solid(
+            banner.bounds.x,
+            (banner.bounds.bottom() - 1.0).max(banner.bounds.y),
+            banner.bounds.width,
+            1.0,
+            banner.border_color,
+        ));
+
+        let metrics = text.metrics();
+        if !banner.message_rect.is_empty() {
+            let baseline_y = compute_baseline_y(
+                banner.message_rect.y,
+                banner.message_rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+            text.shape_into(
+                banner.message,
+                FontStyleKey {
+                    bold: true,
+                    italic: false,
+                },
+                &mut self.shaped_scratch,
+            );
+            self.emit_shaped_glyphs(
+                banner.message_rect.x,
+                baseline_y,
+                banner.fg,
+                banner.message_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+
+        let count = usize::from(banner.button_count).min(banner.buttons.len());
+        for btn in &banner.buttons[..count] {
+            if btn.rect.is_empty() {
+                continue;
+            }
+            self.quads.push(QuadInstance::bordered(
+                [btn.rect.x, btn.rect.y, btn.rect.width, btn.rect.height],
+                btn.bg,
+                btn.border_color,
+                1.0,
+                CONTROL_CORNER_RADIUS_PX,
+            ));
+            let bw = text.shape_into(btn.label, FontStyleKey::default(), &mut self.shaped_scratch);
+            let bx = btn.rect.x + (btn.rect.width - bw).max(0.0) * 0.5;
+            let by =
+                compute_baseline_y(btn.rect.y, btn.rect.height, metrics.ascent, metrics.descent);
+            self.emit_shaped_glyphs(bx, by, btn.fg, btn.rect, text, subpixel_lcd, false);
+        }
     }
 
     fn emit_overlay_buttons(

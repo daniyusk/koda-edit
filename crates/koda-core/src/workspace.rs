@@ -1248,6 +1248,17 @@ impl Workspace {
         }
     }
 
+    /// Reprojeta views após reload externo Tier 2 preservando e aplicando *clamp* seguro em
+    /// `anchor_row` e seleções (sem resetar para linha `0` quando dentro do novo intervalo).
+    pub fn clamp_views_after_reload(&mut self, doc_id: DocumentId, line_height_px: f32) {
+        self.reset_views_for_document(doc_id);
+        for (_, view) in self.views.iter_mut() {
+            if view.doc_id() == doc_id {
+                view.clamp_scroll_after_reload(line_height_px);
+            }
+        }
+    }
+
     /// Sincroniza a camada `InlayMap` em todas as views abertas de `doc_id` em $O(1)$ (`Arc` clone).
     pub fn sync_inlays_for_document(
         &mut self,
@@ -1319,7 +1330,12 @@ impl Workspace {
         let view_id = pane.tabs[0].view_id()?;
         let view = self.views.get(view_id)?;
         let doc = self.documents.get(view.doc_id())?;
-        if doc.path().is_none() && !doc.is_modified() && doc.buffer().is_empty() {
+        if doc.path().is_none()
+            && !doc.is_modified()
+            && !doc.is_read_only()
+            && doc.display_title().is_none()
+            && doc.buffer().is_empty()
+        {
             Some(view_id)
         } else {
             None
@@ -1355,7 +1371,10 @@ impl Workspace {
     /// Conta quantos `ViewId` abertos na árvore de painéis referenciam `doc_id`.
     #[must_use]
     pub fn open_view_count_for_doc(&self, doc_id: DocumentId) -> usize {
-        self.views.iter().filter(|(_, v)| v.doc_id() == doc_id).count()
+        self.views
+            .iter()
+            .filter(|(_, v)| v.doc_id() == doc_id)
+            .count()
     }
 
     /// Localiza o índice da aba `PaneItem::Editor(view_id)` dentro de `pane_id`.

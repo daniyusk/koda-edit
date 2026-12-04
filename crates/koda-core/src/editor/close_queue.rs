@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use compact_str::CompactString;
 
-use crate::arena::{DocumentId, PaneId};
 use crate::action::{CoreKey, KeyStroke, Modifiers, NamedKey};
+use crate::arena::{DocumentId, PaneId};
 use crate::effect::{CoreEffect, HostEffect};
 use crate::keymap::{EditorMode, FocusTarget};
 use crate::pending_close::{
@@ -25,7 +25,10 @@ impl EditorCore {
         tab_index: usize,
         effects: &mut Vec<CoreEffect>,
     ) {
-        if let Some(target) = self.workspace.dirty_doc_close_target_for_tab(pane_id, tab_index) {
+        if let Some(target) = self
+            .workspace
+            .dirty_doc_close_target_for_tab(pane_id, tab_index)
+        {
             let queue = PendingCloseQueue::new(
                 CloseScope::Tab {
                     pane_id,
@@ -296,11 +299,7 @@ impl EditorCore {
 
         if let Some(queue) = self.session.pending_close_mut() {
             queue.awaiting_save_doc = None;
-            if !still_dirty
-                && queue
-                    .front()
-                    .is_some_and(|entry| entry.doc_id == doc_id)
-            {
+            if !still_dirty && queue.front().is_some_and(|entry| entry.doc_id == doc_id) {
                 queue.entries.pop_front();
             }
             if queue.deferred_quit_after_step {
@@ -308,7 +307,11 @@ impl EditorCore {
                 queue.scope = CloseScope::Quit;
             }
         }
-        if self.session.pending_close().is_some_and(|q| q.scope == CloseScope::Quit) {
+        if self
+            .session
+            .pending_close()
+            .is_some_and(|q| q.scope == CloseScope::Quit)
+        {
             self.append_remaining_dirty_for_quit();
         }
         self.advance_pending_close_queue(effects);
@@ -324,13 +327,10 @@ impl EditorCore {
         self.session.take_pending_save_as(doc_id, rev);
         self.session
             .set_status_notice(CompactString::new(format!("Save failed: {message}")));
-        let aborts_queue = self
-            .session
-            .pending_close()
-            .is_some_and(|q| {
-                q.awaiting_save_doc == Some(doc_id)
-                    || q.entries.iter().any(|entry| entry.doc_id == doc_id)
-            });
+        let aborts_queue = self.session.pending_close().is_some_and(|q| {
+            q.awaiting_save_doc == Some(doc_id)
+                || q.entries.iter().any(|entry| entry.doc_id == doc_id)
+        });
         if aborts_queue {
             self.cancel_pending_close();
         }
@@ -368,10 +368,7 @@ impl EditorCore {
                 .is_some_and(crate::Document::is_dirty);
             if is_still_dirty {
                 self.focus_pending_close_entry(entry);
-                let save_all = self
-                    .session
-                    .pending_close()
-                    .is_some_and(|q| q.save_all);
+                let save_all = self.session.pending_close().is_some_and(|q| q.save_all);
                 if save_all {
                     self.save_front_of_pending_close(effects);
                 } else {
@@ -404,8 +401,7 @@ impl EditorCore {
         {
             self.workspace.set_active_pane(entry.pane_id);
             self.workspace.select_tab(entry.pane_id, tab_idx);
-        } else if let Some((pid, tab_idx, _)) = self.workspace.find_pane_tab_for_doc(entry.doc_id)
-        {
+        } else if let Some((pid, tab_idx, _)) = self.workspace.find_pane_tab_for_doc(entry.doc_id) {
             self.workspace.set_active_pane(pid);
             self.workspace.select_tab(pid, tab_idx);
         }
@@ -428,19 +424,12 @@ impl EditorCore {
             })
             .unwrap_or_else(|| CompactString::const_new("[untitled]"));
 
-        let (ordinal, remaining, total) = self
-            .session
-            .pending_close()
-            .map_or((1, 1, 1), |q| {
-                (q.current_ordinal(), q.entries.len(), q.initial_total)
-            });
+        let (ordinal, remaining, total) = self.session.pending_close().map_or((1, 1, 1), |q| {
+            (q.current_ordinal(), q.entries.len(), q.initial_total)
+        });
 
         self.overlays.open_dirty_confirm(DirtyConfirmState::new(
-            doc_id,
-            file_label,
-            ordinal,
-            remaining,
-            total,
+            doc_id, file_label, ordinal, remaining, total,
         ));
         self.input.set_focus(FocusTarget::Overlay);
     }

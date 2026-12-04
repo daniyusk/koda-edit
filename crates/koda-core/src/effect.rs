@@ -14,7 +14,22 @@ use koda_text::{BufferSnapshot, ChangeSet, PluginId, PluginMarkSpec, RevisionId,
 
 use crate::config::RecoveryMode;
 use crate::dialog::FileDialogRequest;
-use crate::search_protocol::{WorkspaceReplaceRequest, WorkspaceSearchRequest};
+use crate::search_protocol::{FileFingerprint, WorkspaceReplaceRequest, WorkspaceSearchRequest};
+
+/// Alvo para verificação não destrutiva de modificações externas em disco (`notify` / foco).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalCheckTarget {
+    /// Identificador do documento aberto no núcleo.
+    pub doc_id: DocumentId,
+    /// Caminho persistido em disco.
+    pub path: PathBuf,
+    /// Último [`FileFingerprint`] (`112 B`) conhecido pelo núcleo.
+    pub expected_fingerprint: Option<FileFingerprint>,
+    /// Indica se o buffer atual possui alterações não salvas.
+    pub is_dirty: bool,
+    /// Snapshot `O(1)` elegível para diff incremental Tier 1 quando `!is_dirty`.
+    pub clean_snapshot: Option<BufferSnapshot>,
+}
 
 /// Limiar em bytes até o qual cópias para o clipboard são materializadas inline
 /// em [`CompactString`] sem reter um [`BufferSnapshot`] (`4 KiB`).
@@ -893,6 +908,26 @@ pub enum RuntimeEffect {
     },
     /// Executa transação atômica de substituição global (`open_docs` + disco validado por fingerprint).
     ApplyWorkspaceReplace(Box<WorkspaceReplaceRequest>),
+    /// Verifica modificações externas em disco (ex.: ao focar a janela ou receber `Flag::Rescan`).
+    CheckExternalModifications(Vec<ExternalCheckTarget>),
+    /// Solicita recarga explícita do disco após escolha `Reload from Disk` no banner de conflito.
+    ReloadDocumentFromDisk {
+        /// Documento a recarregar.
+        doc_id: DocumentId,
+        /// Caminho em disco associado.
+        path: PathBuf,
+        /// Snapshot atual quando elegível para diff reversível Tier 1 (`<= 4 MiB`).
+        snapshot: Option<BufferSnapshot>,
+    },
+    /// Solicita geração de diff unificado `imara-diff` para exibição em aba somente-leitura (`View Diff`).
+    ComputeExternalDiff {
+        /// Documento em conflito.
+        doc_id: DocumentId,
+        /// Caminho em disco associado.
+        path: PathBuf,
+        /// Snapshot `O(1)` local atual para comparação com o arquivo em disco.
+        local_snapshot: BufferSnapshot,
+    },
 }
 
 /// Efeito colateral emitido pelo núcleo headless exclusivamente para o frontend

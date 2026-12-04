@@ -40,7 +40,10 @@ impl EditorCore {
         self.session.session_state_mut().force_no_session = force;
         if force {
             self.session.session_state_mut().session_writer = false;
-            self.session.session_state_mut().pending_restored_tabs.clear();
+            self.session
+                .session_state_mut()
+                .pending_restored_tabs
+                .clear();
             let cfg = self.session.config_mut();
             cfg.session.enabled = false;
             cfg.recovery.mode = crate::config::RecoveryMode::Off;
@@ -96,11 +99,8 @@ impl EditorCore {
     /// Alterna o estado *pinned* da aba ativa no painel focado.
     pub fn toggle_active_tab_pinned(&mut self) -> Option<bool> {
         let pinned = self.workspace.toggle_active_tab_pinned()?;
-        self.session.set_status_notice(if pinned {
-            "Tab pinned"
-        } else {
-            "Tab unpinned"
-        });
+        self.session
+            .set_status_notice(if pinned { "Tab pinned" } else { "Tab unpinned" });
         Some(pinned)
     }
 

@@ -200,7 +200,10 @@ impl EditorCore {
                 effects.push(RuntimeEffect::CloseSyntax { doc_id }.into());
                 effects.push(RuntimeEffect::WalDocumentClosed { doc_id }.into());
             }
-            self.session.session_state_mut().pending_restored_tabs.clear();
+            self.session
+                .session_state_mut()
+                .pending_restored_tabs
+                .clear();
             self.session.session_state_mut().session_writer = false;
             self.session.session_state_mut().session_layout_restored = false;
         }

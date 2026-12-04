@@ -24,11 +24,11 @@ pub struct FileFingerprint {
     pub head_hash: [u8; 32],
     /// BLAKE3 dos últimos `<= 64 KiB` do arquivo.
     pub tail_hash: [u8; 32],
-    /// `inode` (POSIX) ou `(volume_serial << 64) | file_index` (Windows).
-    pub file_id: u128,
+    /// `st_ino` em *little-endian* (POSIX) ou `FileId.Identifier` via `FileIdInfo` (Windows).
+    pub ino_or_file_id: [u8; 16],
     /// Comprimento total em bytes.
     pub len: u64,
-    /// Identificador de dispositivo (`dev` no POSIX, `0` no Windows).
+    /// Identificador de dispositivo (`st_dev` no POSIX, `VolumeSerialNumber` no Windows).
     pub dev: u64,
     /// Segundos de `mtime` desde `UNIX_EPOCH`.
     pub mtime_secs: i64,
@@ -39,6 +39,7 @@ pub struct FileFingerprint {
 }
 
 const _: () = assert!(core::mem::size_of::<FileFingerprint>() == 112);
+const _: () = assert!(core::mem::align_of::<FileFingerprint>() == 8);
 
 /// Bit que indica presença de hashes `head_hash`/`tail_hash` válidos em [`FileFingerprint`].
 pub const FP_FLAG_HAS_HASHES: u32 = 1 << 0;
@@ -51,7 +52,7 @@ impl Default for FileFingerprint {
         Self {
             head_hash: [0; 32],
             tail_hash: [0; 32],
-            file_id: 0,
+            ino_or_file_id: [0; 16],
             len: 0,
             dev: 0,
             mtime_secs: 0,

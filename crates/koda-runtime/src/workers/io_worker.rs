@@ -14,6 +14,9 @@ use koda_text::{IndexingNotifier, OpenConfig, TextBuffer};
 
 use crate::CoalescedWaker;
 
+use super::external_diff_worker::{
+    handle_check_external_modifications, handle_compute_external_diff, handle_reload_with_diff,
+};
 use super::protocol::{WorkerEvent, WorkerJob};
 use super::watcher_worker::{SelfSaveMap, record_self_save};
 
@@ -57,10 +60,12 @@ pub(super) fn run_io_worker(
                 {
                     Ok(rebound_buffer) => {
                         record_self_save(&self_saves, &path);
+                        let fingerprint = crate::fingerprint::compute_file_fingerprint(&path).ok();
                         let _ = event_tx.send(WorkerEvent::SaveCompleted {
                             doc_id,
                             rev,
                             rebound_buffer,
+                            fingerprint,
                         });
                     }
                     Err(err) => {
@@ -73,6 +78,24 @@ pub(super) fn run_io_worker(
                     }
                 }
                 wake.wake();
+            }
+            WorkerJob::CheckExternalModifications { targets } => {
+                handle_check_external_modifications(targets, &event_tx, &wake);
+            }
+            WorkerJob::ReloadDocumentWithDiff {
+                doc_id,
+                path,
+                snapshot,
+                force_reload,
+            } => {
+                handle_reload_with_diff(doc_id, &path, snapshot, force_reload, &event_tx, &wake);
+            }
+            WorkerJob::ComputeExternalDiff {
+                doc_id,
+                path,
+                local_snapshot,
+            } => {
+                handle_compute_external_diff(doc_id, &path, &local_snapshot, &event_tx, &wake);
             }
             WorkerJob::ListDirectoryForPicker {
                 req_id,
@@ -158,7 +181,9 @@ pub(super) fn run_io_worker(
                 seq,
                 max_entries,
             } => {
-                let entries = store.load_recent_workspaces(max_entries).unwrap_or_default();
+                let entries = store
+                    .load_recent_workspaces(max_entries)
+                    .unwrap_or_default();
                 let _ = event_tx.send(WorkerEvent::RecentWorkspacesLoaded {
                     generation,
                     seq,
@@ -274,11 +299,18 @@ fn handle_open_file(
     let notifier = make_indexing_notifier(event_tx.clone(), wake.clone());
     match TextBuffer::open_file_with_notifier(&path, OpenConfig::default(), Some(notifier)) {
         Ok(buffer) => {
+            let fingerprint = crate::fingerprint::compute_file_fingerprint(&path).ok();
             let event = match reload_doc {
-                Some(doc_id) => WorkerEvent::FileReloaded { doc_id, buffer },
+                Some(doc_id) => WorkerEvent::FileReloaded {
+                    doc_id,
+                    buffer,
+                    fingerprint,
+                    force_reload: false,
+                },
                 None => WorkerEvent::FileLoaded {
                     path: path.clone(),
                     buffer,
+                    fingerprint,
                 },
             };
             let _ = event_tx.send(event);
@@ -363,7 +395,11 @@ fn handle_list_directory_for_picker(
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
             .then_with(|| a.name.cmp(&b.name))
     });
 

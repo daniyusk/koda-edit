@@ -323,7 +323,8 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
     // PathPicker aberto com caminho longo (> 24 B) e entradas listadas deve manter 0 alocações/frame.
     let _ = core.dispatch(InputEvent::Action(Action::CloseOverlay), &measurer);
     let _ = core.dispatch(InputEvent::Action(Action::OpenFile), &measurer);
-    let long_dir = std::path::PathBuf::from("/workspace/deeply/nested/project/crates/koda-core/src");
+    let long_dir =
+        std::path::PathBuf::from("/workspace/deeply/nested/project/crates/koda-core/src");
     core.dispatch(
         InputEvent::OpenWorkspaceFolder {
             path: long_dir.clone(),
@@ -432,10 +433,13 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
             .set_text("long_search_query_exceeding_twenty_four_bytes", false);
         ws.replace
             .set_text("long_replacement_string_exceeding_24_bytes", false);
-        ws.include_glob.set_text("crates/**/*.rs,src/**/*.rs", false);
+        ws.include_glob
+            .set_text("crates/**/*.rs,src/**/*.rs", false);
         ws.exclude_glob.set_text("target/**,node_modules/**", false);
     }
-    let search_gen = core.workspace_search_mut().begin_search(Some(PathBuf::from("/workspace")));
+    let search_gen = core
+        .workspace_search_mut()
+        .begin_search(Some(PathBuf::from("/workspace")));
     let mut batch_files = Vec::new();
     for f in 0..8usize {
         let mut matches = Vec::new();

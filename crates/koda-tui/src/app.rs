@@ -567,6 +567,8 @@ impl TuiApp {
                 self.session.cancel_pointer_timers();
             }
             self.session.host_mut().needs_redraw = true;
+            self.session
+                .dispatch(InputEvent::WindowFocused(focused), HostDirtyHint::empty());
         }
 
         if let Some(new_size) = translated.resized {
@@ -926,7 +928,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(exited, "SaveCompleted deve concluir DirtyConfirm e emitir ExitApp");
+        assert!(
+            exited,
+            "SaveCompleted deve concluir DirtyConfirm e emitir ExitApp"
+        );
         assert_eq!(
             std::fs::read_to_string(&dest_path).unwrap(),
             "unsaved tui payload\n"
@@ -1032,7 +1037,13 @@ mod tests {
                 .is_some()
         );
         let pane_id = app2.editor().workspace().active_pane().unwrap();
-        assert!(app2.editor().workspace().pane(pane_id).unwrap().is_tab_pinned(0));
+        assert!(
+            app2.editor()
+                .workspace()
+                .pane(pane_id)
+                .unwrap()
+                .is_tab_pinned(0)
+        );
         app2.shutdown();
 
         // 3. Executa TuiApp com `--no-session` em estado limpo -> nada é lido nem criado.

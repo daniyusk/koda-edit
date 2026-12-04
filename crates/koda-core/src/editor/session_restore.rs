@@ -114,9 +114,8 @@ impl EditorCore {
                     });
                 effects.push(RuntimeEffect::OpenFile { path }.into());
             } else if recovery_enabled && let Some(uuid) = tab.wal_uuid {
-                let mut orders = core::mem::take(
-                    &mut self.session.session_state_mut().restored_tab_orders,
-                );
+                let mut orders =
+                    core::mem::take(&mut self.session.session_state_mut().restored_tab_orders);
                 let (doc_id, view_id, actual_pane) = self.workspace.attach_restored_view_in_pane(
                     target_pane,
                     TextBuffer::new(),
@@ -171,7 +170,12 @@ impl EditorCore {
             .as_deref()
             .is_some_and(|explicit| !paths_match(explicit, path));
         let set_active = pending.tab.active && !keep_cli_focus;
-        Some((pending.target_pane, pending.tab, set_active, pending.slot_order))
+        Some((
+            pending.target_pane,
+            pending.tab,
+            set_active,
+            pending.slot_order,
+        ))
     }
 
     /// Expõe publicamente o descarte de arquivo pendente quando a abertura falhar.

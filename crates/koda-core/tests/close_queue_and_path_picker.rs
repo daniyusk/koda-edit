@@ -5,10 +5,9 @@ use std::path::PathBuf;
 
 use compact_str::CompactString;
 use koda_core::{
-    Action, CoreEffect, CoreKey, DirtyConfirmChoice, EditorCore, FileDialogKind,
-    FileDialogOutcome, HostCapabilities, HostEffect, InputEvent, KeyResolution, KeyResolver,
-    KeyStroke, Modifiers, NamedKey, OverlayFrame, OverlayKind, PickerDirEntry, RuntimeEffect,
-    SplitAxis,
+    Action, CoreEffect, CoreKey, DirtyConfirmChoice, EditorCore, FileDialogKind, FileDialogOutcome,
+    HostCapabilities, HostEffect, InputEvent, KeyResolution, KeyResolver, KeyStroke, Modifiers,
+    NamedKey, OverlayFrame, OverlayKind, PickerDirEntry, RuntimeEffect, SplitAxis,
 };
 use koda_text::{MonospaceMeasurer, TextBuffer};
 
@@ -45,7 +44,10 @@ fn close_tab_on_split_pane_ignores_dirty_doc_when_other_view_exists() {
         InputEvent::Action(Action::InsertText(CompactString::const_new("// dirty\n"))),
         &m,
     );
-    core.dispatch(InputEvent::Action(Action::SplitPane(SplitAxis::Horizontal)), &m);
+    core.dispatch(
+        InputEvent::Action(Action::SplitPane(SplitAxis::Horizontal)),
+        &m,
+    );
     assert_eq!(core.workspace().open_view_count_for_doc(shared_doc), 2);
 
     // Fechar a primeira cópia no split B NÃO deve pedir confirmação nem descartar o doc.
@@ -77,7 +79,9 @@ fn close_requested_chains_save_all_through_named_and_untitled_then_exits() {
 
     // Doc 1: `[untitled]`, tornado sujo.
     core.dispatch(
-        InputEvent::Action(Action::InsertText(CompactString::const_new("untitled edits"))),
+        InputEvent::Action(Action::InsertText(CompactString::const_new(
+            "untitled edits",
+        ))),
         &m,
     );
     let untitled_doc = core.workspace().active_document_id().unwrap();
@@ -146,9 +150,11 @@ fn close_requested_chains_save_all_through_named_and_untitled_then_exits() {
         .expect("expected SaveSnapshot for untitled_doc");
 
     // Enquanto `SaveCompleted` não chegar, não avança para `named_doc` nem emite `ExitApp`.
-    assert!(!effects
-        .iter()
-        .any(|e| matches!(e, CoreEffect::Host(HostEffect::ExitApp { .. }))));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Host(HostEffect::ExitApp { .. })))
+    );
 
     // `SaveCompleted(untitled_doc)` atualiza o caminho e, em modo `Save All`, salva `named_doc`.
     let effects = core.dispatch(
@@ -185,10 +191,11 @@ fn close_requested_chains_save_all_through_named_and_untitled_then_exits() {
         },
         &m,
     );
-    assert!(effects.iter().any(|e| matches!(
-        e,
-        CoreEffect::Host(HostEffect::ExitApp { exit_code: 0 })
-    )));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Host(HostEffect::ExitApp { exit_code: 0 })))
+    );
 }
 
 #[test]
@@ -235,9 +242,11 @@ fn save_failed_and_save_as_cancel_abort_pending_close_immediately() {
     );
     assert!(core.pending_close().is_none());
     assert!(core.workspace().document(doc_id).is_some());
-    assert!(!effects
-        .iter()
-        .any(|e| matches!(e, CoreEffect::Host(HostEffect::ExitApp { .. }))));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Host(HostEffect::ExitApp { .. })))
+    );
 
     // Testa também cancelamento de `[untitled]` via PathPicker em uma nova sessão limpa.
     let mut core2 = EditorCore::new();
@@ -292,22 +301,24 @@ fn path_picker_supports_tilde_tab_backspace_and_frizbee_filtering() {
     let home = PathBuf::from("/home/tester");
     let ws = PathBuf::from("/workspace/app");
     core.set_home_dir(Some(home.clone()));
-    core.dispatch(InputEvent::OpenWorkspaceFolder { path: ws.clone() }, &MonospaceMeasurer::terminal(4));
+    core.dispatch(
+        InputEvent::OpenWorkspaceFolder { path: ws.clone() },
+        &MonospaceMeasurer::terminal(4),
+    );
     let m = MonospaceMeasurer::terminal(4);
 
     let effects = core.dispatch(InputEvent::Action(Action::OpenFile), &m);
     assert_eq!(core.active_overlay_kind(), Some(OverlayKind::PathPicker));
-    let req1 = effects
-        .iter()
-        .find_map(|e| match e {
-            CoreEffect::Runtime(RuntimeEffect::ListDirectoryForPicker { req_id, dir, .. })
-                if *dir == ws =>
-            {
-                Some(*req_id)
-            }
-            _ => None,
-        })
-        .expect("initial ListDirectoryForPicker should point at workspace");
+    let req1 =
+        effects
+            .iter()
+            .find_map(|e| match e {
+                CoreEffect::Runtime(RuntimeEffect::ListDirectoryForPicker {
+                    req_id, dir, ..
+                }) if *dir == ws => Some(*req_id),
+                _ => None,
+            })
+            .expect("initial ListDirectoryForPicker should point at workspace");
 
     // Entrega listagem do workspace com subdiretório `src` e arquivos.
     core.dispatch(
@@ -348,17 +359,16 @@ fn path_picker_supports_tilde_tab_backspace_and_frizbee_filtering() {
     // `Tab` entra no diretório `src` e solicita nova listagem para `/workspace/app/src`.
     let effects = core.dispatch(named_key(NamedKey::Tab), &m);
     let src_dir = ws.join("src");
-    let req2 = effects
-        .iter()
-        .find_map(|e| match e {
-            CoreEffect::Runtime(RuntimeEffect::ListDirectoryForPicker { req_id, dir, .. })
-                if *dir == src_dir =>
-            {
-                Some(*req_id)
-            }
-            _ => None,
-        })
-        .expect("Tab on dir entry should enter dir and emit ListDirectoryForPicker");
+    let req2 =
+        effects
+            .iter()
+            .find_map(|e| match e {
+                CoreEffect::Runtime(RuntimeEffect::ListDirectoryForPicker {
+                    req_id, dir, ..
+                }) if *dir == src_dir => Some(*req_id),
+                _ => None,
+            })
+            .expect("Tab on dir entry should enter dir and emit ListDirectoryForPicker");
 
     core.dispatch(
         InputEvent::PickerDirListed {

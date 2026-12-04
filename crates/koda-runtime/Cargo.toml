@@ -34,6 +34,7 @@ crossbeam-channel = { workspace = true }
 frizbee = { workspace = true }
 globset = { workspace = true }
 ignore = { workspace = true }
+imara-diff = { workspace = true }
 koda-core = { path = "../koda-core" }
 koda-git = { path = "../koda-git", optional = true }
 koda-lsp = { path = "../koda-lsp", optional = true }

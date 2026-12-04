@@ -467,6 +467,9 @@ impl FrameProjector {
         if tx0 < tx1 && ty0 < ty1 {
             grid.fill_rect(tx0, ty0, tx1, ty1, PackedColor::DEFAULT, pane_bg);
         }
+        if let Some(ref banner) = pane.conflict_banner {
+            self.project_pane_conflict_banner(banner, grid);
+        }
 
         // Destaque da linha ativa.
         let mut last_logical_row = u32::MAX;
@@ -1144,6 +1147,61 @@ impl FrameProjector {
                 CellFlags::empty()
             },
         );
+    }
+
+    fn project_pane_conflict_banner(
+        &self,
+        banner: &koda_core::PaneConflictBannerFrame,
+        grid: &mut CellGrid,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (bx0, by0, bx1, by1) = rect_bounds(banner.bounds, cols, rows);
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+        let banner_bg = PackedColor::rgb(banner.bg.r, banner.bg.g, banner.bg.b);
+        let msg_fg = PackedColor::from_rgba_on(banner.fg, banner.bg);
+        grid.fill_rect(bx0, by0, bx1, by1, msg_fg, banner_bg);
+
+        let (mx0, my0, mx1, my1) = rect_bounds(banner.message_rect, cols, rows);
+        if mx0 < mx1 && my0 < my1 {
+            let accent = PackedColor::from_rgba_on(banner.border_color, banner.bg);
+            grid.write_text_clipped(
+                mx0,
+                my0,
+                mx1,
+                banner.message,
+                accent,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        }
+
+        let count = usize::from(banner.button_count).min(banner.buttons.len());
+        for btn in &banner.buttons[..count] {
+            let (rx0, ry0, rx1, ry1) = rect_bounds(btn.rect, cols, rows);
+            if rx0 >= rx1 || ry0 >= ry1 {
+                continue;
+            }
+            let bg = PackedColor::rgb(btn.bg.r, btn.bg.g, btn.bg.b);
+            let fg = PackedColor::from_rgba_on(btn.fg, btn.bg);
+            grid.fill_rect(rx0, ry0, rx1, ry1, fg, bg);
+            let label_w = btn.label.len() as u16;
+            let box_w = rx1 - rx0;
+            let start_col = rx0 + box_w.saturating_sub(label_w) / 2;
+            grid.write_text_clipped(
+                start_col,
+                ry0,
+                rx1,
+                btn.label,
+                fg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        }
     }
 
     fn project_dirty_confirm(
@@ -2065,5 +2123,44 @@ mod tests {
             status_row.contains("Indexing 3/8"),
             "status bar TUI deve exibir Indexing 3/8: {status_row}"
         );
+    }
+
+    #[test]
+    fn tui_projector_renders_conflict_banner_and_buttons() {
+        let mut core = koda_core::EditorCore::new();
+        core.configure_tui_cell_metrics();
+        let measurer = koda_text::MonospaceMeasurer::terminal(4);
+        core.dispatch(
+            koda_core::InputEvent::FileLoaded {
+                path: std::path::PathBuf::from("conflict.rs"),
+                buffer: koda_text::TextBuffer::from_str("hello\nworld\n"),
+            },
+            &measurer,
+        );
+        let doc_id = core.workspace().active_document_id().expect("doc");
+        core.dispatch(
+            koda_core::InputEvent::ExternalFileConflict {
+                doc_id,
+                fingerprint: None,
+            },
+            &measurer,
+        );
+
+        let frame = core.build_render_frame((100.0, 24.0), &measurer);
+        let banner = frame.panes[0]
+            .conflict_banner
+            .expect("TUI pane conflict banner");
+        let banner_y = banner.bounds.y as u16;
+
+        let mut projector = FrameProjector::default();
+        let mut grid = CellGrid::new(100, 24);
+        projector.project(&frame, &mut grid, 4);
+
+        let row_text: String = (0..100)
+            .map(|c| grid.cell_str(grid.cell(c, banner_y).unwrap()))
+            .collect();
+        assert!(row_text.contains("Reload from Disk"), "{row_text}");
+        assert!(row_text.contains("Keep Local"), "{row_text}");
+        assert!(row_text.contains("View Diff"), "{row_text}");
     }
 }

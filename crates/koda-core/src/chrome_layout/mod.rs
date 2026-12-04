@@ -33,8 +33,9 @@ pub use sidebar::{
 };
 pub use status_bar::{format_status_bar_left, format_status_bar_right, format_status_bar_segments};
 pub use tabs::{
-    GutterSlots, TabSlotGeometry, compute_gutter_slots, compute_pane_sub_rects, compute_tab_slot,
-    intersect_rect, split_bottom_dock_rects, split_pane_tab_bar_rect,
+    ConflictBannerGeometry, GutterSlots, TabSlotGeometry, compute_conflict_banner_geometry,
+    compute_gutter_slots, compute_pane_sub_rects, compute_tab_slot, intersect_rect,
+    split_bottom_dock_rects, split_pane_conflict_banner_rect, split_pane_tab_bar_rect,
     split_workspace_and_status_rects,
 };
 

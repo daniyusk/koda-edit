@@ -355,7 +355,9 @@ impl<'a> Reader<'a> {
             .pos
             .checked_add(len)
             .filter(|&e| e <= self.bytes.len())
-            .ok_or(SessionCodecError::CorruptPayload("unexpected end of TLV block"))?;
+            .ok_or(SessionCodecError::CorruptPayload(
+                "unexpected end of TLV block",
+            ))?;
         let slice = &self.bytes[self.pos..end];
         self.pos = end;
         Ok(slice)
@@ -423,7 +425,9 @@ impl<'a> Reader<'a> {
     pub(super) fn read_str_u16(&mut self, max_len: usize) -> Result<String, SessionCodecError> {
         let len = self.read_u16()? as usize;
         if len > max_len {
-            return Err(SessionCodecError::CorruptPayload("string exceeds field bound"));
+            return Err(SessionCodecError::CorruptPayload(
+                "string exceeds field bound",
+            ));
         }
         let raw = self.take(len)?;
         std::str::from_utf8(raw)
@@ -436,7 +440,9 @@ impl<'a> Reader<'a> {
         if self.pos == self.bytes.len() {
             Ok(())
         } else {
-            Err(SessionCodecError::CorruptPayload("trailing bytes in TLV block"))
+            Err(SessionCodecError::CorruptPayload(
+                "trailing bytes in TLV block",
+            ))
         }
     }
 }

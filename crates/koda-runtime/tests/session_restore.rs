@@ -122,7 +122,12 @@ fn spawn_driver(
     let mut editor = EditorCore::new();
     if let Some(cfg) = config_override {
         let measurer = MonospaceMeasurer::terminal(cfg.tab_size);
-        let _ = editor.dispatch(InputEvent::ConfigReloaded { config: Arc::new(cfg) }, &measurer);
+        let _ = editor.dispatch(
+            InputEvent::ConfigReloaded {
+                config: Arc::new(cfg),
+            },
+            &measurer,
+        );
     }
     SessionDriver::new(
         editor,
@@ -164,7 +169,9 @@ fn session_driver_saves_and_restores_bsp_tabs_pinned_scroll_selections_folds_and
 
     let file_a = ws.join("alpha.rs");
     let file_b = ws.join("beta.rs");
-    let alpha_content: String = (0..120).map(|i| format!("fn line_{i:03}() {{\n    let x = {i};\n}}\n")).collect();
+    let alpha_content: String = (0..120)
+        .map(|i| format!("fn line_{i:03}() {{\n    let x = {i};\n}}\n"))
+        .collect();
     let beta_content = "pub struct Beta {\n    pub value: usize,\n}\n";
     fs::write(&file_a, &alpha_content).unwrap();
     fs::write(&file_b, beta_content).unwrap();
@@ -215,7 +222,12 @@ fn session_driver_saves_and_restores_bsp_tabs_pinned_scroll_selections_folds_and
 
         let view_a = ed.workspace().active_view_id().unwrap();
         let doc_a = ed.workspace().view(view_a).unwrap().doc_id();
-        assert!(ed.workspace_mut().document_mut(doc_a).unwrap().toggle_fold_at_row(0));
+        assert!(
+            ed.workspace_mut()
+                .document_mut(doc_a)
+                .unwrap()
+                .toggle_fold_at_row(0)
+        );
         ed.workspace_mut().sync_folds_for_document(doc_a);
 
         let v_mut = ed.workspace_mut().view_mut(view_a).unwrap();
@@ -234,7 +246,9 @@ fn session_driver_saves_and_restores_bsp_tabs_pinned_scroll_selections_folds_and
         .unwrap();
 
         // Cria split BSP com ratio 0.625 mantendo beta.rs ativo no painel 2.
-        let _ = ed.workspace_mut().split_active_pane(SplitAxis::Horizontal, 0.625);
+        let _ = ed
+            .workspace_mut()
+            .split_active_pane(SplitAxis::Horizontal, 0.625);
         ed.push_find_search_history("alpha_needle");
         ed.push_find_replace_history("alpha_rep");
     }
@@ -246,8 +260,14 @@ fn session_driver_saves_and_restores_bsp_tabs_pinned_scroll_selections_folds_and
     wait_until(&mut d2, |d| {
         d.is_session_writer()
             && d.editor().workspace().leaf_panes().len() == 2
-            && d.editor().workspace().find_document_by_path(&file_a).is_some()
-            && d.editor().workspace().find_document_by_path(&file_b).is_some()
+            && d.editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+            && d.editor()
+                .workspace()
+                .find_document_by_path(&file_b)
+                .is_some()
     });
 
     let ed2 = d2.editor();
@@ -322,14 +342,20 @@ fn secondary_window_on_same_workspace_reads_session_without_overwriting_primary(
     let mut w1 = spawn_driver(ws.clone(), state.clone(), false, None);
     wait_until(&mut w1, |d| {
         d.is_session_writer()
-            && d.editor().workspace().find_document_by_path(&file_primary).is_some()
+            && d.editor()
+                .workspace()
+                .find_document_by_path(&file_primary)
+                .is_some()
     });
 
     // Abre janela 2 concorrentemente no mesmo workspace -> lock falha sem bloquear (`false`),
     // mas lê a sessão inicial normalmente!
     let mut w2 = spawn_driver(ws.clone(), state.clone(), false, None);
     wait_until(&mut w2, |d| {
-        d.editor().workspace().find_document_by_path(&file_primary).is_some()
+        d.editor()
+            .workspace()
+            .find_document_by_path(&file_primary)
+            .is_some()
     });
     assert!(!w2.is_session_writer());
 
@@ -350,7 +376,13 @@ fn secondary_window_on_same_workspace_reads_session_without_overwriting_primary(
     let bytes = fs::read(&ksess_path).unwrap();
     let rec = koda_runtime::session_store::decode_session(&bytes).unwrap();
     assert_eq!(rec.tabs.len(), 1);
-    assert!(rec.tabs[0].path_utf8.as_deref().unwrap().ends_with("primary.txt"));
+    assert!(
+        rec.tabs[0]
+            .path_utf8
+            .as_deref()
+            .unwrap()
+            .ends_with("primary.txt")
+    );
 
     w1.shutdown();
 }
@@ -440,7 +472,10 @@ fn ephemeral_no_session_flag_and_config_disable_all_session_and_recent_io() {
     d.drain_worker_events();
     d.shutdown();
 
-    assert!(!state.exists(), "--no-session must create zero state directories/files");
+    assert!(
+        !state.exists(),
+        "--no-session must create zero state directories/files"
+    );
 
     // Também valida `session.enabled = false` em EditorConfig.
     let mut cfg = EditorConfig::default();
@@ -449,5 +484,8 @@ fn ephemeral_no_session_flag_and_config_disable_all_session_and_recent_io() {
     let mut d_cfg = spawn_driver(ws, state2.clone(), false, Some(cfg));
     assert!(!d_cfg.editor().is_session_enabled());
     d_cfg.shutdown();
-    assert!(!state2.exists(), "session.enabled = false must create zero files");
+    assert!(
+        !state2.exists(),
+        "session.enabled = false must create zero files"
+    );
 }

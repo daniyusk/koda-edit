@@ -260,9 +260,15 @@ mod tests {
     #[test]
     fn windows_retry_schedule_and_error_filter_match_spec() {
         assert_eq!(WIN_RENAME_RETRY_BACKOFF_MS, [10, 20, 30, 40]);
-        assert!(is_retryable_win_rename_error(&io::Error::from_raw_os_error(5)));
-        assert!(is_retryable_win_rename_error(&io::Error::from_raw_os_error(32)));
-        assert!(!is_retryable_win_rename_error(&io::Error::from_raw_os_error(2)));
+        assert!(is_retryable_win_rename_error(
+            &io::Error::from_raw_os_error(5)
+        ));
+        assert!(is_retryable_win_rename_error(
+            &io::Error::from_raw_os_error(32)
+        ));
+        assert!(!is_retryable_win_rename_error(
+            &io::Error::from_raw_os_error(2)
+        ));
     }
 
     #[test]

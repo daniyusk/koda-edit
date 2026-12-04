@@ -604,4 +604,80 @@ pub enum InputEvent {
     },
     /// Conclusão do pipeline transacional de `Replace All in Workspace`.
     WorkspaceReplaceFinished(WorkspaceReplaceReport),
+    /// Mudança de foco da janela/terminal pelo SO (com `true` disparamos rechecagem de disco).
+    WindowFocused(bool),
+    /// Abertura inicial de arquivo acompanhada de seu [`crate::FileFingerprint`] em disco.
+    FileLoadedWithFingerprint {
+        /// Caminho aberto.
+        path: PathBuf,
+        /// Buffer carregado via `TextBuffer::open_file`.
+        buffer: TextBuffer,
+        /// Fingerprint calculado no momento da abertura.
+        fingerprint: Option<crate::FileFingerprint>,
+    },
+    /// Conclusão atômica de save atualizando [`crate::FileFingerprint`] sem falso positivo local.
+    SaveCompletedWithFingerprint {
+        /// Documento salvo.
+        doc_id: DocumentId,
+        /// Revisão persistida em disco.
+        rev: u64,
+        /// Nova geração `G+1` indexada para Tier 2.
+        rebound_buffer: Option<TextBuffer>,
+        /// Fingerprint calculado imediatamente após gravação e sync.
+        fingerprint: Option<crate::FileFingerprint>,
+    },
+    /// Recarga completa (ex.: Tier 2) acompanhada do novo [`crate::FileFingerprint`].
+    ExternalFileReloadedWithFingerprint {
+        /// Documento recarregado.
+        doc_id: DocumentId,
+        /// Novo buffer recarregado do disco.
+        buffer: TextBuffer,
+        /// Fingerprint do arquivo recarregado.
+        fingerprint: Option<crate::FileFingerprint>,
+        /// Quando `true`, aplica mesmo em documento sujo (escolha explícita `Reload from Disk`).
+        force_reload: bool,
+    },
+    /// Recarga incremental via `imara-diff` preservando seleções, scroll e `History` invertível.
+    ExternalFileDiffReload {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante em que o snapshot de entrada foi capturado.
+        expected_revision: u64,
+        /// `ChangeSet` canônico computado fora da thread principal.
+        changeset: ChangeSet,
+        /// Novo fingerprint observado em disco.
+        fingerprint: crate::FileFingerprint,
+        /// Convenção de fim de linha detectada na versão do disco.
+        line_ending: Option<crate::LineEnding>,
+        /// `true` quando disparado pelo usuário via botão `Reload from Disk` em buffer sujo.
+        force_clean_on_dirty: bool,
+    },
+    /// Atualiza apenas o [`crate::FileFingerprint`] após evento com conteúdo idêntico byte a byte.
+    ExternalFileFingerprintSynced {
+        /// Documento sincronizado.
+        doc_id: DocumentId,
+        /// Novo fingerprint com mesmo conteúdo.
+        fingerprint: crate::FileFingerprint,
+    },
+    /// Modificação externa detectada enquanto o documento possui edições locais não salvas.
+    ExternalFileConflict {
+        /// Documento afetado.
+        doc_id: DocumentId,
+        /// Fingerprint observado no arquivo modificado em disco.
+        fingerprint: Option<crate::FileFingerprint>,
+    },
+    /// Arquivo em disco foi removido ou renomeado externamente; força `is_dirty = true`.
+    ExternalFileDeleted {
+        /// Documento afetado.
+        doc_id: DocumentId,
+    },
+    /// Diff unificado gerado via `imara-diff` pronto para abertura em aba somente-leitura.
+    ExternalDiffReady {
+        /// Documento de origem em conflito.
+        doc_id: DocumentId,
+        /// Título da aba somente-leitura (ex.: `"[Diff: main.rs]"`).
+        title: CompactString,
+        /// Conteúdo formatado em unified diff.
+        diff_text: String,
+    },
 }

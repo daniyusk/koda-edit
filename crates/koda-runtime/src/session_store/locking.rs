@@ -54,7 +54,10 @@ pub fn default_koda_state_dir() -> PathBuf {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".local").join("state").join("koda");
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("koda");
     }
     std::env::temp_dir().join("koda-state")
 }

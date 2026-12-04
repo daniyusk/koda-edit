@@ -605,16 +605,25 @@ impl KeyResolver {
 
         // Overlays, Busca e Word Wrap (Etapa 3.2)
         r.bind(KeyStroke::char('f', ctrl), Action::OpenFind);
-        r.bind(KeyStroke::char('f', ctrl_shift), Action::OpenWorkspaceSearch);
+        r.bind(
+            KeyStroke::char('f', ctrl_shift),
+            Action::OpenWorkspaceSearch,
+        );
         r.bind(
             KeyStroke::char('f', Modifiers::SHIFT | Modifiers::ALT),
             Action::FormatDocument,
         );
         r.bind(KeyStroke::char('h', ctrl), Action::OpenReplace);
-        r.bind(KeyStroke::char('h', ctrl_shift), Action::OpenWorkspaceReplace);
+        r.bind(
+            KeyStroke::char('h', ctrl_shift),
+            Action::OpenWorkspaceReplace,
+        );
         r.bind(KeyStroke::named(NamedKey::F(3), none), Action::FindNext);
         r.bind(KeyStroke::named(NamedKey::F(3), shift), Action::FindPrev);
-        r.bind(KeyStroke::named(NamedKey::F(4), none), Action::WorkspaceSearchNext);
+        r.bind(
+            KeyStroke::named(NamedKey::F(4), none),
+            Action::WorkspaceSearchNext,
+        );
         r.bind(
             KeyStroke::named(NamedKey::F(4), shift),
             Action::WorkspaceSearchPrev,

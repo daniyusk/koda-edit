@@ -499,10 +499,7 @@ impl FrameScratch {
     }
 
     #[inline]
-    pub(crate) fn take_bottom_dock_frame(
-        &mut self,
-        tab_bar: TabBarFrame,
-    ) -> BottomDockFrame {
+    pub(crate) fn take_bottom_dock_frame(&mut self, tab_bar: TabBarFrame) -> BottomDockFrame {
         if let Some(mut dock) = self.bottom_dock_pool.take() {
             dock.tab_bar = tab_bar;
             dock.terminal = None;
@@ -541,6 +538,7 @@ impl FrameScratch {
             pane.selections.clear();
             pane.cursors.clear();
             pane.ime_preedit = None;
+            pane.conflict_banner = None;
             pane.scrollbar_v = None;
             pane
         } else {
@@ -566,6 +564,7 @@ impl FrameScratch {
                 selections: Vec::new(),
                 cursors: Vec::new(),
                 ime_preedit: None,
+                conflict_banner: None,
                 scrollbar_v: None,
             }
         }

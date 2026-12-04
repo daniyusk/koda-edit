@@ -270,14 +270,14 @@ fn scan_live_buffer(
         let line_idx = buf.try_byte_to_point(ByteOffset(span.start_byte)).ok()?.row;
         let line_range = buf.try_line_byte_range(line_idx).ok()?;
         // Proteção contra linhas minificadas gigantes: recorta apenas janela local ±160 B.
-        let win_lo = line_range
-            .start
-            .0
-            .max(span.start_byte.saturating_sub(MAX_WORKSPACE_SEARCH_PREVIEW_BYTES));
-        let win_hi = line_range
-            .end
-            .0
-            .min(span.end_byte.saturating_add(MAX_WORKSPACE_SEARCH_PREVIEW_BYTES));
+        let win_lo = line_range.start.0.max(
+            span.start_byte
+                .saturating_sub(MAX_WORKSPACE_SEARCH_PREVIEW_BYTES),
+        );
+        let win_hi = line_range.end.0.min(
+            span.end_byte
+                .saturating_add(MAX_WORKSPACE_SEARCH_PREVIEW_BYTES),
+        );
         let floor_lo = buf
             .try_floor_char_boundary(ByteOffset(win_lo))
             .unwrap_or(line_range.start);
@@ -295,10 +295,12 @@ fn scan_live_buffer(
             crlf_votes -= 1;
         }
         let trimmed = trim_line_eol(tmp.as_bytes());
-        let rel_start = span.start_byte.saturating_sub(floor_lo.0).min(trimmed.len());
+        let rel_start = span
+            .start_byte
+            .saturating_sub(floor_lo.0)
+            .min(trimmed.len());
         let rel_end = span.end_byte.saturating_sub(floor_lo.0).min(trimmed.len());
-        let (preview, pm_start, pm_len) =
-            build_clamped_match_preview(trimmed, rel_start, rel_end);
+        let (preview, pm_start, pm_len) = build_clamped_match_preview(trimmed, rel_start, rel_end);
 
         matches.push(SearchBatchMatch {
             byte_start: span.start_byte as u64,

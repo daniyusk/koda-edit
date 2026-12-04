@@ -228,10 +228,13 @@ impl InputController {
             if view.ime_preedit.is_some() {
                 flags |= ContextFlags::IME_COMPOSING;
             }
-            if let Some(doc) = workspace.document(view.doc_id())
-                && doc.is_modified()
-            {
-                flags |= ContextFlags::MODIFIED;
+            if let Some(doc) = workspace.document(view.doc_id()) {
+                if doc.is_modified() {
+                    flags |= ContextFlags::MODIFIED;
+                }
+                if doc.is_read_only() {
+                    flags |= ContextFlags::READ_ONLY;
+                }
             }
         }
 
@@ -382,16 +385,28 @@ impl EditorCore {
                         self.close_file_op_prompt();
                     }
                     OverlayButtonId::DirtyConfirmSave => {
-                        self.confirm_dirty_choice(crate::pending_close::DirtyConfirmChoice::Save, effects);
+                        self.confirm_dirty_choice(
+                            crate::pending_close::DirtyConfirmChoice::Save,
+                            effects,
+                        );
                     }
                     OverlayButtonId::DirtyConfirmSaveAll => {
-                        self.confirm_dirty_choice(crate::pending_close::DirtyConfirmChoice::SaveAll, effects);
+                        self.confirm_dirty_choice(
+                            crate::pending_close::DirtyConfirmChoice::SaveAll,
+                            effects,
+                        );
                     }
                     OverlayButtonId::DirtyConfirmDontSave => {
-                        self.confirm_dirty_choice(crate::pending_close::DirtyConfirmChoice::DontSave, effects);
+                        self.confirm_dirty_choice(
+                            crate::pending_close::DirtyConfirmChoice::DontSave,
+                            effects,
+                        );
                     }
                     OverlayButtonId::DirtyConfirmCancel => {
-                        self.confirm_dirty_choice(crate::pending_close::DirtyConfirmChoice::Cancel, effects);
+                        self.confirm_dirty_choice(
+                            crate::pending_close::DirtyConfirmChoice::Cancel,
+                            effects,
+                        );
                     }
                     OverlayButtonId::PathPickerToggleHidden => {
                         self.toggle_path_picker_hidden(effects);
@@ -625,6 +640,19 @@ impl EditorCore {
             HitTarget::TabBar { pane_id } => {
                 self.input.reset_clicks();
                 self.workspace.set_active_pane(pane_id);
+            }
+            HitTarget::PaneConflictBanner { pane_id } => {
+                self.input.reset_clicks();
+                self.workspace.set_active_pane(pane_id);
+            }
+            HitTarget::PaneConflictButton {
+                pane_id,
+                doc_id,
+                action,
+            } => {
+                self.input.reset_clicks();
+                self.workspace.set_active_pane(pane_id);
+                self.handle_conflict_banner_action(doc_id, action, effects);
             }
             HitTarget::PaneDivider {
                 node_id,

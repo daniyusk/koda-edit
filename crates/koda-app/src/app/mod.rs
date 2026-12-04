@@ -751,6 +751,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 if self.blink.set_focused(focused, now) {
                     self.session.host_mut().dirty |= DirtyFlags::CURSOR;
                 }
+                self.dispatch_core_event(InputEvent::WindowFocused(focused), DirtyFlags::empty());
             }
             WindowEvent::Resized(size) => {
                 self.handle_resize(size.width, size.height);

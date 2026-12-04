@@ -274,9 +274,7 @@ impl FrameProjector {
                         CellFlags::BOLD,
                     );
                 }
-                if hl_end < base_text.len()
-                    && base_text.is_char_boundary(hl_end)
-                    && cur_x < limit_x
+                if hl_end < base_text.len() && base_text.is_char_boundary(hl_end) && cur_x < limit_x
                 {
                     let _ = grid.write_text_clipped(
                         cur_x,

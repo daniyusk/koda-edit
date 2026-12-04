@@ -30,7 +30,7 @@ pub use pool::WorkerHub;
 pub use protocol::{WorkerEvent, WorkerJob};
 pub use wal::{
     FileIntegrityAnchor, OsWalKeyStore, WalEngine, WalKeyStore, WalRecoveryOutcome,
-    default_wal_dir, recover_wal_from_file, wal_file_path_for,
+    default_wal_dir, recover_wal_from_file, wal_file_path_for, wal_file_path_for_uuid,
 };
 pub use watcher_worker::should_ignore_watch_path;
 use watcher_worker::{SelfSaveMap, record_self_save};
@@ -420,7 +420,8 @@ impl WorkerHub {
             | WorkerJob::WalAppend { .. }
             | WorkerJob::WalDocumentSaved { .. }
             | WorkerJob::WalDocumentClosed { .. }
-            | WorkerJob::WalRecoverDocument { .. } => self.submit_wal(job),
+            | WorkerJob::WalRecoverDocument { .. }
+            | WorkerJob::WalRecoverUntitled { .. } => self.submit_wal(job),
             #[cfg(test)]
             WorkerJob::WalFlushNow(ack) => self.send_wal(WalJob::FlushNow(ack), false),
             other => {
@@ -738,11 +739,13 @@ impl WorkerHub {
             WorkerJob::WalAppend {
                 doc_id,
                 path,
+                wal_uuid,
                 changeset,
             } => self.send_wal(
                 WalJob::Append {
                     doc_id,
                     path,
+                    wal_uuid,
                     changeset,
                 },
                 true,
@@ -755,6 +758,9 @@ impl WorkerHub {
             }
             WorkerJob::WalRecoverDocument { doc_id, path } => {
                 self.send_wal(WalJob::RecoverDocument { doc_id, path }, true);
+            }
+            WorkerJob::WalRecoverUntitled { doc_id, wal_uuid } => {
+                self.send_wal(WalJob::RecoverUntitled { doc_id, wal_uuid }, true);
             }
             _ => {}
         }

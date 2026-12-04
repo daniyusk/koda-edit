@@ -79,6 +79,10 @@ pub struct LaunchOptions {
     pub(crate) backend_choice: RenderBackendChoice,
     /// Instante de entrada em `main()` para medição exata de cold-start até o 1º frame.
     pub process_start: Instant,
+    /// Desativa leitura/escrita de sessão, workspaces recentes e WAL (`--no-session`).
+    pub no_session: bool,
+    /// Raiz explícita de estado (opcional, para testes isolados).
+    pub session_state_root: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -453,6 +457,8 @@ impl KodaApp {
                 initial_file: opts.initial_file.as_deref(),
                 open_sidebar: base_config.sidebar_visible,
                 watch_and_load_config: true,
+                no_session: opts.no_session,
+                session_state_root: opts.session_state_root,
             },
             host,
         );
@@ -1062,4 +1068,116 @@ fn build_font_config(cfg: &EditorConfig, scale_factor: f32) -> FontConfig {
         fc.families.insert(0, cfg.font_family.to_string());
     }
     fc
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use koda_runtime::WakeSignal;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct TestWake(AtomicUsize);
+    impl WakeSignal for TestWake {
+        fn signal(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn desktop_koda_app_session_restore_and_no_session_ephemerality() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("koda_desktop_sess_{nanos}"));
+        let ws = tmp.join("project");
+        let state = tmp.join("state");
+        std::fs::create_dir_all(&ws).unwrap();
+        let file_a = ws.join("main.rs");
+        std::fs::write(&file_a, "fn desktop_saved() {}\n").unwrap();
+
+        let wake = CoalescedWaker::new(Arc::new(TestWake::default()));
+        let mut app1 = KodaApp::new(
+            LaunchOptions {
+                initial_file: Some(ws.clone()),
+                print_metrics: false,
+                backend_choice: RenderBackendChoice::Auto,
+                process_start: Instant::now(),
+                no_session: false,
+                session_state_root: Some(state.clone()),
+            },
+            wake.clone(),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !app1.session.is_session_writer() {
+            app1.session.drain_worker_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app1.session.is_session_writer());
+
+        app1.session.dispatch(
+            InputEvent::FileLoaded {
+                path: file_a.clone(),
+                buffer: koda_text::TextBuffer::from_str("fn desktop_saved() {}\n"),
+            },
+            HostDirtyHint::CONTENT,
+        );
+        app1.cleanup_resources();
+
+        // Segunda instância desktop no mesmo workspace restaura `main.rs`.
+        let mut app2 = KodaApp::new(
+            LaunchOptions {
+                initial_file: Some(ws.clone()),
+                print_metrics: false,
+                backend_choice: RenderBackendChoice::Auto,
+                process_start: Instant::now(),
+                no_session: false,
+                session_state_root: Some(state.clone()),
+            },
+            wake.clone(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app2.session.drain_worker_events();
+            if app2
+                .session
+                .editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app2.session
+                .editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+        );
+        app2.cleanup_resources();
+
+        // `--no-session` suprime leitura/escrita em diretório limpo.
+        let clean_state = tmp.join("clean_ephemeral");
+        let mut app_eph = KodaApp::new(
+            LaunchOptions {
+                initial_file: Some(ws),
+                print_metrics: false,
+                backend_choice: RenderBackendChoice::Auto,
+                process_start: Instant::now(),
+                no_session: true,
+                session_state_root: Some(clean_state.clone()),
+            },
+            wake,
+        );
+        assert!(!app_eph.session.editor().is_session_enabled());
+        app_eph.cleanup_resources();
+        assert!(!clean_state.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

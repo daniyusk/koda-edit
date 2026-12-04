@@ -183,20 +183,51 @@ impl EditorCore {
         }
     }
 
-    /// Processa abertura de pasta como nova raiz de workspace (`OpenFolder`).
+    /// Processa abertura de pasta como nova raiz de workspace (`OpenFolder` / `RecentWorkspaces`).
     pub(crate) fn handle_open_workspace_folder(
         &mut self,
         path: PathBuf,
         effects: &mut Vec<CoreEffect>,
     ) {
+        let same_workspace = self
+            .session
+            .workspace_root()
+            .is_some_and(|cur| crate::workspace::paths_match(cur, &path));
+        if !same_workspace {
+            self.emit_save_session_if_writable(effects);
+            let closed_docs = self.workspace.close_clean_tabs_keeping_dirty();
+            for doc_id in closed_docs {
+                effects.push(RuntimeEffect::CloseSyntax { doc_id }.into());
+                effects.push(RuntimeEffect::WalDocumentClosed { doc_id }.into());
+            }
+            self.session.session_state_mut().pending_restored_tabs.clear();
+            self.session.session_state_mut().session_writer = false;
+            self.session.session_state_mut().session_layout_restored = false;
+        }
         self.session.set_workspace_root(Some(path.clone()));
         effects.push(
             RuntimeEffect::SyncExplorerCwd {
-                path,
+                path: path.clone(),
                 open_sidebar: true,
             }
             .into(),
         );
+        if self.is_session_enabled() {
+            let max_entries = self.session.config().session.max_recent_workspaces;
+            effects.push(
+                RuntimeEffect::RecordRecentWorkspace {
+                    workspace_root: path.clone(),
+                    max_entries,
+                }
+                .into(),
+            );
+            effects.push(
+                RuntimeEffect::LoadSession {
+                    workspace_root: path,
+                }
+                .into(),
+            );
+        }
     }
 
     fn navigate_path_picker_to_dir(&mut self, dir: PathBuf, effects: &mut Vec<CoreEffect>) {

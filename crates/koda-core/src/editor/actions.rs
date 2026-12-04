@@ -86,6 +86,7 @@ pub(crate) struct SessionMeta {
     pending_dialog: Option<PendingFileDialog>,
     pending_save_as: HashMap<DocumentId, (u64, PathBuf)>,
     pending_close: Option<PendingCloseQueue>,
+    session_state: super::session_state::CoreSessionRuntimeState,
 }
 
 impl Default for SessionMeta {
@@ -126,6 +127,7 @@ impl SessionMeta {
             pending_dialog: None,
             pending_save_as: HashMap::new(),
             pending_close: None,
+            session_state: super::session_state::CoreSessionRuntimeState::default(),
         }
     }
 
@@ -155,7 +157,12 @@ impl SessionMeta {
     }
 
     /// Atualiza tema, `inline_blame_enabled`, `config` e limpa diagnósticos de erro.
-    pub(crate) fn apply_config_meta(&mut self, config: Arc<EditorConfig>) {
+    pub(crate) fn apply_config_meta(&mut self, mut config: Arc<EditorConfig>) {
+        if self.session_state.force_no_session {
+            let cfg = Arc::make_mut(&mut config);
+            cfg.session.enabled = false;
+            cfg.recovery.mode = crate::config::RecoveryMode::Off;
+        }
         self.theme = match config.theme {
             ThemePreset::Dark => Theme::dark(),
             ThemePreset::Light => Theme::light(),
@@ -163,6 +170,18 @@ impl SessionMeta {
         self.inline_blame_enabled = config.git_inline_blame;
         self.config = config;
         self.config_diagnostics.clear();
+    }
+
+    #[inline]
+    pub(crate) const fn session_state(&self) -> &super::session_state::CoreSessionRuntimeState {
+        &self.session_state
+    }
+
+    #[inline]
+    pub(crate) fn session_state_mut(
+        &mut self,
+    ) -> &mut super::session_state::CoreSessionRuntimeState {
+        &mut self.session_state
     }
 
     #[inline]
@@ -752,6 +771,10 @@ impl EditorCore {
             }
             Action::OpenFile => self.request_open_file(effects),
             Action::OpenFolder => self.request_open_folder(effects),
+            Action::OpenRecentWorkspaces => self.open_recent_workspaces_picker(effects),
+            Action::TogglePinTab => {
+                let _ = self.toggle_active_tab_pinned();
+            }
             Action::SplitPane(axis) => {
                 let tab_size = self.session.config().tab_size;
                 if let Some((_, new_view)) = self.workspace.split_active_pane(axis, 0.5)
@@ -1377,15 +1400,17 @@ impl EditorCore {
         if self.find.is_open() && self.find.target_doc() == Some(doc_id) {
             self.trigger_find_search(effects);
         }
-        if self.session.config().recovery.mode.is_enabled() {
-            let path = self
-                .workspace
-                .document(doc_id)
-                .and_then(|d| d.path().map(Path::to_path_buf));
+        if self.session.config().recovery.mode.is_enabled() && self.is_session_enabled() {
+            let doc_opt = self.workspace.document(doc_id);
+            let path = doc_opt.and_then(|d| d.path().map(Path::to_path_buf));
+            let wal_uuid = doc_opt
+                .filter(|_| path.is_none())
+                .map(|d| d.wal_uuid());
             effects.push(
                 RuntimeEffect::WalAppend {
                     doc_id,
                     path,
+                    wal_uuid,
                     changeset,
                 }
                 .into(),
@@ -1422,7 +1447,8 @@ impl EditorCore {
         };
 
         let shared_views = self.count_views_for_document(doc_id) > 1;
-        let wal_enabled = self.session.config().recovery.mode.is_enabled();
+        let wal_enabled =
+            self.session.config().recovery.mode.is_enabled() && self.is_session_enabled();
         let lh = self.session.config().line_height_px;
 
         let Some((doc, view)) = self.workspace.active_doc_and_view_mut() else {
@@ -1438,6 +1464,7 @@ impl EditorCore {
         let doc_path_for_wal = wal_enabled
             .then(|| doc.path().map(Path::to_path_buf))
             .flatten();
+        let doc_uuid_for_wal = (wal_enabled && doc_path_for_wal.is_none()).then(|| doc.wal_uuid());
 
         let Ok(result) = doc.apply_transaction(tx, &mut view.selections) else {
             return;
@@ -1481,6 +1508,7 @@ impl EditorCore {
                     RuntimeEffect::WalAppend {
                         doc_id,
                         path: doc_path_for_wal,
+                        wal_uuid: doc_uuid_for_wal,
                         changeset,
                     }
                     .into(),
@@ -1507,7 +1535,8 @@ impl EditorCore {
         };
 
         let lh = self.session.config().line_height_px;
-        let wal_enabled = self.session.config().recovery.mode.is_enabled();
+        let wal_enabled =
+            self.session.config().recovery.mode.is_enabled() && self.is_session_enabled();
 
         let Some((doc, view)) = self.workspace.active_doc_and_view_mut() else {
             return;
@@ -1570,10 +1599,13 @@ impl EditorCore {
                         .map(|r| r.changes.clone())
                 };
                 if let Some(changeset) = wal_cs {
+                    let wal_path = doc.path().map(Path::to_path_buf);
+                    let wal_uuid = wal_path.is_none().then(|| doc.wal_uuid());
                     effects.push(
                         RuntimeEffect::WalAppend {
                             doc_id,
-                            path: doc.path().map(Path::to_path_buf),
+                            path: wal_path,
+                            wal_uuid,
                             changeset,
                         }
                         .into(),
@@ -2870,6 +2902,8 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
     Some(match id {
         "file.open" => Action::OpenFile,
         "file.open_folder" => Action::OpenFolder,
+        "workspace.open_recent" => Action::OpenRecentWorkspaces,
+        "view.pin_tab" => Action::TogglePinTab,
         "file.save" => Action::Save,
         "file.save_as" => Action::SaveAs,
         "file.new_tab" => Action::NewTab,

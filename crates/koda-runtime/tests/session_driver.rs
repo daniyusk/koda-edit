@@ -137,6 +137,8 @@ fn session_driver_mock_ui_host_routes_effects_workers_clipboard_and_trust() {
             initial_file: Some(&sample_file),
             open_sidebar: false,
             watch_and_load_config: false,
+            no_session: false,
+            session_state_root: Some(dir.join(".koda_state")),
         },
         MockUiHost::new(),
     );

@@ -469,6 +469,8 @@ pub enum PickerKind {
     LspLocations,
     /// Lista de ações de código / *quick fixes* retornadas por `Code Actions` (`Ctrl+.`).
     CodeActions,
+    /// Lista ordenada de workspaces abertos recentemente (`recent_workspaces.toml`).
+    RecentWorkspaces,
 }
 
 /// Item exibível em um [`PickerState`] com índices de destaque *fuzzy*.
@@ -505,6 +507,16 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: "file.open_folder",
         label: "File: Open Folder...",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "workspace.open_recent",
+        label: "File: Open Recent Workspace...",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "view.pin_tab",
+        label: "View: Toggle Pin Tab",
         shortcut: "",
     },
     CommandSpec {
@@ -856,12 +868,14 @@ impl PickerState {
             PickerKind::QuickOpen => "Go to file...",
             PickerKind::LspLocations => "Filter locations...",
             PickerKind::CodeActions => "Filter code actions...",
+            PickerKind::RecentWorkspaces => "Open recent workspace...",
         };
         let items = match kind {
             PickerKind::CommandPalette => Self::all_builtin_command_items(),
-            PickerKind::QuickOpen | PickerKind::LspLocations | PickerKind::CodeActions => {
-                Vec::new()
-            }
+            PickerKind::QuickOpen
+            | PickerKind::LspLocations
+            | PickerKind::CodeActions
+            | PickerKind::RecentWorkspaces => Vec::new(),
         };
         let total_candidates = items.len();
         Self {
@@ -871,7 +885,7 @@ impl PickerState {
             selected_index: 0,
             scroll_offset: 0,
             total_candidates,
-            indexing: matches!(kind, PickerKind::QuickOpen),
+            indexing: matches!(kind, PickerKind::QuickOpen | PickerKind::RecentWorkspaces),
             generation,
         }
     }

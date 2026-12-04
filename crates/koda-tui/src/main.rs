@@ -39,6 +39,7 @@ fn main() -> ExitCode {
 fn run(args: &[OsString]) -> io::Result<()> {
     let mut initial_file: Option<PathBuf> = None;
     let mut metrics = false;
+    let mut no_session = false;
     let mut force_stdin = false;
 
     for arg in args {
@@ -50,7 +51,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                         env!("CARGO_PKG_VERSION")
                     );
                     println!("Uso:");
-                    println!("  koda-tui [--metrics] [ARQUIVO | -]");
+                    println!("  koda-tui [--metrics] [--no-session] [ARQUIVO | -]");
                     println!("  koda-tui --print-shell-integration <bash|zsh|pwsh>");
                     println!("  koda-tui grammar verify [DIR...]");
                     println!("  koda-tui grammar import <arquivo.tar.zst>");
@@ -62,6 +63,10 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 }
                 "--metrics" => {
                     metrics = true;
+                    continue;
+                }
+                "--no-session" => {
+                    no_session = true;
                     continue;
                 }
                 "-" => {
@@ -126,6 +131,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
         initial_file,
         piped_stdin,
         metrics,
+        no_session,
+        session_state_root: None,
     };
 
     let res = match TuiApp::start(opts, &mut tty, caps, initial_config) {

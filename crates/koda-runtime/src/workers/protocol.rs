@@ -24,6 +24,9 @@ use koda_text::{
 };
 
 use super::plugin_worker::RegisteredPlugin;
+use crate::session_store::{
+    RecentWorkspaceEntry, SessionLockGuard, SessionRecord, SessionStore, SessionWriteOptions,
+};
 
 /// Trabalho submetido pela thread principal ao [`WorkerHub`](super::WorkerHub).
 #[derive(Debug)]
@@ -518,6 +521,8 @@ pub enum WorkerJob {
         doc_id: DocumentId,
         /// Caminho base do arquivo em disco (`None` para `[untitled]`).
         path: Option<PathBuf>,
+        /// UUID persistente quando `[untitled]` e `recovery.mode != "off"`.
+        wal_uuid: Option<[u8; 16]>,
         /// Transação aplicada.
         changeset: ChangeSet,
     },
@@ -539,6 +544,62 @@ pub enum WorkerJob {
         doc_id: DocumentId,
         /// Caminho do arquivo base em disco.
         path: PathBuf,
+    },
+    /// Recuperação de rascunho `[untitled]` persistido na sessão pelo UUID do WAL.
+    WalRecoverUntitled {
+        /// Documento `[untitled]` recém-criado.
+        doc_id: DocumentId,
+        /// UUID determinístico do arquivo WAL.
+        wal_uuid: [u8; 16],
+    },
+    /// Carrega `sessions/<blake3_16hex>.ksess` adquirindo sidecar `.lock` não bloqueante.
+    LoadSession {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Diretório raiz do workspace.
+        workspace_root: PathBuf,
+    },
+    /// Persiste instantâneo `KODASESS v1` em worker I/O quando detentor do lock.
+    SaveSession {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Diretório raiz do workspace.
+        workspace_root: PathBuf,
+        /// Payload binário serializável.
+        record: SessionRecord,
+        /// Opções de privacidade (`persist_search_history`).
+        options: SessionWriteOptions,
+        /// Indica propriedade exclusiva do sidecar `.lock`.
+        session_writer: bool,
+    },
+    /// Registra/promove workspace em `recent_workspaces.toml` sob `recent.lock`.
+    RecordRecentWorkspace {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Diretório raiz do workspace aberto.
+        workspace_root: PathBuf,
+        /// Teto configurável de entradas mantidas.
+        max_entries: usize,
+    },
+    /// Carrega a lista ordenada de workspaces recentes para `PickerKind::RecentWorkspaces`.
+    LoadRecentWorkspaces {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Geração monotônica do picker aberto.
+        generation: u64,
+        /// Sequência monotônica de submissão para impedir sobrescrita fora de ordem entre workers.
+        seq: u64,
+        /// Teto configurável de entradas.
+        max_entries: usize,
+    },
+    /// Remove caminhos inexistentes de `recent_workspaces.toml` em background.
+    PruneRecentWorkspaces {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Sequência monotônica de submissão.
+        seq: u64,
+        /// Teto configurável após poda.
+        max_entries: usize,
     },
     /// Lista entradas imediatas de um diretório para [`koda_core::PathPickerState`].
     ListDirectoryForPicker {
@@ -985,5 +1046,38 @@ pub enum WorkerEvent {
         req_id: u64,
         /// Mensagem legível do erro de E/S.
         message: CompactString,
+    },
+    /// Recuperação concluída para rascunho `[untitled]` referenciado por `wal_uuid`.
+    WalRecoveredUntitled {
+        /// Documento `[untitled]` criado na sessão.
+        doc_id: DocumentId,
+        /// UUID do arquivo WAL recuperado.
+        wal_uuid: [u8; 16],
+        /// Buffer reconstituído com todas as transações íntegras.
+        buffer: TextBuffer,
+        /// Quantidade de registros aplicados.
+        recovered_records: usize,
+    },
+    /// Conclusão da leitura assíncrona de `sessions/<blake3_16hex>.ksess` + sidecar `.lock`.
+    SessionLoaded {
+        /// Workspace alvo.
+        workspace_root: PathBuf,
+        /// `true` se o sidecar `.lock` exclusivo foi adquirido.
+        session_writer: bool,
+        /// Guard do sidecar mantido em vida durante a sessão primária.
+        lock_guard: Option<SessionLockGuard>,
+        /// Registro deserializado caso íntegro (`None` se ausente/efêmero/corrompido).
+        record: Option<SessionRecord>,
+        /// Aviso não-fatal caso o `.ksess` anterior tenha falhado na verificação `BLAKE3`.
+        error: Option<String>,
+    },
+    /// Lista ordenada de workspaces recentes carregada ou atualizada após poda em background.
+    RecentWorkspacesLoaded {
+        /// Geração do picker (`0` em atualização silenciosa vinda de `PruneRecentWorkspaces`).
+        generation: u64,
+        /// Sequência monotônica do trabalho que originou esta resposta.
+        seq: u64,
+        /// Entradas ordenadas por último acesso descendente.
+        entries: Vec<RecentWorkspaceEntry>,
     },
 }

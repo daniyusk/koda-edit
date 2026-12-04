@@ -38,6 +38,10 @@ pub struct TuiLaunchOptions {
     pub piped_stdin: Option<Vec<u8>>,
     /// Emite métricas de startup/indexação em `stderr`/`stdout` controlado para benchmarks.
     pub metrics: bool,
+    /// Desativa leitura/escrita de sessão, workspaces recentes e WAL (`--no-session`).
+    pub no_session: bool,
+    /// Raiz explícita de estado (opcional, para testes isolados).
+    pub session_state_root: Option<PathBuf>,
 }
 
 /// Implementação enxuta de [`UiHost`] para o frontend terminal (`koda-tui`).
@@ -315,6 +319,8 @@ impl TuiApp {
                 initial_file,
                 open_sidebar: base_config.sidebar_visible,
                 watch_and_load_config: true,
+                no_session: opts.no_session,
+                session_state_root: opts.session_state_root,
             },
             host,
         );
@@ -751,6 +757,8 @@ mod tests {
             initial_file: None,
             piped_stdin: Some(b"hello world\n".to_vec()),
             metrics: false,
+            no_session: true,
+            session_state_root: None,
         };
 
         let mut app = TuiApp::start(opts, &mut backend, caps, None).unwrap();
@@ -830,6 +838,8 @@ mod tests {
             initial_file: Some(tmp_dir.clone()),
             piped_stdin: None,
             metrics: false,
+            no_session: true,
+            session_state_root: None,
         };
         let mut app = TuiApp::start(opts, &mut backend, caps, None).unwrap();
         assert!(!app.editor().host_capabilities().native_file_dialogs);
@@ -923,6 +933,128 @@ mod tests {
         );
 
         app.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn tui_app_session_restore_and_no_session_ephemerality() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("koda_tui_sess_{stamp}"));
+        let ws_dir = tmp_dir.join("workspace");
+        let state_dir = tmp_dir.join("state");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let file_a = ws_dir.join("note.rs");
+        std::fs::write(&file_a, "fn tui_saved() {}\n").unwrap();
+
+        let caps = TerminalCapabilities {
+            kitty_flags: 5,
+            synchronized_output: true,
+            grapheme_clustering: true,
+            osc5522_supported: false,
+            undercurl: true,
+            color_mode: ResolvedColorMode::Truecolor,
+            osc52_tmux_dcs: false,
+            xtversion: Some("wezterm".into()),
+            da1_received: true,
+            is_ssh: false,
+        };
+
+        // 1. Inicia TuiApp com sessão habilitada, abre arquivo e salva estado limpo ao sair.
+        let mut backend1 = MockBackend::new(100, 30);
+        let mut app1 = TuiApp::start(
+            TuiLaunchOptions {
+                initial_file: Some(ws_dir.clone()),
+                piped_stdin: None,
+                metrics: false,
+                no_session: false,
+                session_state_root: Some(state_dir.clone()),
+            },
+            &mut backend1,
+            caps.clone(),
+            None,
+        )
+        .unwrap();
+
+        for _ in 0..50 {
+            app1.session.drain_worker_events();
+            if app1.session.is_session_writer() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app1.session.is_session_writer());
+
+        app1.session.dispatch(
+            InputEvent::FileLoaded {
+                path: file_a.clone(),
+                buffer: TextBuffer::from_str("fn tui_saved() {}\n"),
+            },
+            HostDirtyHint::CONTENT,
+        );
+        let _ = app1.editor_mut().toggle_active_tab_pinned();
+        app1.shutdown();
+
+        // 2. Reabre TuiApp no mesmo workspace -> arquivo e pinagem são restaurados.
+        let mut backend2 = MockBackend::new(100, 30);
+        let mut app2 = TuiApp::start(
+            TuiLaunchOptions {
+                initial_file: Some(ws_dir.clone()),
+                piped_stdin: None,
+                metrics: false,
+                no_session: false,
+                session_state_root: Some(state_dir.clone()),
+            },
+            &mut backend2,
+            caps.clone(),
+            None,
+        )
+        .unwrap();
+
+        for _ in 0..80 {
+            app2.session.drain_worker_events();
+            if app2
+                .editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app2.editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+        );
+        let pane_id = app2.editor().workspace().active_pane().unwrap();
+        assert!(app2.editor().workspace().pane(pane_id).unwrap().is_tab_pinned(0));
+        app2.shutdown();
+
+        // 3. Executa TuiApp com `--no-session` em estado limpo -> nada é lido nem criado.
+        let clean_state = tmp_dir.join("state_no_session");
+        let mut backend3 = MockBackend::new(100, 30);
+        let mut app3 = TuiApp::start(
+            TuiLaunchOptions {
+                initial_file: Some(ws_dir),
+                piped_stdin: None,
+                metrics: false,
+                no_session: true,
+                session_state_root: Some(clean_state.clone()),
+            },
+            &mut backend3,
+            caps,
+            None,
+        )
+        .unwrap();
+        assert!(!app3.editor().is_session_enabled());
+        app3.shutdown();
+        assert!(!clean_state.exists());
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

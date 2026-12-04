@@ -351,6 +351,10 @@ pub enum Action {
     OpenFile,
     /// Solicita abertura de uma pasta de workspace via diálogo nativo ou `PathPicker`.
     OpenFolder,
+    /// Abre o seletor de workspaces abertos recentemente (`Open Recent Workspace`).
+    OpenRecentWorkspaces,
+    /// Fixa ou desfixa a aba ativa no painel focado.
+    TogglePinTab,
     /// Divide o painel ativo segundo o [`SplitAxis`] especificado.
     SplitPane(SplitAxis),
     /// Fecha o painel ativo (`ClosePane`, protegendo abas sujas cujo último view será fechado).

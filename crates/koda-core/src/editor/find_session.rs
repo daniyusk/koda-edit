@@ -20,10 +20,17 @@ use super::actions::MAX_REGEX_REPLACE_SELECTION_BYTES;
 use super::lsp_coord::extract_bounded_str;
 use super::overlay_stack::apply_mini_input_key;
 
+use crate::session_types::{
+    MAX_FIND_HISTORY_TERMS, MAX_HISTORY_TERM_BYTES, MAX_REPLACE_HISTORY_TERMS,
+    SessionFindHistoryData,
+};
+
 /// Sub-controlador de domínio para Find / Replace no [`super::EditorCore`].
 #[derive(Debug, Default)]
 pub(crate) struct FindSession {
     state: FindReplaceState,
+    search_history: Vec<String>,
+    replace_history: Vec<String>,
 }
 
 impl FindSession {
@@ -32,7 +39,74 @@ impl FindSession {
     pub(crate) fn new() -> Self {
         Self {
             state: FindReplaceState::new(),
+            search_history: Vec::new(),
+            replace_history: Vec::new(),
         }
+    }
+
+    /// Registra `term` no histórico recente de busca (linha única `<= 256 B`, máx. 32).
+    pub(crate) fn record_search_term(&mut self, term: &str) {
+        if term.is_empty() || term.len() > MAX_HISTORY_TERM_BYTES || term.contains(['\n', '\r']) {
+            return;
+        }
+        push_recent_unique(&mut self.search_history, term, MAX_FIND_HISTORY_TERMS);
+    }
+
+    /// Registra `term` no histórico recente de substituição (linha única `<= 256 B`, máx. 16).
+    pub(crate) fn record_replace_term(&mut self, term: &str) {
+        if term.len() > MAX_HISTORY_TERM_BYTES || term.contains(['\n', '\r']) {
+            return;
+        }
+        push_recent_unique(&mut self.replace_history, term, MAX_REPLACE_HISTORY_TERMS);
+    }
+
+    /// Registra a consulta atual do campo `query` quando não vazia.
+    #[inline]
+    pub(crate) fn record_active_query(&mut self) {
+        let q = self.state.query.text().to_owned();
+        self.record_search_term(&q);
+    }
+
+    /// Exporta o histórico para serialização quando `persist_search_history == true`.
+    #[must_use]
+    pub(crate) fn export_history(&self) -> Option<SessionFindHistoryData> {
+        if self.search_history.is_empty() && self.replace_history.is_empty() {
+            return None;
+        }
+        Some(SessionFindHistoryData {
+            search_terms: self.search_history.clone(),
+            replace_terms: self.replace_history.clone(),
+        })
+    }
+
+    /// Restaura históricos validados (linha única `<= 256 B`, caps 32/16) vindos de `.ksess`.
+    pub(crate) fn restore_history(&mut self, data: &SessionFindHistoryData) {
+        self.search_history.clear();
+        for t in data.search_terms.iter().take(MAX_FIND_HISTORY_TERMS) {
+            if !t.is_empty() && t.len() <= MAX_HISTORY_TERM_BYTES && !t.contains(['\n', '\r']) {
+                self.search_history.push(t.clone());
+            }
+        }
+        self.replace_history.clear();
+        for t in data.replace_terms.iter().take(MAX_REPLACE_HISTORY_TERMS) {
+            if t.len() <= MAX_HISTORY_TERM_BYTES && !t.contains(['\n', '\r']) {
+                self.replace_history.push(t.clone());
+            }
+        }
+    }
+
+    /// Retorna histórico recente de busca em ordem mais-recente-primeiro.
+    #[inline]
+    #[must_use]
+    pub(crate) fn search_history(&self) -> &[String] {
+        &self.search_history
+    }
+
+    /// Retorna histórico recente de substituição em ordem mais-recente-primeiro.
+    #[inline]
+    #[must_use]
+    pub(crate) fn replace_history(&self) -> &[String] {
+        &self.replace_history
     }
 
     /// Referência somente-leitura ao estado subjacente.
@@ -265,14 +339,19 @@ impl FindSession {
         self.state.searching = true;
         self.state.status_message = Some(CompactString::const_new("Replacing..."));
 
+        let pattern = self.state.query.text().to_owned();
+        let replacement = self.state.replace.text().to_owned();
+        self.record_search_term(&pattern);
+        self.record_replace_term(&replacement);
+
         effects.push(
             RuntimeEffect::StartReplaceAll {
                 generation,
                 doc_id,
                 doc_rev,
                 snapshot,
-                pattern: self.state.query.text().to_owned(),
-                replacement: self.state.replace.text().to_owned(),
+                pattern,
+                replacement,
                 case_sensitive: self.state.case_sensitive,
                 use_regex: self.state.use_regex,
                 ram_budget_bytes,
@@ -346,6 +425,7 @@ impl EditorCore {
     }
 
     pub(crate) fn jump_to_match(&mut self, forward: bool, measurer: &dyn TextMeasurer) {
+        self.find.record_active_query();
         let Some(view_id) = self.workspace.active_view_id() else {
             return;
         };
@@ -386,6 +466,10 @@ impl EditorCore {
         if !self.find.is_open() || self.find.state().query.text().is_empty() {
             return;
         }
+        let q = self.find.state().query.text().to_owned();
+        let rep = self.find.state().replace.text().to_owned();
+        self.find.record_search_term(&q);
+        self.find.record_replace_term(&rep);
         let Some(view_id) = self.workspace.active_view_id() else {
             return;
         };
@@ -505,4 +589,13 @@ impl EditorCore {
             self.trigger_find_search(effects);
         }
     }
+}
+
+fn push_recent_unique(list: &mut Vec<String>, term: &str, max_items: usize) {
+    if max_items == 0 {
+        return;
+    }
+    list.retain(|existing| existing != term);
+    list.insert(0, term.to_owned());
+    list.truncate(max_items);
 }

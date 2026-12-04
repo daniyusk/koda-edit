@@ -635,6 +635,10 @@ impl EditorCore {
                 self.refilter_local_lsp_picker();
                 return;
             }
+            if kind == PickerKind::RecentWorkspaces {
+                self.refilter_recent_workspaces_picker();
+                return;
+            }
             if kind == PickerKind::CommandPalette
                 && query.is_empty()
                 && let Some(picker) = self.overlays.picker_mut()
@@ -702,6 +706,8 @@ impl EditorCore {
                     };
                     if matches!(kind, PickerKind::LspLocations | PickerKind::CodeActions) {
                         self.refilter_local_lsp_picker();
+                    } else if kind == PickerKind::RecentWorkspaces {
+                        self.refilter_recent_workspaces_picker();
                     } else {
                         effects.push(
                             RuntimeEffect::FilterPicker {
@@ -778,6 +784,10 @@ impl EditorCore {
             PickerKind::LspLocations | PickerKind::CodeActions => {
                 let id = item.id.clone();
                 self.confirm_lsp_picker_item(picker.kind, id.as_str(), measurer, effects);
+            }
+            PickerKind::RecentWorkspaces => {
+                let path = PathBuf::from(item.id.as_str());
+                self.handle_open_workspace_folder(path, effects);
             }
         }
     }

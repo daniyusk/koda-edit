@@ -16,9 +16,12 @@ mod input_ctrl;
 mod lsp_coord;
 mod overlay_stack;
 mod path_dialog;
+mod recent_picker;
 mod render_build;
 mod render_build_dialogs;
 mod scratch;
+mod session_restore;
+mod session_state;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1210,6 +1213,27 @@ impl EditorCore {
                 self.session
                     .set_status_notice(format!("WAL recovery skipped for '{name}': {reason}"));
             }
+            InputEvent::WalRecoveredUntitled {
+                doc_id,
+                wal_uuid,
+                buffer,
+                recovered_records,
+            } => self.handle_wal_recovered_untitled(
+                doc_id,
+                wal_uuid,
+                buffer,
+                recovered_records,
+                effects,
+            ),
+            InputEvent::SessionLoaded {
+                workspace_root,
+                snapshot,
+                session_writer,
+            } => self.apply_session_loaded(workspace_root, snapshot, session_writer, effects),
+            InputEvent::RecentWorkspacesLoaded {
+                generation,
+                entries,
+            } => self.handle_recent_workspaces_loaded(generation, entries),
             _ => {}
         }
     }
@@ -1266,14 +1290,35 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        let (doc_id, view_id, _pane_id) = self.workspace.open_buffer(buffer, Some(path.clone()));
+        let pending_restore = self.take_pending_session_file(&path);
+        let (doc_id, view_id, _pane_id) = match pending_restore {
+            Some((target_pane, tab, set_active, slot_order)) => {
+                let mut orders = core::mem::take(
+                    &mut self.session.session_state_mut().restored_tab_orders,
+                );
+                let (did, vid, pid) = self.workspace.attach_restored_view_in_pane(
+                    target_pane,
+                    buffer,
+                    Some(path.clone()),
+                    None,
+                    tab.pinned,
+                    set_active,
+                    slot_order,
+                    &mut orders,
+                );
+                self.session.session_state_mut().restored_tab_orders = orders;
+                self.apply_restored_view_and_folds(did, vid, &tab);
+                (did, vid, pid)
+            }
+            None => self.workspace.open_buffer(buffer, Some(path.clone())),
+        };
         let (tab_size, word_wrap, lh, recovery_enabled) = {
             let cfg = self.session.config();
             (
                 cfg.tab_size,
                 cfg.word_wrap,
                 cfg.line_height_px,
-                cfg.recovery.mode.is_enabled(),
+                cfg.recovery.mode.is_enabled() && self.is_session_enabled(),
             )
         };
         if let Some(v) = self.workspace.view_mut(view_id) {
@@ -1369,15 +1414,17 @@ impl EditorCore {
                 .mark_replace_all_completed(CompactString::new(format!(
                     "Replaced {replacement_count}"
                 )));
-            if self.session.config().recovery.mode.is_enabled() {
-                let path = self
-                    .workspace
-                    .document(doc_id)
-                    .and_then(|d| d.path().map(Path::to_path_buf));
+            if self.session.config().recovery.mode.is_enabled() && self.is_session_enabled() {
+                let doc_opt = self.workspace.document(doc_id);
+                let path = doc_opt.and_then(|d| d.path().map(Path::to_path_buf));
+                let wal_uuid = doc_opt
+                    .filter(|_| path.is_none())
+                    .map(|d| d.wal_uuid());
                 effects.push(
                     RuntimeEffect::WalAppend {
                         doc_id,
                         path,
+                        wal_uuid,
                         changeset,
                     }
                     .into(),

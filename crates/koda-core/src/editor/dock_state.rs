@@ -284,13 +284,15 @@ impl EditorCore {
         let auto_fold = self.session.config().auto_fold_dirs;
         let sb_width = self.session.config().sidebar_width_px;
         self.dock.file_tree_mut().set_auto_fold_dirs(auto_fold);
-        if metrics.cell_mode {
-            self.dock.sidebar_dock_mut().set_cell_unit_bounds(sb_width);
-        } else {
-            self.dock.sidebar_dock_mut().set_width_logical(sb_width);
-        }
-        if open_sidebar {
-            self.dock.sidebar_dock_mut().set_visible(true);
+        if !self.session.session_state().session_layout_restored {
+            if metrics.cell_mode {
+                self.dock.sidebar_dock_mut().set_cell_unit_bounds(sb_width);
+            } else {
+                self.dock.sidebar_dock_mut().set_width_logical(sb_width);
+            }
+            if open_sidebar {
+                self.dock.sidebar_dock_mut().set_visible(true);
+            }
         }
         self.session.set_workspace_root(Some(root.clone()));
         let followups = self.dock.file_tree_mut().set_root(

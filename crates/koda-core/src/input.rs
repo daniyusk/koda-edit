@@ -554,4 +554,31 @@ pub enum InputEvent {
         /// Motivo resumido para exibição não-bloqueante na barra de status.
         reason: CompactString,
     },
+    /// Resultado da recuperação de um rascunho `[untitled]` via `wal_uuid`.
+    WalRecoveredUntitled {
+        /// Documento `[untitled]` recém-criado para receber o conteúdo recuperado.
+        doc_id: DocumentId,
+        /// UUID associado ao arquivo WAL em disco.
+        wal_uuid: [u8; 16],
+        /// Buffer recuperado com todas as transações íntegras.
+        buffer: TextBuffer,
+        /// Quantidade de transações reaplicadas.
+        recovered_records: usize,
+    },
+    /// Sessão `KODASESS v1` carregada pelo worker I/O (ou vazia se inexistente/inválida).
+    SessionLoaded {
+        /// Workspace alvo desta sessão carregada.
+        workspace_root: PathBuf,
+        /// Estado deserializado caso exista `.ksess` íntegro (`None` se ausente/efêmero).
+        snapshot: Option<crate::session_types::SessionSnapshotData>,
+        /// Indica se esta instância obteve o lock exclusivo no sidecar `.lock`.
+        session_writer: bool,
+    },
+    /// Lista ordenada de projetos recentes carregada (ou atualizada após poda em background).
+    RecentWorkspacesLoaded {
+        /// Geração do picker (`0` quando emitida pela poda silenciosa em background).
+        generation: u64,
+        /// Entradas ordenadas por último acesso descendente.
+        entries: Vec<crate::session_types::RecentWorkspaceItem>,
+    },
 }

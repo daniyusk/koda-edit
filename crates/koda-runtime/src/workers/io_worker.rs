@@ -114,6 +114,72 @@ pub(super) fn run_io_worker(
                 let _ = event_tx.send(WorkerEvent::GitHeadUpdated { head });
                 wake.wake();
             }
+            WorkerJob::LoadSession {
+                store,
+                workspace_root,
+            } => {
+                handle_load_session(&store, workspace_root, &event_tx, &wake);
+            }
+            WorkerJob::SaveSession {
+                store,
+                workspace_root,
+                record,
+                options,
+                session_writer,
+            } => {
+                if let Err(err) =
+                    store.save_workspace_session(&workspace_root, &record, options, session_writer)
+                {
+                    let _ = event_tx.send(WorkerEvent::IoError {
+                        operation: "save-session",
+                        path: workspace_root,
+                        message: err.to_string(),
+                    });
+                    wake.wake();
+                }
+            }
+            WorkerJob::RecordRecentWorkspace {
+                store,
+                workspace_root,
+                max_entries,
+            } => {
+                if let Err(err) = store.record_recent_workspace(&workspace_root, max_entries) {
+                    let _ = event_tx.send(WorkerEvent::IoError {
+                        operation: "record-recent-workspace",
+                        path: workspace_root,
+                        message: err.to_string(),
+                    });
+                    wake.wake();
+                }
+            }
+            WorkerJob::LoadRecentWorkspaces {
+                store,
+                generation,
+                seq,
+                max_entries,
+            } => {
+                let entries = store.load_recent_workspaces(max_entries).unwrap_or_default();
+                let _ = event_tx.send(WorkerEvent::RecentWorkspacesLoaded {
+                    generation,
+                    seq,
+                    entries,
+                });
+                wake.wake();
+            }
+            WorkerJob::PruneRecentWorkspaces {
+                store,
+                seq,
+                max_entries,
+            } => {
+                if let Ok(entries) = store.prune_recent_workspaces(max_entries) {
+                    let _ = event_tx.send(WorkerEvent::RecentWorkspacesLoaded {
+                        generation: 0,
+                        seq,
+                        entries,
+                    });
+                    wake.wake();
+                }
+            }
             _ => {}
         }
     }
@@ -306,6 +372,43 @@ fn handle_list_directory_for_picker(
         dir,
         entries,
     });
+    wake.wake();
+}
+
+fn handle_load_session(
+    store: &crate::session_store::SessionStore,
+    workspace_root: PathBuf,
+    event_tx: &Sender<WorkerEvent>,
+    wake: &CoalescedWaker,
+) {
+    match store.open_workspace_session(&workspace_root) {
+        Ok(outcome) => {
+            let _ = event_tx.send(WorkerEvent::SessionLoaded {
+                workspace_root,
+                session_writer: outcome.session_writer,
+                lock_guard: outcome.lock_guard,
+                record: outcome.record,
+                error: None,
+            });
+        }
+        Err(err) => {
+            // Em caso de `.ksess` corrompido (ex.: erro de BLAKE3), ainda adquire o lock
+            // separadamente via fallback sem travar o startup do editor.
+            let (session_writer, lock_guard) = match crate::session_store::try_acquire_session_lock(
+                &store.session_file_paths(&workspace_root).2,
+            ) {
+                Ok(guard) => (guard.is_some(), guard),
+                Err(_) => (false, None),
+            };
+            let _ = event_tx.send(WorkerEvent::SessionLoaded {
+                workspace_root,
+                session_writer,
+                lock_guard,
+                record: None,
+                error: Some(err.to_string()),
+            });
+        }
+    }
     wake.wake();
 }
 

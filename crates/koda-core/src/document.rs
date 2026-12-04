@@ -133,6 +133,7 @@ pub struct Document {
     syntax_mode: SyntaxMode,
     git_hunks: Option<GitHunkIndex>,
     inline_blame: Option<(u32, GitBlameInfo)>,
+    wal_uuid: [u8; 16],
 }
 
 impl Document {
@@ -173,6 +174,103 @@ impl Document {
             syntax_mode: SyntaxMode::Plain,
             git_hunks: None,
             inline_blame: None,
+            wal_uuid: next_wal_uuid(),
+        }
+    }
+
+    /// Identificador único determinístico deste documento para WAL em rascunhos `[untitled]`.
+    #[inline]
+    pub const fn wal_uuid(&self) -> [u8; 16] {
+        self.wal_uuid
+    }
+
+    /// Sobrescreve o UUID do WAL ao restaurar uma aba sem caminho em disco da sessão.
+    #[inline]
+    pub fn set_wal_uuid(&mut self, uuid: [u8; 16]) {
+        self.wal_uuid = uuid;
+    }
+
+    /// Extrai todas as dobras ativas na camada `6` da [`MarkTree`] (sem conteúdo textual).
+    #[must_use]
+    pub fn extract_layer6_folds(&self) -> Vec<crate::session_types::SessionFoldData> {
+        use koda_text::MARK_FOLD_LAYER_MASK;
+        if (self.marks.layer_mask() & MARK_FOLD_LAYER_MASK) == 0 {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        self.marks.query_overlapping(
+            0..self.buffer.len().saturating_add(1),
+            MARK_FOLD_LAYER_MASK,
+            &mut spans,
+        );
+        let mut out: Vec<crate::session_types::SessionFoldData> = spans
+            .into_iter()
+            .filter(|s| s.start < s.end)
+            .map(|s| {
+                let placeholder = self
+                    .folds
+                    .meta()
+                    .get(&s.id)
+                    .map(|m| m.placeholder.to_string())
+                    .unwrap_or_default();
+                crate::session_types::SessionFoldData {
+                    start: s.start as u64,
+                    end: s.end as u64,
+                    placeholder,
+                }
+            })
+            .collect();
+        out.sort_by_key(|f| (f.start, f.end));
+        out
+    }
+
+    /// Restaura dobras manuais da camada `6` na [`MarkTree`] ignorando faixas fora dos limites
+    /// ou não alinhadas a fronteiras UTF-8 válidas do buffer atual.
+    pub fn restore_layer6_folds(&mut self, folds: &[crate::session_types::SessionFoldData]) {
+        use koda_text::{ByteOffset, FoldOrigin};
+        if folds.is_empty() {
+            return;
+        }
+        let buf_len = self.buffer.len();
+        let inlay_map = self.ephemeral_inlay_map();
+        let mut any_inserted = false;
+        for f in folds {
+            let Ok(start) = usize::try_from(f.start) else {
+                continue;
+            };
+            let Ok(end) = usize::try_from(f.end) else {
+                continue;
+            };
+            if start >= end || end > buf_len {
+                continue;
+            }
+            if !self.buffer.is_char_boundary(ByteOffset(start))
+                || !self.buffer.is_char_boundary(ByteOffset(end))
+            {
+                continue;
+            }
+            let placeholder: &str = if f.placeholder.is_empty() {
+                koda_text::DEFAULT_FOLD_PLACEHOLDER
+            } else {
+                &f.placeholder
+            };
+            if self
+                .folds
+                .restore_manual_fold(
+                    &self.buffer,
+                    &mut self.marks,
+                    ByteOffset(start)..ByteOffset(end),
+                    placeholder,
+                    FoldOrigin::User,
+                )
+            {
+                any_inserted = true;
+            }
+        }
+        if any_inserted {
+            let _ = self
+                .folds
+                .rebuild_snapshot(&self.buffer, &self.marks, &inlay_map);
         }
     }
 
@@ -1214,6 +1312,40 @@ fn detect_line_ending(buffer: &TextBuffer) -> LineEnding {
     }
 
     LineEnding::Lf
+}
+
+fn next_wal_uuid() -> [u8; 16] {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static WAL_UUID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let seq = WAL_UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let pid = u64::from(std::process::id());
+
+    let mut a = nanos ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut b = (pid << 32) ^ seq ^ 0xBF58_476D_1CE4_E5B9;
+    a = splitmix64(a);
+    b = splitmix64(b);
+
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&a.to_le_bytes());
+    out[8..].copy_from_slice(&b.to_le_bytes());
+    // Marca variante RFC 4122 v4-like em bits de versão/variante sem ambiguidade.
+    out[6] = (out[6] & 0x0F) | 0x40;
+    out[8] = (out[8] & 0x3F) | 0x80;
+    out
+}
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
 #[cfg(test)]

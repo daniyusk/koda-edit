@@ -36,6 +36,7 @@ use present_sw::RenderBackendChoice;
 fn parse_launch_options(args: &[OsString], process_start: Instant) -> LaunchOptions {
     let mut initial_file: Option<PathBuf> = None;
     let mut print_metrics = false;
+    let mut no_session = false;
     let mut backend_choice: Option<RenderBackendChoice> = None;
 
     let mut idx = 0usize;
@@ -43,6 +44,8 @@ fn parse_launch_options(args: &[OsString], process_start: Instant) -> LaunchOpti
         let arg = &args[idx];
         if arg == "--metrics" {
             print_metrics = true;
+        } else if arg == "--no-session" {
+            no_session = true;
         } else if arg == "--backend" {
             if let Some(val) = args.get(idx + 1).and_then(|s| s.to_str()) {
                 if let Some(parsed) = RenderBackendChoice::parse(val) {
@@ -73,6 +76,8 @@ fn parse_launch_options(args: &[OsString], process_start: Instant) -> LaunchOpti
         print_metrics,
         backend_choice: backend_choice.unwrap_or_else(RenderBackendChoice::from_env),
         process_start,
+        no_session,
+        session_state_root: None,
     }
 }
 
@@ -89,7 +94,7 @@ fn main() -> ExitCode {
                 );
                 println!("Uso:");
                 println!(
-                    "  koda [--metrics] [--backend <auto|dx12|vulkan|software>] [ARQUIVO | DIRETORIO]"
+                    "  koda [--metrics] [--no-session] [--backend <auto|dx12|vulkan|software>] [ARQUIVO | DIRETORIO]"
                 );
                 println!("  koda --print-shell-integration <bash|zsh|pwsh>");
                 println!("  koda grammar verify [DIR...]");
@@ -153,4 +158,28 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_no_session_alongside_metrics_and_path() {
+        let now = Instant::now();
+        let opts = parse_launch_options(
+            &[
+                OsString::from("--no-session"),
+                OsString::from("--metrics"),
+                OsString::from("src/main.rs"),
+            ],
+            now,
+        );
+        assert!(opts.no_session);
+        assert!(opts.print_metrics);
+        assert_eq!(opts.initial_file, Some(PathBuf::from("src/main.rs")));
+
+        let default_opts = parse_launch_options(&[], now);
+        assert!(!default_opts.no_session);
+    }
 }

@@ -215,7 +215,9 @@ pub fn run_picker_worker(
                             &wake,
                         );
                     }
-                    PickerKind::LspLocations | PickerKind::CodeActions => {
+                    PickerKind::LspLocations
+                    | PickerKind::CodeActions
+                    | PickerKind::RecentWorkspaces => {
                         // Filtrados localmente em `koda-core` via `frizbee`.
                     }
                 }

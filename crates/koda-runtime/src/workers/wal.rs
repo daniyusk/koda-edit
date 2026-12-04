@@ -25,7 +25,7 @@
 use core::fmt;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -255,6 +255,7 @@ pub(crate) enum WalJob {
     Append {
         doc_id: DocumentId,
         path: Option<PathBuf>,
+        wal_uuid: Option<[u8; 16]>,
         changeset: ChangeSet,
     },
     /// Reseta o WAL após salvamento atômico limpo em disco.
@@ -263,6 +264,11 @@ pub(crate) enum WalJob {
     DocumentClosed { doc_id: DocumentId },
     /// Tenta recuperar eventual WAL pendente ao abrir `path`.
     RecoverDocument { doc_id: DocumentId, path: PathBuf },
+    /// Recupera rascunho `[untitled]` a partir do UUID persistido em `KODASESS v1`.
+    RecoverUntitled {
+        doc_id: DocumentId,
+        wal_uuid: [u8; 16],
+    },
     /// Descarrega imediatamente todos os lotes pendentes (testes / flush explícito).
     #[cfg(test)]
     FlushNow(crossbeam_channel::Sender<()>),
@@ -282,6 +288,7 @@ struct ActiveDocWal {
 #[derive(Debug)]
 struct PendingDocBatch {
     path: Option<PathBuf>,
+    wal_uuid: Option<[u8; 16]>,
     changesets: Vec<ChangeSet>,
     approx_bytes: usize,
 }
@@ -359,6 +366,17 @@ impl WalEngine {
 
     /// Enfileira `changeset` na fila coalescida em RAM sem executar I/O síncrono.
     pub fn enqueue(&mut self, doc_id: DocumentId, path: Option<PathBuf>, changeset: ChangeSet) {
+        self.enqueue_with_uuid(doc_id, path, None, changeset);
+    }
+
+    /// Enfileira `changeset` associando opcionalmente `wal_uuid` para rascunhos `[untitled]`.
+    pub fn enqueue_with_uuid(
+        &mut self,
+        doc_id: DocumentId,
+        path: Option<PathBuf>,
+        wal_uuid: Option<[u8; 16]>,
+        changeset: ChangeSet,
+    ) {
         if !self.mode.is_enabled() || changeset.is_identity() {
             return;
         }
@@ -368,11 +386,15 @@ impl WalEngine {
             .entry(doc_id)
             .or_insert_with(|| PendingDocBatch {
                 path: path.clone(),
+                wal_uuid,
                 changesets: Vec::new(),
                 approx_bytes: 0,
             });
         if path.is_some() {
             entry.path = path;
+        }
+        if wal_uuid.is_some() {
+            entry.wal_uuid = wal_uuid;
         }
         entry.changesets.push(changeset);
         entry.approx_bytes = entry.approx_bytes.saturating_add(est);
@@ -427,6 +449,7 @@ impl WalEngine {
                 &self.wal_dir,
                 doc_id,
                 doc_batch.path.as_deref(),
+                doc_batch.wal_uuid,
                 self.mode,
                 key.as_ref(),
             )?;
@@ -472,7 +495,10 @@ impl WalEngine {
             return Ok(());
         }
 
-        self.active_files.remove(&doc_id);
+        if let Some(old_active) = self.active_files.remove(&doc_id) {
+            drop(old_active.file);
+            let _ = fs::remove_file(&old_active.wal_path);
+        }
         let wal_path = wal_file_path_for(&self.wal_dir, Some(path), doc_id);
         if wal_path.exists() {
             let _ = fs::remove_file(&wal_path);
@@ -506,6 +532,43 @@ impl WalEngine {
             return Ok(WalRecoveryOutcome::NotFound);
         }
         recover_wal_from_file(&wal_path, Some(path), self.key_store.as_ref())
+    }
+
+    /// Recupera um rascunho `[untitled]` a partir do seu `wal_uuid` persistido em sessão,
+    /// mantendo o arquivo WAL aberto para appends incrementais futuros.
+    pub fn recover_untitled(
+        &mut self,
+        doc_id: DocumentId,
+        wal_uuid: [u8; 16],
+    ) -> io::Result<WalRecoveryOutcome> {
+        if !self.mode.is_enabled() {
+            return Ok(WalRecoveryOutcome::NotFound);
+        }
+        let wal_path = wal_file_path_for_uuid(&self.wal_dir, wal_uuid);
+        if !wal_path.exists() {
+            return Ok(WalRecoveryOutcome::NotFound);
+        }
+        let (outcome, tail_info) =
+            recover_wal_detailed(&wal_path, None, self.key_store.as_ref())?;
+        if matches!(outcome, WalRecoveryOutcome::Recovered { .. })
+            && let Some(info) = tail_info
+            && info.mode == self.mode
+            && let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&wal_path)
+        {
+            let _ = file.set_len(info.valid_cursor as u64);
+            let _ = file.seek(SeekFrom::End(0));
+            self.active_files.insert(
+                doc_id,
+                ActiveDocWal {
+                    wal_path,
+                    file,
+                    salt: info.salt,
+                    next_seq: info.next_seq,
+                    mode: self.mode,
+                },
+            );
+        }
+        Ok(outcome)
     }
 
     fn ensure_key(&mut self) -> io::Result<[u8; 32]> {
@@ -571,9 +634,10 @@ pub(crate) fn run_wal_worker(
             WalJob::Append {
                 doc_id,
                 path,
+                wal_uuid,
                 changeset,
             } => {
-                engine.enqueue(doc_id, path, changeset);
+                engine.enqueue_with_uuid(doc_id, path, wal_uuid, changeset);
             }
             WalJob::DocumentSaved { doc_id, path } => {
                 let _ = engine.on_document_saved(doc_id, &path);
@@ -611,6 +675,22 @@ pub(crate) fn run_wal_worker(
                     wake.wake();
                 }
             },
+            WalJob::RecoverUntitled { doc_id, wal_uuid } => {
+                if let Ok(WalRecoveryOutcome::Recovered {
+                    buffer,
+                    recovered_records,
+                    ..
+                }) = engine.recover_untitled(doc_id, wal_uuid)
+                {
+                    let _ = event_tx.send(WorkerEvent::WalRecoveredUntitled {
+                        doc_id,
+                        wal_uuid,
+                        buffer,
+                        recovered_records,
+                    });
+                    wake.wake();
+                }
+            }
             #[cfg(test)]
             WalJob::FlushNow(ack) => {
                 let _ = engine.flush_pending();
@@ -656,6 +736,13 @@ pub fn default_wal_dir() -> PathBuf {
     std::env::temp_dir().join("koda-wal")
 }
 
+struct RecoveredTailInfo {
+    mode: RecoveryMode,
+    salt: [u8; 24],
+    next_seq: u64,
+    valid_cursor: usize,
+}
+
 /// Recupera um buffer diretamente a partir de um arquivo WAL em `wal_path`
 /// validando opcionalmente o arquivo base `base_path` em disco.
 pub fn recover_wal_from_file(
@@ -663,21 +750,33 @@ pub fn recover_wal_from_file(
     base_path: Option<&Path>,
     key_store: &dyn WalKeyStore,
 ) -> io::Result<WalRecoveryOutcome> {
+    let (outcome, _) = recover_wal_detailed(wal_path, base_path, key_store)?;
+    Ok(outcome)
+}
+
+fn recover_wal_detailed(
+    wal_path: &Path,
+    base_path: Option<&Path>,
+    key_store: &dyn WalKeyStore,
+) -> io::Result<(WalRecoveryOutcome, Option<RecoveredTailInfo>)> {
     let mut raw = Vec::new();
     File::open(wal_path)?.read_to_end(&mut raw)?;
 
     let Some((header, mut cursor, key)) = parse_wal_header(&raw, key_store)? else {
-        return Ok(WalRecoveryOutcome::EmptyOrCorruptHeader);
+        return Ok((WalRecoveryOutcome::EmptyOrCorruptHeader, None));
     };
 
     if let Some(disk_path) = base_path {
         let Some(ref anchor) = header.anchor else {
-            return Ok(WalRecoveryOutcome::RejectedExternalChange {
-                reason: "WAL header missing base file anchor",
-            });
+            return Ok((
+                WalRecoveryOutcome::RejectedExternalChange {
+                    reason: "WAL header missing base file anchor",
+                },
+                None,
+            ));
         };
         if let Some(reason) = anchor.verify(disk_path)? {
-            return Ok(WalRecoveryOutcome::RejectedExternalChange { reason });
+            return Ok((WalRecoveryOutcome::RejectedExternalChange { reason }, None));
         }
     }
 
@@ -693,6 +792,7 @@ pub fn recover_wal_from_file(
                         Ok(cs) => changesets.push(cs),
                         Err(_) => {
                             cursor -= consumed;
+                            expected_seq = expected_seq.saturating_sub(1);
                             break;
                         }
                     }
@@ -703,7 +803,7 @@ pub fn recover_wal_from_file(
     }
 
     if changesets.is_empty() {
-        return Ok(WalRecoveryOutcome::EmptyOrCorruptHeader);
+        return Ok((WalRecoveryOutcome::EmptyOrCorruptHeader, None));
     }
 
     let discarded_tail_bytes = raw.len().saturating_sub(cursor) as u64;
@@ -715,20 +815,41 @@ pub fn recover_wal_from_file(
     let mut applied = 0usize;
     for cs in changesets {
         if cs.len_before() != buf.len() {
-            return Ok(WalRecoveryOutcome::RejectedExternalChange {
-                reason: "document length mismatch during WAL replay",
-            });
+            return Ok((
+                WalRecoveryOutcome::RejectedExternalChange {
+                    reason: "document length mismatch during WAL replay",
+                },
+                None,
+            ));
         }
         cs.apply(&mut buf)
             .map_err(|e| io::Error::other(e.to_string()))?;
         applied += 1;
     }
 
-    Ok(WalRecoveryOutcome::Recovered {
-        buffer: buf,
-        recovered_records: applied,
-        discarded_tail_bytes,
-    })
+    Ok((
+        WalRecoveryOutcome::Recovered {
+            buffer: buf,
+            recovered_records: applied,
+            discarded_tail_bytes,
+        },
+        Some(RecoveredTailInfo {
+            mode: header.mode,
+            salt: header.salt,
+            next_seq: expected_seq,
+            valid_cursor: cursor,
+        }),
+    ))
+}
+
+/// Deriva o caminho determinístico de arquivo WAL para um rascunho `[untitled]` via UUID.
+#[must_use]
+pub fn wal_file_path_for_uuid(wal_dir: &Path, uuid: [u8; 16]) -> PathBuf {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"untitled-uuid:");
+    hasher.update(&uuid);
+    let digest = hasher.finalize();
+    wal_dir.join(format!("{}.kwal", digest.to_hex()))
 }
 
 /// Retorna o caminho determinístico de arquivo WAL para um documento.
@@ -771,6 +892,7 @@ fn clamp_flush_interval(d: Duration) -> Duration {
 }
 
 struct ParsedWalHeader {
+    mode: RecoveryMode,
     salt: [u8; 24],
     anchor: Option<FileIntegrityAnchor>,
 }
@@ -779,13 +901,17 @@ fn open_or_create_wal_file(
     wal_dir: &Path,
     doc_id: DocumentId,
     base_path: Option<&Path>,
+    wal_uuid: Option<[u8; 16]>,
     mode: RecoveryMode,
     key: Option<&[u8; 32]>,
 ) -> io::Result<(ActiveDocWal, Vec<u8>)> {
     fs::create_dir_all(wal_dir)?;
     restrict_wal_dir_permissions(wal_dir);
 
-    let wal_path = wal_file_path_for(wal_dir, base_path, doc_id);
+    let wal_path = match (base_path, wal_uuid) {
+        (None, Some(uuid)) => wal_file_path_for_uuid(wal_dir, uuid),
+        _ => wal_file_path_for(wal_dir, base_path, doc_id),
+    };
     let anchor = match base_path {
         Some(p) => Some(FileIntegrityAnchor::capture(p)?),
         None => None,
@@ -965,7 +1091,16 @@ fn parse_wal_header(
         None
     };
 
-    Ok(Some((ParsedWalHeader { salt, anchor }, body_end + 32, key)))
+    let mode = if flag == WAL_FLAG_KEYCHAIN_AEAD {
+        RecoveryMode::Keychain
+    } else {
+        RecoveryMode::Local0600
+    };
+    Ok(Some((
+        ParsedWalHeader { mode, salt, anchor },
+        body_end + 32,
+        key,
+    )))
 }
 
 fn append_encoded_record(
@@ -1914,10 +2049,12 @@ mod tests {
             koda_core::RuntimeEffect::WalAppend {
                 doc_id,
                 path,
+                wal_uuid,
                 changeset,
             } => Some(WorkerJob::WalAppend {
                 doc_id,
                 path,
+                wal_uuid,
                 changeset,
             }),
             koda_core::RuntimeEffect::WalDocumentSaved { doc_id, path } => {

@@ -133,6 +133,28 @@ impl Default for RecoveryConfig {
     }
 }
 
+/// Configurações de persistência de sessão e histórico recente (`[session]` em `config.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionSettingsConfig {
+    /// Habilita persistência de sessão (`sessions/*.ksess`), histórico recente e WAL (padrão `true`).
+    pub enabled: bool,
+    /// Opt-in explícito de privacidade para persistir termos de busca/substituição em `0x0003 (FIND_HIST)` (padrão `false`).
+    pub persist_search_history: bool,
+    /// Quantidade máxima de projetos mantidos em `recent_workspaces.toml` (`1..=100`, padrão `20`).
+    pub max_recent_workspaces: usize,
+}
+
+impl Default for SessionSettingsConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            persist_search_history: false,
+            max_recent_workspaces: 20,
+        }
+    }
+}
+
 /// Teto padrão em bytes para exportação ao clipboard do SO (`128 MiB`).
 pub const DEFAULT_CLIPBOARD_OS_MAX_BYTES: usize = 128 * 1024 * 1024;
 
@@ -347,6 +369,10 @@ pub struct EditorConfig {
     // --- Crash-Recovery WAL Opt-in da Fase 7 (ADR-010) ---
     /// Configurações de recuperação após falha (`[recovery]`).
     pub recovery: RecoveryConfig,
+
+    // --- Persistência de Sessão da Fase 7 (ADR-013) ---
+    /// Configurações de sessão e workspaces recentes (`[session]`).
+    pub session: SessionSettingsConfig,
 }
 
 impl Default for EditorConfig {
@@ -389,6 +415,7 @@ impl Default for EditorConfig {
             tui: TuiConfig::default(),
             terminal: TerminalConfig::default(),
             recovery: RecoveryConfig::default(),
+            session: SessionSettingsConfig::default(),
         }
     }
 }
@@ -446,7 +473,11 @@ pub const fn default_config_toml_template() -> &'static str {
         "intercept_keys = [\"Ctrl+`\", \"Ctrl+Shift+C\", \"Ctrl+Shift+V\", \"Ctrl+Shift+Up\", \"Ctrl+Shift+Down\", \"Ctrl+Shift+Space\", \"Ctrl+PageUp\", \"Ctrl+PageDown\"]\n\n",
         "[recovery]\n",
         "mode = \"off\"                  # \"off\" | \"keychain\" | \"local_0600\"\n",
-        "flush_interval_ms = 1500      # 500..=10000\n",
+        "flush_interval_ms = 1500      # 500..=10000\n\n",
+        "[session]\n",
+        "enabled = true                # false disables .ksess, recent_workspaces.toml and WAL\n",
+        "persist_search_history = false\n",
+        "max_recent_workspaces = 20    # 1..=100\n",
     )
 }
 
@@ -570,6 +601,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [recovery]",
+                    &mut diagnostics,
+                ),
+            },
+            "session" => match item.as_table() {
+                Some(table) => parse_session_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [session]",
                     &mut diagnostics,
                 ),
             },
@@ -1414,6 +1454,57 @@ fn parse_recovery_section(
     }
 }
 
+fn parse_session_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "enabled" => match item.as_bool() {
+                Some(b) => cfg.session.enabled = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "session.enabled must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "persist_search_history" => match item.as_bool() {
+                Some(b) => cfg.session.persist_search_history = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "session.persist_search_history must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "max_recent_workspaces" => match item.as_i64() {
+                Some(v) if (1..=100).contains(&v) => cfg.session.max_recent_workspaces = v as usize,
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "session.max_recent_workspaces must be between 1 and 100",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "session.max_recent_workspaces must be an integer",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                &format!("unknown key 'session.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
 #[inline]
 fn item_as_f32(item: &Item<'_>) -> Option<f32> {
     match item.value() {
@@ -1613,6 +1704,27 @@ mode = "keychain"
 
         let bad =
             parse_editor_config_toml("[recovery]\nmode = \"plain\"\nflush_interval_ms = 10\n");
+        assert!(bad.config.is_none());
+        assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
+    }
+
+    #[test]
+    fn parses_session_section_defaults_overrides_and_diagnostics() {
+        let defaults = EditorConfig::default();
+        assert!(defaults.session.enabled);
+        assert!(!defaults.session.persist_search_history);
+        assert_eq!(defaults.session.max_recent_workspaces, 20);
+
+        let parsed = parse_editor_config_toml(
+            "[session]\nenabled = false\npersist_search_history = true\nmax_recent_workspaces = 35\n",
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let cfg = parsed.config.expect("valid [session]");
+        assert!(!cfg.session.enabled);
+        assert!(cfg.session.persist_search_history);
+        assert_eq!(cfg.session.max_recent_workspaces, 35);
+
+        let bad = parse_editor_config_toml("[session]\nenabled = \"yes\"\nmax_recent_workspaces = 500\n");
         assert!(bad.config.is_none());
         assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
     }

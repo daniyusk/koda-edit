@@ -22,6 +22,8 @@ use koda_text::TextMeasurer;
 
 #[cfg(feature = "syntax")]
 use crate::SyntaxUiCache;
+use crate::session_bridge::{recent_entries_to_core, record_to_snapshot, snapshot_to_record};
+use crate::session_store::{SessionLockGuard, SessionStore, SessionWriteOptions};
 use crate::{
     ClipboardPasteResult, ClipboardPasteSender, ClipboardPortError, ClipboardWriteOutcome,
     CoalescedWaker, WorkerEvent, WorkerHub, WorkerJob, apply_trust_and_catalog,
@@ -131,6 +133,10 @@ pub struct SessionConfig<'a> {
     pub open_sidebar: bool,
     /// Registra watcher em `config.toml` e aplica aviso de crash anterior.
     pub watch_and_load_config: bool,
+    /// Desativa toda leitura/gravação de `.ksess`, `recent_workspaces.toml` e WAL (`--no-session`).
+    pub no_session: bool,
+    /// Raiz explícita de estado (usada em testes para isolar `$XDG_STATE_HOME` / `%LOCALAPPDATA%`).
+    pub session_state_root: Option<PathBuf>,
 }
 
 /// Controlador unificado de sessão compartilhado entre `koda-app`, `koda-tui` e `MockUiHost`.
@@ -146,6 +152,11 @@ pub struct SessionDriver<H: UiHost> {
     formatters: FormatterRegistry,
     config_path: PathBuf,
     config_watched: bool,
+    session_store: SessionStore,
+    session_lock_guard: Option<SessionLockGuard>,
+    pending_initial_session: bool,
+    next_recent_seq: u64,
+    last_recent_seq_seen: u64,
 
     auto_scroll_next: Option<Instant>,
     auto_scroll_interval: Duration,
@@ -223,6 +234,45 @@ impl<H: UiHost> SessionDriver<H> {
             }
         }
 
+        if cfg.no_session {
+            editor.set_force_no_session(true);
+        }
+        editor.set_cli_explicit_file(
+            cfg.initial_file
+                .filter(|p| p.is_file())
+                .map(Path::to_path_buf),
+        );
+
+        let defer_session_load = !cfg.no_session && cfg.watch_and_load_config && config_path.exists();
+        let initial_enabled = !cfg.no_session && editor.is_session_enabled();
+        let session_store = match cfg.session_state_root {
+            Some(ref root) => SessionStore::with_state_root(root.clone(), initial_enabled),
+            None => SessionStore::new(initial_enabled),
+        };
+
+        if !cfg.no_session
+            && editor.is_session_enabled()
+            && editor.config().recovery.mode.is_enabled()
+        {
+            workers.submit(WorkerJob::WalConfigure {
+                mode: editor.config().recovery.mode,
+                flush_interval_ms: editor.config().recovery.flush_interval_ms,
+            });
+        }
+
+        if initial_enabled && !defer_session_load {
+            let max_entries = editor.config().session.max_recent_workspaces;
+            workers.submit(WorkerJob::RecordRecentWorkspace {
+                store: session_store.clone(),
+                workspace_root: cfg.workspace_root.clone(),
+                max_entries,
+            });
+            workers.submit(WorkerJob::LoadSession {
+                store: session_store.clone(),
+                workspace_root: cfg.workspace_root.clone(),
+            });
+        }
+
         editor.set_host_capabilities(host.capabilities());
 
         Self {
@@ -237,6 +287,11 @@ impl<H: UiHost> SessionDriver<H> {
             formatters: FormatterRegistry::with_builtin_defaults(),
             config_path,
             config_watched,
+            session_store,
+            session_lock_guard: None,
+            pending_initial_session: defer_session_load,
+            next_recent_seq: 1,
+            last_recent_seq_seen: 0,
             auto_scroll_next: None,
             auto_scroll_interval: Duration::from_millis(16),
             lsp_flush_due: None,
@@ -673,7 +728,87 @@ impl<H: UiHost> SessionDriver<H> {
                     open_sidebar,
                 });
             }
+            RuntimeEffect::LoadSession { workspace_root } => {
+                self.session_lock_guard = None;
+                let store = self.active_session_store();
+                if store.is_enabled() {
+                    self.workers.submit(WorkerJob::LoadSession {
+                        store,
+                        workspace_root,
+                    });
+                }
+            }
+            RuntimeEffect::SaveSession {
+                workspace_root,
+                snapshot,
+                persist_search_history,
+            } => {
+                let store = self.active_session_store();
+                if store.is_enabled() && self.editor.is_session_writer() {
+                    self.workers.submit(WorkerJob::SaveSession {
+                        store,
+                        workspace_root,
+                        record: snapshot_to_record(snapshot),
+                        options: SessionWriteOptions {
+                            persist_search_history,
+                        },
+                        session_writer: true,
+                    });
+                }
+            }
+            RuntimeEffect::RecordRecentWorkspace {
+                workspace_root,
+                max_entries,
+            } => {
+                let store = self.active_session_store();
+                if store.is_enabled() {
+                    self.workers.submit(WorkerJob::RecordRecentWorkspace {
+                        store,
+                        workspace_root,
+                        max_entries,
+                    });
+                }
+            }
+            RuntimeEffect::LoadRecentWorkspaces {
+                generation,
+                max_entries,
+            } => {
+                let store = self.active_session_store();
+                if store.is_enabled() {
+                    let seq = self.next_recent_seq;
+                    self.next_recent_seq = self.next_recent_seq.wrapping_add(1);
+                    self.workers.submit(WorkerJob::LoadRecentWorkspaces {
+                        store,
+                        generation,
+                        seq,
+                        max_entries,
+                    });
+                }
+            }
+            RuntimeEffect::PruneRecentWorkspaces { max_entries } => {
+                let store = self.active_session_store();
+                if store.is_enabled() {
+                    let seq = self.next_recent_seq;
+                    self.next_recent_seq = self.next_recent_seq.wrapping_add(1);
+                    self.workers.submit(WorkerJob::PruneRecentWorkspaces {
+                        store,
+                        seq,
+                        max_entries,
+                    });
+                }
+            }
             other => {
+                if !self.editor.is_session_enabled()
+                    && matches!(
+                        other,
+                        RuntimeEffect::WalAppend { .. }
+                            | RuntimeEffect::WalDocumentSaved { .. }
+                            | RuntimeEffect::WalRecoverDocument { .. }
+                            | RuntimeEffect::WalRecoverUntitled { .. }
+                    )
+                {
+                    return;
+                }
                 if let Some(job) = runtime_effect_to_job(other) {
                     self.workers.submit(job);
                 }
@@ -724,6 +859,10 @@ impl<H: UiHost> SessionDriver<H> {
                 if !effs.is_empty() {
                     self.execute_effects(effs);
                 }
+                if !self.editor.is_session_enabled() {
+                    self.session_lock_guard = None;
+                }
+                self.maybe_start_initial_session();
             }
             WorkerEvent::ConfigError { path, diagnostics } => {
                 for d in &diagnostics {
@@ -738,6 +877,7 @@ impl<H: UiHost> SessionDriver<H> {
                     InputEvent::ConfigError { diagnostics },
                     HostDirtyHint::CONTENT,
                 );
+                self.maybe_start_initial_session();
             }
             #[cfg(feature = "syntax")]
             WorkerEvent::SyntaxReady {
@@ -867,10 +1007,58 @@ impl<H: UiHost> SessionDriver<H> {
                 path,
                 message,
             } => {
+                if operation == "open" {
+                    self.editor.discard_pending_session_file(&path);
+                }
                 self.host.log_message(&format!(
                     "koda: erro de I/O ({operation}) em {}: {message}",
                     path.display()
                 ));
+            }
+            WorkerEvent::SessionLoaded {
+                workspace_root,
+                session_writer,
+                lock_guard,
+                record,
+                error,
+            } => {
+                if !self.editor.is_session_enabled()
+                    || crate::session_store::normalize_workspace_key(&workspace_root)
+                        != crate::session_store::normalize_workspace_key(&self.workspace_root)
+                {
+                    drop(lock_guard);
+                    return;
+                }
+                self.session_lock_guard = lock_guard;
+                if let Some(err) = error {
+                    self.host
+                        .log_message(&format!("koda: sessão anterior ignorada: {err}"));
+                }
+                self.dispatch(
+                    InputEvent::SessionLoaded {
+                        workspace_root,
+                        snapshot: record.map(record_to_snapshot),
+                        session_writer,
+                    },
+                    HostDirtyHint::all(),
+                );
+            }
+            WorkerEvent::RecentWorkspacesLoaded {
+                generation,
+                seq,
+                entries,
+            } => {
+                if seq < self.last_recent_seq_seen {
+                    return;
+                }
+                self.last_recent_seq_seen = seq;
+                self.dispatch(
+                    InputEvent::RecentWorkspacesLoaded {
+                        generation,
+                        entries: recent_entries_to_core(entries),
+                    },
+                    HostDirtyHint::CONTENT | HostDirtyHint::LAYOUT,
+                );
             }
             WorkerEvent::SaveFailed {
                 doc_id,
@@ -920,13 +1108,68 @@ impl<H: UiHost> SessionDriver<H> {
         self.execute_effects(effects);
     }
 
-    /// Libera árvores sintáticas fora da thread principal e encerra o pool de workers.
+    /// Indica se esta janela detém o lock exclusivo do sidecar de sessão para gravação.
+    #[inline]
+    #[must_use]
+    pub fn is_session_writer(&self) -> bool {
+        self.editor.is_session_writer()
+    }
+
+    #[inline]
+    fn active_session_store(&self) -> SessionStore {
+        SessionStore::with_state_root(
+            self.session_store.state_root().to_path_buf(),
+            self.editor.is_session_enabled(),
+        )
+    }
+
+    fn maybe_start_initial_session(&mut self) {
+        if !self.pending_initial_session {
+            return;
+        }
+        self.pending_initial_session = false;
+        let store = self.active_session_store();
+        self.session_store = store.clone();
+        if !store.is_enabled() {
+            return;
+        }
+        let max_entries = self.editor.config().session.max_recent_workspaces;
+        self.workers.submit(WorkerJob::RecordRecentWorkspace {
+            store: store.clone(),
+            workspace_root: self.workspace_root.clone(),
+            max_entries,
+        });
+        self.workers.submit(WorkerJob::LoadSession {
+            store,
+            workspace_root: self.workspace_root.clone(),
+        });
+    }
+
+    /// Libera árvores sintáticas fora da thread principal e encerra o pool de workers,
+    /// persistindo `sessions/<blake3_16hex>.ksess` enquanto o sidecar `.lock` ainda é retido.
     pub fn shutdown(&mut self) {
+        if self.editor.is_session_writer() {
+            let store = self.active_session_store();
+            if store.is_enabled()
+                && let Some(snapshot) = self.editor.capture_session_snapshot()
+            {
+                self.workers.submit(WorkerJob::SaveSession {
+                    store,
+                    workspace_root: self.workspace_root.clone(),
+                    record: snapshot_to_record(snapshot),
+                    options: SessionWriteOptions {
+                        persist_search_history: self.editor.config().session.persist_search_history,
+                    },
+                    session_writer: true,
+                });
+            }
+        }
         #[cfg(feature = "syntax")]
         for old_tree in self.syntax_ui.drain_all() {
             self.workers.submit(WorkerJob::DropSyntaxTree(old_tree));
         }
         self.workers.shutdown();
+        self.session_lock_guard = None;
         self.editor = EditorCore::empty();
     }
 }
@@ -1203,10 +1446,12 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         RuntimeEffect::WalAppend {
             doc_id,
             path,
+            wal_uuid,
             changeset,
         } => WorkerJob::WalAppend {
             doc_id,
             path,
+            wal_uuid,
             changeset,
         },
         RuntimeEffect::WalDocumentSaved { doc_id, path } => {
@@ -1215,6 +1460,9 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         RuntimeEffect::WalDocumentClosed { doc_id } => WorkerJob::WalDocumentClosed { doc_id },
         RuntimeEffect::WalRecoverDocument { doc_id, path } => {
             WorkerJob::WalRecoverDocument { doc_id, path }
+        }
+        RuntimeEffect::WalRecoverUntitled { doc_id, wal_uuid } => {
+            WorkerJob::WalRecoverUntitled { doc_id, wal_uuid }
         }
         RuntimeEffect::ListDirectoryForPicker {
             req_id,
@@ -1232,7 +1480,12 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         | RuntimeEffect::InvokePluginCommand { .. }
         | RuntimeEffect::OpenExternalUrl { .. }
         | RuntimeEffect::OpenFileAt { .. }
-        | RuntimeEffect::SyncExplorerCwd { .. } => return None,
+        | RuntimeEffect::SyncExplorerCwd { .. }
+        | RuntimeEffect::LoadSession { .. }
+        | RuntimeEffect::SaveSession { .. }
+        | RuntimeEffect::RecordRecentWorkspace { .. }
+        | RuntimeEffect::LoadRecentWorkspaces { .. }
+        | RuntimeEffect::PruneRecentWorkspaces { .. } => return None,
     })
 }
 
@@ -1573,6 +1826,20 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
             },
             HostDirtyHint::CONTENT | HostDirtyHint::LAYOUT,
         ),
+        WorkerEvent::WalRecoveredUntitled {
+            doc_id,
+            wal_uuid,
+            buffer,
+            recovered_records,
+        } => (
+            InputEvent::WalRecoveredUntitled {
+                doc_id,
+                wal_uuid,
+                buffer,
+                recovered_records,
+            },
+            HostDirtyHint::CONTENT | HostDirtyHint::LAYOUT,
+        ),
         WorkerEvent::WalRecoveryRejected { path, reason } => {
             (InputEvent::WalRecoveryRejected { path, reason }, content)
         }
@@ -1594,4 +1861,172 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
         ),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod session_wal_tests {
+    use super::*;
+    use crate::WakeSignal;
+    use koda_core::{RecoveryMode, default_config_toml_template};
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct CountingWake(AtomicUsize);
+    impl WakeSignal for CountingWake {
+        fn signal(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct DummyHost(koda_text::MonospaceMeasurer);
+    impl UiHost for DummyHost {
+        type Measurer = koda_text::MonospaceMeasurer;
+        fn measurer(&self) -> &Self::Measurer {
+            &self.0
+        }
+        fn mark_dirty(&mut self, _hint: HostDirtyHint) {}
+        fn set_clipboard(
+            &mut self,
+            _payload: &ClipboardPayload,
+            _max_os_bytes: usize,
+        ) -> Option<Result<ClipboardWriteOutcome, ClipboardPortError>> {
+            None
+        }
+        fn request_clipboard_paste(
+            &mut self,
+            _sender: ClipboardPasteSender,
+        ) -> Option<Result<(), ClipboardPortError>> {
+            None
+        }
+        fn clipboard_sequence_token(&mut self) -> u64 {
+            1
+        }
+        fn on_config_reloaded(
+            &mut self,
+            editor: &mut EditorCore,
+            config: Arc<EditorConfig>,
+        ) -> Vec<CoreEffect> {
+            editor.dispatch(InputEvent::ConfigReloaded { config }, &self.0)
+        }
+    }
+
+    #[test]
+    fn untitled_wal_uuid_persists_in_session_and_no_session_blocks_wal_writes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("koda_rt_wal_sess_{nanos}"));
+        let ws = tmp.join("ws");
+        let state = tmp.join("state");
+        let wal_dir = tmp.join("wal");
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut cfg = EditorConfig::default();
+        cfg.recovery.mode = RecoveryMode::Local0600;
+        let _ = default_config_toml_template();
+
+        let run_start = |no_session: bool| -> SessionDriver<DummyHost> {
+            let wake = CoalescedWaker::new(Arc::new(CountingWake::default()));
+            let mut workers = WorkerHub::start(wake.clone());
+            workers.set_wal_dir_for_tests(wal_dir.clone());
+            let mut editor = EditorCore::new();
+            let measurer = koda_text::MonospaceMeasurer::terminal(4);
+            let _ = editor.dispatch(
+                InputEvent::ConfigReloaded {
+                    config: Arc::new(cfg.clone()),
+                },
+                &measurer,
+            );
+            SessionDriver::new(
+                editor,
+                workers,
+                wake,
+                SessionConfig {
+                    workspace_root: ws.clone(),
+                    initial_file: None,
+                    open_sidebar: false,
+                    watch_and_load_config: false,
+                    no_session,
+                    session_state_root: Some(state.clone()),
+                },
+                DummyHost(measurer),
+            )
+        };
+
+        // 1. Escreve em rascunho [untitled] com recovery = local_0600, faz flush WAL e fecha.
+        let mut d1 = run_start(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !d1.is_session_writer() {
+            d1.drain_worker_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(d1.is_session_writer());
+
+        d1.dispatch(
+            InputEvent::Paste("unsaved draft via wal_uuid\n".into()),
+            HostDirtyHint::CONTENT,
+        );
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        d1.workers.submit(WorkerJob::WalFlushNow(ack_tx));
+        ack_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        d1.shutdown();
+
+        // 2. Reabre mesmo workspace -> deve restaurar o rascunho [untitled] via `wal_uuid`.
+        let mut d2 = run_start(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            d2.drain_worker_events();
+            let restored = d2
+                .editor()
+                .workspace()
+                .active_document_id()
+                .and_then(|id| d2.editor().workspace().document(id))
+                .is_some_and(|doc| doc.buffer().to_string() == "unsaved draft via wal_uuid\n");
+            if restored {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let doc_id = d2.editor().workspace().active_document_id().unwrap();
+        assert_eq!(
+            d2.editor()
+                .workspace()
+                .document(doc_id)
+                .unwrap()
+                .buffer()
+                .to_string(),
+            "unsaved draft via wal_uuid\n"
+        );
+        d2.shutdown();
+
+        // 3. `--no-session` não grava nada em WAL nem cria novo estado.
+        let wal_dir_eph = tmp.join("wal_eph");
+        let state_eph = tmp.join("state_eph");
+        let wake = CoalescedWaker::new(Arc::new(CountingWake::default()));
+        let mut workers = WorkerHub::start(wake.clone());
+        workers.set_wal_dir_for_tests(wal_dir_eph.clone());
+        let editor = EditorCore::new();
+        let mut d_eph = SessionDriver::new(
+            editor,
+            workers,
+            wake,
+            SessionConfig {
+                workspace_root: ws,
+                initial_file: None,
+                open_sidebar: false,
+                watch_and_load_config: false,
+                no_session: true,
+                session_state_root: Some(state_eph.clone()),
+            },
+            DummyHost(koda_text::MonospaceMeasurer::terminal(4)),
+        );
+        d_eph.dispatch(InputEvent::Paste("ephemeral\n".into()), HostDirtyHint::CONTENT);
+        d_eph.shutdown();
+        assert!(!state_eph.exists());
+        assert!(!wal_dir_eph.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

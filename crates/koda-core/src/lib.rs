@@ -36,6 +36,7 @@ pub mod overlay;
 pub mod path_picker;
 pub mod pending_close;
 pub mod render_frame;
+pub mod session_types;
 pub mod snippet;
 pub mod syntax;
 pub mod terminal;
@@ -56,9 +57,9 @@ pub use completion::{
 pub use config::{
     ConfigDiagnostic, ConfigParseOutcome, DEFAULT_CLIPBOARD_OS_MAX_BYTES, DEFAULT_OSC52_MAX_BYTES,
     DEFAULT_OSC5522_MAX_BYTES, DEFAULT_TERMINAL_INTERCEPT_KEYS, DEFAULT_WAL_FLUSH_INTERVAL_MS,
-    EditorConfig, Osc52TmuxPassthrough, RecoveryConfig, RecoveryMode, TerminalConfig, ThemePreset,
-    TuiColorMode, TuiConfig, TuiUndercurlMode, default_config_toml_template,
-    parse_editor_config_toml, span_to_line_col,
+    EditorConfig, Osc52TmuxPassthrough, RecoveryConfig, RecoveryMode, SessionSettingsConfig,
+    TerminalConfig, ThemePreset, TuiColorMode, TuiConfig, TuiUndercurlMode,
+    default_config_toml_template, parse_editor_config_toml, span_to_line_col,
 };
 pub use document::{Document, LineEnding, Tier2IndexingState};
 pub use editor::{AcceptedLspResponse, EditorCore, MAX_REGEX_REPLACE_SELECTION_BYTES};
@@ -134,6 +135,11 @@ pub use render_frame::{
     RenderFrame, RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect,
     SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame,
     TabItemVisual, TermPaneRenderFrame,
+};
+pub use crate::session_types::{
+    DEFAULT_MAX_RECENT_WORKSPACES, MAX_FIND_HISTORY_TERMS, MAX_HISTORY_TERM_BYTES,
+    MAX_REPLACE_HISTORY_TERMS, RecentWorkspaceItem, SessionBspNodeData, SessionFindHistoryData,
+    SessionFoldData, SessionLayoutData, SessionSnapshotData, SessionTabData,
 };
 pub use snippet::{
     DeclarativeSnippet, ParsedSnippet, ParsedTabStopGroup, SnippetCatalog, SnippetSession,

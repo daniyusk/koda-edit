@@ -68,6 +68,8 @@ pub struct Pane {
     pub active_tab: usize,
     /// Deslocamento horizontal de rolagem da barra de abas em pixels.
     pub tab_scroll_x: f32,
+    /// Itens explicitamente pinados neste painel.
+    pinned_items: Vec<PaneItem>,
 }
 
 impl Pane {
@@ -85,7 +87,48 @@ impl Pane {
             tabs: vec![initial_item],
             active_tab: 0,
             tab_scroll_x: 0.0,
+            pinned_items: Vec::new(),
         }
+    }
+
+    /// Indica se `item` está marcado como aba pinada neste painel.
+    #[inline]
+    #[must_use]
+    pub fn is_item_pinned(&self, item: PaneItem) -> bool {
+        self.pinned_items.contains(&item)
+    }
+
+    /// Indica se a aba na posição `tab_idx` está pinada.
+    #[inline]
+    #[must_use]
+    pub fn is_tab_pinned(&self, tab_idx: usize) -> bool {
+        self.tabs
+            .get(tab_idx)
+            .is_some_and(|item| self.is_item_pinned(*item))
+    }
+
+    /// Define o estado de fixação (*pinned*) de `item` neste painel.
+    pub fn set_item_pinned(&mut self, item: PaneItem, pinned: bool) {
+        if pinned {
+            if self.tabs.contains(&item) && !self.pinned_items.contains(&item) {
+                self.pinned_items.push(item);
+            }
+        } else {
+            self.pinned_items.retain(|&existing| existing != item);
+        }
+    }
+
+    /// Alterna o estado de fixação da aba ativa retornando o novo estado (`Some(bool)`).
+    pub fn toggle_active_tab_pinned(&mut self) -> Option<bool> {
+        let item = self.active_item()?;
+        let next = !self.is_item_pinned(item);
+        self.set_item_pinned(item, next);
+        Some(next)
+    }
+
+    #[inline]
+    pub(crate) fn clear_pinned_item(&mut self, item: PaneItem) {
+        self.pinned_items.retain(|&existing| existing != item);
     }
 
     /// Retorna o [`PaneItem`] da aba atualmente ativa neste painel.
@@ -396,6 +439,7 @@ impl Workspace {
         {
             let old_doc_id = self.views.get(old_view_id).map(View::doc_id);
             if let Some(pane) = self.panes.get_mut(active_pane_id) {
+                pane.clear_pinned_item(PaneItem::Editor(old_view_id));
                 pane.tabs[0] = PaneItem::Editor(view_id);
                 pane.active_tab = 0;
                 pane.tab_scroll_x = 0.0;
@@ -506,6 +550,7 @@ impl Workspace {
                 .create_view(fresh_doc)
                 .expect("documento recém-inserido existe");
             if let Some(pane) = self.panes.get_mut(pane_id) {
+                pane.clear_pinned_item(old_item);
                 pane.tabs[0] = PaneItem::Editor(fresh_view);
                 pane.active_tab = 0;
                 pane.tab_scroll_x = 0.0;
@@ -519,10 +564,11 @@ impl Workspace {
         }
 
         let removed_item = self.panes.get_mut(pane_id)?.tabs.remove(tab_index);
-        if let Some(pane) = self.panes.get_mut(pane_id)
-            && pane.active_tab >= pane.tabs.len()
-        {
-            pane.active_tab = pane.tabs.len() - 1;
+        if let Some(pane) = self.panes.get_mut(pane_id) {
+            pane.clear_pinned_item(removed_item);
+            if pane.active_tab >= pane.tabs.len() {
+                pane.active_tab = pane.tabs.len() - 1;
+            }
         }
         if let PaneItem::Editor(removed_view) = removed_item {
             let doc_id = self.views.get(removed_view).map(View::doc_id);
@@ -789,6 +835,212 @@ impl Workspace {
         };
         self.active_pane = Some(prev);
         Some(prev)
+    }
+
+    /// Alterna o estado de fixação (*pinned*) da aba ativa no painel focado.
+    pub fn toggle_active_tab_pinned(&mut self) -> Option<bool> {
+        let pane_id = self.active_pane?;
+        self.panes.get_mut(pane_id)?.toggle_active_tab_pinned()
+    }
+
+    /// Indica se existe ao menos um documento com modificações não salvas em aberto.
+    #[must_use]
+    pub fn has_dirty_documents(&self) -> bool {
+        self.documents.iter().any(|(_, d)| d.is_modified())
+    }
+
+    /// Remove abas limpas (preservando quaisquer abas modificadas) antes de carregar outro workspace.
+    pub fn close_clean_tabs_keeping_dirty(&mut self) -> Vec<DocumentId> {
+        let mut closed_docs = Vec::new();
+        let pane_ids: Vec<PaneId> = self.panes.iter().map(|(id, _)| id).collect();
+        for pane_id in pane_ids {
+            loop {
+                let target_idx = self.panes.get(pane_id).and_then(|pane| {
+                    pane.tabs.iter().position(|item| {
+                        let PaneItem::Editor(vid) = item else {
+                            return false;
+                        };
+                        self.views
+                            .get(*vid)
+                            .and_then(|v| self.documents.get(v.doc_id()))
+                            .is_some_and(|d| {
+                                !d.is_modified()
+                                    && (pane.tabs.len() > 1
+                                        || self.panes.len() > 1
+                                        || d.path().is_some())
+                            })
+                    })
+                });
+                let Some(idx) = target_idx else {
+                    break;
+                };
+                if let Some(PaneItem::Editor(vid)) = self.close_tab_item(pane_id, idx)
+                    && let Some(doc_id) = self.views.get(vid).map(View::doc_id)
+                    && !self.documents.contains(doc_id)
+                {
+                    closed_docs.push(doc_id);
+                }
+            }
+        }
+        closed_docs
+    }
+
+    /// Reconstrói a árvore BSP de sessão quando o workspace não possui edições sujas pendentes,
+    /// retornando o mapeamento `(old_pane_id -> new_PaneId)`.
+    pub(crate) fn rebuild_bsp_from_session(
+        &mut self,
+        bsp: &crate::session_types::SessionBspNodeData,
+        focused_old_pane: u64,
+    ) -> std::collections::HashMap<u64, PaneId> {
+        let mut map = std::collections::HashMap::new();
+        if self.has_dirty_documents() {
+            if let Some(pane_id) = self.active_pane {
+                collect_bsp_pane_map(bsp, pane_id, &mut map);
+            }
+            return map;
+        }
+
+        // Reinicia completamente arenas de editor preservando eventual invariant de leaf válido.
+        *self = Self::new();
+        let root_bsp = self.instantiate_session_bsp_node(bsp, &mut map);
+        self.root_node = Some(root_bsp);
+        self.active_pane = map
+            .get(&focused_old_pane)
+            .copied()
+            .or_else(|| self.leaf_panes().into_iter().next());
+        map
+    }
+
+    fn instantiate_session_bsp_node(
+        &mut self,
+        node: &crate::session_types::SessionBspNodeData,
+        map: &mut std::collections::HashMap<u64, PaneId>,
+    ) -> BspNodeId {
+        match node {
+            crate::session_types::SessionBspNodeData::Leaf {
+                pane_id,
+                tab_scroll_x,
+            } => {
+                let doc_id = self.create_empty_document();
+                let view_id = self
+                    .create_view(doc_id)
+                    .expect("documento recém-inserido existe");
+                let new_pane = self.panes.insert_with(|id| {
+                    let mut p = Pane::new(id, view_id);
+                    p.tab_scroll_x = if tab_scroll_x.is_finite() {
+                        tab_scroll_x.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    p
+                });
+                map.insert(*pane_id, new_pane);
+                self.bsp_nodes.insert(PaneNode::Leaf(new_pane))
+            }
+            crate::session_types::SessionBspNodeData::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let first_id = self.instantiate_session_bsp_node(first, map);
+                let second_id = self.instantiate_session_bsp_node(second, map);
+                let clamped = if ratio.is_finite() {
+                    ratio.clamp(0.05, 0.95)
+                } else {
+                    0.5
+                };
+                self.bsp_nodes.insert(PaneNode::Split {
+                    axis: *axis,
+                    ratio: clamped,
+                    first: first_id,
+                    second: second_id,
+                })
+            }
+        }
+    }
+
+    /// Anexa uma view restaurada de sessão no painel `target_pane`, substituindo eventual
+    /// placeholder `[untitled]` vazio e preservando a ordem exata salva na sessão.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn attach_restored_view_in_pane(
+        &mut self,
+        target_pane: PaneId,
+        buffer: TextBuffer,
+        path: Option<PathBuf>,
+        wal_uuid: Option<[u8; 16]>,
+        pinned: bool,
+        set_active: bool,
+        slot_order: usize,
+        restored_orders: &mut std::collections::HashMap<ViewId, usize>,
+    ) -> (DocumentId, ViewId, PaneId) {
+        let doc_id = self.create_document_from_buffer(buffer, path);
+        if let Some(uuid) = wal_uuid
+            && let Some(doc) = self.documents.get_mut(doc_id)
+        {
+            doc.set_wal_uuid(uuid);
+        }
+        let view_id = self
+            .create_view(doc_id)
+            .expect("documento recém-inserido existe");
+        restored_orders.insert(view_id, slot_order);
+
+        let pane_id = if self.panes.contains(target_pane) {
+            target_pane
+        } else if let Some(active) = self.active_pane
+            && self.panes.contains(active)
+        {
+            active
+        } else {
+            let new_pane = self.append_tab_or_create_root(view_id);
+            if pinned && let Some(pane) = self.panes.get_mut(new_pane) {
+                pane.set_item_pinned(PaneItem::Editor(view_id), true);
+            }
+            return (doc_id, view_id, new_pane);
+        };
+
+        if let Some(old_view_id) = self.single_clean_untitled_view(pane_id) {
+            let old_doc_id = self.views.get(old_view_id).map(View::doc_id);
+            if let Some(pane) = self.panes.get_mut(pane_id) {
+                pane.clear_pinned_item(PaneItem::Editor(old_view_id));
+                pane.tabs[0] = PaneItem::Editor(view_id);
+                pane.active_tab = 0;
+                if pinned {
+                    pane.set_item_pinned(PaneItem::Editor(view_id), true);
+                }
+            }
+            restored_orders.remove(&old_view_id);
+            self.views.remove(old_view_id);
+            self.gc_unreferenced_doc(old_doc_id);
+            return (doc_id, view_id, pane_id);
+        }
+
+        if let Some(pane) = self.panes.get_mut(pane_id) {
+            let insert_idx = pane
+                .tabs
+                .iter()
+                .position(|item| match item {
+                    PaneItem::Editor(existing_vid) => {
+                        restored_orders
+                            .get(existing_vid)
+                            .copied()
+                            .unwrap_or(usize::MAX)
+                            > slot_order
+                    }
+                    PaneItem::Terminal(_) => false,
+                })
+                .unwrap_or(pane.tabs.len());
+            pane.tabs.insert(insert_idx, PaneItem::Editor(view_id));
+            if set_active {
+                pane.active_tab = insert_idx;
+            } else if insert_idx <= pane.active_tab {
+                pane.active_tab += 1;
+            }
+            if pinned {
+                pane.set_item_pinned(PaneItem::Editor(view_id), true);
+            }
+        }
+        (doc_id, view_id, pane_id)
     }
 
     /// Resolve recursivamente os retângulos de todos os painéis folha e dos
@@ -1368,16 +1620,52 @@ impl Workspace {
     }
 }
 
-fn paths_match(a: &Path, b: &Path) -> bool {
+/// Compara dois caminhos considerando case-insensitivity e prefixos verbatim (`\\?\`) no Windows.
+pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
     #[cfg(windows)]
     {
-        a == b
-            || a.to_string_lossy()
-                .eq_ignore_ascii_case(&b.to_string_lossy())
+        normalize_windows_cmp_key(a) == normalize_windows_cmp_key(b)
     }
     #[cfg(not(windows))]
     {
-        a == b
+        false
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_cmp_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut norm = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{unc}")
+    } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
+        verbatim.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    norm = norm.replace('\\', "/");
+    norm.make_ascii_lowercase();
+    while norm.len() > 3 && norm.ends_with('/') {
+        norm.pop();
+    }
+    norm
+}
+
+fn collect_bsp_pane_map(
+    node: &crate::session_types::SessionBspNodeData,
+    fallback: PaneId,
+    map: &mut std::collections::HashMap<u64, PaneId>,
+) {
+    match node {
+        crate::session_types::SessionBspNodeData::Leaf { pane_id, .. } => {
+            map.insert(*pane_id, fallback);
+        }
+        crate::session_types::SessionBspNodeData::Split { first, second, .. } => {
+            collect_bsp_pane_map(first, fallback, map);
+            collect_bsp_pane_map(second, fallback, map);
+        }
     }
 }
 
@@ -1467,5 +1755,22 @@ mod tests {
             vec![PaneItem::Editor(v1), PaneItem::Editor(v2)]
         );
         assert_eq!(ws.active_view_id(), Some(v1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_match_handles_windows_verbatim_unc_separators_and_case() {
+        assert!(paths_match(
+            Path::new(r"\\?\X:\Temp\User\Project\"),
+            Path::new(r"x:/temp/user/project"),
+        ));
+        assert!(paths_match(
+            Path::new(r"\\?\UNC\server\share\Repo"),
+            Path::new(r"\\SERVER\Share\repo\"),
+        ));
+        assert!(!paths_match(
+            Path::new(r"X:\Temp\A"),
+            Path::new(r"X:\Temp\B"),
+        ));
     }
 }

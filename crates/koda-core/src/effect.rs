@@ -810,6 +810,8 @@ pub enum RuntimeEffect {
         doc_id: DocumentId,
         /// Caminho do arquivo base em disco (ou `None` para `[untitled]`).
         path: Option<PathBuf>,
+        /// UUID persistente quando `[untitled]` e `recovery.mode != "off"`.
+        wal_uuid: Option<[u8; 16]>,
         /// Transação aplicada a gravar no log append-only.
         changeset: ChangeSet,
     },
@@ -840,6 +842,46 @@ pub enum RuntimeEffect {
         doc_id: DocumentId,
         /// Caminho do arquivo em disco.
         path: PathBuf,
+    },
+    /// Recupera um rascunho `[untitled]` via UUID persistido em `KODASESS v1`.
+    WalRecoverUntitled {
+        /// Documento `[untitled]` recém-criado para receber o buffer recuperado.
+        doc_id: DocumentId,
+        /// Identificador determinístico do WAL em disco.
+        wal_uuid: [u8; 16],
+    },
+    /// Carrega `sessions/<blake3_16hex>.ksess` adquirindo sidecar `.lock` não bloqueante.
+    LoadSession {
+        /// Diretório raiz do workspace cuja sessão será carregada.
+        workspace_root: PathBuf,
+    },
+    /// Persiste instantâneo `KODASESS v1` de forma atômica caso seja `session_writer`.
+    SaveSession {
+        /// Diretório raiz do workspace associado.
+        workspace_root: PathBuf,
+        /// Estado serializável (layout BSP, abas, scroll, seleções, dobras, histórico opcional).
+        snapshot: crate::session_types::SessionSnapshotData,
+        /// Permite gravar `0x0003 (FIND_HIST)` apenas quando `session.persist_search_history == true`.
+        persist_search_history: bool,
+    },
+    /// Registra/promove `workspace_root` em `recent_workspaces.toml` sob `recent.lock`.
+    RecordRecentWorkspace {
+        /// Diretório raiz do workspace aberto.
+        workspace_root: PathBuf,
+        /// Teto configurável de entradas mantidas no histórico recente.
+        max_entries: usize,
+    },
+    /// Carrega a lista ordenada de projetos recentes para `PickerKind::RecentWorkspaces`.
+    LoadRecentWorkspaces {
+        /// Geração monotônica do picker aberto.
+        generation: u64,
+        /// Teto configurável de entradas retornadas.
+        max_entries: usize,
+    },
+    /// Remove entradas inexistentes de `recent_workspaces.toml` estritamente em background.
+    PruneRecentWorkspaces {
+        /// Teto configurável de entradas mantidas após poda.
+        max_entries: usize,
     },
 }
 

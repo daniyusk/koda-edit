@@ -15,9 +15,11 @@ use crate::effect::{ClipboardPayload, CoreEffect, HostEffect, RuntimeEffect};
 use crate::input::ImeEvent;
 use crate::keymap::{EditorMode, FocusTarget};
 use crate::overlay::{
-    ActiveOverlay, FileOpPromptState, FindField, HoverCardState, MiniInput, PickerKind,
-    PickerState, RenamePromptState, SignatureHelpState,
+    FileOpPromptState, FindField, HoverCardState, MiniInput, OverlayKind, PickerKind, PickerState,
+    RenamePromptState, SignatureHelpState,
 };
+use crate::path_picker::PathPickerState;
+use crate::pending_close::DirtyConfirmState;
 use crate::snippet::SnippetSession;
 
 use super::EditorCore;
@@ -40,18 +42,24 @@ pub(crate) enum ModalOverlay {
     Rename(RenamePromptState),
     /// Prompt modal de operações de arquivo do Explorador.
     FileOpPrompt(FileOpPromptState),
+    /// Modal de confirmação para documentos com alterações pendentes.
+    DirtyConfirm(DirtyConfirmState),
+    /// Seletor modal headless de arquivos e pastas (`PathPicker`).
+    PathPicker(Box<PathPickerState>),
 }
 
 impl ModalOverlay {
     /// Categoria semântica do modal ativo, se houver.
     #[inline]
-    pub(crate) const fn kind(&self) -> Option<ActiveOverlay> {
+    pub(crate) const fn kind(&self) -> Option<OverlayKind> {
         match self {
             Self::None => None,
-            Self::FindReplace => Some(ActiveOverlay::FindReplace),
-            Self::Picker(_) => Some(ActiveOverlay::Picker),
-            Self::Rename(_) => Some(ActiveOverlay::Rename),
-            Self::FileOpPrompt(_) => Some(ActiveOverlay::FileOpPrompt),
+            Self::FindReplace => Some(OverlayKind::FindReplace),
+            Self::Picker(_) => Some(OverlayKind::Picker),
+            Self::Rename(_) => Some(OverlayKind::Rename),
+            Self::FileOpPrompt(_) => Some(OverlayKind::FileOpPrompt),
+            Self::DirtyConfirm(_) => Some(OverlayKind::DirtyConfirm),
+            Self::PathPicker(_) => Some(OverlayKind::PathPicker),
         }
     }
 
@@ -81,7 +89,7 @@ impl OverlayStack {
     }
 
     #[inline]
-    pub(crate) const fn active_kind(&self) -> Option<ActiveOverlay> {
+    pub(crate) const fn active_kind(&self) -> Option<OverlayKind> {
         self.modal.kind()
     }
 
@@ -192,6 +200,58 @@ impl OverlayStack {
     }
 
     #[inline]
+    pub(crate) const fn dirty_confirm(&self) -> Option<&DirtyConfirmState> {
+        match &self.modal {
+            ModalOverlay::DirtyConfirm(dc) => Some(dc),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dirty_confirm_mut(&mut self) -> Option<&mut DirtyConfirmState> {
+        match &mut self.modal {
+            ModalOverlay::DirtyConfirm(dc) => Some(dc),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn open_dirty_confirm(&mut self, state: DirtyConfirmState) {
+        self.modal = ModalOverlay::DirtyConfirm(state);
+    }
+
+    #[inline]
+    pub(crate) const fn path_picker(&self) -> Option<&PathPickerState> {
+        match &self.modal {
+            ModalOverlay::PathPicker(pp) => Some(pp),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn path_picker_mut(&mut self) -> Option<&mut PathPickerState> {
+        match &mut self.modal {
+            ModalOverlay::PathPicker(pp) => Some(pp),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn open_path_picker(&mut self, state: PathPickerState) {
+        self.modal = ModalOverlay::PathPicker(Box::new(state));
+    }
+
+    #[inline]
+    pub(crate) fn take_path_picker(&mut self) -> Option<PathPickerState> {
+        if matches!(self.modal, ModalOverlay::PathPicker(_))
+            && let ModalOverlay::PathPicker(pp) = core::mem::take(&mut self.modal)
+        {
+            return Some(*pp);
+        }
+        None
+    }
+
+    #[inline]
     pub(crate) fn close_modal(&mut self) {
         self.modal = ModalOverlay::None;
     }
@@ -261,7 +321,8 @@ impl OverlayStack {
             ModalOverlay::FindReplace => Some(find.active_input_mut()),
             ModalOverlay::Rename(r) => Some(&mut r.input),
             ModalOverlay::FileOpPrompt(f) => Some(&mut f.input),
-            ModalOverlay::None => None,
+            ModalOverlay::PathPicker(pp) => Some(&mut pp.picker.input),
+            ModalOverlay::DirtyConfirm(_) | ModalOverlay::None => None,
         }
     }
 }
@@ -368,23 +429,29 @@ impl EditorCore {
 
     pub(crate) fn close_active_overlay(&mut self, effects: &mut Vec<CoreEffect>) {
         match self.overlays.active_kind() {
-            Some(ActiveOverlay::Picker) => {
+            Some(OverlayKind::Picker) => {
                 self.overlays.close_modal();
                 self.input.set_mode(EditorMode::Normal);
                 self.input.set_focus(FocusTarget::Editor);
             }
-            Some(ActiveOverlay::FindReplace) => {
+            Some(OverlayKind::FindReplace) => {
                 self.find.close(effects);
                 self.overlays.close_modal();
                 self.input.set_focus(FocusTarget::Editor);
             }
-            Some(ActiveOverlay::Rename) => {
+            Some(OverlayKind::Rename) => {
                 self.overlays.close_modal();
                 self.input.set_focus(FocusTarget::Editor);
                 self.input.set_mode(EditorMode::Normal);
             }
-            Some(ActiveOverlay::FileOpPrompt) => {
+            Some(OverlayKind::FileOpPrompt) => {
                 self.close_file_op_prompt();
+            }
+            Some(OverlayKind::DirtyConfirm) => {
+                self.cancel_pending_close();
+            }
+            Some(OverlayKind::PathPicker) => {
+                self.cancel_path_picker();
             }
             None => {
                 if self.find.is_open() {
@@ -412,19 +479,52 @@ impl EditorCore {
                 self.close_active_overlay(effects);
                 return;
             }
-            CoreKey::Character('f') if ctrl && !alt && !shift => {
+            CoreKey::Character('q') if ctrl && !alt && !shift => {
+                if self.overlays.active_kind() != Some(OverlayKind::DirtyConfirm) {
+                    self.cancel_path_picker_if_open();
+                    self.request_close_app(effects);
+                }
+                return;
+            }
+            CoreKey::Character('f')
+                if ctrl
+                    && !alt
+                    && !shift
+                    && !matches!(
+                        self.overlays.active_kind(),
+                        Some(OverlayKind::DirtyConfirm | OverlayKind::PathPicker)
+                    ) =>
+            {
                 self.open_find_replace(false, effects);
                 return;
             }
-            CoreKey::Character('h') if ctrl && !alt && !shift => {
+            CoreKey::Character('h')
+                if ctrl
+                    && !alt
+                    && !shift
+                    && !matches!(
+                        self.overlays.active_kind(),
+                        Some(OverlayKind::DirtyConfirm | OverlayKind::PathPicker)
+                    ) =>
+            {
                 self.open_find_replace(true, effects);
                 return;
             }
-            CoreKey::Character('p') if ctrl && !alt && shift => {
+            CoreKey::Character('p')
+                if ctrl
+                    && !alt
+                    && shift
+                    && self.overlays.active_kind() != Some(OverlayKind::DirtyConfirm) =>
+            {
                 self.open_picker(PickerKind::CommandPalette, effects);
                 return;
             }
-            CoreKey::Character('p') if ctrl && !alt && !shift => {
+            CoreKey::Character('p')
+                if ctrl
+                    && !alt
+                    && !shift
+                    && self.overlays.active_kind() != Some(OverlayKind::DirtyConfirm) =>
+            {
                 self.open_picker(PickerKind::QuickOpen, effects);
                 return;
             }
@@ -432,17 +532,52 @@ impl EditorCore {
                 self.jump_to_match(!shift, measurer);
                 return;
             }
+            CoreKey::Character('f')
+                if ctrl
+                    && shift
+                    && !alt
+                    && !matches!(
+                        self.overlays.active_kind(),
+                        Some(OverlayKind::DirtyConfirm | OverlayKind::PathPicker)
+                    ) =>
+            {
+                self.open_workspace_search(false, effects);
+                return;
+            }
+            CoreKey::Character('h')
+                if ctrl
+                    && shift
+                    && !alt
+                    && !matches!(
+                        self.overlays.active_kind(),
+                        Some(OverlayKind::DirtyConfirm | OverlayKind::PathPicker)
+                    ) =>
+            {
+                self.open_workspace_search(true, effects);
+                return;
+            }
+            CoreKey::Named(NamedKey::F(4))
+                if !ctrl
+                    && !alt
+                    && !matches!(
+                        self.overlays.active_kind(),
+                        Some(OverlayKind::DirtyConfirm | OverlayKind::PathPicker)
+                    ) =>
+            {
+                self.step_workspace_search_result(!shift, measurer, effects);
+                return;
+            }
             _ => {}
         }
 
         match self.overlays.active_kind() {
-            Some(ActiveOverlay::Picker) => {
+            Some(OverlayKind::Picker) => {
                 self.handle_picker_key(stroke, text, measurer, effects);
             }
-            Some(ActiveOverlay::FindReplace) => {
+            Some(OverlayKind::FindReplace) => {
                 self.handle_find_key(stroke, text, measurer, effects);
             }
-            Some(ActiveOverlay::Rename) => {
+            Some(OverlayKind::Rename) => {
                 if stroke.normalized_key() == CoreKey::Named(NamedKey::Enter) && !ctrl && !alt {
                     self.confirm_rename_prompt(effects);
                     return;
@@ -454,8 +589,14 @@ impl EditorCore {
                     }
                 }
             }
-            Some(ActiveOverlay::FileOpPrompt) => {
+            Some(OverlayKind::FileOpPrompt) => {
                 self.handle_file_op_prompt_key(stroke, text, effects);
+            }
+            Some(OverlayKind::DirtyConfirm) => {
+                self.handle_dirty_confirm_key(stroke, effects);
+            }
+            Some(OverlayKind::PathPicker) => {
+                self.handle_path_picker_key(stroke, text, effects);
             }
             None => {}
         }
@@ -529,6 +670,10 @@ impl EditorCore {
                 self.refilter_local_lsp_picker();
                 return;
             }
+            if kind == PickerKind::RecentWorkspaces {
+                self.refilter_recent_workspaces_picker();
+                return;
+            }
             if kind == PickerKind::CommandPalette
                 && query.is_empty()
                 && let Some(picker) = self.overlays.picker_mut()
@@ -579,7 +724,7 @@ impl EditorCore {
 
     pub(crate) fn paste_into_active_overlay(&mut self, text: &str, effects: &mut Vec<CoreEffect>) {
         match self.overlays.active_kind() {
-            Some(ActiveOverlay::Picker) => {
+            Some(OverlayKind::Picker) => {
                 let inserted = self
                     .overlays
                     .picker_mut()
@@ -596,6 +741,8 @@ impl EditorCore {
                     };
                     if matches!(kind, PickerKind::LspLocations | PickerKind::CodeActions) {
                         self.refilter_local_lsp_picker();
+                    } else if kind == PickerKind::RecentWorkspaces {
+                        self.refilter_recent_workspaces_picker();
                     } else {
                         effects.push(
                             RuntimeEffect::FilterPicker {
@@ -609,24 +756,27 @@ impl EditorCore {
                     }
                 }
             }
-            Some(ActiveOverlay::FindReplace) => {
+            Some(OverlayKind::FindReplace) => {
                 let is_query = self.find.focused_field() == FindField::Query;
                 if self.find.active_input_mut().insert_str(text) && is_query {
                     self.trigger_find_search(effects);
                 }
             }
-            Some(ActiveOverlay::Rename) => {
+            Some(OverlayKind::Rename) => {
                 if let Some(prompt) = self.overlays.rename_mut() {
                     prompt.input.insert_str(text);
                 }
             }
-            Some(ActiveOverlay::FileOpPrompt) => {
+            Some(OverlayKind::FileOpPrompt) => {
                 if let Some(prompt) = self.overlays.file_op_prompt_mut() {
                     prompt.input.insert_str(text);
                     prompt.error = None;
                 }
             }
-            None => {}
+            Some(OverlayKind::PathPicker) => {
+                self.handle_path_picker_paste(text, effects);
+            }
+            Some(OverlayKind::DirtyConfirm) | None => {}
         }
     }
 
@@ -669,6 +819,10 @@ impl EditorCore {
             PickerKind::LspLocations | PickerKind::CodeActions => {
                 let id = item.id.clone();
                 self.confirm_lsp_picker_item(picker.kind, id.as_str(), measurer, effects);
+            }
+            PickerKind::RecentWorkspaces => {
+                let path = PathBuf::from(item.id.as_str());
+                self.handle_open_workspace_folder(path, effects);
             }
         }
     }

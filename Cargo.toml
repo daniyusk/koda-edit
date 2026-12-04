@@ -20,9 +20,12 @@ bitflags = "2"
 compact_str = "0.8"
 crossbeam-channel = "0.5"
 frizbee = { version = "0.13", default-features = false, features = ["std"] }
+globset = "0.4.22"
 ignore = "0.4.35"
 imara-diff = "0.2.0"
+memchr = "2.8"
 notify = "9.0.0"
+regex-automata = "0.4.19"
 serde_json = { version = "1", features = ["raw_value"] }
 termina = "0.4.0"
 toml-spanner = { version = "1.0.3", default-features = false, features = ["from-toml"] }

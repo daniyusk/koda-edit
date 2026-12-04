@@ -3092,7 +3092,7 @@ fn phase6c_terminal_panel_copy_mode_osc_links_and_file_line() {
     // Projeta frame para popular HitLayout com TerminalArea.
     let frame = core.build_render_frame((1000.0, 600.0), &measurer);
     let dock = frame.bottom_dock.as_ref().expect("bottom dock frame");
-    let term_rect = dock.terminal.content_rect;
+    let term_rect = dock.terminal.as_ref().expect("terminal frame").content_rect;
 
     // 5. Agora com PromptMarks, Ctrl+Shift+Up dispara PrevPrompt -> TermScroll.
     let prompt_effs = core.dispatch(

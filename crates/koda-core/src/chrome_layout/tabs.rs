@@ -77,6 +77,115 @@ pub fn split_pane_tab_bar_rect(metrics: &ChromeMetrics, pane_rect: Rect) -> (Opt
     }
 }
 
+/// Reserva opcionalmente o banner superior de conflito externo em `content_rect`.
+///
+/// Retorna `(Some(banner_rect), body_rect)` quando `has_banner == true` e há altura útil
+/// suficiente para exibir o banner preservando ao menos uma linha de texto.
+#[inline]
+#[must_use]
+pub fn split_pane_conflict_banner_rect(
+    metrics: &ChromeMetrics,
+    content_rect: Rect,
+    has_banner: bool,
+) -> (Option<Rect>, Rect) {
+    if !has_banner {
+        return (None, content_rect);
+    }
+    let banner_h = metrics.tab_bar_height.max(metrics.line_height);
+    let min_body = metrics.line_height.max(1.0);
+    if banner_h > 0.0 && content_rect.height >= banner_h + min_body {
+        (
+            Some(Rect::new(
+                content_rect.x,
+                content_rect.y,
+                content_rect.width,
+                banner_h,
+            )),
+            Rect::new(
+                content_rect.x,
+                content_rect.y + banner_h,
+                content_rect.width,
+                content_rect.height - banner_h,
+            ),
+        )
+    } else {
+        (None, content_rect)
+    }
+}
+
+/// Geometria calculada para [`crate::PaneConflictBannerFrame`] compartilhada entre GPU e TUI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConflictBannerGeometry {
+    /// Retângulo total do banner.
+    pub bounds: Rect,
+    /// Retângulo da mensagem informativa à esquerda.
+    pub message_rect: Rect,
+    /// Pares `(ação, retângulo)` dos botões à direita (índices válidos `0..button_count`).
+    pub buttons: [(crate::render_frame::ConflictBannerAction, Rect); 3],
+    /// Quantidade de botões ativos (`1` para removido em disco, `3` para modificado).
+    pub button_count: u8,
+}
+
+/// Calcula as regiões da mensagem e dos botões do banner não bloqueante no topo do painel.
+#[must_use]
+pub fn compute_conflict_banner_geometry(
+    metrics: &ChromeMetrics,
+    banner_rect: Rect,
+    is_deleted: bool,
+) -> ConflictBannerGeometry {
+    use crate::render_frame::ConflictBannerAction as Act;
+
+    let is_tui = metrics.line_height <= 1.5;
+    let cell_w = metrics.tab_cell_w.max(metrics.cell_w).max(1.0);
+    let edge_pad = if is_tui { 1.0 } else { metrics.tab_pad_x };
+    let btn_pad_x = if is_tui {
+        1.0
+    } else {
+        metrics.tab_pad_x * 0.75
+    };
+    let gap = if is_tui { 1.0 } else { metrics.overlay_gap };
+    let v_inset = if is_tui { 0.0 } else { 3.0 };
+    let btn_h =
+        (banner_rect.height - 2.0 * v_inset).max(metrics.line_height.min(banner_rect.height));
+    let btn_y = banner_rect.y + ((banner_rect.height - btn_h) * 0.5).max(0.0);
+
+    let ordered_actions: &[(Act, f32)] = if is_deleted {
+        &[(Act::KeepLocal, 1.0)]
+    } else {
+        // Ordem visual esquerda -> direita: [Reload from Disk] [Keep Local] [View Diff]
+        &[
+            (Act::ReloadFromDisk, 1.0),
+            (Act::KeepLocal, 1.0),
+            (Act::ViewDiff, 1.0),
+        ]
+    };
+
+    let mut right_edge = (banner_rect.right() - edge_pad).max(banner_rect.x);
+    let mut buttons = [(Act::KeepLocal, Rect::ZERO); 3];
+    let count = ordered_actions.len();
+
+    // Posiciona da direita para a esquerda para preservar ordem visual L->R no lado direito.
+    for rev_i in (0..count).rev() {
+        let action = ordered_actions[rev_i].0;
+        let label_len = action.label().len() as f32;
+        let raw_w = label_len * cell_w + btn_pad_x * 2.0;
+        let max_avail = (right_edge - banner_rect.x).max(0.0);
+        let btn_w = raw_w.min(max_avail);
+        let btn_x = (right_edge - btn_w).max(banner_rect.x);
+        buttons[rev_i] = (action, Rect::new(btn_x, btn_y, btn_w, btn_h));
+        right_edge = (btn_x - gap).max(banner_rect.x);
+    }
+
+    let msg_x = (banner_rect.x + edge_pad).min(banner_rect.right());
+    let msg_w = (right_edge - msg_x).max(0.0);
+    ConflictBannerGeometry {
+        bounds: banner_rect,
+        message_rect: Rect::new(msg_x, banner_rect.y, msg_w, banner_rect.height),
+        buttons,
+        button_count: count as u8,
+    }
+}
+
 /// Divide o retângulo do painel inferior em `(tab_bar_rect, terminal_rect)`.
 #[inline]
 #[must_use]

@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koda_core::{
-    ClipboardPayload, CoreEffect, EditorConfig, EditorCore, HitTarget, InputEvent, Modifiers, Rect,
-    SplitAxis, SyntaxMode, Tier2IndexingState,
+    ClipboardPayload, CoreEffect, EditorConfig, EditorCore, FileDialogRequest, HitTarget,
+    HostCapabilities, InputEvent, Modifiers, Rect, SplitAxis, SyntaxMode, Tier2IndexingState,
 };
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, TextSystem,
@@ -38,6 +38,7 @@ use crate::dirty::{CursorBlinkState, DirtyFlags, WakeUp};
 use crate::input::{
     SmoothScroller, translate_ime_event, translate_keyboard_event, translate_modifiers,
 };
+use crate::platform::dialog::NativeDialogController;
 use crate::present_sw::{ActiveSurfaceBackend, RenderBackendChoice};
 
 /// Largura inicial da janela em pixels lógicos.
@@ -78,6 +79,12 @@ pub struct LaunchOptions {
     pub(crate) backend_choice: RenderBackendChoice,
     /// Instante de entrada em `main()` para medição exata de cold-start até o 1º frame.
     pub process_start: Instant,
+    /// Desativa leitura/escrita de sessão, workspaces recentes e WAL (`--no-session`).
+    pub no_session: bool,
+    /// Raiz explícita de estado (opcional, para testes isolados).
+    pub session_state_root: Option<PathBuf>,
+    /// Plano completo extraído por `koda_runtime::cli` (diretório, `file:line:col`, `--wait`, `stdin`).
+    pub cli_plan: Option<koda_runtime::cli::CliLaunchPlan>,
 }
 
 #[derive(Debug)]
@@ -198,6 +205,8 @@ struct DesktopHost {
     redraw_in_flight: bool,
     last_ime_rect: Option<Rect>,
     metrics: StartupMetrics,
+    dialogs: NativeDialogController,
+    exit_requested: Option<i32>,
 }
 
 impl DesktopHost {
@@ -326,6 +335,23 @@ impl UiHost for DesktopHost {
         self.dirty |= DirtyFlags::all();
     }
 
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            native_file_dialogs: true,
+            supports_window_close_cancel: true,
+        }
+    }
+
+    fn show_file_dialog(&mut self, req: FileDialogRequest) {
+        let window = self.window.as_deref();
+        self.dialogs.show_dialog(window, req);
+    }
+
+    fn exit_app(&mut self, exit_code: i32) {
+        self.exit_requested = Some(exit_code);
+        self.dirty |= DirtyFlags::CONTENT;
+    }
+
     fn on_update_ime_area(&mut self, rect: Rect) {
         self.apply_ime_cursor_area(rect);
     }
@@ -389,22 +415,39 @@ impl KodaApp {
         let workers =
             WorkerHub::start_with_ports(wake.clone(), crate::ports::desktop_runtime_ports());
 
-        let workspace_root = opts
-            .initial_file
-            .as_deref()
-            .and_then(|p| {
-                if p.is_dir() {
-                    Some(p.to_path_buf())
-                } else {
-                    p.parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .map(Path::to_path_buf)
-                }
-            })
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let workspace_root = if let Some(ref plan) = opts.cli_plan {
+            plan.resolve_workspace_root()
+        } else {
+            opts.initial_file
+                .as_deref()
+                .and_then(|p| {
+                    if p.is_dir() {
+                        Some(p.to_path_buf())
+                    } else {
+                        p.parent()
+                            .filter(|parent| !parent.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                    }
+                })
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
 
-        let expects_initial_file = opts.initial_file.as_deref().is_some_and(Path::is_file);
+        let primary_initial_file = opts
+            .cli_plan
+            .as_ref()
+            .and_then(|p| p.primary_file())
+            .map(|f| f.path.as_path())
+            .or(opts.initial_file.as_deref());
+        let open_sidebar =
+            opts.cli_plan.as_ref().is_some_and(|p| p.open_sidebar) || base_config.sidebar_visible;
+        let effective_no_session = opts.no_session
+            || opts
+                .cli_plan
+                .as_ref()
+                .is_some_and(koda_runtime::cli::CliLaunchPlan::effective_no_session);
+
+        let expects_initial_file = primary_initial_file.is_some_and(Path::is_file);
         let metrics = StartupMetrics::new(&opts, expects_initial_file);
         let now = Instant::now();
 
@@ -421,19 +464,26 @@ impl KodaApp {
             redraw_in_flight: false,
             last_ime_rect: None,
             metrics,
+            dialogs: NativeDialogController::new(wake.clone()),
+            exit_requested: None,
         };
-        let session = SessionDriver::new(
+        let mut session = SessionDriver::new(
             editor,
             workers,
             wake,
             SessionConfig {
                 workspace_root,
-                initial_file: opts.initial_file.as_deref(),
-                open_sidebar: base_config.sidebar_visible,
+                initial_file: primary_initial_file,
+                open_sidebar,
                 watch_and_load_config: true,
+                no_session: effective_no_session,
+                session_state_root: opts.session_state_root,
             },
             host,
         );
+        if let Some(ref plan) = opts.cli_plan {
+            session.apply_cli_plan(plan);
+        }
 
         Self {
             session,
@@ -451,9 +501,47 @@ impl KodaApp {
         }
     }
 
+    /// Retorna o código de saída solicitado por [`HostEffect::ExitApp`], ou `0`.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        self.session.host().exit_requested.unwrap_or(0)
+    }
+
     fn dispatch_core_event(&mut self, event: InputEvent, dirty: DirtyFlags) {
         self.session
             .dispatch(event, HostDirtyHint::from_bits_truncate(dirty.bits()));
+    }
+
+    fn process_dialog_completions(&mut self) {
+        let completions = self.session.host_mut().dialogs.drain_completions();
+        for item in completions {
+            self.dispatch_core_event(
+                InputEvent::FileDialogCompleted {
+                    req_id: item.req_id,
+                    outcome: item.outcome,
+                },
+                DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+            );
+        }
+        if self.session.host().exit_requested.is_none()
+            && self
+                .session
+                .host_mut()
+                .dialogs
+                .take_deferred_close_requested()
+        {
+            self.dispatch_core_event(InputEvent::CloseRequested, DirtyFlags::CONTENT);
+        }
+    }
+
+    fn check_exit(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.session.host().exit_requested.is_some() {
+            self.cleanup_resources();
+            event_loop.exit();
+            true
+        } else {
+            false
+        }
     }
 
     fn sync_window_title(&mut self) {
@@ -527,7 +615,9 @@ impl KodaApp {
     }
 
     fn cleanup_resources(&mut self) {
-        self.session.host_mut().clipboard = None;
+        let host = self.session.host_mut();
+        host.dialogs.cancel_active_on_exit();
+        host.clipboard = None;
         self.session.shutdown();
     }
 
@@ -624,8 +714,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         self.sync_window_title();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: WakeUp) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: WakeUp) {
+        self.process_dialog_completions();
         self.session.drain_worker_events();
+        let _ = self.check_exit(event_loop);
     }
 
     fn window_event(
@@ -638,8 +730,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.cleanup_resources();
-                event_loop.exit();
+                if !self
+                    .session
+                    .host_mut()
+                    .dialogs
+                    .defer_close_if_win32_modal_open()
+                {
+                    self.dispatch_core_event(InputEvent::CloseRequested, DirtyFlags::CONTENT);
+                }
             }
             WindowEvent::Occluded(occluded) => {
                 {
@@ -658,7 +756,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 }
             }
             WindowEvent::Focused(focused) => {
-                self.session.host_mut().focused = focused;
+                let host = self.session.host_mut();
+                host.focused = focused;
+                host.dialogs.on_win32_focus_or_resize();
                 if !focused && self.left_button_down {
                     self.left_button_down = false;
                     self.session.cancel_auto_scroll();
@@ -673,9 +773,11 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 if self.blink.set_focused(focused, now) {
                     self.session.host_mut().dirty |= DirtyFlags::CURSOR;
                 }
+                self.dispatch_core_event(InputEvent::WindowFocused(focused), DirtyFlags::empty());
             }
             WindowEvent::Resized(size) => {
                 self.handle_resize(size.width, size.height);
+                self.session.host().dialogs.on_win32_focus_or_resize();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 {
@@ -756,6 +858,8 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             })
                             | Some(HitTarget::BottomDockDivider { .. }) => CursorIcon::NsResize,
                             Some(HitTarget::SidebarRow { .. })
+                            | Some(HitTarget::WorkspaceSearchRow { .. })
+                            | Some(HitTarget::WorkspaceSearchButton(_))
                             | Some(HitTarget::OverlayButton(_))
                             | Some(HitTarget::TabItem { .. })
                             | Some(HitTarget::TabClose { .. })
@@ -767,22 +871,32 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             | Some(HitTarget::PickerInput { .. })
                             | Some(HitTarget::RenameInput { .. })
                             | Some(HitTarget::FileOpPromptInput { .. })
-                            | Some(HitTarget::SidebarFilterInput { .. }) => CursorIcon::Text,
+                            | Some(HitTarget::SidebarFilterInput { .. })
+                            | Some(HitTarget::WorkspaceSearchInput { .. }) => CursorIcon::Text,
                             _ => CursorIcon::Default,
                         };
                         window.set_cursor(icon);
                     }
 
                     let prev_hover = self.session.editor().file_tree().hovered_row();
+                    let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
                     let in_sidebar = self
                         .session
                         .editor()
                         .hit_layout()
                         .sidebar_bounds()
                         .is_some_and(|r| r.contains(self.cursor_pos_px.0, self.cursor_pos_px.1));
+                    let in_bottom_dock = self
+                        .session
+                        .editor()
+                        .hit_layout()
+                        .bottom_dock_bounds()
+                        .is_some_and(|r| r.contains(self.cursor_pos_px.0, self.cursor_pos_px.1));
                     let in_terminal = matches!(hit, Some(HitTarget::TerminalArea { .. }));
                     if in_sidebar
+                        || in_bottom_dock
                         || prev_hover.is_some()
+                        || prev_ws_hover.is_some()
                         || (in_terminal && self.modifiers.contains(Modifiers::CTRL))
                     {
                         self.session.dispatch(
@@ -878,10 +992,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
             _ => {}
         }
+        let _ = self.check_exit(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.process_dialog_completions();
         self.session.drain_worker_events();
+        if self.check_exit(event_loop) {
+            return;
+        }
 
         if self.session.host().occluded {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -984,4 +1103,119 @@ fn build_font_config(cfg: &EditorConfig, scale_factor: f32) -> FontConfig {
         fc.families.insert(0, cfg.font_family.to_string());
     }
     fc
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use koda_runtime::WakeSignal;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct TestWake(AtomicUsize);
+    impl WakeSignal for TestWake {
+        fn signal(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn desktop_koda_app_session_restore_and_no_session_ephemerality() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("koda_desktop_sess_{nanos}"));
+        let ws = tmp.join("project");
+        let state = tmp.join("state");
+        std::fs::create_dir_all(&ws).unwrap();
+        let file_a = ws.join("main.rs");
+        std::fs::write(&file_a, "fn desktop_saved() {}\n").unwrap();
+
+        let wake = CoalescedWaker::new(Arc::new(TestWake::default()));
+        let mut app1 = KodaApp::new(
+            LaunchOptions {
+                initial_file: Some(ws.clone()),
+                print_metrics: false,
+                backend_choice: RenderBackendChoice::Auto,
+                process_start: Instant::now(),
+                no_session: false,
+                session_state_root: Some(state.clone()),
+                cli_plan: None,
+            },
+            wake.clone(),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !app1.session.is_session_writer() {
+            app1.session.drain_worker_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app1.session.is_session_writer());
+
+        app1.session.dispatch(
+            InputEvent::FileLoaded {
+                path: file_a.clone(),
+                buffer: koda_text::TextBuffer::from_str("fn desktop_saved() {}\n"),
+            },
+            HostDirtyHint::CONTENT,
+        );
+        app1.cleanup_resources();
+
+        // Segunda instância desktop no mesmo workspace restaura `main.rs`.
+        let mut app2 = KodaApp::new(
+            LaunchOptions {
+                initial_file: Some(ws.clone()),
+                print_metrics: false,
+                backend_choice: RenderBackendChoice::Auto,
+                process_start: Instant::now(),
+                no_session: false,
+                session_state_root: Some(state.clone()),
+                cli_plan: None,
+            },
+            wake.clone(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app2.session.drain_worker_events();
+            if app2
+                .session
+                .editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app2.session
+                .editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+        );
+        app2.cleanup_resources();
+
+        // `--no-session` suprime leitura/escrita em diretório limpo.
+        let clean_state = tmp.join("clean_ephemeral");
+        let mut app_eph = KodaApp::new(
+            LaunchOptions {
+                initial_file: Some(ws),
+                print_metrics: false,
+                backend_choice: RenderBackendChoice::Auto,
+                process_start: Instant::now(),
+                no_session: true,
+                session_state_root: Some(clean_state.clone()),
+                cli_plan: None,
+            },
+            wake,
+        );
+        assert!(!app_eph.session.editor().is_session_enabled());
+        app_eph.cleanup_resources();
+        assert!(!clean_state.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

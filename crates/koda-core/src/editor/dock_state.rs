@@ -18,9 +18,10 @@ use crate::file_tree::{
 use crate::hit_test::{DragState, HitTarget};
 use crate::input::ImeEvent;
 use crate::keymap::{EditorMode, FocusTarget, KeyResolution};
-use crate::layout::{BottomDock, SidebarDock};
+use crate::layout::{BottomDock, BottomDockMode, SidebarDock, SidebarMode};
 use crate::overlay::{FileOpKind, FileOpPromptState, MiniInput};
 use crate::render_frame::Rect;
+use crate::search_panel::{WorkspaceSearchLocation, WorkspaceSearchState};
 use crate::terminal::{
     TermViewportSnapshot, TerminalCopyState, TerminalHoverLink, TerminalMouseMode,
     TerminalPromptMarkKind, TerminalSelection, TerminalSessionState, detect_file_line_at_col,
@@ -39,8 +40,9 @@ pub(crate) struct DockState {
     terminals: Arena<TermId, TerminalSessionState>,
     hovered_term_link: Option<TerminalHoverLink>,
     pending_term_resizes: Vec<(TermId, u16, u16)>,
-    pending_open_at: Option<(PathBuf, u32, Option<u32>)>,
+    pending_open_at: Vec<(PathBuf, u32, Option<u32>)>,
     file_tree: FileTreeState,
+    workspace_search: WorkspaceSearchState,
 }
 
 impl Default for DockState {
@@ -58,8 +60,9 @@ impl DockState {
             terminals: Arena::new(),
             hovered_term_link: None,
             pending_term_resizes: Vec::new(),
-            pending_open_at: None,
+            pending_open_at: Vec::new(),
             file_tree: FileTreeState::new(),
+            workspace_search: WorkspaceSearchState::new(),
         }
     }
 
@@ -109,13 +112,37 @@ impl DockState {
     }
 
     #[inline]
-    pub(crate) fn set_pending_open_at(&mut self, path: PathBuf, line: u32, col: Option<u32>) {
-        self.pending_open_at = Some((path, line, col));
+    pub(crate) const fn workspace_search(&self) -> &WorkspaceSearchState {
+        &self.workspace_search
     }
 
     #[inline]
-    pub(crate) fn take_pending_open_at(&mut self) -> Option<(PathBuf, u32, Option<u32>)> {
-        self.pending_open_at.take()
+    pub(crate) fn workspace_search_mut(&mut self) -> &mut WorkspaceSearchState {
+        &mut self.workspace_search
+    }
+
+    #[inline]
+    pub(crate) fn set_pending_open_at(&mut self, path: PathBuf, line: u32, col: Option<u32>) {
+        if let Some(entry) = self
+            .pending_open_at
+            .iter_mut()
+            .find(|(p, _, _)| crate::workspace::paths_match(p, &path))
+        {
+            entry.1 = line;
+            entry.2 = col;
+        } else {
+            self.pending_open_at.push((path, line, col));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_pending_open_at_for(&mut self, path: &Path) -> Option<(u32, Option<u32>)> {
+        let idx = self
+            .pending_open_at
+            .iter()
+            .position(|(p, _, _)| crate::workspace::paths_match(p, path))?;
+        let (_, line, col) = self.pending_open_at.remove(idx);
+        Some((line, col))
     }
 
     #[inline]
@@ -249,7 +276,11 @@ impl EditorCore {
     /// Alterna a visibilidade do `SidebarDock` (`Ctrl+B`) sem alterar proporções BSP.
     pub(crate) fn toggle_sidebar(&mut self) {
         let now_visible = self.dock.sidebar_dock_mut().toggle();
-        if !now_visible && self.input.focus() == FocusTarget::Sidebar {
+        if !now_visible
+            && (self.input.focus() == FocusTarget::Sidebar
+                || (self.input.focus() == FocusTarget::WorkspaceSearch
+                    && self.dock.workspace_search().location() == WorkspaceSearchLocation::Sidebar))
+        {
             self.dock.file_tree_mut().clear_filter();
             self.input.set_focus(FocusTarget::Editor);
         }
@@ -260,7 +291,12 @@ impl EditorCore {
         self.dock.sidebar_dock_mut().set_visible(true);
         self.overlays.close_modal();
         self.input.set_mode(EditorMode::Normal);
-        self.input.set_focus(FocusTarget::Sidebar);
+        let focus = if self.dock.sidebar_dock().mode == SidebarMode::Search {
+            FocusTarget::WorkspaceSearch
+        } else {
+            FocusTarget::Sidebar
+        };
+        self.input.set_focus(focus);
     }
 
     /// Retorna o foco de teclado ao editor ativo (`Ctrl+1` ou `Escape` na sidebar).
@@ -284,14 +320,17 @@ impl EditorCore {
         let auto_fold = self.session.config().auto_fold_dirs;
         let sb_width = self.session.config().sidebar_width_px;
         self.dock.file_tree_mut().set_auto_fold_dirs(auto_fold);
-        if metrics.cell_mode {
-            self.dock.sidebar_dock_mut().set_cell_unit_bounds(sb_width);
-        } else {
-            self.dock.sidebar_dock_mut().set_width_logical(sb_width);
+        if !self.session.session_state().session_layout_restored {
+            if metrics.cell_mode {
+                self.dock.sidebar_dock_mut().set_cell_unit_bounds(sb_width);
+            } else {
+                self.dock.sidebar_dock_mut().set_width_logical(sb_width);
+            }
+            if open_sidebar {
+                self.dock.sidebar_dock_mut().set_visible(true);
+            }
         }
-        if open_sidebar {
-            self.dock.sidebar_dock_mut().set_visible(true);
-        }
+        self.session.set_workspace_root(Some(root.clone()));
         let followups = self.dock.file_tree_mut().set_root(
             root,
             root_file_id,
@@ -687,7 +726,7 @@ impl EditorCore {
         }
     }
 
-    /// Processa entrada de teclado no prompt modal `ActiveOverlay::FileOpPrompt`.
+    /// Processa entrada de teclado no prompt modal `OverlayKind::FileOpPrompt`.
     pub(crate) fn handle_file_op_prompt_key(
         &mut self,
         stroke: KeyStroke,
@@ -874,14 +913,16 @@ impl EditorCore {
         self.input.set_focus(focus);
     }
 
-    /// Atualiza hover da sidebar em `InputEvent::PointerMove`.
+    /// Atualiza hover da sidebar e painel de busca global em `InputEvent::PointerMove`.
     pub(crate) fn handle_pointer_move(&mut self, x: f32, y: f32) {
         self.input.set_last_pointer_px((x, y));
-        let hovered = match self.input.hit_layout().hit_test(x, y) {
+        let hit = self.input.hit_layout().hit_test(x, y);
+        let hovered = match hit {
             Some(HitTarget::SidebarRow { visible_index, .. }) => Some(visible_index),
             _ => None,
         };
         self.dock.file_tree_mut().set_hovered_row(hovered);
+        self.dock.update_workspace_search_hover(hit);
     }
 
     /// Retira quaisquer efeitos de redimensionamento de terminal detectados durante o layout.
@@ -942,17 +983,46 @@ impl EditorCore {
             .workspace
             .document(doc_id)
             .map_or(ByteOffset::ZERO, |doc| {
-                let max_row = doc.buffer().line_count().saturating_sub(1);
+                let buf = doc.buffer();
+                let max_row = buf.line_count().saturating_sub(1);
                 let clamped_row = row.min(max_row);
-                let line_start = doc
-                    .buffer()
-                    .try_line_byte_range(clamped_row)
-                    .map_or(ByteOffset::ZERO, |r| r.start);
-                let col_offset = col.unwrap_or(1).saturating_sub(1) as usize;
-                let candidate = ByteOffset(line_start.0.saturating_add(col_offset));
-                doc.buffer()
-                    .try_floor_char_boundary(candidate.min(ByteOffset(doc.buffer().len())))
-                    .unwrap_or(line_start)
+                let Ok(line_range) = buf.try_line_byte_range(clamped_row) else {
+                    return ByteOffset::ZERO;
+                };
+                let target_chars = col.unwrap_or(1).saturating_sub(1) as usize;
+                let line_len = line_range.end.0.saturating_sub(line_range.start.0);
+                if target_chars == 0 {
+                    return line_range.start;
+                }
+                if line_len <= 32 * 1024
+                    && let Ok(chunks) = buf.try_chunks_in_range(line_range.clone())
+                {
+                    let mut chars_seen = 0usize;
+                    let mut byte_pos = line_range.start.0;
+                    for chunk in chunks.flatten() {
+                        let s = chunk.as_str().trim_end_matches(['\r', '\n']);
+                        for ch in s.chars() {
+                            if chars_seen == target_chars {
+                                return ByteOffset(byte_pos);
+                            }
+                            chars_seen += 1;
+                            byte_pos += ch.len_utf8();
+                        }
+                        if s.len() < chunk.as_str().len() {
+                            return ByteOffset(byte_pos);
+                        }
+                    }
+                    return ByteOffset(byte_pos);
+                }
+                let candidate = ByteOffset(
+                    line_range
+                        .start
+                        .0
+                        .saturating_add(target_chars)
+                        .min(line_range.end.0),
+                );
+                buf.try_floor_char_boundary(candidate)
+                    .unwrap_or(line_range.start)
             });
         self.reveal_offset_in_document(doc_id, offset);
         if let Some(view) = self.workspace.view_mut(view_id) {
@@ -969,6 +1039,7 @@ impl EditorCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         if self.dock.bottom_dock().visible
+            && self.dock.bottom_dock().mode == BottomDockMode::Terminal
             && let Some(active_tid) = self.dock.bottom_dock().active_term_id()
             && matches!(
                 self.input.focus(),
@@ -994,6 +1065,7 @@ impl EditorCore {
         }
 
         self.dock.apply_terminal_dock_height_default(&metrics);
+        self.dock.bottom_dock_mut().mode = BottomDockMode::Terminal;
         self.dock.bottom_dock_mut().visible = true;
         self.overlays.close_modal();
         self.input.set_mode(EditorMode::Normal);

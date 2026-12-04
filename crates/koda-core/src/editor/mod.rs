@@ -9,20 +9,29 @@
 //!   e [`HitLayout`] em `O(log N + W_viewport)` com 0 alocações em regime estacionário.
 
 mod actions;
+mod close_queue;
 mod dock_state;
+mod external_conflict;
 mod find_session;
 mod input_ctrl;
 mod lsp_coord;
 mod overlay_stack;
+mod path_dialog;
+mod recent_picker;
 mod render_build;
+mod render_build_dialogs;
+mod render_build_search;
 mod scratch;
+mod session_restore;
+mod session_state;
+mod workspace_search_ctrl;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use compact_str::CompactString;
-use koda_text::{ByteOffset, SelectionSet, TextMeasurer, WrapMode};
+use koda_text::{TextMeasurer, WrapMode};
 
 use crate::action::{Action, KeyStroke};
 use crate::arena::{Arena, DocumentId, TermId};
@@ -34,12 +43,13 @@ use crate::git::{GitHeadInfo, GitStatusIndex};
 use crate::hit_test::{HitLayout, HitTarget};
 use crate::input::{ImeEvent, InputEvent};
 use crate::keymap::{FocusTarget, KeyContext, KeyResolution, KeyResolver};
-use crate::layout::{BottomDock, LayoutRoot, SidebarDock};
+use crate::layout::{BottomDock, BottomDockMode, LayoutRoot, SidebarDock, SidebarMode};
 use crate::lsp::{LspPositionEncoding, LspSyncStatus, detect_lsp_language_id};
 use crate::overlay::{
-    ActiveOverlay, FindReplaceState, HoverCardState, PickerState, RegisteredCommand,
+    FindReplaceState, HoverCardState, OverlayKind, PickerState, RegisteredCommand,
     RenamePromptState, SignatureHelpState,
 };
+use crate::search_panel::WorkspaceSearchState;
 use crate::snippet::{DeclarativeSnippet, SnippetSession};
 use crate::syntax::SyntaxMode;
 use crate::terminal::TerminalSessionState;
@@ -184,6 +194,39 @@ impl EditorCore {
         self.session.config_arc()
     }
 
+    /// Declara as capacidades do frontend ativo (`koda-app` vs `koda-tui`).
+    #[inline]
+    pub fn set_host_capabilities(&mut self, caps: crate::dialog::HostCapabilities) {
+        self.session.set_host_capabilities(caps);
+    }
+
+    /// Retorna as capacidades declaradas do frontend ativo.
+    #[inline]
+    #[must_use]
+    pub const fn host_capabilities(&self) -> crate::dialog::HostCapabilities {
+        self.session.host_capabilities()
+    }
+
+    /// Define o diretório home usado na expansão de `~` no `PathPicker` (útil em testes).
+    #[inline]
+    pub fn set_home_dir(&mut self, home: Option<PathBuf>) {
+        self.session.set_home_dir(home);
+    }
+
+    /// Retorna o tipo do overlay modal atualmente ativo, se houver.
+    #[inline]
+    #[must_use]
+    pub const fn active_overlay_kind(&self) -> Option<OverlayKind> {
+        self.overlays.active_kind()
+    }
+
+    /// Retorna a fila ativa de fechamento com documentos sujos, se houver.
+    #[inline]
+    #[must_use]
+    pub fn pending_close(&self) -> Option<&crate::pending_close::PendingCloseQueue> {
+        self.session.pending_close()
+    }
+
     /// Referência mutável à [`EditorConfig`] (realiza CoW no `Arc` quando compartilhado).
     #[inline]
     pub fn config_mut(&mut self) -> &mut EditorConfig {
@@ -296,6 +339,18 @@ impl EditorCore {
     #[inline]
     pub const fn find_state(&self) -> &FindReplaceState {
         self.find.state()
+    }
+
+    /// Estado headless SoA+Arenas do painel de busca e substituição global no workspace.
+    #[inline]
+    pub const fn workspace_search(&self) -> &WorkspaceSearchState {
+        self.dock.workspace_search()
+    }
+
+    /// Acesso mutável ao painel de busca e substituição global (`WorkspaceSearchState`).
+    #[inline]
+    pub fn workspace_search_mut(&mut self) -> &mut WorkspaceSearchState {
+        self.dock.workspace_search_mut()
     }
 
     /// Estado atual do Picker (`Command Palette` / `Quick Open`), se aberto.
@@ -594,6 +649,8 @@ impl EditorCore {
             self.handle_overlay_key(stroke, text, measurer, effects);
         } else if focus == FocusTarget::Sidebar && self.dock.file_tree().is_filter_active() {
             self.handle_sidebar_filter_key(stroke, text, effects);
+        } else if focus == FocusTarget::WorkspaceSearch {
+            self.handle_workspace_search_key(stroke, text, measurer, effects);
         } else if let FocusTarget::Terminal(term_id) = focus {
             self.handle_key_in_terminal(term_id, stroke, text, measurer, effects);
         } else if let FocusTarget::TerminalCopyMode(term_id) = focus {
@@ -617,6 +674,8 @@ impl EditorCore {
             self.handle_overlay_ime(ime_event, effects);
         } else if focus == FocusTarget::Sidebar && self.dock.file_tree().is_filter_active() {
             self.handle_sidebar_filter_ime(ime_event);
+        } else if focus == FocusTarget::WorkspaceSearch {
+            self.handle_workspace_search_ime(ime_event, effects);
         } else {
             self.handle_ime(ime_event, measurer, effects);
         }
@@ -637,11 +696,16 @@ impl EditorCore {
             .hit_layout()
             .sidebar_bounds()
             .is_some_and(|r| r.contains(px, py));
+        let pointer_in_bottom_dock = self
+            .input
+            .hit_layout()
+            .bottom_dock_bounds()
+            .is_some_and(|r| r.contains(px, py));
         let pointer_in_terminal = match self.input.hit_layout().hit_test(px, py) {
             Some(HitTarget::TerminalArea { term_id, .. }) => Some(term_id),
             _ => None,
         };
-        if self.overlays.active_kind() == Some(ActiveOverlay::Picker)
+        if self.overlays.active_kind() == Some(OverlayKind::Picker)
             && let Some(picker) = self.overlays.picker_mut()
         {
             let step = if dy > 0.0 {
@@ -655,12 +719,39 @@ impl EditorCore {
                 picker.move_selection(step);
             }
             self.input.set_last_scroll_applied((0.0, dy));
+        } else if self.overlays.active_kind() == Some(OverlayKind::PathPicker)
+            && let Some(pp) = self.overlays.path_picker_mut()
+        {
+            let step = if dy > 0.0 {
+                1
+            } else if dy < 0.0 {
+                -1
+            } else {
+                0
+            };
+            if step != 0 {
+                pp.picker.move_selection(step);
+            }
+            self.input.set_last_scroll_applied((0.0, dy));
         } else if pointer_in_sidebar
             || (self.input.focus() == FocusTarget::Sidebar && self.dock.sidebar_dock().visible)
         {
             let rh = self.sidebar_row_height_px();
             let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
-            let applied_dy = self.dock.file_tree_mut().scroll_by_px(dy_px, rh);
+            let applied_dy = if self.dock.sidebar_dock().mode == SidebarMode::Search {
+                self.dock.workspace_search_mut().scroll_by_px(dy_px, rh)
+            } else {
+                self.dock.file_tree_mut().scroll_by_px(dy_px, rh)
+            };
+            self.input.set_last_scroll_applied((0.0, applied_dy));
+        } else if (pointer_in_bottom_dock
+            && self.dock.bottom_dock().visible
+            && self.dock.bottom_dock().mode == BottomDockMode::Search)
+            || self.input.focus() == FocusTarget::WorkspaceSearch
+        {
+            let rh = self.sidebar_row_height_px();
+            let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
+            let applied_dy = self.dock.workspace_search_mut().scroll_by_px(dy_px, rh);
             self.input.set_last_scroll_applied((0.0, applied_dy));
         } else if let Some(tid) = pointer_in_terminal.or(self.active_focused_term_id()) {
             self.handle_terminal_scroll(tid, dy, in_pixels, effects);
@@ -686,25 +777,120 @@ impl EditorCore {
                 doc_id,
                 rev,
                 rebound_buffer,
-            } => self.handle_save_completed(doc_id, rev, rebound_buffer, effects),
+            } => self.handle_save_completed(doc_id, rev, rebound_buffer, None, effects),
+            InputEvent::SaveCompletedWithFingerprint {
+                doc_id,
+                rev,
+                rebound_buffer,
+                fingerprint,
+            } => self.handle_save_completed(doc_id, rev, rebound_buffer, fingerprint, effects),
+            InputEvent::SaveFailed {
+                doc_id,
+                rev,
+                message,
+            } => self.handle_save_failed(doc_id, rev, message),
+            InputEvent::HostCapabilitiesUpdated(caps) => self.session.set_host_capabilities(caps),
+            InputEvent::PickerDirListed {
+                req_id,
+                dir,
+                entries,
+            } => self.handle_picker_dir_listed(req_id, dir, entries),
+            InputEvent::PickerDirListFailed { req_id, message } => {
+                self.handle_picker_dir_list_failed(req_id, message);
+            }
+            InputEvent::FileDialogCompleted { req_id, outcome } => {
+                self.handle_file_dialog_completed(req_id, outcome, effects);
+            }
+            InputEvent::OpenWorkspaceFolder { path } => {
+                self.handle_open_workspace_folder(path, effects);
+            }
+            InputEvent::CloseRequested => self.request_close_app(effects),
             InputEvent::FileLoaded { path, buffer } => {
-                self.handle_file_loaded(path, buffer, measurer, effects);
+                self.handle_file_loaded(path, buffer, None, measurer, effects);
+            }
+            InputEvent::FileLoadedWithFingerprint {
+                path,
+                buffer,
+                fingerprint,
+            } => {
+                self.handle_file_loaded(path, buffer, fingerprint, measurer, effects);
             }
             InputEvent::ExternalFileReloaded { doc_id, buffer } => {
-                let should_reload = self
-                    .workspace
-                    .document(doc_id)
-                    .is_some_and(|doc| !doc.is_modified());
-                if should_reload && let Some(doc) = self.workspace.document_mut(doc_id) {
-                    doc.reload_from_buffer(buffer);
-                    self.workspace.reset_views_for_document(doc_id);
-                    self.emit_update_syntax(doc_id, Vec::new(), true, effects);
-                    self.emit_git_refresh_document(doc_id, true, effects);
-                    self.on_document_full_replaced_lsp(doc_id, effects);
-                    if self.find.is_open() && self.find.target_doc() == Some(doc_id) {
-                        self.trigger_find_search(effects);
+                self.handle_external_file_reloaded(doc_id, buffer, None, false, effects);
+            }
+            InputEvent::ExternalFileReloadedWithFingerprint {
+                doc_id,
+                buffer,
+                fingerprint,
+                force_reload,
+            } => {
+                self.handle_external_file_reloaded(
+                    doc_id,
+                    buffer,
+                    fingerprint,
+                    force_reload,
+                    effects,
+                );
+            }
+            InputEvent::ExternalFileDiffReload {
+                doc_id,
+                expected_revision,
+                changeset,
+                fingerprint,
+                line_ending,
+                force_clean_on_dirty,
+            } => {
+                self.handle_external_file_diff_reload(
+                    external_conflict::ExternalDiffReloadArgs {
+                        doc_id,
+                        expected_revision,
+                        changeset,
+                        fingerprint,
+                        line_ending,
+                        force_clean_on_dirty,
+                    },
+                    effects,
+                );
+            }
+            InputEvent::ExternalFileFingerprintSynced {
+                doc_id,
+                fingerprint,
+            } => {
+                if let Some(doc) = self.workspace.document_mut(doc_id) {
+                    doc.set_disk_fingerprint(Some(fingerprint));
+                    if !doc.is_dirty() {
+                        doc.set_external_conflict(None);
                     }
                 }
+            }
+            InputEvent::ExternalFileConflict {
+                doc_id,
+                fingerprint,
+            } => {
+                self.handle_external_file_conflict(doc_id, fingerprint);
+            }
+            InputEvent::ExternalFileDeleted { doc_id } => {
+                self.handle_external_file_deleted(doc_id);
+            }
+            InputEvent::ExternalDiffReady {
+                doc_id: _,
+                title,
+                diff_text,
+            } => {
+                self.handle_external_diff_ready(title, diff_text);
+            }
+            InputEvent::WindowFocused(focused) => {
+                self.handle_window_focused(focused, effects);
+            }
+            InputEvent::StdinStreamingStarted => {
+                self.handle_stdin_streaming_started();
+            }
+            InputEvent::StdinLoaded { buffer } => {
+                self.handle_stdin_loaded(buffer, effects);
+            }
+            InputEvent::StdinFailed { message } => {
+                self.session
+                    .set_status_notice(format!("stdin error: {message}"));
             }
             InputEvent::SearchResults {
                 generation,
@@ -1139,6 +1325,54 @@ impl EditorCore {
                 self.session
                     .set_status_notice(format!("WAL recovery skipped for '{name}': {reason}"));
             }
+            InputEvent::WalRecoveredUntitled {
+                doc_id,
+                wal_uuid,
+                buffer,
+                recovered_records,
+            } => self.handle_wal_recovered_untitled(
+                doc_id,
+                wal_uuid,
+                buffer,
+                recovered_records,
+                effects,
+            ),
+            InputEvent::SessionLoaded {
+                workspace_root,
+                snapshot,
+                session_writer,
+            } => self.apply_session_loaded(workspace_root, snapshot, session_writer, effects),
+            InputEvent::RecentWorkspacesLoaded {
+                generation,
+                entries,
+            } => self.handle_recent_workspaces_loaded(generation, entries),
+            InputEvent::WorkspaceSearchDebounceTick => {
+                self.dispatch_workspace_search(effects);
+            }
+            InputEvent::WorkspaceSearchBatch {
+                search_gen,
+                files,
+                truncated,
+            } => {
+                let _ = self
+                    .dock
+                    .workspace_search_mut()
+                    .append_batch(search_gen, files, truncated);
+            }
+            InputEvent::WorkspaceSearchFinished {
+                search_gen,
+                truncated,
+                regex_error,
+            } => {
+                let _ = self.dock.workspace_search_mut().finish_search(
+                    search_gen,
+                    truncated,
+                    regex_error,
+                );
+            }
+            InputEvent::WorkspaceReplaceFinished(report) => {
+                self.apply_workspace_replace_report(report, measurer, effects);
+            }
             _ => {}
         }
     }
@@ -1148,10 +1382,12 @@ impl EditorCore {
         doc_id: DocumentId,
         rev: u64,
         rebound_buffer: Option<koda_text::TextBuffer>,
+        disk_fingerprint: Option<crate::FileFingerprint>,
         effects: &mut Vec<CoreEffect>,
     ) {
+        self.apply_pending_save_as_on_complete(doc_id, rev, effects);
         if let Some(doc) = self.workspace.document_mut(doc_id) {
-            doc.apply_save_completed(rev, rebound_buffer);
+            doc.apply_save_completed_with_fingerprint(rev, rebound_buffer, disk_fingerprint);
         }
         if self
             .workspace
@@ -1184,23 +1420,65 @@ impl EditorCore {
                 .into(),
             );
         }
+        self.on_save_completed_pending_close(doc_id, effects);
     }
 
     fn handle_file_loaded(
         &mut self,
         path: PathBuf,
         buffer: koda_text::TextBuffer,
+        fingerprint: Option<crate::FileFingerprint>,
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        let (doc_id, view_id, _pane_id) = self.workspace.open_buffer(buffer, Some(path.clone()));
-        let (tab_size, word_wrap, lh, recovery_enabled) = {
+        let pending_restore = self.take_pending_session_file(&path);
+        let (doc_id, view_id, _pane_id) = match pending_restore {
+            Some((target_pane, tab, set_active, slot_order)) => {
+                let mut orders =
+                    core::mem::take(&mut self.session.session_state_mut().restored_tab_orders);
+                let (did, vid, pid) = self.workspace.attach_restored_view_in_pane(
+                    target_pane,
+                    buffer,
+                    Some(path.clone()),
+                    None,
+                    tab.pinned,
+                    set_active,
+                    slot_order,
+                    &mut orders,
+                );
+                self.session.session_state_mut().restored_tab_orders = orders;
+                self.apply_restored_view_and_folds(did, vid, &tab);
+                (did, vid, pid)
+            }
+            None => self.workspace.open_buffer(buffer, Some(path.clone())),
+        };
+        if let Some(fp) = fingerprint
+            && let Some(doc) = self.workspace.document_mut(doc_id)
+        {
+            doc.set_disk_fingerprint(Some(fp));
+        }
+        {
+            let st = self.session.session_state_mut();
+            if st.wait_mode {
+                let matched_idx = st
+                    .pending_wait_paths
+                    .iter()
+                    .position(|p| crate::workspace::paths_match(p, &path));
+                if let Some(idx) = matched_idx {
+                    st.pending_wait_paths.remove(idx);
+                    if !st.wait_doc_ids.contains(&doc_id) {
+                        st.wait_doc_ids.push(doc_id);
+                    }
+                }
+            }
+        }
+        let (tab_size, word_wrap, _lh, recovery_enabled) = {
             let cfg = self.session.config();
             (
                 cfg.tab_size,
                 cfg.word_wrap,
                 cfg.line_height_px,
-                cfg.recovery.mode.is_enabled(),
+                cfg.recovery.mode.is_enabled() && self.is_session_enabled(),
             )
         };
         if let Some(v) = self.workspace.view_mut(view_id) {
@@ -1217,34 +1495,8 @@ impl EditorCore {
         self.emit_git_refresh_document(doc_id, true, effects);
         self.maybe_open_document_lsp(doc_id, effects);
         self.apply_pending_navigation_if_matches(doc_id, &path, measurer);
-        if let Some((target_path, line, col)) = self.dock.take_pending_open_at() {
-            if target_path == path {
-                let row = line.saturating_sub(1);
-                let offset = self
-                    .workspace
-                    .document(doc_id)
-                    .map_or(ByteOffset::ZERO, |doc| {
-                        let max_row = doc.buffer().line_count().saturating_sub(1);
-                        let clamped_row = row.min(max_row);
-                        let line_start = doc
-                            .buffer()
-                            .try_line_byte_range(clamped_row)
-                            .map_or(ByteOffset::ZERO, |r| r.start);
-                        let col_offset = col.unwrap_or(1).saturating_sub(1) as usize;
-                        let candidate = ByteOffset(line_start.0.saturating_add(col_offset));
-                        doc.buffer()
-                            .try_floor_char_boundary(candidate.min(ByteOffset(doc.buffer().len())))
-                            .unwrap_or(line_start)
-                    });
-                self.reveal_offset_in_document(doc_id, offset);
-                if let Some(view) = self.workspace.view_mut(view_id) {
-                    view.selections = SelectionSet::point(offset);
-                    view.preferred_x = None;
-                    view.ensure_primary_cursor_visible(lh, measurer);
-                }
-            } else {
-                self.dock.set_pending_open_at(target_path, line, col);
-            }
+        if let Some((line, col)) = self.dock.take_pending_open_at_for(&path) {
+            self.jump_view_to_line_col(doc_id, view_id, line, col, measurer);
         }
         self.request_visible_inlay_hints(effects);
         if self.find.is_open() {
@@ -1253,6 +1505,67 @@ impl EditorCore {
         if recovery_enabled {
             effects.push(RuntimeEffect::WalRecoverDocument { doc_id, path }.into());
         }
+    }
+
+    fn handle_stdin_streaming_started(&mut self) {
+        if let Some(doc_id) = self.workspace.active_document_id()
+            && let Some(doc) = self.workspace.document_mut(doc_id)
+            && doc.path().is_none()
+            && !doc.is_modified()
+            && doc.buffer().is_empty()
+        {
+            doc.set_display_title(Some(CompactString::const_new("[stdin]")));
+        } else {
+            let (doc_id, view_id, _) = self.workspace.open_empty_document();
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.set_display_title(Some(CompactString::const_new("[stdin]")));
+            }
+            let tab_size = self.session.config().tab_size;
+            if let Some(v) = self.workspace.view_mut(view_id) {
+                v.set_tab_size(tab_size);
+            }
+        }
+        self.session
+            .set_status_notice(CompactString::const_new("Reading stdin..."));
+    }
+
+    fn handle_stdin_loaded(
+        &mut self,
+        buffer: koda_text::TextBuffer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let placeholder_doc = self.workspace.documents().iter().find_map(|(id, doc)| {
+            (doc.path().is_none() && doc.display_title() == Some("[stdin]") && !doc.is_modified())
+                .then_some(id)
+        });
+        let doc_id = if let Some(doc_id) = placeholder_doc {
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.reload_from_buffer_with_fingerprint(buffer, None);
+                doc.set_display_title(Some(CompactString::const_new("[stdin]")));
+            }
+            let lh = self.session.config().line_height_px;
+            self.workspace.clamp_views_after_reload(doc_id, lh);
+            doc_id
+        } else {
+            let (doc_id, view_id, _) = self.workspace.open_buffer(buffer, None);
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.set_display_title(Some(CompactString::const_new("[stdin]")));
+            }
+            let (tab_size, word_wrap) = {
+                let cfg = self.session.config();
+                (cfg.tab_size, cfg.word_wrap)
+            };
+            if let Some(v) = self.workspace.view_mut(view_id) {
+                v.set_tab_size(tab_size);
+                if word_wrap {
+                    let w = v.last_text_area_px().0.max(200.0);
+                    v.set_wrap_mode(WrapMode::Width(w));
+                }
+            }
+            doc_id
+        };
+        self.session.clear_status_notice();
+        self.emit_update_syntax(doc_id, Vec::new(), true, effects);
     }
 
     fn handle_replace_all_ready(
@@ -1296,15 +1609,15 @@ impl EditorCore {
                 .mark_replace_all_completed(CompactString::new(format!(
                     "Replaced {replacement_count}"
                 )));
-            if self.session.config().recovery.mode.is_enabled() {
-                let path = self
-                    .workspace
-                    .document(doc_id)
-                    .and_then(|d| d.path().map(Path::to_path_buf));
+            if self.session.config().recovery.mode.is_enabled() && self.is_session_enabled() {
+                let doc_opt = self.workspace.document(doc_id);
+                let path = doc_opt.and_then(|d| d.path().map(Path::to_path_buf));
+                let wal_uuid = doc_opt.filter(|_| path.is_none()).map(|d| d.wal_uuid());
                 effects.push(
                     RuntimeEffect::WalAppend {
                         doc_id,
                         path,
+                        wal_uuid,
                         changeset,
                     }
                     .into(),
@@ -1495,8 +1808,21 @@ mod paste_tests {
         core.dispatch(InputEvent::Action(Action::FormatDocumentForce), &measurer);
         assert!(core.workspace().document(target_doc).unwrap().is_modified());
 
-        // Fecha a aba modificada; o documento sem outras referências deve ser coletado e limpar subsistemas.
-        let effects = core.dispatch(InputEvent::Action(Action::CloseTab), &measurer);
+        // Fecha a aba modificada: primeiro abre `DirtyConfirm`; após confirmar "Don't Save",
+        // o documento sem outras referências deve ser coletado e limpar subsistemas.
+        core.dispatch(InputEvent::Action(Action::CloseTab), &measurer);
+        assert_eq!(core.active_overlay_kind(), Some(OverlayKind::DirtyConfirm));
+        assert!(
+            core.workspace().document(target_doc).is_some(),
+            "dirty tab must remain open while DirtyConfirm is active"
+        );
+        let effects = core.dispatch(
+            InputEvent::Key {
+                stroke: KeyStroke::char('d', crate::action::Modifiers::empty()),
+                text: Some("d".into()),
+            },
+            &measurer,
+        );
         assert!(
             core.workspace().document(target_doc).is_none(),
             "modified unreferenced document must be garbage collected on tab close"

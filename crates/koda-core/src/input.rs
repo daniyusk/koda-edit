@@ -15,6 +15,7 @@ use koda_text::{ChangeSet, FoldCandidate, MatchSpan, PluginId, TextBuffer};
 use crate::action::{Action, KeyStroke, Modifiers};
 use crate::arena::{DocumentId, TermId};
 use crate::config::{ConfigDiagnostic, EditorConfig};
+use crate::dialog::{FileDialogOutcome, HostCapabilities, PickerDirEntry};
 use crate::effect::{FormatTrigger, PluginMarkBatch};
 use crate::file_tree::DirEntryData;
 use crate::git::{GitBlameInfo, GitHeadInfo, GitHunkIndex};
@@ -23,6 +24,7 @@ use crate::lsp::{
     LspServerCapabilitiesSummary,
 };
 use crate::overlay::{PickerItem, PickerKind};
+use crate::search_protocol::{SearchFileBatch, WorkspaceReplaceReport};
 use crate::syntax::SyntaxMode;
 use crate::terminal::TermViewportSnapshot;
 use crate::trust::{CommandOrigin, TrustState};
@@ -138,6 +140,47 @@ pub enum InputEvent {
         /// quando aplicável (documentos Tier 2 / acima do limiar).
         rebound_buffer: Option<TextBuffer>,
     },
+    /// Notificação do host de que [`crate::RuntimeEffect::SaveSnapshot`] falhou.
+    SaveFailed {
+        /// Documento cujo salvamento falhou.
+        doc_id: DocumentId,
+        /// Revisão associada à tentativa que falhou.
+        rev: u64,
+        /// Mensagem descritiva do erro de gravação.
+        message: CompactString,
+    },
+    /// Capacidades reportadas pelo host de UI (`koda-app` vs `koda-tui`).
+    HostCapabilitiesUpdated(HostCapabilities),
+    /// Resultado assíncrono de [`crate::RuntimeEffect::ListDirectoryForPicker`].
+    PickerDirListed {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Diretório listado.
+        dir: PathBuf,
+        /// Entradas ordenadas encontradas no diretório.
+        entries: Vec<PickerDirEntry>,
+    },
+    /// Erro de I/O ao listar diretório solicitado para o [`crate::PathPickerState`].
+    PickerDirListFailed {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Mensagem de erro legível.
+        message: CompactString,
+    },
+    /// Resposta assíncrona de [`crate::HostEffect::ShowFileDialog`].
+    FileDialogCompleted {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Desfecho retornado pelo diálogo nativo.
+        outcome: FileDialogOutcome,
+    },
+    /// Abre uma pasta como nova raiz de workspace no explorador/LSP/Git/picker.
+    OpenWorkspaceFolder {
+        /// Caminho do diretório raiz escolhido.
+        path: PathBuf,
+    },
+    /// Solicitação de fechamento da janela/sessão originada pelo SO (`CloseRequested` / `Ctrl+Q`).
+    CloseRequested,
     /// Notificação do host de que um arquivo foi carregado do disco.
     FileLoaded {
         /// Caminho do arquivo aberto.
@@ -511,5 +554,142 @@ pub enum InputEvent {
         path: PathBuf,
         /// Motivo resumido para exibição não-bloqueante na barra de status.
         reason: CompactString,
+    },
+    /// Resultado da recuperação de um rascunho `[untitled]` via `wal_uuid`.
+    WalRecoveredUntitled {
+        /// Documento `[untitled]` recém-criado para receber o conteúdo recuperado.
+        doc_id: DocumentId,
+        /// UUID associado ao arquivo WAL em disco.
+        wal_uuid: [u8; 16],
+        /// Buffer recuperado com todas as transações íntegras.
+        buffer: TextBuffer,
+        /// Quantidade de transações reaplicadas.
+        recovered_records: usize,
+    },
+    /// Sessão `KODASESS v1` carregada pelo worker I/O (ou vazia se inexistente/inválida).
+    SessionLoaded {
+        /// Workspace alvo desta sessão carregada.
+        workspace_root: PathBuf,
+        /// Estado deserializado caso exista `.ksess` íntegro (`None` se ausente/efêmero).
+        snapshot: Option<crate::session_types::SessionSnapshotData>,
+        /// Indica se esta instância obteve o lock exclusivo no sidecar `.lock`.
+        session_writer: bool,
+    },
+    /// Lista ordenada de projetos recentes carregada (ou atualizada após poda em background).
+    RecentWorkspacesLoaded {
+        /// Geração do picker (`0` quando emitida pela poda silenciosa em background).
+        generation: u64,
+        /// Entradas ordenadas por último acesso descendente.
+        entries: Vec<crate::session_types::RecentWorkspaceItem>,
+    },
+    /// Disparo do timer coalescido de *debounce* (`100 ms`) para iniciar busca global.
+    WorkspaceSearchDebounceTick,
+    /// Lote parcial ou imediato (Estágio 1 buffers vivos ou chunk de 16 ms / 512 matches) da busca global.
+    WorkspaceSearchBatch {
+        /// Geração associada à busca (lotes obsoletos são descartados em `O(1)`).
+        search_gen: u64,
+        /// Grupos de arquivos e ocorrências deste lote.
+        files: Vec<SearchFileBatch>,
+        /// `true` se o teto global de ocorrências foi atingido neste lote.
+        truncated: bool,
+    },
+    /// Conclusão da execução paralela de busca global no workspace.
+    WorkspaceSearchFinished {
+        /// Geração associada à busca.
+        search_gen: u64,
+        /// `true` se os resultados atingiram o teto máximo configurável.
+        truncated: bool,
+        /// Erro de compilação de expressão regular, se houver.
+        regex_error: Option<String>,
+    },
+    /// Conclusão do pipeline transacional de `Replace All in Workspace`.
+    WorkspaceReplaceFinished(WorkspaceReplaceReport),
+    /// Mudança de foco da janela/terminal pelo SO (com `true` disparamos rechecagem de disco).
+    WindowFocused(bool),
+    /// Abertura inicial de arquivo acompanhada de seu [`crate::FileFingerprint`] em disco.
+    FileLoadedWithFingerprint {
+        /// Caminho aberto.
+        path: PathBuf,
+        /// Buffer carregado via `TextBuffer::open_file`.
+        buffer: TextBuffer,
+        /// Fingerprint calculado no momento da abertura.
+        fingerprint: Option<crate::FileFingerprint>,
+    },
+    /// Conclusão atômica de save atualizando [`crate::FileFingerprint`] sem falso positivo local.
+    SaveCompletedWithFingerprint {
+        /// Documento salvo.
+        doc_id: DocumentId,
+        /// Revisão persistida em disco.
+        rev: u64,
+        /// Nova geração `G+1` indexada para Tier 2.
+        rebound_buffer: Option<TextBuffer>,
+        /// Fingerprint calculado imediatamente após gravação e sync.
+        fingerprint: Option<crate::FileFingerprint>,
+    },
+    /// Recarga completa (ex.: Tier 2) acompanhada do novo [`crate::FileFingerprint`].
+    ExternalFileReloadedWithFingerprint {
+        /// Documento recarregado.
+        doc_id: DocumentId,
+        /// Novo buffer recarregado do disco.
+        buffer: TextBuffer,
+        /// Fingerprint do arquivo recarregado.
+        fingerprint: Option<crate::FileFingerprint>,
+        /// Quando `true`, aplica mesmo em documento sujo (escolha explícita `Reload from Disk`).
+        force_reload: bool,
+    },
+    /// Recarga incremental via `imara-diff` preservando seleções, scroll e `History` invertível.
+    ExternalFileDiffReload {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante em que o snapshot de entrada foi capturado.
+        expected_revision: u64,
+        /// `ChangeSet` canônico computado fora da thread principal.
+        changeset: ChangeSet,
+        /// Novo fingerprint observado em disco.
+        fingerprint: crate::FileFingerprint,
+        /// Convenção de fim de linha detectada na versão do disco.
+        line_ending: Option<crate::LineEnding>,
+        /// `true` quando disparado pelo usuário via botão `Reload from Disk` em buffer sujo.
+        force_clean_on_dirty: bool,
+    },
+    /// Atualiza apenas o [`crate::FileFingerprint`] após evento com conteúdo idêntico byte a byte.
+    ExternalFileFingerprintSynced {
+        /// Documento sincronizado.
+        doc_id: DocumentId,
+        /// Novo fingerprint com mesmo conteúdo.
+        fingerprint: crate::FileFingerprint,
+    },
+    /// Modificação externa detectada enquanto o documento possui edições locais não salvas.
+    ExternalFileConflict {
+        /// Documento afetado.
+        doc_id: DocumentId,
+        /// Fingerprint observado no arquivo modificado em disco.
+        fingerprint: Option<crate::FileFingerprint>,
+    },
+    /// Arquivo em disco foi removido ou renomeado externamente; força `is_dirty = true`.
+    ExternalFileDeleted {
+        /// Documento afetado.
+        doc_id: DocumentId,
+    },
+    /// Diff unificado gerado via `imara-diff` pronto para abertura em aba somente-leitura.
+    ExternalDiffReady {
+        /// Documento de origem em conflito.
+        doc_id: DocumentId,
+        /// Título da aba somente-leitura (ex.: `"[Diff: main.rs]"`).
+        title: CompactString,
+        /// Conteúdo formatado em unified diff.
+        diff_text: String,
+    },
+    /// Sinaliza início de drenagem assíncrona de `stdin` em worker enquanto a UI inicia.
+    StdinStreamingStarted,
+    /// Conclusão do streaming de `stdin` (Tier 1 até `64 MiB` ou Tier 2 `BackingStore` cifrado acima disso).
+    StdinLoaded {
+        /// Buffer carregado do stream `stdin`.
+        buffer: TextBuffer,
+    },
+    /// Erro durante leitura do stream `stdin`.
+    StdinFailed {
+        /// Descrição do erro reportado pelo worker.
+        message: String,
     },
 }

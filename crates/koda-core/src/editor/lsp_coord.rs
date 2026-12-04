@@ -1555,7 +1555,7 @@ impl EditorCore {
                     self.execute_code_action(doc_id, action, measurer, effects);
                 }
             }
-            PickerKind::CommandPalette | PickerKind::QuickOpen => {}
+            PickerKind::CommandPalette | PickerKind::QuickOpen | PickerKind::RecentWorkspaces => {}
         }
     }
 

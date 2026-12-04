@@ -228,10 +228,13 @@ impl InputController {
             if view.ime_preedit.is_some() {
                 flags |= ContextFlags::IME_COMPOSING;
             }
-            if let Some(doc) = workspace.document(view.doc_id())
-                && doc.is_modified()
-            {
-                flags |= ContextFlags::MODIFIED;
+            if let Some(doc) = workspace.document(view.doc_id()) {
+                if doc.is_modified() {
+                    flags |= ContextFlags::MODIFIED;
+                }
+                if doc.is_read_only() {
+                    flags |= ContextFlags::READ_ONLY;
+                }
             }
         }
 
@@ -336,6 +339,10 @@ impl EditorCore {
             return;
         };
 
+        if self.handle_workspace_search_pointer_target(target, x, y, mods, measurer, effects) {
+            return;
+        }
+
         match target {
             HitTarget::FindInput { field, text_rect } => {
                 self.input.reset_clicks();
@@ -377,6 +384,39 @@ impl EditorCore {
                     OverlayButtonId::FileOpCancel => {
                         self.close_file_op_prompt();
                     }
+                    OverlayButtonId::DirtyConfirmSave => {
+                        self.confirm_dirty_choice(
+                            crate::pending_close::DirtyConfirmChoice::Save,
+                            effects,
+                        );
+                    }
+                    OverlayButtonId::DirtyConfirmSaveAll => {
+                        self.confirm_dirty_choice(
+                            crate::pending_close::DirtyConfirmChoice::SaveAll,
+                            effects,
+                        );
+                    }
+                    OverlayButtonId::DirtyConfirmDontSave => {
+                        self.confirm_dirty_choice(
+                            crate::pending_close::DirtyConfirmChoice::DontSave,
+                            effects,
+                        );
+                    }
+                    OverlayButtonId::DirtyConfirmCancel => {
+                        self.confirm_dirty_choice(
+                            crate::pending_close::DirtyConfirmChoice::Cancel,
+                            effects,
+                        );
+                    }
+                    OverlayButtonId::PathPickerToggleHidden => {
+                        self.toggle_path_picker_hidden(effects);
+                    }
+                    OverlayButtonId::PathPickerConfirm => {
+                        self.confirm_path_picker(true, effects);
+                    }
+                    OverlayButtonId::PathPickerCancel => {
+                        self.cancel_path_picker();
+                    }
                 }
             }
             HitTarget::PickerInput { text_rect } => {
@@ -396,6 +436,19 @@ impl EditorCore {
                     picker.selected_index = idx;
                 }
                 self.confirm_picker_selection(measurer, effects);
+            }
+            HitTarget::PathPickerInput { text_rect } => {
+                self.input.reset_clicks();
+                if let Some(pp) = self.overlays.path_picker_mut() {
+                    let off = measurer.hit_test_x(pp.picker.input.text(), text_rect.x, x);
+                    pp.picker
+                        .input
+                        .set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
+                }
+            }
+            HitTarget::PathPickerItem(idx) => {
+                self.input.reset_clicks();
+                self.activate_path_picker_item(idx, effects);
             }
             HitTarget::CompletionItem(idx) => {
                 self.input.reset_clicks();
@@ -543,29 +596,24 @@ impl EditorCore {
             }
             HitTarget::TabClose { pane_id, tab_index } => {
                 self.input.reset_clicks();
-                let item = self
+                let is_terminal = self
                     .workspace
                     .pane(pane_id)
-                    .and_then(|p| p.tabs.get(tab_index).copied());
-                let candidate = item
-                    .and_then(PaneItem::view_id)
-                    .and_then(|vid| self.workspace.view(vid).map(crate::View::doc_id))
-                    .map(|id| self.doc_close_meta(id));
-                let removed = self.workspace.close_tab_item(pane_id, tab_index);
-                match removed {
-                    Some(PaneItem::Editor(_)) => {
-                        if let Some(meta) = candidate {
-                            self.emit_closed_docs_cleanup(&[meta], effects);
-                        }
-                    }
-                    Some(PaneItem::Terminal(tid)) => {
+                    .and_then(|p| p.tabs.get(tab_index).copied())
+                    .and_then(PaneItem::term_id)
+                    .is_some();
+                if is_terminal {
+                    if let Some(PaneItem::Terminal(tid)) =
+                        self.workspace.close_tab_item(pane_id, tab_index)
+                    {
                         self.close_terminal(tid, effects);
                     }
-                    None => {}
-                }
-                self.sync_focus_to_active_pane_item();
-                if self.find.is_open() {
-                    self.trigger_find_search(effects);
+                    self.sync_focus_to_active_pane_item();
+                    if self.find.is_open() {
+                        self.trigger_find_search(effects);
+                    }
+                } else {
+                    self.request_close_tab_in_pane(pane_id, tab_index, effects);
                 }
             }
             HitTarget::TabItem {
@@ -574,9 +622,11 @@ impl EditorCore {
                 self.input.reset_clicks();
                 self.workspace.select_tab(pane_id, tab_index);
                 self.sync_focus_to_active_pane_item();
-                if self.overlays.active_kind() == Some(crate::overlay::ActiveOverlay::Picker) {
+                if self.overlays.active_kind() == Some(crate::overlay::OverlayKind::Picker) {
                     self.input.set_mode(EditorMode::Normal);
                 }
+                self.cancel_path_picker_if_open();
+                self.cancel_pending_close();
                 self.overlays.close_modal();
                 self.input.set_drag_state(Some(DragState::TabReorder {
                     pane_id,
@@ -590,6 +640,19 @@ impl EditorCore {
             HitTarget::TabBar { pane_id } => {
                 self.input.reset_clicks();
                 self.workspace.set_active_pane(pane_id);
+            }
+            HitTarget::PaneConflictBanner { pane_id } => {
+                self.input.reset_clicks();
+                self.workspace.set_active_pane(pane_id);
+            }
+            HitTarget::PaneConflictButton {
+                pane_id,
+                doc_id,
+                action,
+            } => {
+                self.input.reset_clicks();
+                self.workspace.set_active_pane(pane_id);
+                self.handle_conflict_banner_action(doc_id, action, effects);
             }
             HitTarget::PaneDivider {
                 node_id,
@@ -798,6 +861,12 @@ impl EditorCore {
                 }));
                 self.validate_snippet_cursor_after_move();
             }
+            HitTarget::WorkspaceSearchArea
+            | HitTarget::WorkspaceSearchInput { .. }
+            | HitTarget::WorkspaceSearchButton(_)
+            | HitTarget::WorkspaceSearchRow { .. }
+            | HitTarget::WorkspaceSearchScrollbarThumb { .. }
+            | HitTarget::WorkspaceSearchScrollbarTrack { .. } => {}
         }
     }
 
@@ -829,6 +898,19 @@ impl EditorCore {
                 let frac = (f64::from(top) / f64::from(usable)).clamp(0.0, 1.0);
                 let rh = self.sidebar_row_height_px();
                 self.dock.file_tree_mut().scroll_to_fraction(frac, rh);
+            }
+            DragState::WorkspaceSearchScrollbarThumb {
+                track_rect,
+                thumb_height,
+                grab_offset_y,
+            } => {
+                let usable = (track_rect.height - thumb_height).max(1.0);
+                let top = y - grab_offset_y - track_rect.y;
+                let frac = (f64::from(top) / f64::from(usable)).clamp(0.0, 1.0);
+                let rh = self.sidebar_row_height_px();
+                self.dock
+                    .workspace_search_mut()
+                    .scroll_to_fraction(frac, rh);
             }
             DragState::PaneDivider {
                 node_id,
@@ -1174,9 +1256,11 @@ impl EditorCore {
     }
 
     fn focus_editor_from_click(&mut self) {
-        if self.overlays.active_kind() == Some(crate::overlay::ActiveOverlay::Picker) {
+        if self.overlays.active_kind() == Some(crate::overlay::OverlayKind::Picker) {
             self.input.set_mode(EditorMode::Normal);
         }
+        self.cancel_path_picker_if_open();
+        self.cancel_pending_close();
         self.overlays.close_modal();
         self.input.set_focus(FocusTarget::Editor);
     }

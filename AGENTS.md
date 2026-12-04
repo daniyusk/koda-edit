@@ -380,7 +380,52 @@ Qualquer alteração na Fase 7 que quebre um dos 6 invariantes abaixo deve ser r
 
 ---
 
-## 11. Disciplina de `unsafe` e Qualidade de Código
+## 11. Invariantes Inegociáveis da Fase 7 — Fechamento do Ciclo de Uso Diário (`ADR-013`)
+
+Qualquer alteração na Fase 7 (Diálogos, Sessões, Busca/Replace no Workspace e CLI) que quebre um dos 9 invariantes abaixo deve ser rejeitada imediatamente (detalhes em [ADR-013](docs/architecture/ADR-013-daily-workflow-dialogs-sessions-and-workspace-search.md)):
+
+1. **Windows File Dialog (`Winc#382`):**
+   - É **estritamente proibido** passar `parent_hwnd` da thread principal para `IFileOpenDialog::Show(parent_hwnd)` (ou `IFileSaveDialog::Show(parent_hwnd)`) em worker STA.
+   - Usar obrigatoriamente `EnableWindow(parent_hwnd, FALSE)` → `Show(0)` → guarda RAII garantindo `EnableWindow(parent_hwnd, TRUE)` em qualquer caminho de saída, com flags `FOS_DONTADDTORECENT | FOS_NOCHANGEDIR`.
+
+2. **macOS File Dialog (`figcraft#250`):**
+   - É **estritamente proibido** usar `runModal` dentro do loop `winit`.
+   - Usar exclusivamente `beginSheetModalForWindow:completionHandler:` na thread principal, sem reter nenhum mutex não-recursivo durante a exibição do painel.
+
+3. **Linux Portal (`vectorcraft#592` / `photocraft#621`):**
+   - É **estritamente proibido** `dlopen("libdbus-1.so.3")` oculto e proibido bloquear a thread principal em chamadas D-Bus.
+   - Executar o cliente D-Bus (`org.freedesktop.portal.FileChooser`) em worker dedicado com timeout rígido de **`3 s`**, degradando automaticamente para `OverlayKind::PathPicker` em caso de timeout ou ausência de portal.
+
+4. **Crates Bloqueadas:**
+   - É **estritamente proibido** adicionar `rfd`, `ashpd`, `zbus <= 5`, `postcard`, `bitcode`, `rkyv`, `rusqlite`, `grep-searcher`, `memmap2` ou `clap` ao workspace.
+
+5. **Locks de Sessão (`File::lock()`):**
+   - **Jamais** aplicar `File::lock()` no próprio arquivo alvo de `fs::rename` (causa falha de rename no Windows e perda de lock em substituição de inode no POSIX).
+   - Usar exclusivamente um arquivo **sidecar `.lock`** de inode imutável e definir `session_writer = false` para janelas secundárias abertas no mesmo workspace.
+
+6. **Busca Global no Workspace sem `mmap` (`ripgrep#581`):**
+   - Proibido `mmap` na busca global. Executar leitura sequencial em buffers de **`64 KiB`** com hints de SO (`FILE_FLAG_SEQUENTIAL_SCAN` no Windows, `POSIX_FADV_SEQUENTIAL` no Linux, `F_RDAHEAD` no macOS), filtro binário NUL nos primeiros **`8 KiB`** e tetos explícitos (`max_file_bytes`, `max_matches_per_file`, `max_total_matches`).
+   - Manter contratos de tamanho em tempo de compilação:
+     ```rust
+     const _: () = assert!(core::mem::size_of::<SearchFileGroup>() == 32);
+     const _: () = assert!(core::mem::size_of::<SearchMatchRow>() == 32);
+     const _: () = assert!(core::mem::size_of::<SearchVisibleRow>() == 8);
+     ```
+
+7. **Replace All em Disco (`zed#23907` / `xcl#2941`):**
+   - Resolver o alvo real de symlinks antes da escrita (sem destruir o symlink), preservar permissões POSIX (`mode`) e terminação de linha (`\r\n` vs `\n`), validar `FileFingerprint` pré-gravação (abortando se alterado externamente), chamar `sync_data()` antes do `fs::rename` e aplicar retry com backoff (`10/20/30/40 ms`) em `os error 5/32` no Windows.
+
+8. **Reload Externo Não Destrutivo e `FileFingerprint`:**
+   - Manter `const _: () = assert!(core::mem::size_of::<FileFingerprint>() == 112);` e atualizar `FileFingerprint` no `SaveCompleted`.
+   - Recarregar arquivos Tier 1 (`<= 4 MiB`) via `imara-diff` sintetizando um `ChangeSet` reversível no histórico de Undo/Redo (inclusive no comando explícito `Reload from Disk` de abas sujas).
+
+9. **CLI `stdin` e `--wait` (`mio#1377`):**
+   - Ao ler entrada via `stdin` piped no TUI, reabrir `/dev/tty` com fallback `select(2)` no macOS (`CONIN$` no Windows) para leitura interativa.
+   - Promover `stdin > 64 MiB` automaticamente para `BackingStore` Tier 2 cifrado, e suportar `--wait` aguardando o fechamento do documento/janela sem poluir a sessão persistente (`KODASESS v1`).
+
+---
+
+## 12. Disciplina de `unsafe` e Qualidade de Código
 
 - `unsafe_op_in_unsafe_fn` e `clippy::undocumented_unsafe_blocks` estão configurados como **`deny`** no workspace.
 - Todo bloco `unsafe` deve ser mínimo, isolado (ex.: kernels SIMD/SWAR em `unicode/`, wrappers de I/O posicional e `statfs`/`O_TMPFILE`/`CreateFileW` em `koda-text`, carregamento FFI via `libloading` em `koda-syntax`, isolamento de processos filho via `process_group`/Job Object exclusivamente em `koda-process`, primitivas PTY/ConPTY em `koda-term`, provedores nativos de clipboard Win32/macOS isolados no módulo de clipboard, ou handlers de crash em `sigaction`/`SetUnhandledExceptionFilter`) e precedido por comentário `// SAFETY:` provando formalmente todas as pré-condições.
@@ -390,7 +435,7 @@ Qualquer alteração na Fase 7 que quebre um dos 6 invariantes abaixo deve ser r
 
 ---
 
-## 12. Anti-Patterns Proibidos
+## 13. Anti-Patterns Proibidos
 
 - `enum Node { Internal(InternalNode), Leaf(LeafNode) }` — viola o Invariante 2 de `koda-text`.
 - `memmap2` ou `mmap` retornando `&[u8]` no core — viola o Invariante 3 de `koda-text`.
@@ -440,11 +485,20 @@ Qualquer alteração na Fase 7 que quebre um dos 6 invariantes abaixo deve ser r
 - Aceitar `OSC 7` com host remoto (sessões SSH) ou fora de `file://`, abrir links `OSC 8` fora da allowlist `http`/`https`/`mailto`, ou interceptar `Ctrl+C`/`Esc`/`Ctrl+D`/`Tab` em `FocusTarget::Terminal` em vez de separar `FocusTarget::TerminalCopyMode` — viola o Invariante 3 da Fase 6C.
 - Carregar `.dll`/`.so`/`.dylib` via `libloading::Library::new()` sem validação prévia de hash SHA-256 ou compilar artefatos Linux com piso acima de `glibc 2.28` — viola o Invariante 4 da Fase 6C.
 - Gravar conteúdo de heap, buffers ou caminhos do projeto em crash reports, omitir permissões `0o600` em `$DATA_DIR/koda/crashes/`, usar handlers não-*async-signal-safe* em `sigaction` (`SA_ONSTACK`) ou realizar tráfego de rede no crash reporter — viola o Invariante 5 da Fase 6C.
+- Passar `parent_hwnd` da thread principal para `IFileOpenDialog::Show(parent_hwnd)` em worker STA no Windows (`Winc#382`), omitir `EnableWindow` RAII ou omitir `FOS_DONTADDTORECENT | FOS_NOCHANGEDIR` — viola o Invariante 1 da Fase 7 (`ADR-013`).
+- Chamar `runModal` dentro do loop `winit` ou reter mutex não-recursivo durante `beginSheetModalForWindow:completionHandler:` no macOS (`figcraft#250`) — viola o Invariante 2 da Fase 7 (`ADR-013`).
+- Executar `dlopen("libdbus-1.so.3")` oculto ou bloquear a thread principal em D-Bus no Linux (`vectorcraft#592` / `photocraft#621`) sem worker + timeout de `3 s` + fallback `OverlayKind::PathPicker` — viola o Invariante 3 da Fase 7 (`ADR-013`).
+- Adicionar `rfd`, `ashpd`, `zbus <= 5`, `postcard`, `bitcode`, `rkyv`, `rusqlite`, `grep-searcher`, `memmap2` ou `clap` — viola o Invariante 4 da Fase 7 (`ADR-013`).
+- Aplicar `File::lock()` no próprio arquivo alvo de `fs::rename` em vez de sidecar `.lock` de inode imutável, ou permitir gravação de sessão em janela secundária (`session_writer = false`) — viola o Invariante 5 da Fase 7 (`ADR-013`).
+- Usar `mmap` na busca global (`ripgrep#581`), omitir hints sequenciais de SO / buffers de `64 KiB` / filtro NUL nos primeiros `8 KiB` / tetos explícitos, ou violar os tamanhos de `SearchFileGroup` (32 B), `SearchMatchRow` (32 B) e `SearchVisibleRow` (8 B) — viola o Invariante 6 da Fase 7 (`ADR-013`).
+- Gravar Replace All em disco sem resolver symlinks, sem preservar permissões POSIX / `\r\n`, sem validar `FileFingerprint` pré-gravação, sem `sync_data()` ou sem retry backoff (`10/20/30/40 ms`) em `os error 5/32` no Windows (`zed#23907` / `xcl#2941`) — viola o Invariante 7 da Fase 7 (`ADR-013`).
+- Omitir atualização de `FileFingerprint` (112 B) no `SaveCompleted` ou substituir buffer inteiro no reload externo Tier 1 (`<= 4 MiB`) em vez de sintetizar `ChangeSet` reversível via `imara-diff` — viola o Invariante 8 da Fase 7 (`ADR-013`).
+- Ler `stdin` piped no TUI sem reabrir `/dev/tty` com fallback `select(2)` no macOS (`CONIN$` no Windows, `mio#1377`), manter `stdin > 64 MiB` em RAM em vez de promover para `BackingStore` Tier 2 cifrado, ou poluir a sessão persistente com `--wait` — viola o Invariante 9 da Fase 7 (`ADR-013`).
 - `unwrap()` ou `expect()` em caminhos alcançáveis por entrada de usuário ou falhas de I/O.
 
 ---
 
-## 13. Skills e Validação Obrigatória
+## 14. Skills e Validação Obrigatória
 
 Consulte as skills instaladas em `.agents/skills/` para diretrizes idiomáticas de Rust, performance, segurança de memória, revisão de código, Clean Code, filosofia de design de software e SOLID.
 

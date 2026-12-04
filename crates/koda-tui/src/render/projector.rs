@@ -6,11 +6,11 @@
 //! unitárias de terminal sem alocações na heap em *steady state*.
 
 use koda_core::{
-    BottomDockFrame, CompletionOverlayFrame, EditorConfig, FileOpPromptFrame,
-    FindReplaceOverlayFrame, FoldIndicator, GitGutterMarkerKind, HoverCardFrame, MiniInputVisual,
-    OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerOverlayFrame, Rect,
-    RenameOverlayFrame, RenderFrame, SidebarFrame, SignatureHelpCardFrame, StatusBarFrame,
-    TabBarFrame, TermPaneRenderFrame, TrustState,
+    BottomDockFrame, CompletionOverlayFrame, DirtyConfirmOverlayFrame, EditorConfig,
+    FileOpPromptFrame, FindReplaceOverlayFrame, FoldIndicator, GitGutterMarkerKind, HoverCardFrame,
+    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PathPickerOverlayFrame,
+    PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, SidebarFrame,
+    SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TermPaneRenderFrame, TrustState,
     chrome_layout::{
         ChromeMetrics, compute_gutter_slots, compute_sidebar_row_geometry,
         format_status_bar_segments,
@@ -176,6 +176,10 @@ impl FrameProjector {
     ) {
         let cols = grid.cols();
         let rows = grid.rows();
+        if let Some(ref search_panel) = sidebar.search_panel {
+            self.project_workspace_search_panel(search_panel, chrome, grid, out);
+            return;
+        }
         let (bx0, by0, bx1, by1) = rect_bounds(sidebar.bounds, cols, rows);
         if bx0 >= bx1 || by0 >= by1 {
             return;
@@ -462,6 +466,9 @@ impl FrameProjector {
         }
         if tx0 < tx1 && ty0 < ty1 {
             grid.fill_rect(tx0, ty0, tx1, ty1, PackedColor::DEFAULT, pane_bg);
+        }
+        if let Some(ref banner) = pane.conflict_banner {
+            self.project_pane_conflict_banner(banner, grid);
         }
 
         // Destaque da linha ativa.
@@ -888,10 +895,16 @@ impl FrameProjector {
         grid: &mut CellGrid,
         out: &mut ProjectionOutput,
     ) {
-        if !dock.tab_bar.rect.is_empty() {
-            self.project_tab_bar(&dock.tab_bar, chrome, clear_bg, grid);
+        if let Some(ref search_panel) = dock.search_panel {
+            self.project_workspace_search_panel(search_panel, chrome, grid, out);
+        } else {
+            if !dock.tab_bar.rect.is_empty() {
+                self.project_tab_bar(&dock.tab_bar, chrome, clear_bg, grid);
+            }
+            if let Some(ref terminal) = dock.terminal {
+                self.project_term_pane(terminal, grid, out);
+            }
         }
-        self.project_term_pane(&dock.terminal, grid, out);
     }
 
     fn project_term_pane(
@@ -1009,6 +1022,8 @@ impl FrameProjector {
             OverlayFrame::SignatureHelp(s) => self.project_signature_help(s, clear_bg, grid),
             OverlayFrame::Rename(r) => self.project_rename(r, clear_bg, grid, out),
             OverlayFrame::FileOpPrompt(fp) => self.project_file_op_prompt(fp, clear_bg, grid, out),
+            OverlayFrame::DirtyConfirm(dc) => self.project_dirty_confirm(dc, clear_bg, grid),
+            OverlayFrame::PathPicker(pp) => self.project_path_picker(pp, clear_bg, grid, out),
         }
     }
 
@@ -1075,51 +1090,228 @@ impl FrameProjector {
             );
         }
         for item in &p.items {
-            let (ix0, iy0, ix1, iy1) = rect_bounds(item.rect, cols, rows);
-            if ix0 >= ix1 || iy0 >= iy1 {
+            self.project_picker_item(item, panel_bg, grid);
+        }
+    }
+
+    fn project_picker_item(
+        &self,
+        item: &PickerItemVisual,
+        panel_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (ix0, iy0, ix1, iy1) = rect_bounds(item.rect, cols, rows);
+        if ix0 >= ix1 || iy0 >= iy1 {
+            return;
+        }
+        let row_bg_rgba = item.bg.map(|b| blend_over(b, panel_bg)).unwrap_or(panel_bg);
+        let row_bg = PackedColor::rgb(row_bg_rgba.r, row_bg_rgba.g, row_bg_rgba.b);
+        let fg = PackedColor::from_rgba_on(item.fg, row_bg_rgba);
+        let mfg = PackedColor::from_rgba_on(item.match_fg, row_bg_rgba);
+        if item.bg.is_some() {
+            grid.fill_rect(ix0, iy0, ix1, iy0 + 1, fg, row_bg);
+        }
+        let mut label_limit = ix1;
+        if let Some(detail) = &item.detail {
+            let dw = str_display_width(detail);
+            if ix1 > ix0 + dw + 2 {
+                let dcol = ix1 - dw;
+                let dfg = PackedColor::from_rgba_on(item.detail_fg, row_bg_rgba);
+                grid.write_text_clipped(
+                    dcol,
+                    iy0,
+                    ix1,
+                    detail,
+                    dfg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::DIM,
+                );
+                label_limit = dcol.saturating_sub(1);
+            }
+        }
+        write_matched_label(
+            grid,
+            ix0,
+            iy0,
+            label_limit,
+            &item.label,
+            &item.match_indices,
+            fg,
+            mfg,
+            if item.is_selected {
+                CellFlags::BOLD
+            } else {
+                CellFlags::empty()
+            },
+        );
+    }
+
+    fn project_pane_conflict_banner(
+        &self,
+        banner: &koda_core::PaneConflictBannerFrame,
+        grid: &mut CellGrid,
+    ) {
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (bx0, by0, bx1, by1) = rect_bounds(banner.bounds, cols, rows);
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+        let banner_bg = PackedColor::rgb(banner.bg.r, banner.bg.g, banner.bg.b);
+        let msg_fg = PackedColor::from_rgba_on(banner.fg, banner.bg);
+        grid.fill_rect(bx0, by0, bx1, by1, msg_fg, banner_bg);
+
+        let (mx0, my0, mx1, my1) = rect_bounds(banner.message_rect, cols, rows);
+        if mx0 < mx1 && my0 < my1 {
+            let accent = PackedColor::from_rgba_on(banner.border_color, banner.bg);
+            grid.write_text_clipped(
+                mx0,
+                my0,
+                mx1,
+                banner.message,
+                accent,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        }
+
+        let count = usize::from(banner.button_count).min(banner.buttons.len());
+        for btn in &banner.buttons[..count] {
+            let (rx0, ry0, rx1, ry1) = rect_bounds(btn.rect, cols, rows);
+            if rx0 >= rx1 || ry0 >= ry1 {
                 continue;
             }
-            let row_bg_rgba = item.bg.map(|b| blend_over(b, panel_bg)).unwrap_or(panel_bg);
-            let row_bg = PackedColor::rgb(row_bg_rgba.r, row_bg_rgba.g, row_bg_rgba.b);
-            let fg = PackedColor::from_rgba_on(item.fg, row_bg_rgba);
-            let mfg = PackedColor::from_rgba_on(item.match_fg, row_bg_rgba);
-            if item.bg.is_some() {
-                grid.fill_rect(ix0, iy0, ix1, iy0 + 1, fg, row_bg);
-            }
-            let mut label_limit = ix1;
-            if let Some(detail) = &item.detail {
-                let dw = str_display_width(detail);
-                if ix1 > ix0 + dw + 2 {
-                    let dcol = ix1 - dw;
-                    let dfg = PackedColor::from_rgba_on(item.detail_fg, row_bg_rgba);
-                    grid.write_text_clipped(
-                        dcol,
-                        iy0,
-                        ix1,
-                        detail,
-                        dfg,
-                        None,
-                        PackedColor::DEFAULT,
-                        CellFlags::DIM,
-                    );
-                    label_limit = dcol.saturating_sub(1);
-                }
-            }
-            write_matched_label(
-                grid,
-                ix0,
-                iy0,
-                label_limit,
-                &item.label,
-                &item.match_indices,
+            let bg = PackedColor::rgb(btn.bg.r, btn.bg.g, btn.bg.b);
+            let fg = PackedColor::from_rgba_on(btn.fg, btn.bg);
+            grid.fill_rect(rx0, ry0, rx1, ry1, fg, bg);
+            let label_w = btn.label.len() as u16;
+            let box_w = rx1 - rx0;
+            let start_col = rx0 + box_w.saturating_sub(label_w) / 2;
+            grid.write_text_clipped(
+                start_col,
+                ry0,
+                rx1,
+                btn.label,
                 fg,
-                mfg,
-                if item.is_selected {
-                    CellFlags::BOLD
-                } else {
-                    CellFlags::empty()
-                },
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
             );
+        }
+    }
+
+    fn project_dirty_confirm(
+        &self,
+        dc: &DirtyConfirmOverlayFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+    ) {
+        let Some(panel_bg) = draw_panel_box(grid, dc.bounds, dc.bg, dc.border_color, clear_bg)
+        else {
+            return;
+        };
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (tx0, ty0, tx1, ty1) = rect_bounds(dc.title_rect, cols, rows);
+        if tx0 < tx1 && ty0 < ty1 {
+            let tfg = PackedColor::from_rgba_on(dc.title_fg, panel_bg);
+            grid.write_text_clipped(
+                tx0,
+                ty0,
+                tx1,
+                &dc.title,
+                tfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        }
+        let (mx0, my0, mx1, my1) = rect_bounds(dc.message_rect, cols, rows);
+        if mx0 < mx1 && my0 < my1 {
+            let mfg = PackedColor::from_rgba_on(dc.message_fg, panel_bg);
+            grid.write_text_clipped(
+                mx0,
+                my0,
+                mx1,
+                &dc.message,
+                mfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::empty(),
+            );
+        }
+        for btn in &dc.buttons {
+            self.project_button(btn, panel_bg, grid);
+        }
+    }
+
+    fn project_path_picker(
+        &self,
+        pp: &PathPickerOverlayFrame,
+        clear_bg: koda_core::Rgba8,
+        grid: &mut CellGrid,
+        out: &mut ProjectionOutput,
+    ) {
+        let Some(panel_bg) = draw_panel_box(grid, pp.bounds, pp.bg, pp.border_color, clear_bg)
+        else {
+            return;
+        };
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let (tx0, ty0, tx1, ty1) = rect_bounds(pp.title_rect, cols, rows);
+        if tx0 < tx1 && ty0 < ty1 {
+            let tfg = PackedColor::from_rgba_on(pp.title_fg, panel_bg);
+            grid.write_text_clipped(
+                tx0,
+                ty0,
+                tx1,
+                &pp.title,
+                tfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::BOLD,
+            );
+        }
+        self.project_mini_input(&pp.input, panel_bg, grid, out);
+        let (sx0, sy0, sx1, sy1) = rect_bounds(pp.status_rect, cols, rows);
+        if sx0 < sx1 && sy0 < sy1 {
+            let sfg = PackedColor::from_rgba_on(pp.status_fg, panel_bg);
+            grid.write_text_clipped(
+                sx0,
+                sy0,
+                sx1,
+                &pp.status_text,
+                sfg,
+                None,
+                PackedColor::DEFAULT,
+                CellFlags::DIM,
+            );
+        }
+        if let (Some(err), Some(erect)) = (&pp.error, pp.error_rect) {
+            let (ex0, ey0, ex1, ey1) = rect_bounds(erect, cols, rows);
+            if ex0 < ex1 && ey0 < ey1 {
+                let efg = PackedColor::from_rgba_on(pp.error_fg, panel_bg);
+                grid.write_text_clipped(
+                    ex0,
+                    ey0,
+                    ex1,
+                    err,
+                    efg,
+                    None,
+                    PackedColor::DEFAULT,
+                    CellFlags::BOLD,
+                );
+            }
+        }
+        for item in &pp.items {
+            self.project_picker_item(item, panel_bg, grid);
+        }
+        for btn in &pp.buttons {
+            self.project_button(btn, panel_bg, grid);
         }
     }
 
@@ -1422,7 +1614,7 @@ impl FrameProjector {
         }
     }
 
-    fn project_mini_input(
+    pub(crate) fn project_mini_input(
         &self,
         input: &MiniInputVisual,
         parent_bg: koda_core::Rgba8,
@@ -1736,7 +1928,7 @@ fn write_pan_clipped_str(
 }
 
 #[inline]
-fn coord_round(v: f32, max: u16) -> u16 {
+pub(crate) fn coord_round(v: f32, max: u16) -> u16 {
     if !v.is_finite() || v <= 0.0 {
         0
     } else if v >= f32::from(max) {
@@ -1747,7 +1939,7 @@ fn coord_round(v: f32, max: u16) -> u16 {
 }
 
 #[inline]
-fn rect_bounds(rect: Rect, cols: u16, rows: u16) -> (u16, u16, u16, u16) {
+pub(crate) fn rect_bounds(rect: Rect, cols: u16, rows: u16) -> (u16, u16, u16, u16) {
     (
         coord_round(rect.x, cols),
         coord_round(rect.y, rows),
@@ -1931,5 +2123,44 @@ mod tests {
             status_row.contains("Indexing 3/8"),
             "status bar TUI deve exibir Indexing 3/8: {status_row}"
         );
+    }
+
+    #[test]
+    fn tui_projector_renders_conflict_banner_and_buttons() {
+        let mut core = koda_core::EditorCore::new();
+        core.configure_tui_cell_metrics();
+        let measurer = koda_text::MonospaceMeasurer::terminal(4);
+        core.dispatch(
+            koda_core::InputEvent::FileLoaded {
+                path: std::path::PathBuf::from("conflict.rs"),
+                buffer: koda_text::TextBuffer::from_str("hello\nworld\n"),
+            },
+            &measurer,
+        );
+        let doc_id = core.workspace().active_document_id().expect("doc");
+        core.dispatch(
+            koda_core::InputEvent::ExternalFileConflict {
+                doc_id,
+                fingerprint: None,
+            },
+            &measurer,
+        );
+
+        let frame = core.build_render_frame((100.0, 24.0), &measurer);
+        let banner = frame.panes[0]
+            .conflict_banner
+            .expect("TUI pane conflict banner");
+        let banner_y = banner.bounds.y as u16;
+
+        let mut projector = FrameProjector::default();
+        let mut grid = CellGrid::new(100, 24);
+        projector.project(&frame, &mut grid, 4);
+
+        let row_text: String = (0..100)
+            .map(|c| grid.cell_str(grid.cell(c, banner_y).unwrap()))
+            .collect();
+        assert!(row_text.contains("Reload from Disk"), "{row_text}");
+        assert!(row_text.contains("Keep Local"), "{row_text}");
+        assert!(row_text.contains("View Diff"), "{row_text}");
     }
 }

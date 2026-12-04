@@ -46,7 +46,7 @@ koda-edit/
 │   ├── koda-app/              # Executável Desktop (`koda`): winit, clipboard nativo (Win32/Wayland+X11/macOS), trash e wasmi
 │   └── koda-tui/              # Executável Terminal (`koda-tui`): termina 0.4.0, CellGrid 24 B, OSC 5522/52 (sem trash/wasmi/wgpu)
 └── docs/
-    ├── architecture/          # ADRs (ADR-001 a ADR-012)
+    ├── architecture/          # ADRs (ADR-001 a ADR-013)
     ├── audits/                # Auditorias arquiteturais e planos de refatoração
     └── benchmarks/            # Relatórios de linha de base por fase
 ```
@@ -62,6 +62,11 @@ koda-edit/
   - `QuadInstance` = **32 B** e `GlyphInstance` = **32 B**.
 - **Histórico ilimitado e resiliência de dados:** `DeletedPayload::Inline` até `64 KiB` / `SnapshotSlice` compartilhando 1 `Arc<BufferSnapshot>` por revisão, `apply_bulk_single_pass` automático (`H > 16`), spill criptografado (`lz4_flex >= 0.14.2` + `XChaCha20-Poly1305`, frames de `64 KiB`, proteção anti-`tmpfs`), promoção Tier 2 de `[untitled] > 64 MiB`, rebind imutável de `Arc<Tier2Storage>` e Crash-Recovery WAL opt-in (`off | keychain | local_0600`).
 - **Clipboard em Duas Camadas:** captura e colagem interna $O(1)$ zero-copy (`ClipboardPayload::SnapshotSlice`) + provedores nativos preguiçosos/streaming por plataforma (`WM_RENDERFORMAT`, Wayland `ext-data-control-v1`/`wlr-data-control`, X11 `INCR`, macOS `NSPasteboardItemDataProvider`) e `DECRQM 5522` / OSC 5522 / OSC 52 no terminal.
+- **Ciclo de Uso Diário (Fase 7):**
+  - **Diálogos Nativos + Fallback:** `IFileOpenDialog`/`IFileSaveDialog` STA seguro no Windows, `beginSheetModalForWindow:` no macOS, Portal D-Bus em worker (`3 s` timeout) no Linux e degradação automática para `OverlayKind::PathPicker` (também padrão no TUI).
+  - **Sessões (`KODASESS v1`) e Reload Não Destrutivo:** persistência binária própria protegida por sidecar `.lock` de inode imutável (multi-janela com `session_writer = false`), `FileFingerprint` (**112 B**) atualizado no `SaveCompleted` e reload Tier 1 (`<= 4 MiB`) via `imara-diff` como `ChangeSet` reversível.
+  - **Busca e Substituição Global no Workspace:** travessia via `ignore` + `globset` + `regex-automata` sem `mmap`, leitura sequencial em `64 KiB` com hints de SO e filtro NUL (`8 KiB`), estruturas compactas (`SearchFileGroup` 32 B, `SearchMatchRow` 32 B, `SearchVisibleRow` 8 B) e *Replace All* seguro (resolução de symlinks, permissões POSIX, EOL, `FileFingerprint` pré-gravação, `sync_data()` e retry Windows).
+  - **CLI Completa:** parser manual (sem `clap`) com `stdin` piped (reabertura `/dev/tty` / `CONIN$` + promoção `> 64 MiB` para `BackingStore` Tier 2 cifrado), `-g`/`--goto` e `--wait` sem poluir a sessão.
 
 ---
 
@@ -79,6 +84,7 @@ koda-edit/
 - [ADR-010](docs/architecture/ADR-010-cow-history-aead-spill-and-wal.md) — Histórico CoW Ilimitado, Spill AEAD, Promoção `[untitled]` e WAL Opt-in
 - [ADR-011](docs/architecture/ADR-011-two-tier-clipboard-and-delayed-rendering.md) — Clipboard em Duas Camadas, Delayed Rendering e Streaming
 - [ADR-012](docs/architecture/ADR-012-modular-decomposition-and-session-driver.md) — Decomposição Modular, `SessionDriver<H: UiHost>`, `koda-process` e Blindagem Cargo
+- [ADR-013](docs/architecture/ADR-013-daily-workflow-dialogs-sessions-and-workspace-search.md) — Fechamento do Ciclo de Uso Diário: Diálogos Nativos, Sessões (`KODASESS v1`), Busca Global e CLI
 
 Consulte [AGENTS.md](AGENTS.md) para a governança obrigatória completa.
 

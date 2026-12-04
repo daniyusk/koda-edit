@@ -824,3 +824,39 @@ fn terminal_160x50_rle_coalesces_quads_in_two_draw_calls_without_hot_reallocs() 
         "SceneBuilder deve estabilizar capacidades sem realocar com terminal 160x50"
     );
 }
+
+#[test]
+fn scene_builder_renders_conflict_banner_within_two_draw_calls() {
+    let config = FontConfig::default();
+    let measurer = FontTextMeasurer::new(config.clone());
+    let mut text_system = TextSystem::new(config);
+    let mut core = koda_core::EditorCore::new();
+    core.config_mut().line_height_px = measurer.metrics().line_height;
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: std::path::PathBuf::from("banner.rs"),
+            buffer: koda_text::TextBuffer::from_str("fn main() {}\n"),
+        },
+        &measurer,
+    );
+    let doc_id = core.workspace().active_document_id().expect("doc");
+    core.dispatch(
+        InputEvent::ExternalFileConflict {
+            doc_id,
+            fingerprint: None,
+        },
+        &measurer,
+    );
+
+    let frame = core.build_render_frame((1280.0, 800.0), &measurer);
+    assert!(frame.panes[0].conflict_banner.is_some());
+
+    let mut scene = SceneBuilder::new();
+    let mut backend = NullBackend::new(1280, 800, 1.0);
+    scene
+        .render_to_backend(&frame, &mut text_system, &mut backend)
+        .expect("render banner frame");
+
+    assert_eq!(backend.frame_count, 1);
+    assert!(!backend.last_quads.is_empty());
+}

@@ -20,6 +20,7 @@ pub mod cell;
 pub mod chrome_layout;
 pub mod completion;
 pub mod config;
+pub mod dialog;
 pub mod document;
 pub mod editor;
 pub mod effect;
@@ -32,7 +33,12 @@ pub mod keymap;
 pub mod layout;
 pub mod lsp;
 pub mod overlay;
+pub mod path_picker;
+pub mod pending_close;
 pub mod render_frame;
+pub mod search_panel;
+pub mod search_protocol;
+pub mod session_types;
 pub mod snippet;
 pub mod syntax;
 pub mod terminal;
@@ -41,6 +47,11 @@ pub mod trust;
 pub mod view;
 pub mod workspace;
 
+pub use crate::session_types::{
+    DEFAULT_MAX_RECENT_WORKSPACES, MAX_FIND_HISTORY_TERMS, MAX_HISTORY_TERM_BYTES,
+    MAX_REPLACE_HISTORY_TERMS, RecentWorkspaceItem, SessionBspNodeData, SessionFindHistoryData,
+    SessionFoldData, SessionLayoutData, SessionSnapshotData, SessionTabData,
+};
 pub use action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey, PhysicalCode};
 pub use arena::{Arena, ArenaKey, BspNodeId, DocumentId, PaneId, TermId, ViewId};
 pub use cell::{CellFlags, CellStyle, OVERFLOW_LEN_SENTINEL, PackedColor, ScreenCell, blend_over};
@@ -53,15 +64,22 @@ pub use completion::{
 pub use config::{
     ConfigDiagnostic, ConfigParseOutcome, DEFAULT_CLIPBOARD_OS_MAX_BYTES, DEFAULT_OSC52_MAX_BYTES,
     DEFAULT_OSC5522_MAX_BYTES, DEFAULT_TERMINAL_INTERCEPT_KEYS, DEFAULT_WAL_FLUSH_INTERVAL_MS,
-    EditorConfig, Osc52TmuxPassthrough, RecoveryConfig, RecoveryMode, TerminalConfig, ThemePreset,
-    TuiColorMode, TuiConfig, TuiUndercurlMode, default_config_toml_template,
-    parse_editor_config_toml, span_to_line_col,
+    EditorConfig, Osc52TmuxPassthrough, RecoveryConfig, RecoveryMode, SessionSettingsConfig,
+    TerminalConfig, ThemePreset, TuiColorMode, TuiConfig, TuiUndercurlMode,
+    default_config_toml_template, parse_editor_config_toml, span_to_line_col,
 };
-pub use document::{Document, LineEnding, Tier2IndexingState};
+pub use dialog::{
+    FileDialogKind, FileDialogOutcome, FileDialogRequest, HostCapabilities, PathPickerPurpose,
+    PickerDirEntry,
+};
+pub use document::{
+    Document, ExternalConflict, LineEnding, TIER1_EXTERNAL_DIFF_MAX_BYTES,
+    TIER1_EXTERNAL_DIFF_MAX_LINE_BYTES, Tier2IndexingState,
+};
 pub use editor::{AcceptedLspResponse, EditorCore, MAX_REGEX_REPLACE_SELECTION_BYTES};
 pub use effect::{
-    CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, HostEffect,
-    InlineRanges, InlineRangesIter, PluginMarkBatch, RuntimeEffect,
+    CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, ExternalCheckTarget,
+    FormatTrigger, HostEffect, InlineRanges, InlineRangesIter, PluginMarkBatch, RuntimeEffect,
 };
 pub use file_tree::{
     DirEntryData, DirReadRequest, FileTreeState, FilteredTreeRow, NodeId, TreeNode,
@@ -81,7 +99,7 @@ pub use git::{
 pub use hit_test::{
     ClickTracker, DIVIDER_HIT_SLOP_PX, DragState, HitLayout, HitPaneRows, HitRow, HitSpan,
     HitTarget, MULTI_CLICK_MAX_DIST_PX, MULTI_CLICK_MAX_DT_MS, OverlayButtonId,
-    SelectionGranularity,
+    SelectionGranularity, WorkspaceSearchButtonId,
 };
 pub use input::{ImeEvent, InputEvent};
 pub use keymap::{
@@ -90,9 +108,9 @@ pub use keymap::{
 };
 pub use layout::{
     BOTTOM_DOCK_DEFAULT_HEIGHT_PX, BOTTOM_DOCK_DIVIDER_PX, BOTTOM_DOCK_MAX_HEIGHT_PX,
-    BOTTOM_DOCK_MIN_HEIGHT_PX, BottomDock, LayoutRoot, ResolvedLayout, SIDEBAR_DEFAULT_WIDTH_PX,
-    SIDEBAR_DIVIDER_PX, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX, SidebarDock,
-    resolve_layout_parts_into, resolve_sidebar_split,
+    BOTTOM_DOCK_MIN_HEIGHT_PX, BottomDock, BottomDockMode, LayoutRoot, ResolvedLayout,
+    SIDEBAR_DEFAULT_WIDTH_PX, SIDEBAR_DIVIDER_PX, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX,
+    SidebarDock, SidebarMode, resolve_layout_parts_into, resolve_sidebar_split,
 };
 pub use lsp::{
     DiagnosticCode, DiagnosticCounts, DiagnosticPayload, DiagnosticRelatedInfo, DiagnosticSeverity,
@@ -110,18 +128,36 @@ pub use lsp::{
 };
 pub use overlay::{
     ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FileOpKind, FileOpPromptState, FindField,
-    FindReplaceState, HoverCardState, MAX_VIEWPORT_SYNC_MATCHES, MiniInput, PickerItem, PickerKind,
-    PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
+    FindReplaceState, HoverCardState, MAX_VIEWPORT_SYNC_MATCHES, MiniInput, OverlayKind,
+    PickerItem, PickerKind, PickerState, RegisteredCommand, RenamePromptState, SignatureHelpState,
     filter_picker_items_local,
 };
+pub use path_picker::PathPickerState;
+pub use pending_close::{
+    CloseScope, DirtyConfirmChoice, DirtyConfirmState, PendingCloseEntry, PendingCloseQueue,
+};
 pub use render_frame::{
-    BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, CursorVisual,
-    DiagnosticUndercurlRect, FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind,
-    GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual,
-    PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, RenderRow, RenderSpan,
-    ScrollbarVisual, SearchHighlightRect, SelectionRect, SidebarFrame, SidebarRowVisual,
-    SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TabItemVisual, TermPaneRenderFrame,
+    BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, ConflictBannerAction,
+    ConflictBannerButtonVisual, CursorVisual, DiagnosticUndercurlRect, DirtyConfirmOverlayFrame,
+    FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind, GitGutterMarkerVisual,
+    HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual,
+    OverlayButtonVisual, OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame,
+    PathPickerOverlayFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame,
+    RenderFrame, RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect,
+    SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame,
+    TabItemVisual, TermPaneRenderFrame, WorkspaceSearchButtonVisual, WorkspaceSearchPanelFrame,
+    WorkspaceSearchRowVisual,
+};
+pub use search_panel::{
+    MAX_WORKSPACE_SEARCH_MATCH_CAP, MAX_WORKSPACE_SEARCH_PREVIEW_BYTES, SearchFileGroup,
+    SearchFileGuard, SearchMatchRow, SearchPanelField, SearchRowKind, SearchVisibleRow,
+    WORKSPACE_SEARCH_DEBOUNCE_MS, WorkspaceSearchLocation, WorkspaceSearchState,
+};
+pub use search_protocol::{
+    DiskFileReplaceTarget, FP_FLAG_HAS_HASHES, FP_FLAG_IS_SYMLINK, FileFingerprint,
+    LiveSearchBuffer, OpenDocReplacePatch, OpenDocReplaceTarget, SearchBatchMatch, SearchFileBatch,
+    SearchFileFlags, SearchMatchFlags, WorkspaceReplaceIssue, WorkspaceReplaceReport,
+    WorkspaceReplaceRequest, WorkspaceReplaceSpan, WorkspaceSearchRequest,
 };
 pub use snippet::{
     DeclarativeSnippet, ParsedSnippet, ParsedTabStopGroup, SnippetCatalog, SnippetSession,

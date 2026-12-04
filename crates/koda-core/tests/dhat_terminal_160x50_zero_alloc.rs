@@ -99,9 +99,10 @@ fn steady_state_terminal_160x50_render_frame_performs_zero_heap_allocations() {
     core.build_render_frame_into((1440.0, 1200.0), &measurer, &mut frame);
 
     let dock = frame.bottom_dock.as_ref().expect("bottom dock presente");
-    assert_eq!(dock.terminal.cols, 160);
-    assert_eq!(dock.terminal.rows, 50);
-    assert_eq!(dock.terminal.cells.len(), 8000);
+    let term = dock.terminal.as_ref().expect("terminal presente");
+    assert_eq!(term.cols, 160);
+    assert_eq!(term.rows, 50);
+    assert_eq!(term.cells.len(), 8000);
 
     let before = dhat::HeapStats::get();
     for _ in 0..50 {

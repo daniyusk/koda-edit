@@ -13,6 +13,23 @@ use compact_str::CompactString;
 use koda_text::{BufferSnapshot, ChangeSet, PluginId, PluginMarkSpec, RevisionId, TextEditEvent};
 
 use crate::config::RecoveryMode;
+use crate::dialog::FileDialogRequest;
+use crate::search_protocol::{FileFingerprint, WorkspaceReplaceRequest, WorkspaceSearchRequest};
+
+/// Alvo para verificação não destrutiva de modificações externas em disco (`notify` / foco).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalCheckTarget {
+    /// Identificador do documento aberto no núcleo.
+    pub doc_id: DocumentId,
+    /// Caminho persistido em disco.
+    pub path: PathBuf,
+    /// Último [`FileFingerprint`] (`112 B`) conhecido pelo núcleo.
+    pub expected_fingerprint: Option<FileFingerprint>,
+    /// Indica se o buffer atual possui alterações não salvas.
+    pub is_dirty: bool,
+    /// Snapshot `O(1)` elegível para diff incremental Tier 1 quando `!is_dirty`.
+    pub clean_snapshot: Option<BufferSnapshot>,
+}
 
 /// Limiar em bytes até o qual cópias para o clipboard são materializadas inline
 /// em [`CompactString`] sem reter um [`BufferSnapshot`] (`4 KiB`).
@@ -809,6 +826,8 @@ pub enum RuntimeEffect {
         doc_id: DocumentId,
         /// Caminho do arquivo base em disco (ou `None` para `[untitled]`).
         path: Option<PathBuf>,
+        /// UUID persistente quando `[untitled]` e `recovery.mode != "off"`.
+        wal_uuid: Option<[u8; 16]>,
         /// Transação aplicada a gravar no log append-only.
         changeset: ChangeSet,
     },
@@ -824,12 +843,90 @@ pub enum RuntimeEffect {
         /// Documento fechado sem crash.
         doc_id: DocumentId,
     },
-    /// Solicita verificar e recuperar eventual WAL pendente ao abrir `path`.
+    /// Solicita listar entradas imediatas de um diretório para o [`crate::PathPickerState`].
+    ListDirectoryForPicker {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Diretório a listar.
+        dir: PathBuf,
+        /// Indica se entradas ocultas devem ser incluídas no resultado.
+        show_hidden: bool,
+    },
+    /// Solicita ao host verificar e recuperar eventual WAL pendente ao abrir `path`.
     WalRecoverDocument {
         /// Documento recém-aberto.
         doc_id: DocumentId,
         /// Caminho do arquivo em disco.
         path: PathBuf,
+    },
+    /// Recupera um rascunho `[untitled]` via UUID persistido em `KODASESS v1`.
+    WalRecoverUntitled {
+        /// Documento `[untitled]` recém-criado para receber o buffer recuperado.
+        doc_id: DocumentId,
+        /// Identificador determinístico do WAL em disco.
+        wal_uuid: [u8; 16],
+    },
+    /// Carrega `sessions/<blake3_16hex>.ksess` adquirindo sidecar `.lock` não bloqueante.
+    LoadSession {
+        /// Diretório raiz do workspace cuja sessão será carregada.
+        workspace_root: PathBuf,
+    },
+    /// Persiste instantâneo `KODASESS v1` de forma atômica caso seja `session_writer`.
+    SaveSession {
+        /// Diretório raiz do workspace associado.
+        workspace_root: PathBuf,
+        /// Estado serializável (layout BSP, abas, scroll, seleções, dobras, histórico opcional).
+        snapshot: crate::session_types::SessionSnapshotData,
+        /// Permite gravar `0x0003 (FIND_HIST)` apenas quando `session.persist_search_history == true`.
+        persist_search_history: bool,
+    },
+    /// Registra/promove `workspace_root` em `recent_workspaces.toml` sob `recent.lock`.
+    RecordRecentWorkspace {
+        /// Diretório raiz do workspace aberto.
+        workspace_root: PathBuf,
+        /// Teto configurável de entradas mantidas no histórico recente.
+        max_entries: usize,
+    },
+    /// Carrega a lista ordenada de projetos recentes para `PickerKind::RecentWorkspaces`.
+    LoadRecentWorkspaces {
+        /// Geração monotônica do picker aberto.
+        generation: u64,
+        /// Teto configurável de entradas retornadas.
+        max_entries: usize,
+    },
+    /// Remove entradas inexistentes de `recent_workspaces.toml` estritamente em background.
+    PruneRecentWorkspaces {
+        /// Teto configurável de entradas mantidas após poda.
+        max_entries: usize,
+    },
+    /// Inicia busca paralela híbrida (buffers vivos + disco sequencial sem `mmap`) em background.
+    StartWorkspaceSearch(Box<WorkspaceSearchRequest>),
+    /// Cancela cooperativamente uma busca global em andamento pela sua geração.
+    CancelWorkspaceSearch {
+        /// Geração da busca encerrada ou substituída.
+        search_gen: u64,
+    },
+    /// Executa transação atômica de substituição global (`open_docs` + disco validado por fingerprint).
+    ApplyWorkspaceReplace(Box<WorkspaceReplaceRequest>),
+    /// Verifica modificações externas em disco (ex.: ao focar a janela ou receber `Flag::Rescan`).
+    CheckExternalModifications(Vec<ExternalCheckTarget>),
+    /// Solicita recarga explícita do disco após escolha `Reload from Disk` no banner de conflito.
+    ReloadDocumentFromDisk {
+        /// Documento a recarregar.
+        doc_id: DocumentId,
+        /// Caminho em disco associado.
+        path: PathBuf,
+        /// Snapshot atual quando elegível para diff reversível Tier 1 (`<= 4 MiB`).
+        snapshot: Option<BufferSnapshot>,
+    },
+    /// Solicita geração de diff unificado `imara-diff` para exibição em aba somente-leitura (`View Diff`).
+    ComputeExternalDiff {
+        /// Documento em conflito.
+        doc_id: DocumentId,
+        /// Caminho em disco associado.
+        path: PathBuf,
+        /// Snapshot `O(1)` local atual para comparação com o arquivo em disco.
+        local_snapshot: BufferSnapshot,
     },
 }
 
@@ -837,11 +934,12 @@ pub enum RuntimeEffect {
 /// de UI (`UiHost`: clipboard, IME, timers de event loop, diálogos/config).
 #[derive(Debug, Clone)]
 pub enum HostEffect {
-    /// Solicita ao host um caminho de destino quando `Action::Save` é disparado
-    /// em um documento sem caminho associado (`path == None`).
-    RequestSavePath {
-        /// Documento que aguarda caminho para salvamento.
-        doc_id: DocumentId,
+    /// Solicita ao host exibir um diálogo nativo não bloqueante (`OpenFile`, `OpenFolder`, `SaveAs`).
+    ShowFileDialog(FileDialogRequest),
+    /// Autoriza e solicita o encerramento limpo do processo/loop de eventos com `exit_code`.
+    ExitApp {
+        /// Código de saída esperado pelo processo (`0` em fechamento limpo).
+        exit_code: i32,
     },
     /// Atualiza a área de transferência do sistema com carga útil em duas camadas
     /// (inline `<= 4 KiB` ou [`ClipboardPayload::SnapshotSlice`] zero-copy).
@@ -878,6 +976,13 @@ pub enum HostEffect {
         active: bool,
         /// Atraso alvo em milissegundos (padrão `200`).
         delay_ms: u32,
+    },
+    /// Ativa ou desativa o timer curto de *debounce* (`80–120 ms`) para busca global no workspace.
+    ScheduleWorkspaceSearchDebounce {
+        /// `true` para agendar `InputEvent::WorkspaceSearchDebounceTick`; `false` para cancelar.
+        active: bool,
+        /// Atraso alvo em milissegundos (padrão `100`).
+        delay_ms: u64,
     },
 }
 

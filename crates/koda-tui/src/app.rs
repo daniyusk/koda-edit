@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koda_core::{
-    Action, ClipboardPayload, CoreEffect, CoreKey, EditorConfig, EditorCore, InputEvent, Modifiers,
+    Action, ClipboardPayload, CoreEffect, EditorConfig, EditorCore, HostCapabilities, InputEvent,
 };
 use koda_runtime::{
     ClipboardPasteSender, ClipboardPort, ClipboardPortError, ClipboardWriteOutcome, CoalescedWaker,
@@ -38,6 +38,12 @@ pub struct TuiLaunchOptions {
     pub piped_stdin: Option<Vec<u8>>,
     /// Emite métricas de startup/indexação em `stderr`/`stdout` controlado para benchmarks.
     pub metrics: bool,
+    /// Desativa leitura/escrita de sessão, workspaces recentes e WAL (`--no-session`).
+    pub no_session: bool,
+    /// Raiz explícita de estado (opcional, para testes isolados).
+    pub session_state_root: Option<PathBuf>,
+    /// Plano completo extraído por `koda_runtime::cli` (diretório, `file:line:col`, `--wait`, streaming `stdin`).
+    pub cli_plan: Option<koda_runtime::cli::CliLaunchPlan>,
 }
 
 /// Implementação enxuta de [`UiHost`] para o frontend terminal (`koda-tui`).
@@ -53,6 +59,7 @@ struct TuiHost {
     metrics_enabled: bool,
     file_loaded_metric_emitted: bool,
     indexing_metric_emitted: bool,
+    exit_requested: Option<i32>,
 }
 
 impl TuiHost {
@@ -108,6 +115,19 @@ impl TuiHost {
 
 impl UiHost for TuiHost {
     type Measurer = MonospaceMeasurer;
+
+    #[inline]
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            native_file_dialogs: false,
+            supports_window_close_cancel: false,
+        }
+    }
+
+    #[inline]
+    fn exit_app(&mut self, exit_code: i32) {
+        self.exit_requested = Some(exit_code);
+    }
 
     #[inline]
     fn measurer(&self) -> &Self::Measurer {
@@ -230,21 +250,25 @@ impl TuiApp {
         }
         editor.configure_tui_cell_metrics();
 
-        let workspace_root = opts
-            .initial_file
-            .as_deref()
-            .and_then(|p| {
-                if p.is_dir() {
-                    Some(p.to_path_buf())
-                } else {
-                    p.parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .map(Path::to_path_buf)
-                }
-            })
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let workspace_root = if let Some(ref plan) = opts.cli_plan {
+            plan.resolve_workspace_root()
+        } else {
+            opts.initial_file
+                .as_deref()
+                .and_then(|p| {
+                    if p.is_dir() {
+                        Some(p.to_path_buf())
+                    } else {
+                        p.parent()
+                            .filter(|parent| !parent.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                    }
+                })
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
 
+        let has_inline_stdin = opts.piped_stdin.is_some();
         let initial_file = if let Some(raw_stdin) = opts.piped_stdin {
             let text = String::from_utf8_lossy(&raw_stdin);
             let buffer = TextBuffer::from_str(&text);
@@ -254,9 +278,19 @@ impl TuiApp {
                 v.set_tab_size(tab_size);
             }
             None
+        } else if let Some(ref plan) = opts.cli_plan {
+            plan.primary_file().map(|f| f.path.as_path())
         } else {
             opts.initial_file.as_deref()
         };
+
+        let open_sidebar =
+            opts.cli_plan.as_ref().is_some_and(|p| p.open_sidebar) || base_config.sidebar_visible;
+        let effective_no_session = opts.no_session
+            || opts
+                .cli_plan
+                .as_ref()
+                .is_some_and(koda_runtime::cli::CliLaunchPlan::effective_no_session);
 
         let resize_effs = editor.dispatch(
             InputEvent::Resize {
@@ -290,19 +324,29 @@ impl TuiApp {
             metrics_enabled: opts.metrics,
             file_loaded_metric_emitted: false,
             indexing_metric_emitted: false,
+            exit_requested: None,
         };
-        let session = SessionDriver::new(
+        let mut session = SessionDriver::new(
             editor,
             workers,
             wake,
             SessionConfig {
                 workspace_root,
                 initial_file,
-                open_sidebar: base_config.sidebar_visible,
+                open_sidebar,
                 watch_and_load_config: true,
+                no_session: effective_no_session,
+                session_state_root: opts.session_state_root,
             },
             host,
         );
+        if let Some(ref plan) = opts.cli_plan {
+            let mut effective_plan = plan.clone();
+            if has_inline_stdin {
+                effective_plan.read_stdin = false;
+            }
+            session.apply_cli_plan(&effective_plan);
+        }
 
         let mut front = CellGrid::new(size.cols, size.rows);
         front.invalidate_for_full_redraw();
@@ -337,6 +381,11 @@ impl TuiApp {
         self.session.editor()
     }
 
+    #[cfg(test)]
+    pub(crate) fn editor_mut(&mut self) -> &mut EditorCore {
+        self.session.editor_mut()
+    }
+
     /// Executa o loop de eventos bloqueante (0% CPU em repouso) até encerramento gracioso.
     pub fn run(&mut self, backend: &mut dyn TtyBackend) -> io::Result<()> {
         while !self.should_quit {
@@ -345,6 +394,13 @@ impl TuiApp {
             }
         }
         Ok(())
+    }
+
+    /// Retorna o código de saída solicitado por [`koda_core::HostEffect::ExitApp`] (`0` ou `1`).
+    #[inline]
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        self.session.host().exit_requested.unwrap_or(0)
     }
 
     /// Executa um ciclo completo do loop de eventos (`drain workers -> timers -> render -> wait`),
@@ -364,6 +420,10 @@ impl TuiApp {
         }
 
         self.session.drain_worker_events();
+        if self.session.host().exit_requested.is_some() {
+            self.should_quit = true;
+            return Ok(false);
+        }
         self.process_due_timers(Instant::now());
 
         if let WriteStatus::BrokenPipe = self.flush_pending_osc52(backend)? {
@@ -378,7 +438,8 @@ impl TuiApp {
             return Ok(false);
         }
 
-        if self.should_quit {
+        if self.should_quit || self.session.host().exit_requested.is_some() {
+            self.should_quit = true;
             return Ok(false);
         }
 
@@ -389,6 +450,9 @@ impl TuiApp {
             let now = Instant::now();
             self.handle_termina_event(ev, now);
             for _ in 0..MAX_INPUT_BURST {
+                if self.should_quit {
+                    break;
+                }
                 match backend.poll_event(Some(Duration::ZERO))? {
                     Some(more) => self.handle_termina_event(more, Instant::now()),
                     None => break,
@@ -533,6 +597,8 @@ impl TuiApp {
                 self.session.cancel_pointer_timers();
             }
             self.session.host_mut().needs_redraw = true;
+            self.session
+                .dispatch(InputEvent::WindowFocused(focused), HostDirtyHint::empty());
         }
 
         if let Some(new_size) = translated.resized {
@@ -540,14 +606,6 @@ impl TuiApp {
         }
 
         for ev in translated.events {
-            if let InputEvent::Key { ref stroke, .. } = ev
-                && stroke.mods == Modifiers::CTRL
-                && matches!(stroke.key, CoreKey::Character('q' | 'Q'))
-            {
-                self.should_quit = true;
-                return;
-            }
-
             if matches!(
                 ev,
                 InputEvent::Key { .. } | InputEvent::Paste(_) | InputEvent::PointerDown { .. }
@@ -572,6 +630,10 @@ impl TuiApp {
             }
 
             self.session.dispatch(ev, HostDirtyHint::CONTENT);
+            if self.session.host().exit_requested.is_some() {
+                self.should_quit = true;
+                return;
+            }
         }
     }
 
@@ -727,6 +789,9 @@ mod tests {
             initial_file: None,
             piped_stdin: Some(b"hello world\n".to_vec()),
             metrics: false,
+            no_session: true,
+            session_state_root: None,
+            ..TuiLaunchOptions::default()
         };
 
         let mut app = TuiApp::start(opts, &mut backend, caps, None).unwrap();
@@ -777,5 +842,377 @@ mod tests {
         assert!(!app.step(&mut backend).unwrap());
 
         app.shutdown();
+    }
+
+    #[test]
+    fn tui_app_opens_path_picker_and_guards_dirty_tabs_on_ctrl_q() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("koda_tui_p7_{stamp}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("alpha.txt"), "alpha\n").unwrap();
+
+        let mut backend = MockBackend::new(100, 30);
+        let caps = TerminalCapabilities {
+            kitty_flags: 5,
+            synchronized_output: true,
+            grapheme_clustering: true,
+            osc5522_supported: false,
+            undercurl: true,
+            color_mode: ResolvedColorMode::Truecolor,
+            osc52_tmux_dcs: false,
+            xtversion: Some("wezterm".into()),
+            da1_received: true,
+            is_ssh: false,
+        };
+        let opts = TuiLaunchOptions {
+            initial_file: Some(tmp_dir.clone()),
+            piped_stdin: None,
+            metrics: false,
+            no_session: true,
+            session_state_root: None,
+            ..TuiLaunchOptions::default()
+        };
+        let mut app = TuiApp::start(opts, &mut backend, caps, None).unwrap();
+        assert!(!app.editor().host_capabilities().native_file_dialogs);
+
+        // 1. Ctrl+O abre `OverlayKind::PathPicker` diretamente e `io_worker` lista `alpha.txt`.
+        backend.push_event(key_press(KeyCode::Char('o'), TMods::CONTROL));
+        assert!(app.step(&mut backend).unwrap());
+        assert_eq!(
+            app.editor().active_overlay_kind(),
+            Some(koda_core::OverlayKind::PathPicker)
+        );
+        for _ in 0..40 {
+            app.session.drain_worker_events();
+            let measurer = *app.session.host().measurer();
+            let listed_alpha = app
+                .editor_mut()
+                .build_render_frame((100.0, 30.0), &measurer)
+                .overlays
+                .iter()
+                .any(|o| {
+                    matches!(
+                        o,
+                        koda_core::OverlayFrame::PathPicker(pp)
+                            if pp.items.iter().any(|it| it.label == "alpha.txt")
+                    )
+                });
+            if listed_alpha {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Esc fecha PathPicker; Ctrl+Shift+S e Ctrl+S em [untitled] também abrem PathPicker.
+        backend.push_event(key_press(KeyCode::Escape, TMods::NONE));
+        backend.push_event(key_press(KeyCode::Char('S'), TMods::CONTROL | TMods::SHIFT));
+        assert!(app.step(&mut backend).unwrap());
+        assert_eq!(
+            app.editor().active_overlay_kind(),
+            Some(koda_core::OverlayKind::PathPicker)
+        );
+
+        backend.push_event(key_press(KeyCode::Escape, TMods::NONE));
+        backend.push_event(key_press(KeyCode::Char('s'), TMods::CONTROL));
+        assert!(app.step(&mut backend).unwrap());
+        assert_eq!(
+            app.editor().active_overlay_kind(),
+            Some(koda_core::OverlayKind::PathPicker)
+        );
+
+        backend.push_event(key_press(KeyCode::Escape, TMods::NONE));
+        assert!(app.step(&mut backend).unwrap());
+        assert_eq!(app.editor().active_overlay_kind(), None);
+
+        // 2. Torna o buffer `[untitled]` sujo e pressiona Ctrl+Q -> abre `DirtyConfirm` sem sair.
+        backend.push_event(Event::Paste("unsaved tui payload\n".into()));
+        backend.push_event(key_press(KeyCode::Char('q'), TMods::CONTROL));
+        assert!(app.step(&mut backend).unwrap());
+        assert_eq!(
+            app.editor().active_overlay_kind(),
+            Some(koda_core::OverlayKind::DirtyConfirm)
+        );
+
+        // 3. Escolhe `Save` ('s') -> abre `PathPicker(SaveAs)` -> Backspace + nome -> Enter salva e sai.
+        backend.push_event(key_press(KeyCode::Char('s'), TMods::NONE));
+        assert!(app.step(&mut backend).unwrap());
+        assert_eq!(
+            app.editor().active_overlay_kind(),
+            Some(koda_core::OverlayKind::PathPicker)
+        );
+
+        let dest_path = tmp_dir.join("saved_from_tui.txt");
+        let dest_str = dest_path.to_string_lossy().into_owned();
+        backend.push_event(key_press(KeyCode::Char('a'), TMods::CONTROL));
+        backend.push_event(Event::Paste(dest_str));
+        backend.push_event(key_press(KeyCode::Enter, TMods::NONE));
+        assert!(app.step(&mut backend).unwrap());
+
+        // Aguarda conclusão assíncrona do save em `io_worker`, que aciona `ExitApp`.
+        let mut exited = false;
+        for _ in 0..60 {
+            if !app.step(&mut backend).unwrap() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            exited,
+            "SaveCompleted deve concluir DirtyConfirm e emitir ExitApp"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dest_path).unwrap(),
+            "unsaved tui payload\n"
+        );
+
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn tui_app_session_restore_and_no_session_ephemerality() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("koda_tui_sess_{stamp}"));
+        let ws_dir = tmp_dir.join("workspace");
+        let state_dir = tmp_dir.join("state");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let file_a = ws_dir.join("note.rs");
+        std::fs::write(&file_a, "fn tui_saved() {}\n").unwrap();
+
+        let caps = TerminalCapabilities {
+            kitty_flags: 5,
+            synchronized_output: true,
+            grapheme_clustering: true,
+            osc5522_supported: false,
+            undercurl: true,
+            color_mode: ResolvedColorMode::Truecolor,
+            osc52_tmux_dcs: false,
+            xtversion: Some("wezterm".into()),
+            da1_received: true,
+            is_ssh: false,
+        };
+
+        // 1. Inicia TuiApp com sessão habilitada, abre arquivo e salva estado limpo ao sair.
+        let mut backend1 = MockBackend::new(100, 30);
+        let mut app1 = TuiApp::start(
+            TuiLaunchOptions {
+                initial_file: Some(ws_dir.clone()),
+                piped_stdin: None,
+                metrics: false,
+                no_session: false,
+                session_state_root: Some(state_dir.clone()),
+                ..TuiLaunchOptions::default()
+            },
+            &mut backend1,
+            caps.clone(),
+            None,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !app1.session.is_session_writer() {
+            app1.session.drain_worker_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app1.session.is_session_writer());
+
+        app1.session.dispatch(
+            InputEvent::FileLoaded {
+                path: file_a.clone(),
+                buffer: TextBuffer::from_str("fn tui_saved() {}\n"),
+            },
+            HostDirtyHint::CONTENT,
+        );
+        let _ = app1.editor_mut().toggle_active_tab_pinned();
+        app1.shutdown();
+
+        // 2. Reabre TuiApp no mesmo workspace -> arquivo e pinagem são restaurados.
+        let mut backend2 = MockBackend::new(100, 30);
+        let mut app2 = TuiApp::start(
+            TuiLaunchOptions {
+                initial_file: Some(ws_dir.clone()),
+                piped_stdin: None,
+                metrics: false,
+                no_session: false,
+                session_state_root: Some(state_dir.clone()),
+                ..TuiLaunchOptions::default()
+            },
+            &mut backend2,
+            caps.clone(),
+            None,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app2.session.drain_worker_events();
+            if app2
+                .editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app2.editor()
+                .workspace()
+                .find_document_by_path(&file_a)
+                .is_some()
+        );
+        let pane_id = app2.editor().workspace().active_pane().unwrap();
+        assert!(
+            app2.editor()
+                .workspace()
+                .pane(pane_id)
+                .unwrap()
+                .is_tab_pinned(0)
+        );
+        app2.shutdown();
+
+        // 3. Executa TuiApp com `--no-session` em estado limpo -> nada é lido nem criado.
+        let clean_state = tmp_dir.join("state_no_session");
+        let mut backend3 = MockBackend::new(100, 30);
+        let mut app3 = TuiApp::start(
+            TuiLaunchOptions {
+                initial_file: Some(ws_dir),
+                piped_stdin: None,
+                metrics: false,
+                no_session: true,
+                session_state_root: Some(clean_state.clone()),
+                ..TuiLaunchOptions::default()
+            },
+            &mut backend3,
+            caps,
+            None,
+        )
+        .unwrap();
+        assert!(!app3.editor().is_session_enabled());
+        app3.shutdown();
+        assert!(!clean_state.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_plan_opens_directory_sidebar_jumps_line_col_and_handles_wait_cq() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "koda_tui_cli_plan_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ws_dir = tmp_dir.join("repo");
+        let file_a = ws_dir.join("lib.rs");
+        let state_dir = tmp_dir.join("state");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(&file_a, "first line\nsecond line\nthird line\n").unwrap();
+
+        let caps = TerminalCapabilities {
+            kitty_flags: 5,
+            synchronized_output: true,
+            grapheme_clustering: true,
+            osc5522_supported: false,
+            undercurl: true,
+            color_mode: ResolvedColorMode::Truecolor,
+            osc52_tmux_dcs: false,
+            xtversion: Some("wezterm".into()),
+            da1_received: true,
+            is_ssh: false,
+        };
+
+        let plan = koda_runtime::cli::CliLaunchPlan {
+            workspace_root: Some(ws_dir),
+            open_sidebar: true,
+            files: vec![koda_runtime::cli::CliTarget {
+                path: file_a.clone(),
+                is_dir: false,
+                line: Some(2),
+                col: Some(4),
+            }],
+            wait: true,
+            ..koda_runtime::cli::CliLaunchPlan::default()
+        };
+
+        let mut backend = MockBackend::new(100, 30);
+        let mut app = TuiApp::start(
+            TuiLaunchOptions {
+                session_state_root: Some(state_dir.clone()),
+                cli_plan: Some(plan),
+                ..TuiLaunchOptions::default()
+            },
+            &mut backend,
+            caps,
+            Some(Arc::new(koda_core::EditorConfig {
+                sidebar_visible: false,
+                ..koda_core::EditorConfig::default()
+            })),
+        )
+        .unwrap();
+
+        assert!(
+            !app.editor().is_session_enabled(),
+            "--wait must implicitly enforce --no-session"
+        );
+
+        for _ in 0..80 {
+            app.session.drain_worker_events();
+            if app.editor().sidebar_dock().visible
+                && app
+                    .editor()
+                    .workspace()
+                    .find_document_by_path(&file_a)
+                    .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.editor().sidebar_dock().visible,
+            "directory / cli_plan.open_sidebar must open Explorer sidebar"
+        );
+        let doc_id = app
+            .editor()
+            .workspace()
+            .find_document_by_path(&file_a)
+            .expect("lib.rs opened");
+        let view_id = app.editor().workspace().active_view_id().expect("view");
+        assert_eq!(
+            app.editor()
+                .workspace()
+                .view(view_id)
+                .expect("view")
+                .selections
+                .primary()
+                .head,
+            koda_text::ByteOffset("first line\nsec".len()),
+            "cursor should jump to 1-based line 2, col 4"
+        );
+        let _ = doc_id;
+
+        // Dispara `:cq` (`Action::QuitWithErrorCode`) e valida saída 1 via `step()`.
+        app.session.dispatch(
+            InputEvent::Action(Action::QuitWithErrorCode),
+            HostDirtyHint::empty(),
+        );
+        assert!(!app.step(&mut backend).unwrap());
+        assert!(app.should_quit);
+        assert_eq!(app.exit_code(), 1);
+        app.shutdown();
+        assert!(!state_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

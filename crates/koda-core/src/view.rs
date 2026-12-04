@@ -513,6 +513,19 @@ impl View {
         self.unindexed_byte_anchor = None;
     }
 
+    /// Aplica *clamp* seguro do scroll vertical após reload completo de documento,
+    /// preservando a posição atual dentro do novo limite quando possível.
+    #[inline]
+    pub fn clamp_scroll_after_reload(&mut self, line_height_px: f32) {
+        let total_lines = self.display_map.display_line_count();
+        let is_fully_indexed = self.display_map.snapshot().buffer().is_fully_indexed();
+        if is_fully_indexed {
+            self.unindexed_byte_anchor = None;
+        }
+        self.scroll
+            .clamp_to_document(line_height_px, total_lines, is_fully_indexed);
+    }
+
     /// Projeta o [`SelectionSet`] desta view através de `changes` quando outra
     /// view editou o mesmo documento.
     pub fn transform_selections_for_external_edit(

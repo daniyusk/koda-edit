@@ -5,6 +5,7 @@ pub mod cell_grid;
 pub mod color;
 pub mod diff;
 pub mod projector;
+pub mod search_panel;
 
 pub use boxes::{BoxMaskGrid, dir, mask_to_box_char};
 pub use cell_grid::{CellFlags, CellGrid, CellStyle, PackedColor, ScreenCell};

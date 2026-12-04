@@ -32,7 +32,9 @@ chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 compact_str = { workspace = true }
 crossbeam-channel = { workspace = true }
 frizbee = { workspace = true }
+globset = { workspace = true }
 ignore = { workspace = true }
+imara-diff = { workspace = true }
 koda-core = { path = "../koda-core" }
 koda-git = { path = "../koda-git", optional = true }
 koda-lsp = { path = "../koda-lsp", optional = true }
@@ -40,8 +42,11 @@ koda-plugin = { path = "../koda-plugin", default-features = false }
 koda-syntax = { path = "../koda-syntax", optional = true }
 koda-term = { path = "../koda-term", optional = true }
 koda-text = { path = "../koda-text" }
+memchr = { workspace = true }
 notify = { workspace = true }
+regex-automata = { workspace = true }
 serde_json = { workspace = true }
+toml-spanner = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

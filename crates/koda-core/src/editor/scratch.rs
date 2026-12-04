@@ -7,10 +7,14 @@
 use koda_text::{DisplayPoint, MatchSpan, ResolvedSpan, SelectionRange};
 
 use crate::arena::{DocumentId, PaneId, TermId, ViewId};
+use crate::hit_test::OverlayButtonId;
+use crate::layout::{BottomDockMode, SidebarMode};
 use crate::overlay::PickerKind;
 use crate::render_frame::{
-    MiniInputVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, PickerOverlayFrame, Rect,
-    RenderFrame, RenderRow, RenderSpan, TabBarFrame, TabItemVisual, TermPaneRenderFrame,
+    BottomDockFrame, DirtyConfirmOverlayFrame, MiniInputVisual, OverlayButtonVisual, OverlayFrame,
+    PaneRenderFrame, PathPickerOverlayFrame, PickerItemVisual, PickerOverlayFrame, Rect,
+    RenderFrame, RenderRow, RenderSpan, SidebarFrame, SidebarRowVisual, TabBarFrame, TabItemVisual,
+    TermPaneRenderFrame, WorkspaceSearchPanelFrame,
 };
 use crate::theme::Rgba8;
 use crate::workspace::{DividerLayout, PaneLayout};
@@ -34,6 +38,12 @@ pub(crate) struct FrameScratch {
     tab_item_pool: Vec<TabItemVisual>,
     picker_overlay_pool: Vec<PickerOverlayFrame>,
     picker_item_pool: Vec<PickerItemVisual>,
+    dirty_confirm_pool: Vec<DirtyConfirmOverlayFrame>,
+    path_picker_pool: Vec<PathPickerOverlayFrame>,
+    sidebar_pool: Option<SidebarFrame>,
+    sidebar_row_pool: Vec<SidebarRowVisual>,
+    bottom_dock_pool: Option<BottomDockFrame>,
+    search_panel_pool: Vec<WorkspaceSearchPanelFrame>,
 }
 
 impl FrameScratch {
@@ -41,25 +51,65 @@ impl FrameScratch {
     pub(crate) fn recycle_render_frame(&mut self, frame: &mut RenderFrame) {
         frame.dividers.clear();
         while let Some(overlay) = frame.overlays.pop() {
-            if let OverlayFrame::Picker(mut picker) = overlay {
-                while let Some(mut item) = picker.items.pop() {
-                    item.match_indices.clear();
-                    self.picker_item_pool.push(item);
+            match overlay {
+                OverlayFrame::Picker(mut picker) => {
+                    while let Some(mut item) = picker.items.pop() {
+                        item.match_indices.clear();
+                        self.picker_item_pool.push(item);
+                    }
+                    self.picker_overlay_pool.push(picker);
                 }
-                self.picker_overlay_pool.push(picker);
+                OverlayFrame::DirtyConfirm(mut dc) => {
+                    dc.message.clear();
+                    self.dirty_confirm_pool.push(dc);
+                }
+                OverlayFrame::PathPicker(mut pp) => {
+                    pp.status_text.clear();
+                    while let Some(mut item) = pp.items.pop() {
+                        item.match_indices.clear();
+                        self.picker_item_pool.push(item);
+                    }
+                    self.path_picker_pool.push(pp);
+                }
+                _ => {}
             }
         }
-        frame.sidebar = None;
+        if let Some(mut sb) = frame.sidebar.take() {
+            if let Some(sp) = sb.search_panel.take() {
+                self.recycle_search_panel(sp);
+            }
+            while let Some(mut row) = sb.rows.pop() {
+                row.match_indices.clear();
+                self.sidebar_row_pool.push(row);
+            }
+            self.sidebar_pool = Some(sb);
+        }
         if let Some(mut dock) = frame.bottom_dock.take() {
             while let Some(item) = dock.tab_bar.tabs.pop() {
                 self.tab_item_pool.push(item);
             }
-            self.tab_bar_pool.push(dock.tab_bar);
-            dock.terminal.cells.clear();
-            dock.terminal.overflow_arena.clear();
-            dock.terminal.selection_ranges.clear();
-            dock.terminal.search_match_ranges.clear();
-            self.term_pane_pool.push(dock.terminal);
+            let empty_tb = TabBarFrame {
+                pane_id: dock.tab_bar.pane_id,
+                is_focused: false,
+                rect: Rect::ZERO,
+                background: Rgba8::TRANSPARENT,
+                border_color: Rgba8::TRANSPARENT,
+                accent_color: Rgba8::TRANSPARENT,
+                tabs: Vec::new(),
+            };
+            self.tab_bar_pool
+                .push(core::mem::replace(&mut dock.tab_bar, empty_tb));
+            if let Some(mut terminal) = dock.terminal.take() {
+                terminal.cells.clear();
+                terminal.overflow_arena.clear();
+                terminal.selection_ranges.clear();
+                terminal.search_match_ranges.clear();
+                self.term_pane_pool.push(terminal);
+            }
+            if let Some(sp) = dock.search_panel.take() {
+                self.recycle_search_panel(sp);
+            }
+            self.bottom_dock_pool = Some(dock);
         }
         while let Some(mut term) = frame.terminal_panes.pop() {
             term.cells.clear();
@@ -243,6 +293,79 @@ impl FrameScratch {
     }
 
     #[inline]
+    pub(crate) fn take_dirty_confirm_overlay(&mut self) -> DirtyConfirmOverlayFrame {
+        if let Some(mut frame) = self.dirty_confirm_pool.pop() {
+            frame.message.clear();
+            frame
+        } else {
+            DirtyConfirmOverlayFrame {
+                bounds: Rect::ZERO,
+                bg: Rgba8::TRANSPARENT,
+                border_color: Rgba8::TRANSPARENT,
+                title: compact_str::CompactString::default(),
+                title_rect: Rect::ZERO,
+                title_fg: Rgba8::TRANSPARENT,
+                message: String::with_capacity(64),
+                message_rect: Rect::ZERO,
+                message_fg: Rgba8::TRANSPARENT,
+                buttons: [
+                    empty_button(OverlayButtonId::DirtyConfirmSave),
+                    empty_button(OverlayButtonId::DirtyConfirmSaveAll),
+                    empty_button(OverlayButtonId::DirtyConfirmDontSave),
+                    empty_button(OverlayButtonId::DirtyConfirmCancel),
+                ],
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_path_picker_overlay(&mut self) -> PathPickerOverlayFrame {
+        if let Some(mut frame) = self.path_picker_pool.pop() {
+            frame.status_text.clear();
+            frame.items.clear();
+            frame.error = None;
+            frame.error_rect = None;
+            frame
+        } else {
+            PathPickerOverlayFrame {
+                bounds: Rect::ZERO,
+                bg: Rgba8::TRANSPARENT,
+                border_color: Rgba8::TRANSPARENT,
+                title: compact_str::CompactString::default(),
+                title_rect: Rect::ZERO,
+                title_fg: Rgba8::TRANSPARENT,
+                input: MiniInputVisual {
+                    box_rect: Rect::ZERO,
+                    text_rect: Rect::ZERO,
+                    text: compact_str::CompactString::default(),
+                    placeholder: compact_str::CompactString::default(),
+                    cursor_rect: None,
+                    selection_rect: None,
+                    is_focused: true,
+                    bg: Rgba8::TRANSPARENT,
+                    border_color: Rgba8::TRANSPARENT,
+                    fg: Rgba8::TRANSPARENT,
+                    placeholder_fg: Rgba8::TRANSPARENT,
+                    cursor_color: Rgba8::TRANSPARENT,
+                    selection_color: Rgba8::TRANSPARENT,
+                },
+                status_text: String::with_capacity(32),
+                status_rect: Rect::ZERO,
+                status_fg: Rgba8::TRANSPARENT,
+                error: None,
+                error_rect: None,
+                error_fg: Rgba8::TRANSPARENT,
+                items: Vec::with_capacity(12),
+                buttons: [
+                    empty_button(OverlayButtonId::PathPickerToggleHidden),
+                    empty_button(OverlayButtonId::PathPickerConfirm),
+                    empty_button(OverlayButtonId::PathPickerCancel),
+                ],
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn take_term_pane_frame(
         &mut self,
         term_id: TermId,
@@ -288,6 +411,115 @@ impl FrameScratch {
     }
 
     #[inline]
+    pub(crate) fn recycle_search_panel(&mut self, mut panel: WorkspaceSearchPanelFrame) {
+        panel.buttons.clear();
+        panel.text_arena.clear();
+        panel.status_text.clear();
+        panel.rows.clear();
+        panel.scrollbar_v = None;
+        self.search_panel_pool.push(panel);
+    }
+
+    #[inline]
+    pub(crate) fn take_workspace_search_panel(&mut self) -> WorkspaceSearchPanelFrame {
+        if let Some(mut panel) = self.search_panel_pool.pop() {
+            panel.buttons.clear();
+            panel.text_arena.clear();
+            panel.status_text.clear();
+            panel.rows.clear();
+            panel.scrollbar_v = None;
+            panel.visible_inputs = [false; 4];
+            panel
+        } else {
+            WorkspaceSearchPanelFrame {
+                bounds: Rect::ZERO,
+                header_rect: Rect::ZERO,
+                list_rect: Rect::ZERO,
+                status_rect: Rect::ZERO,
+                inputs: [
+                    empty_mini_input(),
+                    empty_mini_input(),
+                    empty_mini_input(),
+                    empty_mini_input(),
+                ],
+                visible_inputs: [false; 4],
+                buttons: Vec::with_capacity(8),
+                text_arena: String::with_capacity(512),
+                status_text: String::with_capacity(64),
+                rows: Vec::with_capacity(32),
+                scrollbar_v: None,
+                background: Rgba8::TRANSPARENT,
+                divider_color: Rgba8::TRANSPARENT,
+                header_fg: Rgba8::TRANSPARENT,
+                status_fg: Rgba8::TRANSPARENT,
+                match_fg: Rgba8::TRANSPARENT,
+                match_bg: Rgba8::TRANSPARENT,
+                replace_fg: Rgba8::TRANSPARENT,
+                accent_color: Rgba8::TRANSPARENT,
+                error_fg: Rgba8::TRANSPARENT,
+                is_focused: false,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_sidebar_frame(&mut self) -> SidebarFrame {
+        if let Some(mut sb) = self.sidebar_pool.take() {
+            sb.search_panel = None;
+            sb.mode_tabs = [None, None];
+            sb.rows.clear();
+            sb.scrollbar_v = None;
+            sb
+        } else {
+            SidebarFrame {
+                mode: SidebarMode::Explorer,
+                mode_tabs: [None, None],
+                search_panel: None,
+                bounds: Rect::ZERO,
+                header_rect: Rect::ZERO,
+                header_title: compact_str::CompactString::default(),
+                filter_input: None,
+                list_rect: Rect::ZERO,
+                divider_rect: Rect::ZERO,
+                background: Rgba8::TRANSPARENT,
+                divider_color: Rgba8::TRANSPARENT,
+                header_fg: Rgba8::TRANSPARENT,
+                match_fg: Rgba8::TRANSPARENT,
+                is_focused: false,
+                accent_color: Rgba8::TRANSPARENT,
+                rows: Vec::with_capacity(32),
+                scrollbar_v: None,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_sidebar_row(&mut self) -> Option<SidebarRowVisual> {
+        self.sidebar_row_pool.pop()
+    }
+
+    #[inline]
+    pub(crate) fn take_bottom_dock_frame(&mut self, tab_bar: TabBarFrame) -> BottomDockFrame {
+        if let Some(mut dock) = self.bottom_dock_pool.take() {
+            dock.tab_bar = tab_bar;
+            dock.terminal = None;
+            dock.search_panel = None;
+            dock.mode_tabs = [None, None];
+            dock
+        } else {
+            BottomDockFrame {
+                mode: BottomDockMode::Terminal,
+                mode_tabs: [None, None],
+                bounds: Rect::ZERO,
+                divider_rect: Rect::ZERO,
+                tab_bar,
+                terminal: None,
+                search_panel: None,
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn take_pane_frame(
         &mut self,
         pane_id: PaneId,
@@ -306,6 +538,7 @@ impl FrameScratch {
             pane.selections.clear();
             pane.cursors.clear();
             pane.ime_preedit = None;
+            pane.conflict_banner = None;
             pane.scrollbar_v = None;
             pane
         } else {
@@ -331,8 +564,41 @@ impl FrameScratch {
                 selections: Vec::new(),
                 cursors: Vec::new(),
                 ime_preedit: None,
+                conflict_banner: None,
                 scrollbar_v: None,
             }
         }
+    }
+}
+
+#[inline]
+const fn empty_mini_input() -> MiniInputVisual {
+    MiniInputVisual {
+        box_rect: Rect::ZERO,
+        text_rect: Rect::ZERO,
+        text: compact_str::CompactString::const_new(""),
+        placeholder: compact_str::CompactString::const_new(""),
+        cursor_rect: None,
+        selection_rect: None,
+        is_focused: false,
+        bg: Rgba8::TRANSPARENT,
+        border_color: Rgba8::TRANSPARENT,
+        fg: Rgba8::TRANSPARENT,
+        placeholder_fg: Rgba8::TRANSPARENT,
+        cursor_color: Rgba8::TRANSPARENT,
+        selection_color: Rgba8::TRANSPARENT,
+    }
+}
+
+#[inline]
+const fn empty_button(id: OverlayButtonId) -> OverlayButtonVisual {
+    OverlayButtonVisual {
+        id,
+        rect: Rect::ZERO,
+        label: compact_str::CompactString::const_new(""),
+        is_active: false,
+        bg: Rgba8::TRANSPARENT,
+        border_color: Rgba8::TRANSPARENT,
+        fg: Rgba8::TRANSPARENT,
     }
 }

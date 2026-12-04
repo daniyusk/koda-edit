@@ -11,31 +11,32 @@ use koda_text::{
     VisualSpan, VisualSpanKind, WrapMode,
 };
 
-use crate::arena::{ArenaKey, PaneId, TermId, ViewId};
+use crate::arena::{ArenaKey, DocumentId, PaneId, TermId, ViewId};
 use crate::chrome_layout::{
-    ChromeMetrics, compute_card_bounds, compute_completion_bounds, compute_find_overlay_geometry,
-    compute_pane_sub_rects, compute_picker_overlay_geometry, compute_rename_bounds,
-    compute_sidebar_chrome, compute_sidebar_row_geometry, compute_tab_slot,
-    split_bottom_dock_rects, split_pane_tab_bar_rect, split_workspace_and_status_rects,
+    ChromeMetrics, compute_card_bounds, compute_completion_bounds,
+    compute_conflict_banner_geometry, compute_find_overlay_geometry, compute_pane_sub_rects,
+    compute_picker_overlay_geometry, compute_rename_bounds, compute_sidebar_chrome,
+    compute_sidebar_row_geometry, compute_tab_slot, split_bottom_dock_rects,
+    split_pane_conflict_banner_rect, split_pane_tab_bar_rect, split_workspace_and_status_rects,
 };
 use crate::completion::MAX_COMPLETION_VISIBLE_ROWS;
 use crate::git::{
     GIT_STATUS_ADDED, GIT_STATUS_CONFLICT, GIT_STATUS_DELETED, GIT_STATUS_MODIFIED,
     GIT_STATUS_RENAMED, GIT_STATUS_UNTRACKED, GitHeadInfo, GitHunkKind, GitStatusIndex,
 };
-use crate::hit_test::{DragState, HitSpan, HitTarget, OverlayButtonId};
+use crate::hit_test::{DragState, HitSpan, HitTarget, OverlayButtonId, WorkspaceSearchButtonId};
 use crate::keymap::FocusTarget;
-use crate::layout::resolve_layout_parts_into;
+use crate::layout::{BottomDockMode, SidebarMode, resolve_layout_parts_into};
 use crate::lsp::{DiagnosticCounts, DiagnosticSeverity, LspSyncStatus};
 use crate::overlay::{ActiveOverlay, FileOpKind, FindField, MiniInput, PickerState};
 use crate::render_frame::{
     BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, CursorVisual,
     DiagnosticUndercurlRect, FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind,
     GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, Rect,
-    RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual, SearchHighlightRect,
-    SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame,
-    TabBarFrame, TabItemVisual, TermPaneRenderFrame,
+    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame,
+    PickerItemVisual, Rect, RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual,
+    SearchHighlightRect, SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame,
+    StatusBarFrame, TabBarFrame, TabItemVisual, TermPaneRenderFrame, WorkspaceSearchButtonVisual,
 };
 use crate::syntax::{HighlightSpan, SyntaxHighlighter};
 use crate::terminal::{TerminalCursorShape, TerminalHoverLink};
@@ -161,7 +162,10 @@ impl EditorCore {
         for idx in 0..pane_count {
             let layout = self.scratch.pane_layout_at(idx);
             let is_focused = active_pane == Some(layout.pane_id)
-                && !matches!(focus, FocusTarget::Sidebar | FocusTarget::Overlay);
+                && !matches!(
+                    focus,
+                    FocusTarget::Sidebar | FocusTarget::WorkspaceSearch | FocusTarget::Overlay
+                );
             let (tab_bar_opt, content_rect) = split_pane_tab_bar_rect(&metrics, layout.rect);
             if let Some(tb_rect) = tab_bar_opt
                 && let Some(tab_bar) =
@@ -205,6 +209,9 @@ impl EditorCore {
         out.bottom_dock = if let (Some(bd_rect), Some(bd_div_rect)) =
             (bottom_dock_rect, bottom_dock_divider_rect)
         {
+            self.input
+                .hit_layout_mut()
+                .set_bottom_dock_bounds(Some(bd_rect));
             let right_x = sidebar_divider_rect.map_or(workspace_rect.x, |r| r.right());
             let area_bounds = Rect::new(
                 right_x,
@@ -212,8 +219,9 @@ impl EditorCore {
                 (workspace_rect.right() - right_x).max(0.0),
                 workspace_rect.height,
             );
-            self.build_bottom_dock_frame(&metrics, bd_rect, bd_div_rect, area_bounds)
+            self.build_bottom_dock_frame(&metrics, bd_rect, bd_div_rect, area_bounds, measurer)
         } else {
+            self.input.hit_layout_mut().set_bottom_dock_bounds(None);
             None
         };
 
@@ -245,8 +253,14 @@ impl EditorCore {
         let view_id = layout.view_id()?;
         let (_, content_rect) = split_pane_tab_bar_rect(&metrics, layout.rect);
         let doc_id = self.workspace.view(view_id)?.doc_id();
-        let total_lines = self.workspace.document(doc_id)?.buffer().line_count();
-        let (_, text_rect, _) = compute_pane_sub_rects(&metrics, content_rect, total_lines);
+        let doc = self.workspace.document(doc_id)?;
+        let total_lines = doc.buffer().line_count();
+        let (_, body_rect) = split_pane_conflict_banner_rect(
+            &metrics,
+            content_rect,
+            doc.external_conflict().is_some(),
+        );
+        let (_, text_rect, _) = compute_pane_sub_rects(&metrics, body_rect, total_lines);
 
         let lh = metrics.line_height;
         let cursor_w = metrics.cursor_width;
@@ -384,13 +398,19 @@ impl EditorCore {
     ) -> Option<(PaneRenderFrame, Point)> {
         let view_id = layout.view_id()?;
         let doc_id = self.workspace.view(view_id)?.doc_id();
-        let (doc_rev, total_logical_lines) = {
+        let (doc_rev, total_logical_lines, conflict) = {
             let doc = self.workspace.document_mut(doc_id)?;
             doc.ensure_fold_candidates();
-            (doc.revision(), doc.buffer().line_count())
+            (
+                doc.revision(),
+                doc.buffer().line_count(),
+                doc.external_conflict(),
+            )
         };
+        let (banner_rect_opt, body_rect) =
+            split_pane_conflict_banner_rect(metrics, content_rect, conflict.is_some());
         let (gutter_rect, text_rect, scrollbar_track) =
-            compute_pane_sub_rects(metrics, content_rect, total_logical_lines);
+            compute_pane_sub_rects(metrics, body_rect, total_logical_lines);
         let lh = metrics.line_height;
         let cursor_w = metrics.cursor_width;
         let theme = self.session.theme();
@@ -936,9 +956,91 @@ impl EditorCore {
         pane_frame.gutter_active_fg = gutter_active_fg;
         pane_frame.active_line_bg = active_line_bg;
         pane_frame.total_logical_lines = total_logical_lines;
+        pane_frame.conflict_banner = banner_rect_opt.and_then(|banner_rect| {
+            conflict.map(|c| {
+                self.build_pane_conflict_banner_frame(
+                    metrics,
+                    layout.pane_id,
+                    doc_id,
+                    c,
+                    banner_rect,
+                )
+            })
+        });
         pane_frame.scrollbar_v = scrollbar_v;
 
         Some((pane_frame, primary_point))
+    }
+
+    fn build_pane_conflict_banner_frame(
+        &mut self,
+        metrics: &ChromeMetrics,
+        pane_id: PaneId,
+        doc_id: DocumentId,
+        conflict: crate::document::ExternalConflict,
+        banner_rect: Rect,
+    ) -> PaneConflictBannerFrame {
+        use crate::document::ExternalConflict;
+        use crate::render_frame::{ConflictBannerAction, ConflictBannerButtonVisual};
+
+        let is_deleted = matches!(conflict, ExternalConflict::DeletedOnDisk);
+        let geom = compute_conflict_banner_geometry(metrics, banner_rect, is_deleted);
+        let (bg, border_color, fg, btn_bg, btn_border) = self.conflict_banner_palette(is_deleted);
+
+        let hit_layout = self.input.hit_layout_mut();
+        hit_layout.push_tab(banner_rect, HitTarget::PaneConflictBanner { pane_id });
+
+        let placeholder_btn = ConflictBannerButtonVisual {
+            action: ConflictBannerAction::KeepLocal,
+            rect: Rect::ZERO,
+            label: ConflictBannerAction::KeepLocal.label(),
+            bg: btn_bg,
+            border_color: btn_border,
+            fg,
+        };
+        let mut buttons = [placeholder_btn; 3];
+        let count = usize::from(geom.button_count).min(3);
+        for (i, &(action, rect)) in geom.buttons.iter().take(count).enumerate() {
+            let btn_bdr = if matches!(action, ConflictBannerAction::ReloadFromDisk) {
+                border_color
+            } else {
+                btn_border
+            };
+            hit_layout.push_tab(
+                rect,
+                HitTarget::PaneConflictButton {
+                    pane_id,
+                    doc_id,
+                    action,
+                },
+            );
+            buttons[i] = ConflictBannerButtonVisual {
+                action,
+                rect,
+                label: action.label(),
+                bg: btn_bg,
+                border_color: btn_bdr,
+                fg,
+            };
+        }
+
+        let message = if is_deleted {
+            "File deleted on disk"
+        } else {
+            "File modified externally on disk"
+        };
+
+        PaneConflictBannerFrame {
+            doc_id,
+            bounds: geom.bounds,
+            message_rect: geom.message_rect,
+            message,
+            bg,
+            border_color,
+            fg,
+            buttons,
+            button_count: geom.button_count,
+        }
     }
 
     fn build_overlays_into(
@@ -963,6 +1065,15 @@ impl EditorCore {
             self.build_file_op_prompt_overlay(metrics, workspace_rect, measurer)
         {
             overlays.push(prompt_overlay);
+        }
+
+        if let Some(pp_overlay) = self.build_path_picker_overlay(metrics, workspace_rect, measurer)
+        {
+            overlays.push(pp_overlay);
+        }
+
+        if let Some(dc_overlay) = self.build_dirty_confirm_overlay(metrics, workspace_rect) {
+            overlays.push(dc_overlay);
         }
 
         self.push_lsp_overlays(metrics, bsp_rect, measurer, overlays);
@@ -1192,50 +1303,17 @@ impl EditorCore {
             }
             let is_selected = abs_idx == picker.selected_index;
             hit_layout.push_overlay(item_rect, HitTarget::PickerItem(abs_idx));
-
-            let mut vis = if let Some(mut recycled) = self.scratch.take_picker_item() {
-                recycled.index = abs_idx;
-                recycled.rect = item_rect;
-                recycled.label.clear();
-                recycled.label.push_str(&item.label);
-                match (recycled.detail.as_mut(), item.detail.as_ref()) {
-                    (Some(dst), Some(src)) => {
-                        dst.clear();
-                        dst.push_str(src);
-                    }
-                    (None, Some(src)) => {
-                        recycled.detail = Some(src.clone());
-                    }
-                    (_, None) => {
-                        recycled.detail = None;
-                    }
-                }
-                recycled.match_indices.clear();
-                recycled
-                    .match_indices
-                    .extend_from_slice(&item.match_indices);
-                recycled.is_selected = is_selected;
-                recycled.bg = is_selected.then_some(sel_bg);
-                recycled.fg = fg;
-                recycled.match_fg = match_fg;
-                recycled.detail_fg = detail_fg;
-                recycled
-            } else {
-                PickerItemVisual {
-                    index: abs_idx,
-                    rect: item_rect,
-                    label: item.label.clone(),
-                    detail: item.detail.clone(),
-                    match_indices: item.match_indices.clone(),
-                    is_selected,
-                    bg: is_selected.then_some(sel_bg),
-                    fg,
-                    match_fg,
-                    detail_fg,
-                }
-            };
-            // Garante atualização uniforme em caso de reuso.
-            vis.index = abs_idx;
+            let vis = build_recycled_picker_item_visual(
+                &mut self.scratch,
+                abs_idx,
+                item_rect,
+                item,
+                is_selected,
+                sel_bg,
+                fg,
+                match_fg,
+                detail_fg,
+            );
             frame.items.push(vis);
         }
 
@@ -1348,6 +1426,35 @@ impl EditorCore {
         workspace_bounds: Rect,
         measurer: &dyn TextMeasurer,
     ) -> SidebarFrame {
+        let mode = self.dock.sidebar_dock().mode;
+        if mode == SidebarMode::Search {
+            self.input
+                .hit_layout_mut()
+                .set_sidebar_bounds(Some(sidebar_rect));
+            self.input
+                .hit_layout_mut()
+                .push_sidebar_divider(divider_rect, workspace_bounds);
+            let search_panel =
+                self.build_workspace_search_panel_frame(metrics, sidebar_rect, false, measurer);
+            let theme = self.session.theme();
+            let mut sb = self.scratch.take_sidebar_frame();
+            sb.mode = SidebarMode::Search;
+            sb.bounds = sidebar_rect;
+            sb.header_rect = search_panel.header_rect;
+            sb.header_title.clear();
+            sb.filter_input = None;
+            sb.list_rect = search_panel.list_rect;
+            sb.divider_rect = divider_rect;
+            sb.background = theme.bg_or_fg(ThemeRole::SidebarBg);
+            sb.divider_color = theme.bg_or_fg(ThemeRole::PaneDivider);
+            sb.header_fg = theme.style(ThemeRole::SidebarHeaderFg).fg;
+            sb.match_fg = theme.style(ThemeRole::OverlayMatchFg).fg;
+            sb.is_focused = self.input.focus() == FocusTarget::WorkspaceSearch;
+            sb.accent_color = theme.style(ThemeRole::TabAccent).fg;
+            sb.search_panel = Some(search_panel);
+            return sb;
+        }
+
         let focus = self.input.focus();
         let is_dragging_thumb = matches!(
             self.input.drag_state(),
@@ -1362,6 +1469,39 @@ impl EditorCore {
         hit_layout.set_sidebar_bounds(Some(sidebar_rect));
         hit_layout.push_sidebar(sidebar_rect, HitTarget::SidebarArea);
         hit_layout.push_sidebar_divider(divider_rect, workspace_bounds);
+
+        let search_btn_w = if metrics.cell_mode {
+            8.0
+        } else {
+            metrics.find_btn_w * 2.2
+        };
+        let search_tab_rect = if sb_geom.header_rect.width
+            >= search_btn_w + metrics.sidebar_pad_x * 2.0
+            && sb_geom.header_rect.height > 0.0
+        {
+            let pad = metrics.sidebar_pad_x;
+            let r = Rect::new(
+                sb_geom.header_rect.right() - pad - search_btn_w,
+                sb_geom.header_rect.y,
+                search_btn_w,
+                sb_geom.header_rect.height,
+            );
+            hit_layout.push_sidebar(
+                r,
+                HitTarget::WorkspaceSearchButton(WorkspaceSearchButtonId::SwitchToSearch),
+            );
+            Some(WorkspaceSearchButtonVisual {
+                id: WorkspaceSearchButtonId::SwitchToSearch,
+                rect: r,
+                label: "Search",
+                is_active: false,
+                bg: theme.bg_or_fg(ThemeRole::OverlayInputBg),
+                border_color: theme.bg_or_fg(ThemeRole::PaneDivider),
+                fg: theme.style(ThemeRole::SidebarIgnoredFg).fg,
+            })
+        } else {
+            None
+        };
 
         let filter_input = sb_geom.filter_box_rect.map(|box_rect| {
             let input_bg = theme.bg_or_fg(ThemeRole::OverlayInputBg);
@@ -1413,7 +1553,25 @@ impl EditorCore {
 
         let selected_node = file_tree.selected_node();
         let hovered_row = file_tree.hovered_row();
-        let mut rows = Vec::with_capacity(end_idx.saturating_sub(first_idx));
+        let mut sb = self.scratch.take_sidebar_frame();
+        sb.mode = SidebarMode::Explorer;
+        sb.mode_tabs = [None, search_tab_rect];
+        sb.search_panel = None;
+        sb.bounds = sidebar_rect;
+        sb.header_rect = sb_geom.header_rect;
+        sb.header_title.clear();
+        for ch in file_tree.root_name().chars().flat_map(|c| c.to_uppercase()) {
+            sb.header_title.push(ch);
+        }
+        sb.filter_input = filter_input;
+        sb.list_rect = list_rect;
+        sb.divider_rect = divider_rect;
+        sb.background = bg;
+        sb.divider_color = theme.bg_or_fg(ThemeRole::PaneDivider);
+        sb.header_fg = theme.style(ThemeRole::SidebarHeaderFg).fg;
+        sb.match_fg = theme.style(ThemeRole::OverlayMatchFg).fg;
+        sb.is_focused = focus == FocusTarget::Sidebar;
+        sb.accent_color = theme.style(ThemeRole::TabAccent).fg;
 
         for idx in first_idx..end_idx {
             let Some(disp) = file_tree.display_row(idx) else {
@@ -1479,31 +1637,56 @@ impl EditorCore {
                 );
             }
 
-            rows.push(SidebarRowVisual {
-                visible_index: idx,
-                rect: row_rect,
-                depth: disp.visual_depth,
-                label: disp.label,
-                match_indices: disp.match_indices,
-                is_dir: node.is_dir(),
-                is_expanded: node.is_expanded(),
-                is_symlink: node.is_symlink(),
-                is_cycle: node.is_symlink_cycle(),
-                is_ignored: node.is_ignored(),
-                is_selected,
-                is_hovered,
-                git_badge,
-                bg: row_bg,
-                fg: row_fg,
-                chevron_fg: if node.is_symlink_cycle() {
-                    error_fg
-                } else {
-                    chevron_fg
-                },
-            });
+            let mut row = if let Some(mut recycled) = self.scratch.take_sidebar_row() {
+                recycled.label.clear();
+                recycled.label.push_str(disp.label.as_str());
+                recycled.match_indices.clear();
+                recycled
+                    .match_indices
+                    .extend_from_slice(&disp.match_indices);
+                recycled
+            } else {
+                SidebarRowVisual {
+                    visible_index: idx,
+                    rect: row_rect,
+                    depth: disp.visual_depth,
+                    label: disp.label,
+                    match_indices: disp.match_indices,
+                    is_dir: node.is_dir(),
+                    is_expanded: node.is_expanded(),
+                    is_symlink: node.is_symlink(),
+                    is_cycle: node.is_symlink_cycle(),
+                    is_ignored: node.is_ignored(),
+                    is_selected,
+                    is_hovered,
+                    git_badge,
+                    bg: row_bg,
+                    fg: row_fg,
+                    chevron_fg,
+                }
+            };
+            row.visible_index = idx;
+            row.rect = row_rect;
+            row.depth = disp.visual_depth;
+            row.is_dir = node.is_dir();
+            row.is_expanded = node.is_expanded();
+            row.is_symlink = node.is_symlink();
+            row.is_cycle = node.is_symlink_cycle();
+            row.is_ignored = node.is_ignored();
+            row.is_selected = is_selected;
+            row.is_hovered = is_hovered;
+            row.git_badge = git_badge;
+            row.bg = row_bg;
+            row.fg = row_fg;
+            row.chevron_fg = if node.is_symlink_cycle() {
+                error_fg
+            } else {
+                chevron_fg
+            };
+            sb.rows.push(row);
         }
 
-        let scrollbar_v = sb_geom.scrollbar_track.map(|track_rect| {
+        sb.scrollbar_v = sb_geom.scrollbar_track.map(|track_rect| {
             let thumb_h = ((f64::from(list_h) / content_h.max(1.0)) * f64::from(list_h))
                 .clamp(f64::from(metrics.sidebar_min_thumb), f64::from(list_h))
                 .round() as f32;
@@ -1529,22 +1712,7 @@ impl EditorCore {
             }
         });
 
-        SidebarFrame {
-            bounds: sidebar_rect,
-            header_rect: sb_geom.header_rect,
-            header_title: CompactString::new(file_tree.root_name().to_uppercase()),
-            filter_input,
-            list_rect,
-            divider_rect,
-            background: bg,
-            divider_color: theme.bg_or_fg(ThemeRole::PaneDivider),
-            header_fg: theme.style(ThemeRole::SidebarHeaderFg).fg,
-            match_fg: theme.style(ThemeRole::OverlayMatchFg).fg,
-            is_focused: focus == FocusTarget::Sidebar,
-            accent_color: theme.style(ThemeRole::TabAccent).fg,
-            rows,
-            scrollbar_v,
-        }
+        sb
     }
 
     pub(crate) fn build_file_op_prompt_overlay(
@@ -1890,12 +2058,28 @@ impl EditorCore {
         dock_rect: Rect,
         divider_rect: Rect,
         area_bounds: Rect,
+        measurer: &dyn TextMeasurer,
     ) -> Option<BottomDockFrame> {
-        let active_tid = self.dock.bottom_dock().active_term_id()?;
+        let mode = self.dock.bottom_dock().mode;
         self.input
             .hit_layout_mut()
             .push_bottom_dock_divider(divider_rect, area_bounds);
 
+        if mode == BottomDockMode::Search {
+            let search_panel =
+                self.build_workspace_search_panel_frame(metrics, dock_rect, true, measurer);
+            let empty_tb = self
+                .scratch
+                .take_tab_bar(PaneId::from_parts(0, core::num::NonZeroU32::MIN));
+            let mut frame = self.scratch.take_bottom_dock_frame(empty_tb);
+            frame.mode = BottomDockMode::Search;
+            frame.bounds = dock_rect;
+            frame.divider_rect = divider_rect;
+            frame.search_panel = Some(search_panel);
+            return Some(frame);
+        }
+
+        let active_tid = self.dock.bottom_dock().active_term_id()?;
         let (tab_rect, term_rect) = split_bottom_dock_rects(metrics, dock_rect);
 
         let is_focused = matches!(
@@ -1906,12 +2090,12 @@ impl EditorCore {
         let tab_bar = self.build_bottom_dock_tab_bar(metrics, tab_rect, is_focused);
         let terminal = self.build_term_pane_frame(metrics, active_tid, None, term_rect, is_focused);
 
-        Some(BottomDockFrame {
-            bounds: dock_rect,
-            divider_rect,
-            tab_bar,
-            terminal,
-        })
+        let mut frame = self.scratch.take_bottom_dock_frame(tab_bar);
+        frame.mode = BottomDockMode::Terminal;
+        frame.bounds = dock_rect;
+        frame.divider_rect = divider_rect;
+        frame.terminal = Some(terminal);
+        Some(frame)
     }
 
     fn build_bottom_dock_tab_bar(
@@ -2041,8 +2225,14 @@ impl EditorCore {
         let layout = layouts.into_iter().find(|l| l.view_id() == Some(view_id))?;
         let (_, content_rect) = split_pane_tab_bar_rect(metrics, layout.rect);
         let doc_id = workspace.view(view_id)?.doc_id();
-        let total_lines = workspace.document(doc_id)?.buffer().line_count();
-        let (_, text_rect, _) = compute_pane_sub_rects(metrics, content_rect, total_lines);
+        let doc = workspace.document(doc_id)?;
+        let total_lines = doc.buffer().line_count();
+        let (_, body_rect) = split_pane_conflict_banner_rect(
+            metrics,
+            content_rect,
+            doc.external_conflict().is_some(),
+        );
+        let (_, text_rect, _) = compute_pane_sub_rects(metrics, body_rect, total_lines);
         let lh = metrics.overlay_lh;
         let view = workspace.view_mut(view_id)?;
         let dp = view.buffer_to_display(anchor_offset, measurer).ok()?;
@@ -2415,7 +2605,65 @@ impl EditorCore {
 }
 
 #[expect(clippy::too_many_arguments)]
-fn build_mini_input_visual_with(
+pub(crate) fn build_recycled_picker_item_visual(
+    scratch: &mut FrameScratch,
+    abs_idx: usize,
+    item_rect: Rect,
+    item: &crate::overlay::PickerItem,
+    is_selected: bool,
+    sel_bg: Rgba8,
+    fg: Rgba8,
+    match_fg: Rgba8,
+    detail_fg: Rgba8,
+) -> PickerItemVisual {
+    let mut vis = if let Some(mut recycled) = scratch.take_picker_item() {
+        recycled.index = abs_idx;
+        recycled.rect = item_rect;
+        if recycled.label != item.label {
+            recycled.label.clear();
+            recycled.label.push_str(&item.label);
+        }
+        match (recycled.detail.as_mut(), item.detail.as_ref()) {
+            (Some(dst), Some(src)) => {
+                if *dst != *src {
+                    dst.clear();
+                    dst.push_str(src);
+                }
+            }
+            (None, Some(src)) => recycled.detail = Some(src.clone()),
+            (_, None) => recycled.detail = None,
+        }
+        recycled.match_indices.clear();
+        recycled
+            .match_indices
+            .extend_from_slice(&item.match_indices);
+        recycled.is_selected = is_selected;
+        recycled.bg = is_selected.then_some(sel_bg);
+        recycled.fg = fg;
+        recycled.match_fg = match_fg;
+        recycled.detail_fg = detail_fg;
+        recycled
+    } else {
+        PickerItemVisual {
+            index: abs_idx,
+            rect: item_rect,
+            label: item.label.clone(),
+            detail: item.detail.clone(),
+            match_indices: item.match_indices.clone(),
+            is_selected,
+            bg: is_selected.then_some(sel_bg),
+            fg,
+            match_fg,
+            detail_fg,
+        }
+    };
+    vis.index = abs_idx;
+    vis
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn update_mini_input_visual_with(
+    out: &mut MiniInputVisual,
     theme: &Theme,
     metrics: &ChromeMetrics,
     input: &MiniInput,
@@ -2426,7 +2674,7 @@ fn build_mini_input_visual_with(
     fg: Rgba8,
     placeholder_fg: Rgba8,
     measurer: &dyn TextMeasurer,
-) -> MiniInputVisual {
+) {
     let pad_x = metrics.mini_pad_x;
     let pad_y = metrics.mini_pad_y;
     let text_rect = Rect::new(
@@ -2458,21 +2706,69 @@ fn build_mini_input_visual_with(
         (right > left).then(|| Rect::new(left, text_rect.y + pad_y, right - left, marker_h))
     });
 
-    MiniInputVisual {
+    out.box_rect = box_rect;
+    out.text_rect = text_rect;
+    if out.text != text {
+        out.text.clear();
+        out.text.push_str(text);
+    }
+    if out.placeholder != input.placeholder() {
+        out.placeholder.clear();
+        out.placeholder.push_str(input.placeholder());
+    }
+    out.cursor_rect = cursor_rect;
+    out.selection_rect = selection_rect;
+    out.is_focused = is_focused;
+    out.bg = bg;
+    out.border_color = border_color;
+    out.fg = fg;
+    out.placeholder_fg = placeholder_fg;
+    out.cursor_color = theme.style(ThemeRole::CursorPrimary).fg;
+    out.selection_color = theme.bg_or_fg(ThemeRole::SelectionBg);
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_mini_input_visual_with(
+    theme: &Theme,
+    metrics: &ChromeMetrics,
+    input: &MiniInput,
+    box_rect: Rect,
+    is_focused: bool,
+    bg: Rgba8,
+    border_color: Rgba8,
+    fg: Rgba8,
+    placeholder_fg: Rgba8,
+    measurer: &dyn TextMeasurer,
+) -> MiniInputVisual {
+    let mut visual = MiniInputVisual {
+        box_rect: Rect::ZERO,
+        text_rect: Rect::ZERO,
+        text: CompactString::const_new(""),
+        placeholder: CompactString::const_new(""),
+        cursor_rect: None,
+        selection_rect: None,
+        is_focused: false,
+        bg: Rgba8::TRANSPARENT,
+        border_color: Rgba8::TRANSPARENT,
+        fg: Rgba8::TRANSPARENT,
+        placeholder_fg: Rgba8::TRANSPARENT,
+        cursor_color: Rgba8::TRANSPARENT,
+        selection_color: Rgba8::TRANSPARENT,
+    };
+    update_mini_input_visual_with(
+        &mut visual,
+        theme,
+        metrics,
+        input,
         box_rect,
-        text_rect,
-        text: CompactString::new(text),
-        placeholder: CompactString::new(input.placeholder()),
-        cursor_rect,
-        selection_rect,
         is_focused,
         bg,
         border_color,
         fg,
         placeholder_fg,
-        cursor_color: theme.style(ThemeRole::CursorPrimary).fg,
-        selection_color: theme.bg_or_fg(ThemeRole::SelectionBg),
-    }
+        measurer,
+    );
+    visual
 }
 
 #[expect(clippy::too_many_arguments)]

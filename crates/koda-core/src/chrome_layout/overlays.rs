@@ -291,3 +291,243 @@ pub fn compute_rename_bounds(
         metrics.rename_title_gap,
     )
 }
+
+/// Geometria resolvida para o modal `DirtyConfirm` (`Save`, `Save All`, `Don't Save`, `Cancel`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirtyConfirmOverlayGeometry {
+    /// Retângulo externo opaco do painel modal.
+    pub bounds: Rect,
+    /// Retângulo do título.
+    pub title_rect: Rect,
+    /// Retângulo da mensagem descritiva.
+    pub message_rect: Rect,
+    /// Retângulos dos 4 botões em ordem (`Save`, `Save All`, `Don't Save`, `Cancel`).
+    pub buttons: [Rect; 4],
+}
+
+/// Calcula o layout puro do modal `DirtyConfirm` sem alocações na heap.
+#[must_use]
+pub fn compute_dirty_confirm_overlay_geometry(
+    metrics: &ChromeMetrics,
+    workspace_rect: Rect,
+    button_labels: [&str; 4],
+) -> Option<DirtyConfirmOverlayGeometry> {
+    let (min_w, min_h) = metrics.file_op_min_viewport;
+    if workspace_rect.width < min_w || workspace_rect.height < min_h {
+        return None;
+    }
+
+    let pad = metrics.file_op_pad;
+    let gap = metrics.file_op_gap;
+    let lh = metrics.overlay_lh;
+    let btn_h = metrics.file_op_btn_h;
+
+    let mut btn_widths = [0.0_f32; 4];
+    for (i, label) in button_labels.iter().enumerate() {
+        btn_widths[i] = if metrics.cell_mode {
+            (label.chars().count() as f32 + 2.0).max(6.0).round()
+        } else {
+            (label.chars().count() as f32 * 8.5 + 22.0)
+                .clamp(68.0, 148.0)
+                .round()
+        };
+    }
+    let btn_gap = if metrics.cell_mode { 1.0 } else { gap };
+    let total_btns_w = btn_widths.iter().sum::<f32>() + btn_gap * 3.0;
+    let max_panel_w = if metrics.cell_mode { 68.0 } else { 580.0 };
+    let req_min_w = (total_btns_w + pad * 2.0).max(metrics.file_op_panel_w.1);
+    let panel_w = (workspace_rect.width - metrics.file_op_panel_w.0)
+        .clamp(req_min_w.min(workspace_rect.width), max_panel_w)
+        .round();
+    let title_gap = if metrics.cell_mode { 0.0 } else { gap * 0.5 };
+    let panel_h = (pad * 2.0 + lh + title_gap + lh + gap + btn_h).round();
+    if panel_h > workspace_rect.height {
+        return None;
+    }
+
+    let panel_x = (workspace_rect.x + (workspace_rect.width - panel_w) * 0.5).round();
+    let panel_y = (workspace_rect.y + metrics.file_op_top_offset)
+        .min((workspace_rect.bottom() - panel_h).max(workspace_rect.y))
+        .round();
+    let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+    let title_rect = Rect::new(
+        panel_x + pad,
+        panel_y + pad,
+        (panel_w - pad * 2.0).max(1.0),
+        lh,
+    );
+    let message_rect = Rect::new(
+        panel_x + pad,
+        title_rect.bottom() + title_gap,
+        (panel_w - pad * 2.0).max(1.0),
+        lh,
+    );
+    let btn_y = message_rect.bottom() + gap;
+    let mut buttons = [Rect::default(); 4];
+    let mut cursor_x = bounds.right() - pad;
+    for i in (0..4).rev() {
+        let w = btn_widths[i];
+        cursor_x -= w;
+        buttons[i] = Rect::new(cursor_x.max(panel_x + pad), btn_y, w, btn_h);
+        cursor_x -= btn_gap;
+    }
+
+    Some(DirtyConfirmOverlayGeometry {
+        bounds,
+        title_rect,
+        message_rect,
+        buttons,
+    })
+}
+
+/// Geometria resolvida para o modal `PathPicker` (`Open File`, `Open Folder`, `Save As`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathPickerOverlayGeometry {
+    /// Retângulo externo opaco do painel modal.
+    pub bounds: Rect,
+    /// Retângulo do título superior.
+    pub title_rect: Rect,
+    /// Caixa do campo de caminho editável (`MiniInput`).
+    pub input_box: Rect,
+    /// Retângulo do status/contador no cabeçalho.
+    pub status_rect: Rect,
+    /// Retângulo opcional para erro de validação/I/O inline.
+    pub error_rect: Option<Rect>,
+    /// Posição Y de início da lista de entradas.
+    pub list_y: f32,
+    /// X de início de cada item da lista.
+    pub item_x: f32,
+    /// Largura interna de cada item da lista.
+    pub item_w: f32,
+    /// Altura de cada item da lista.
+    pub item_h: f32,
+    /// Máximo de linhas visíveis cabendo no modal.
+    pub max_visible_rows: usize,
+    /// Botões de rodapé (`Toggle Hidden`, `Confirm`, `Cancel`).
+    pub buttons: [Rect; 3],
+}
+
+/// Calcula o layout puro do modal `PathPicker` sem alocações na heap.
+#[must_use]
+pub fn compute_path_picker_overlay_geometry(
+    metrics: &ChromeMetrics,
+    workspace_rect: Rect,
+    total_items: usize,
+    has_error: bool,
+    confirm_label: &str,
+) -> Option<PathPickerOverlayGeometry> {
+    if workspace_rect.width < metrics.picker_min_viewport.0
+        || workspace_rect.height < metrics.picker_min_viewport.1 + 3.0
+    {
+        return None;
+    }
+    let pad = metrics.overlay_pad;
+    let lh = metrics.overlay_lh;
+    let input_h = metrics.overlay_input_h;
+    let item_h = metrics.overlay_item_h;
+    let btn_h = metrics.file_op_btn_h;
+    let title_gap = if metrics.cell_mode { 0.0 } else { 6.0 };
+    let footer_gap = if metrics.cell_mode { 1.0 } else { 8.0 };
+    let err_h = if has_error {
+        lh + if metrics.cell_mode { 0.0 } else { 4.0 }
+    } else {
+        0.0
+    };
+
+    let (w_margin, w_min, w_max) = metrics.picker_panel_w;
+    let panel_w = (workspace_rect.width - w_margin)
+        .clamp(
+            w_min,
+            w_max.max(if metrics.cell_mode { 76.0 } else { 700.0 }),
+        )
+        .min(workspace_rect.width)
+        .round();
+
+    let fixed_chrome_h =
+        pad * 2.0 + lh + title_gap + input_h + err_h + metrics.picker_list_gap + footer_gap + btn_h;
+    let max_panel_h = (workspace_rect.height - metrics.picker_v_reserve)
+        .max(fixed_chrome_h)
+        .min(workspace_rect.height);
+    let avail_list_h = (max_panel_h - fixed_chrome_h).max(0.0);
+    let cap_rows = (avail_list_h / item_h).floor().max(0.0) as usize;
+    let visible_rows = total_items.min(cap_rows).min(12);
+    let list_h = (visible_rows as f32) * item_h;
+    let panel_h = (fixed_chrome_h + list_h).min(max_panel_h).round();
+    if panel_h > workspace_rect.height {
+        return None;
+    }
+
+    let panel_x = (workspace_rect.x + (workspace_rect.width - panel_w) * 0.5).round();
+    let panel_y = (workspace_rect.y + metrics.picker_top_offset)
+        .min((workspace_rect.bottom() - panel_h).max(workspace_rect.y))
+        .round();
+    let bounds = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+    let title_rect = Rect::new(
+        panel_x + pad,
+        panel_y + pad,
+        (panel_w - pad * 2.0).max(1.0),
+        lh,
+    );
+    let input_y = title_rect.bottom() + title_gap;
+    let input_box = Rect::new(
+        panel_x + pad,
+        input_y,
+        (panel_w - pad * 2.0 - metrics.picker_status_w - metrics.picker_header_gap)
+            .max(metrics.picker_min_input_w),
+        input_h,
+    );
+    let status_rect = Rect::new(
+        input_box.right() + metrics.picker_header_gap,
+        input_y,
+        metrics
+            .picker_status_w
+            .min((bounds.right() - pad - input_box.right()).max(0.0)),
+        input_h,
+    );
+    let error_rect = has_error.then(|| {
+        Rect::new(
+            panel_x + pad,
+            input_box.bottom() + if metrics.cell_mode { 0.0 } else { 4.0 },
+            (panel_w - pad * 2.0).max(1.0),
+            lh,
+        )
+    });
+    let list_y = input_box.bottom() + err_h + metrics.picker_list_gap;
+
+    let btn_y = (bounds.bottom() - pad - btn_h).round();
+    let btn_gap = if metrics.cell_mode { 1.0 } else { 8.0 };
+    let hidden_w = if metrics.cell_mode { 8.0 } else { 88.0 };
+    let cancel_w = metrics.file_op_cancel_w;
+    let confirm_w = if metrics.cell_mode {
+        (confirm_label.chars().count() as f32 + 2.0).clamp(8.0, 20.0)
+    } else {
+        (confirm_label.chars().count() as f32 * 8.5 + 24.0)
+            .clamp(92.0, 170.0)
+            .round()
+    };
+
+    let hidden_rect = Rect::new(panel_x + pad, btn_y, hidden_w, btn_h);
+    let confirm_rect = Rect::new(bounds.right() - pad - confirm_w, btn_y, confirm_w, btn_h);
+    let cancel_rect = Rect::new(
+        (confirm_rect.x - btn_gap - cancel_w).max(hidden_rect.right() + btn_gap),
+        btn_y,
+        cancel_w,
+        btn_h,
+    );
+
+    Some(PathPickerOverlayGeometry {
+        bounds,
+        title_rect,
+        input_box,
+        status_rect,
+        error_rect,
+        list_y,
+        item_x: panel_x + pad,
+        item_w: (panel_w - pad * 2.0).max(1.0),
+        item_h,
+        max_visible_rows: visible_rows,
+        buttons: [hidden_rect, confirm_rect, cancel_rect],
+    })
+}

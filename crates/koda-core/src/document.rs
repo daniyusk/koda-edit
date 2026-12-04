@@ -108,6 +108,23 @@ impl Tier2IndexingState {
     }
 }
 
+/// Limite máximo (`4 MiB`) para diff incremental Tier 1 com `imara-diff`.
+pub const TIER1_EXTERNAL_DIFF_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Limite máximo (`32 KiB`) de comprimento de linha lógica para diff incremental Tier 1.
+pub const TIER1_EXTERNAL_DIFF_MAX_LINE_BYTES: usize = 32 * 1024;
+
+/// Estado de conflito externo detectado entre o buffer em memória e o arquivo em disco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalConflict {
+    /// O arquivo em disco foi modificado externamente enquanto havia edições locais.
+    ModifiedOnDisk {
+        /// Fingerprint observado em disco no instante da detecção (`None` quando indisponível).
+        disk_fingerprint: Option<crate::FileFingerprint>,
+    },
+    /// O arquivo em disco foi removido ou renomeado externamente; documento foi forçado a sujo.
+    DeletedOnDisk,
+}
+
 /// Documento gerenciado pelo [`crate::Workspace`].
 #[derive(Debug)]
 pub struct Document {
@@ -133,6 +150,11 @@ pub struct Document {
     syntax_mode: SyntaxMode,
     git_hunks: Option<GitHunkIndex>,
     inline_blame: Option<(u32, GitBlameInfo)>,
+    wal_uuid: [u8; 16],
+    disk_fingerprint: Option<crate::FileFingerprint>,
+    external_conflict: Option<ExternalConflict>,
+    read_only: bool,
+    display_title: Option<CompactString>,
 }
 
 impl Document {
@@ -173,6 +195,104 @@ impl Document {
             syntax_mode: SyntaxMode::Plain,
             git_hunks: None,
             inline_blame: None,
+            wal_uuid: next_wal_uuid(),
+            disk_fingerprint: None,
+            external_conflict: None,
+            read_only: false,
+            display_title: None,
+        }
+    }
+
+    /// Identificador único determinístico deste documento para WAL em rascunhos `[untitled]`.
+    #[inline]
+    pub const fn wal_uuid(&self) -> [u8; 16] {
+        self.wal_uuid
+    }
+
+    /// Sobrescreve o UUID do WAL ao restaurar uma aba sem caminho em disco da sessão.
+    #[inline]
+    pub fn set_wal_uuid(&mut self, uuid: [u8; 16]) {
+        self.wal_uuid = uuid;
+    }
+
+    /// Extrai todas as dobras ativas na camada `6` da [`MarkTree`] (sem conteúdo textual).
+    #[must_use]
+    pub fn extract_layer6_folds(&self) -> Vec<crate::session_types::SessionFoldData> {
+        use koda_text::MARK_FOLD_LAYER_MASK;
+        if (self.marks.layer_mask() & MARK_FOLD_LAYER_MASK) == 0 {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        self.marks.query_overlapping(
+            0..self.buffer.len().saturating_add(1),
+            MARK_FOLD_LAYER_MASK,
+            &mut spans,
+        );
+        let mut out: Vec<crate::session_types::SessionFoldData> = spans
+            .into_iter()
+            .filter(|s| s.start < s.end)
+            .map(|s| {
+                let placeholder = self
+                    .folds
+                    .meta()
+                    .get(&s.id)
+                    .map(|m| m.placeholder.to_string())
+                    .unwrap_or_default();
+                crate::session_types::SessionFoldData {
+                    start: s.start as u64,
+                    end: s.end as u64,
+                    placeholder,
+                }
+            })
+            .collect();
+        out.sort_by_key(|f| (f.start, f.end));
+        out
+    }
+
+    /// Restaura dobras manuais da camada `6` na [`MarkTree`] ignorando faixas fora dos limites
+    /// ou não alinhadas a fronteiras UTF-8 válidas do buffer atual.
+    pub fn restore_layer6_folds(&mut self, folds: &[crate::session_types::SessionFoldData]) {
+        use koda_text::{ByteOffset, FoldOrigin};
+        if folds.is_empty() {
+            return;
+        }
+        let buf_len = self.buffer.len();
+        let inlay_map = self.ephemeral_inlay_map();
+        let mut any_inserted = false;
+        for f in folds {
+            let Ok(start) = usize::try_from(f.start) else {
+                continue;
+            };
+            let Ok(end) = usize::try_from(f.end) else {
+                continue;
+            };
+            if start >= end || end > buf_len {
+                continue;
+            }
+            if !self.buffer.is_char_boundary(ByteOffset(start))
+                || !self.buffer.is_char_boundary(ByteOffset(end))
+            {
+                continue;
+            }
+            let placeholder: &str = if f.placeholder.is_empty() {
+                koda_text::DEFAULT_FOLD_PLACEHOLDER
+            } else {
+                &f.placeholder
+            };
+            if self.folds.restore_manual_fold(
+                &self.buffer,
+                &mut self.marks,
+                ByteOffset(start)..ByteOffset(end),
+                placeholder,
+                FoldOrigin::User,
+            ) {
+                any_inserted = true;
+            }
+        }
+        if any_inserted {
+            let _ = self
+                .folds
+                .rebuild_snapshot(&self.buffer, &self.marks, &inlay_map);
         }
     }
 
@@ -599,6 +719,12 @@ impl Document {
         self.modified
     }
 
+    /// Alias semântico de [`Self::is_modified`] indicando se há alterações pendentes.
+    #[inline]
+    pub const fn is_dirty(&self) -> bool {
+        self.modified
+    }
+
     /// Estado atual de indexação Tier 2 do documento.
     #[inline]
     pub const fn indexing_state(&self) -> &Tier2IndexingState {
@@ -861,6 +987,17 @@ impl Document {
     /// (`self.revision > saved_rev`), os `ChangeSet`s intermediários são reaplicados
     /// diretamente sobre `G+1`, mantendo no máximo `1` geração pré-save viva no [`History`].
     pub fn apply_save_completed(&mut self, saved_rev: u64, rebound_buffer: Option<TextBuffer>) {
+        self.apply_save_completed_with_fingerprint(saved_rev, rebound_buffer, None);
+    }
+
+    /// Versão estendida de [`Self::apply_save_completed`] que atualiza atomicamente o
+    /// [`crate::FileFingerprint`] em disco, evitando falsos positivos no próprio `Ctrl+S`.
+    pub fn apply_save_completed_with_fingerprint(
+        &mut self,
+        saved_rev: u64,
+        rebound_buffer: Option<TextBuffer>,
+        disk_fingerprint: Option<crate::FileFingerprint>,
+    ) {
         let saved_hist_rev = self
             .pending_saves
             .iter()
@@ -904,19 +1041,36 @@ impl Document {
             }
         }
 
+        if let Some(fp) = disk_fingerprint {
+            self.disk_fingerprint = Some(fp);
+        }
+
         if self.revision == saved_rev {
             self.saved_history_rev = Some(self.history.current_revision());
             self.modified = false;
+            self.external_conflict = None;
             self.history.break_coalesce();
         } else if let Some(from_hrev) = saved_hist_rev {
             self.saved_history_rev = Some(from_hrev);
             self.refresh_modified_from_history();
+            if !self.modified {
+                self.external_conflict = None;
+            }
         }
     }
 
     /// Substitui o conteúdo do documento a partir de um novo [`TextBuffer`]
     /// recarregado do disco, reiniciando o histórico e incrementando `revision` e `lsp_version`.
     pub fn reload_from_buffer(&mut self, buffer: TextBuffer) {
+        self.reload_from_buffer_with_fingerprint(buffer, None);
+    }
+
+    /// Recarrega conteúdo completo (ex.: arquivo grande / Tier 2) registrando novo [`crate::FileFingerprint`].
+    pub fn reload_from_buffer_with_fingerprint(
+        &mut self,
+        buffer: TextBuffer,
+        fingerprint: Option<crate::FileFingerprint>,
+    ) {
         self.line_ending = detect_line_ending(&buffer);
         self.indexing_state = Tier2IndexingState::from_buffer(&buffer);
         self.buffer = buffer;
@@ -935,6 +1089,118 @@ impl Document {
         self.modified = false;
         self.git_hunks = None;
         self.inline_blame = None;
+        self.disk_fingerprint = fingerprint;
+        self.external_conflict = None;
+    }
+
+    /// Aplica recarga incremental via `imara-diff` preservando [`History`], [`MarkTree`],
+    /// seleções e scroll, marcando o estado resultante como sincronizado com o disco.
+    pub fn apply_external_diff_reload(
+        &mut self,
+        changeset: &ChangeSet,
+        selection: &mut SelectionSet,
+        fingerprint: crate::FileFingerprint,
+        new_line_ending: Option<LineEnding>,
+    ) -> Result<BulkApplyResult, EditError> {
+        let result = if !changeset.is_identity() {
+            self.history.break_coalesce();
+            self.apply_bulk_changeset(changeset, selection)?
+        } else {
+            BulkApplyResult {
+                edit_span: None,
+                hunks_applied: 0,
+                revision: None,
+            }
+        };
+        if let Some(le) = new_line_ending {
+            self.line_ending = le;
+        }
+        self.disk_fingerprint = Some(fingerprint);
+        self.external_conflict = None;
+        self.saved_history_rev = Some(self.history.current_revision());
+        self.refresh_modified_from_history();
+        self.history.break_coalesce();
+        Ok(result)
+    }
+
+    /// Último [`crate::FileFingerprint`] conhecido correspondente ao estado em disco.
+    #[inline]
+    pub const fn disk_fingerprint(&self) -> Option<crate::FileFingerprint> {
+        self.disk_fingerprint
+    }
+
+    /// Atualiza o [`crate::FileFingerprint`] conhecido em disco.
+    #[inline]
+    pub fn set_disk_fingerprint(&mut self, fingerprint: Option<crate::FileFingerprint>) {
+        self.disk_fingerprint = fingerprint;
+    }
+
+    /// Estado atual de conflito externo em disco deste documento.
+    #[inline]
+    pub const fn external_conflict(&self) -> Option<ExternalConflict> {
+        self.external_conflict
+    }
+
+    /// Define ou limpa o estado de conflito externo em disco.
+    #[inline]
+    pub fn set_external_conflict(&mut self, conflict: Option<ExternalConflict>) {
+        self.external_conflict = conflict;
+    }
+
+    /// Dispensa o aviso de conflito externo mantendo o conteúdo local (`Keep Local`).
+    ///
+    /// Quando havia um `disk_fingerprint` associado a `ModifiedOnDisk`, promove-o para o
+    /// baseline conhecido evitando novos alertas para a mesma revisão em disco.
+    pub fn clear_external_conflict(&mut self) {
+        if let Some(ExternalConflict::ModifiedOnDisk {
+            disk_fingerprint: Some(fp),
+        }) = self.external_conflict
+        {
+            self.disk_fingerprint = Some(fp);
+        }
+        self.external_conflict = None;
+    }
+
+    /// Marca remoção externa em disco (`ExternalConflict::DeletedOnDisk`) e força `is_dirty = true`.
+    pub fn mark_deleted_on_disk(&mut self) {
+        self.external_conflict = Some(ExternalConflict::DeletedOnDisk);
+        self.saved_history_rev = None;
+        self.modified = true;
+    }
+
+    /// Indica se este documento está bloqueado para edições (ex.: aba read-only `[Diff: ...]`).
+    #[inline]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Define se este documento opera em modo somente-leitura.
+    #[inline]
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    /// Título explícito opcional exibido quando o buffer não possui caminho em disco.
+    #[inline]
+    pub fn display_title(&self) -> Option<&str> {
+        self.display_title.as_deref()
+    }
+
+    /// Define um título explícito para buffers virtuais (`[Diff: ...]`, `[stdin]`).
+    #[inline]
+    pub fn set_display_title(&mut self, title: Option<CompactString>) {
+        self.display_title = title;
+    }
+
+    /// Indica se o documento é elegível para diff incremental Tier 1 via `imara-diff`
+    /// (`<= 4 MiB` total e maior linha `<= 32 KiB`, fora de Tier 2).
+    #[inline]
+    #[must_use]
+    pub fn is_tier1_diff_eligible(&self) -> bool {
+        let s = self.buffer.summary();
+        !self.buffer.is_tier2()
+            && s.bytes <= TIER1_EXTERNAL_DIFF_MAX_BYTES
+            && (s.longest_row_bytes as usize) <= TIER1_EXTERNAL_DIFF_MAX_LINE_BYTES
     }
 
     /// Aplica um [`ChangeSet`] em lote (`Replace All`) em passagem única atômica
@@ -1041,7 +1307,9 @@ impl Document {
     pub fn display_name_cow(&self) -> std::borrow::Cow<'_, str> {
         match self.path.as_deref().and_then(Path::file_name) {
             Some(name) => name.to_string_lossy(),
-            None => std::borrow::Cow::Borrowed("[untitled]"),
+            None => {
+                std::borrow::Cow::Borrowed(self.display_title.as_deref().unwrap_or("[untitled]"))
+            }
         }
     }
 
@@ -1208,6 +1476,40 @@ fn detect_line_ending(buffer: &TextBuffer) -> LineEnding {
     }
 
     LineEnding::Lf
+}
+
+fn next_wal_uuid() -> [u8; 16] {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static WAL_UUID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let seq = WAL_UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let pid = u64::from(std::process::id());
+
+    let mut a = nanos ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut b = (pid << 32) ^ seq ^ 0xBF58_476D_1CE4_E5B9;
+    a = splitmix64(a);
+    b = splitmix64(b);
+
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&a.to_le_bytes());
+    out[8..].copy_from_slice(&b.to_le_bytes());
+    // Marca variante RFC 4122 v4-like em bits de versão/variante sem ambiguidade.
+    out[6] = (out[6] & 0x0F) | 0x40;
+    out[8] = (out[8] & 0x3F) | 0x80;
+    out
+}
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
 #[cfg(test)]

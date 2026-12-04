@@ -6,7 +6,9 @@
 //! - [`io_worker`]: abertura/reload/save em streaming e notificações *push* do `BackgroundIndexer`.
 //! - [`watcher_worker`]: `notify 9.0.0` no diretório pai com debounce explícito.
 
+mod external_diff_worker;
 mod file_tree_worker;
+pub(crate) use crate::fingerprint;
 mod format_worker;
 #[cfg(feature = "git")]
 mod git_worker;
@@ -19,18 +21,21 @@ mod pool;
 mod protocol;
 mod search_worker;
 mod spill_worker;
+mod stdin_worker;
 #[cfg(feature = "syntax")]
 mod syntax_worker;
 mod wal;
 mod watcher_worker;
 mod workspace_edit_worker;
+mod workspace_replace;
+mod workspace_search;
 
 pub use plugin_worker::RegisteredPlugin;
 pub use pool::WorkerHub;
 pub use protocol::{WorkerEvent, WorkerJob};
 pub use wal::{
     FileIntegrityAnchor, OsWalKeyStore, WalEngine, WalKeyStore, WalRecoveryOutcome,
-    default_wal_dir, recover_wal_from_file, wal_file_path_for,
+    default_wal_dir, recover_wal_from_file, wal_file_path_for, wal_file_path_for_uuid,
 };
 pub use watcher_worker::should_ignore_watch_path;
 use watcher_worker::{SelfSaveMap, record_self_save};
@@ -59,6 +64,7 @@ use syntax_worker::SyntaxJob;
 use wal::WalJob;
 use watcher_worker::WatcherCmd;
 use workspace_edit_worker::WorkspaceEditJob;
+use workspace_search::WorkspaceSearchJob;
 
 impl WorkerHub {
     /// Submete um [`WorkerJob`] para execução fora da thread principal.
@@ -110,6 +116,15 @@ impl WorkerHub {
             }
             WorkerJob::CancelSearch { generation } => {
                 self.active_search_gen.store(generation, Ordering::Relaxed);
+            }
+            WorkerJob::StartWorkspaceSearch(req) => {
+                self.active_ws_search_gen
+                    .store(req.search_gen, Ordering::Release);
+                self.send_workspace_search(WorkspaceSearchJob::Search(req));
+            }
+            WorkerJob::CancelWorkspaceSearch { search_gen } => {
+                self.active_ws_search_gen
+                    .store(search_gen, Ordering::Release);
             }
             WorkerJob::StartReplaceAll {
                 generation,
@@ -279,6 +294,9 @@ impl WorkerHub {
             WorkerJob::AbortWorkspaceEdit { tx_id } => {
                 self.send_ws_edit(WorkspaceEditJob::Abort { tx_id }, false);
             }
+            WorkerJob::ApplyWorkspaceReplace(req) => {
+                self.send_ws_edit(WorkspaceEditJob::ApplyWorkspaceReplace(req), true);
+            }
             #[cfg(feature = "syntax")]
             WorkerJob::RegisterSyntaxLanguages { languages } => {
                 if let Ok(mut syn) = self.syntax_slot.lock() {
@@ -420,7 +438,8 @@ impl WorkerHub {
             | WorkerJob::WalAppend { .. }
             | WorkerJob::WalDocumentSaved { .. }
             | WorkerJob::WalDocumentClosed { .. }
-            | WorkerJob::WalRecoverDocument { .. } => self.submit_wal(job),
+            | WorkerJob::WalRecoverDocument { .. }
+            | WorkerJob::WalRecoverUntitled { .. } => self.submit_wal(job),
             #[cfg(test)]
             WorkerJob::WalFlushNow(ack) => self.send_wal(WalJob::FlushNow(ack), false),
             other => {
@@ -738,11 +757,13 @@ impl WorkerHub {
             WorkerJob::WalAppend {
                 doc_id,
                 path,
+                wal_uuid,
                 changeset,
             } => self.send_wal(
                 WalJob::Append {
                     doc_id,
                     path,
+                    wal_uuid,
                     changeset,
                 },
                 true,
@@ -755,6 +776,9 @@ impl WorkerHub {
             }
             WorkerJob::WalRecoverDocument { doc_id, path } => {
                 self.send_wal(WalJob::RecoverDocument { doc_id, path }, true);
+            }
+            WorkerJob::WalRecoverUntitled { doc_id, wal_uuid } => {
+                self.send_wal(WalJob::RecoverUntitled { doc_id, wal_uuid }, true);
             }
             _ => {}
         }
@@ -883,7 +907,9 @@ mod tests {
 
         pool.submit(WorkerJob::OpenFile { path: path.clone() });
         let mut buf = wait_for_event(&pool, Duration::from_secs(5), |ev| match ev {
-            WorkerEvent::FileLoaded { path: p, buffer } if p == path => Some(buffer),
+            WorkerEvent::FileLoaded {
+                path: p, buffer, ..
+            } if p == path => Some(buffer),
             _ => None,
         })
         .expect("FileLoaded");
@@ -936,7 +962,9 @@ mod tests {
         pool.submit(WorkerJob::OpenFile { path: path.clone() });
 
         let buf = wait_for_event(&pool, Duration::from_secs(5), |ev| match ev {
-            WorkerEvent::FileLoaded { path: p, buffer } if p == path => Some(buffer),
+            WorkerEvent::FileLoaded {
+                path: p, buffer, ..
+            } if p == path => Some(buffer),
             _ => None,
         })
         .expect("FileLoaded");

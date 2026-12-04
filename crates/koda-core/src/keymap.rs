@@ -62,6 +62,8 @@ pub enum FocusTarget {
     Editor,
     /// Barra lateral do Explorador de Arquivos virtualizado (`SidebarDock`).
     Sidebar,
+    /// Painel de busca e substituição global no workspace (`Ctrl+Shift+F` / `Ctrl+Shift+H`).
+    WorkspaceSearch,
     /// Barra de status.
     StatusBar,
     /// Sobreposição / diálogo / paleta.
@@ -102,10 +104,11 @@ impl FocusTarget {
         match self {
             Self::Editor => 0,
             Self::Sidebar => 1,
-            Self::StatusBar => 2,
-            Self::Overlay => 3,
-            Self::Terminal(_) => 4,
-            Self::TerminalCopyMode(_) => 5,
+            Self::WorkspaceSearch => 2,
+            Self::StatusBar => 3,
+            Self::Overlay => 4,
+            Self::Terminal(_) => 5,
+            Self::TerminalCopyMode(_) => 6,
         }
     }
 }
@@ -584,7 +587,10 @@ impl KeyResolver {
             ContextMatcher::always().require_flags(ContextFlags::HAS_SELECTION),
             Action::CollapseCursors,
         );
+        r.bind(KeyStroke::char('o', ctrl), Action::OpenFile);
         r.bind(KeyStroke::char('s', ctrl), Action::Save);
+        r.bind(KeyStroke::char('s', ctrl_shift), Action::SaveAs);
+        r.bind(KeyStroke::char('q', ctrl), Action::QuitRequested);
         r.bind(KeyStroke::char('c', ctrl), Action::Copy);
         r.bind(KeyStroke::char('x', ctrl), Action::Cut);
         r.bind(KeyStroke::char('v', ctrl), Action::Paste);
@@ -600,12 +606,28 @@ impl KeyResolver {
         // Overlays, Busca e Word Wrap (Etapa 3.2)
         r.bind(KeyStroke::char('f', ctrl), Action::OpenFind);
         r.bind(
+            KeyStroke::char('f', ctrl_shift),
+            Action::OpenWorkspaceSearch,
+        );
+        r.bind(
             KeyStroke::char('f', Modifiers::SHIFT | Modifiers::ALT),
             Action::FormatDocument,
         );
         r.bind(KeyStroke::char('h', ctrl), Action::OpenReplace);
+        r.bind(
+            KeyStroke::char('h', ctrl_shift),
+            Action::OpenWorkspaceReplace,
+        );
         r.bind(KeyStroke::named(NamedKey::F(3), none), Action::FindNext);
         r.bind(KeyStroke::named(NamedKey::F(3), shift), Action::FindPrev);
+        r.bind(
+            KeyStroke::named(NamedKey::F(4), none),
+            Action::WorkspaceSearchNext,
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(4), shift),
+            Action::WorkspaceSearchPrev,
+        );
         r.bind(KeyStroke::char('p', ctrl), Action::OpenQuickOpen);
         r.bind(KeyStroke::char('p', ctrl_shift), Action::OpenCommandPalette);
         r.bind(
@@ -1174,6 +1196,9 @@ pub fn parse_context_matcher(raw: &str) -> Option<ContextMatcher> {
         match name.as_str() {
             "editor" if !negated => matcher = matcher.in_focus(FocusTarget::Editor),
             "sidebar" if !negated => matcher = matcher.in_focus(FocusTarget::Sidebar),
+            "workspace_search" if !negated => {
+                matcher = matcher.in_focus(FocusTarget::WorkspaceSearch)
+            }
             "overlay" if !negated => matcher = matcher.in_focus(FocusTarget::Overlay),
             "status_bar" if !negated => matcher = matcher.in_focus(FocusTarget::StatusBar),
             "terminal" if !negated => {
@@ -1331,7 +1356,7 @@ mod tests {
             KeyResolution::Action(Action::InsertText(CompactString::const_new("á")))
         );
         assert_eq!(
-            resolver.resolve(KeyStroke::char('q', ctrl), Some("\x11"), ctx),
+            resolver.resolve(KeyStroke::char('u', ctrl), Some("\x15"), ctx),
             KeyResolution::Ignored
         );
 

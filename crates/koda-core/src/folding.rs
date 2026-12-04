@@ -472,6 +472,18 @@ impl DocumentFoldState {
         Ok(())
     }
 
+    /// Insere diretamente uma dobra restaurada de sessão na camada `6` da `MarkTree`.
+    pub(crate) fn restore_manual_fold(
+        &mut self,
+        buffer: &TextBuffer,
+        marks: &mut MarkTree,
+        range: core::ops::Range<ByteOffset>,
+        placeholder: &str,
+        origin: FoldOrigin,
+    ) -> bool {
+        insert_fold(marks, &mut self.meta, buffer, range, placeholder, origin).is_ok()
+    }
+
     /// Alterna o estado de dobra na linha `row` (ou na região dobrável mais interna
     /// que envolve `row` caso nenhuma dobra comece diretamente em `row`).
     pub fn toggle_fold_at_row(

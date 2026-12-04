@@ -9,6 +9,7 @@
 
 pub mod metrics;
 pub mod overlays;
+pub mod search_panel;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tabs;
@@ -18,16 +19,23 @@ pub use metrics::{
     STATUS_BAR_PADDING_X_PX,
 };
 pub use overlays::{
-    FindOverlayGeometry, PickerOverlayGeometry, compute_card_bounds, compute_completion_bounds,
-    compute_find_overlay_geometry, compute_picker_overlay_geometry, compute_rename_bounds,
+    DirtyConfirmOverlayGeometry, FindOverlayGeometry, PathPickerOverlayGeometry,
+    PickerOverlayGeometry, compute_card_bounds, compute_completion_bounds,
+    compute_dirty_confirm_overlay_geometry, compute_find_overlay_geometry,
+    compute_path_picker_overlay_geometry, compute_picker_overlay_geometry, compute_rename_bounds,
+};
+pub use search_panel::{
+    SearchRowGeometry, WorkspaceSearchChromeGeometry, compute_search_row_geometry,
+    compute_workspace_search_chrome,
 };
 pub use sidebar::{
     SidebarChromeGeometry, SidebarRowGeometry, compute_sidebar_chrome, compute_sidebar_row_geometry,
 };
 pub use status_bar::{format_status_bar_left, format_status_bar_right, format_status_bar_segments};
 pub use tabs::{
-    GutterSlots, TabSlotGeometry, compute_gutter_slots, compute_pane_sub_rects, compute_tab_slot,
-    intersect_rect, split_bottom_dock_rects, split_pane_tab_bar_rect,
+    ConflictBannerGeometry, GutterSlots, TabSlotGeometry, compute_conflict_banner_geometry,
+    compute_gutter_slots, compute_pane_sub_rects, compute_tab_slot, intersect_rect,
+    split_bottom_dock_rects, split_pane_conflict_banner_rect, split_pane_tab_bar_rect,
     split_workspace_and_status_rects,
 };
 

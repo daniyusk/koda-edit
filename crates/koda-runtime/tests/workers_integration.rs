@@ -76,7 +76,7 @@ fn worker_pool_opens_saves_atomically_and_watches_parent_dir_through_atomic_rena
         path: file_path.clone(),
     });
     let loaded_buf = wait_for_event(&pool, Duration::from_secs(3), |ev| match ev {
-        WorkerEvent::FileLoaded { path, buffer } if path == file_path => Some(buffer),
+        WorkerEvent::FileLoaded { path, buffer, .. } if path == file_path => Some(buffer),
         _ => None,
     })
     .expect("FileLoaded event");

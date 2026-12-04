@@ -343,16 +343,32 @@ pub enum Action {
     },
 
     // --- Workspace e Clipboard ---
-    /// Solicita gravação do documento ativo (emite [`crate::CoreEffect::SaveSnapshot`]).
+    /// Solicita gravação do documento ativo (emite [`crate::RuntimeEffect::SaveSnapshot`] ou abre Save As em `[untitled]`).
     Save,
+    /// Solicita escolha de caminho e gravação do documento ativo (`Ctrl+Shift+S`).
+    SaveAs,
+    /// Solicita abertura de um ou mais arquivos via diálogo nativo ou `PathPicker` (`Ctrl+O`).
+    OpenFile,
+    /// Solicita abertura de uma pasta de workspace via diálogo nativo ou `PathPicker`.
+    OpenFolder,
+    /// Abre o seletor de workspaces abertos recentemente (`Open Recent Workspace`).
+    OpenRecentWorkspaces,
+    /// Fixa ou desfixa a aba ativa no painel focado.
+    TogglePinTab,
     /// Divide o painel ativo segundo o [`SplitAxis`] especificado.
     SplitPane(SplitAxis),
+    /// Fecha o painel ativo (`ClosePane`, protegendo abas sujas cujo último view será fechado).
+    ClosePane,
     /// Fecha a view/aba ativa (colapsando o painel BSP se for a última aba de um split).
     CloseView,
     /// Abre uma nova aba vazia no painel ativo (`Ctrl+T`).
     NewTab,
     /// Fecha a aba ativa no painel focado (`Ctrl+W`).
     CloseTab,
+    /// Solicita encerramento da aplicação com confirmação de abas sujas (`Ctrl+Q`).
+    QuitRequested,
+    /// Encerra imediatamente com código de saída `1` (`:cq` — aborto explícito para `--wait`).
+    QuitWithErrorCode,
     /// Alterna para a próxima aba no painel focado (`Ctrl+Tab`).
     NextTab,
     /// Alterna para a aba anterior no painel focado (`Ctrl+Shift+Tab`).
@@ -524,6 +540,32 @@ pub enum Action {
     NextPrompt,
     /// Copia a saída do último comando delimitado por `OSC 133` (`C..D`) para a área de transferência.
     CopyLastCommandOutput,
+
+    // --- Busca e Substituição Global no Workspace (Fase 7 / Pilar 3) ---
+    /// Abre e foca o painel de busca global no workspace (`Ctrl+Shift+F`).
+    OpenWorkspaceSearch,
+    /// Abre e foca o painel de substituição global no workspace (`Ctrl+Shift+H`).
+    OpenWorkspaceReplace,
+    /// Salta para a próxima ocorrência encontrada no workspace (`F4`).
+    WorkspaceSearchNext,
+    /// Salta para a ocorrência anterior encontrada no workspace (`Shift+F4`).
+    WorkspaceSearchPrev,
+    /// Alterna o conteúdo da barra lateral entre Explorador (`Explorer`) e Busca (`Search`).
+    ToggleSidebarMode,
+    /// Move o painel de busca global entre a barra lateral esquerda e o `BottomDock`.
+    ToggleWorkspaceSearchLocation,
+    /// Alterna a exibição do campo de substituição no painel de busca global.
+    WorkspaceSearchToggleReplace,
+    /// Alterna sensibilidade a maiúsculas/minúsculas na busca global.
+    WorkspaceSearchToggleCaseSensitive,
+    /// Alterna modo expressão regular na busca global.
+    WorkspaceSearchToggleRegex,
+    /// Dispara imediatamente a busca global no workspace com os filtros atuais.
+    WorkspaceSearchExecute,
+    /// Executa substituição transacional em massa sobre arquivos/ocorrências marcados.
+    WorkspaceSearchReplaceAll,
+    /// Executa ação do banner não bloqueante de conflito externo (`Reload from Disk` / `Keep Local` / `View Diff`).
+    ResolveExternalConflict(crate::render_frame::ConflictBannerAction),
 
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).

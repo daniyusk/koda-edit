@@ -14,7 +14,8 @@ use crate::arena::{DocumentId, PaneId, TermId, ViewId};
 use crate::cell::ScreenCell;
 use crate::document::{LineEnding, Tier2IndexingState};
 use crate::folding::FoldIndicator;
-use crate::hit_test::OverlayButtonId;
+use crate::hit_test::{OverlayButtonId, WorkspaceSearchButtonId};
+use crate::layout::{BottomDockMode, SidebarMode};
 use crate::lsp::{DiagnosticCounts, DiagnosticSeverity};
 use crate::overlay::PickerKind;
 use crate::terminal::TerminalCursorShape;
@@ -547,6 +548,66 @@ pub struct FileOpPromptFrame {
     pub buttons: Vec<OverlayButtonVisual>,
 }
 
+/// Projeção visual do modal de confirmação de documentos sujos (`OverlayKind::DirtyConfirm`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirtyConfirmOverlayFrame {
+    /// Retângulo externo opaco do modal (usado para oclusão no Pass 2).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do painel.
+    pub bg: Rgba8,
+    /// Cor da borda SDF de destaque.
+    pub border_color: Rgba8,
+    /// Título do modal (`"Unsaved Changes"`).
+    pub title: CompactString,
+    /// Retângulo do título.
+    pub title_rect: Rect,
+    /// Cor do título.
+    pub title_fg: Rgba8,
+    /// Mensagem contextual pré-formatada (armazenada em `String` para reciclagem zero-alloc).
+    pub message: String,
+    /// Retângulo da mensagem.
+    pub message_rect: Rect,
+    /// Cor da mensagem.
+    pub message_fg: Rgba8,
+    /// Botões fixos em ordem (`Save`, `Save All`, `Don't Save`, `Cancel`).
+    pub buttons: [OverlayButtonVisual; 4],
+}
+
+/// Projeção visual do seletor modal headless de arquivos/pastas (`OverlayKind::PathPicker`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathPickerOverlayFrame {
+    /// Retângulo externo opaco do painel modal (usado para oclusão no Pass 2).
+    pub bounds: Rect,
+    /// Cor de fundo opaca do painel.
+    pub bg: Rgba8,
+    /// Cor da borda SDF do painel.
+    pub border_color: Rgba8,
+    /// Título curto (`"Open File"`, `"Open Folder"`, `"Save As"`).
+    pub title: CompactString,
+    /// Retângulo do título no topo do modal.
+    pub title_rect: Rect,
+    /// Cor do título.
+    pub title_fg: Rgba8,
+    /// Campo de caminho editável (`MiniInput`).
+    pub input: MiniInputVisual,
+    /// Contagem/progresso no cabeçalho (reciclado sem realocação).
+    pub status_text: String,
+    /// Retângulo do status no cabeçalho.
+    pub status_rect: Rect,
+    /// Cor do status.
+    pub status_fg: Rgba8,
+    /// Mensagem de erro inline opcional.
+    pub error: Option<CompactString>,
+    /// Retângulo do erro inline.
+    pub error_rect: Option<Rect>,
+    /// Cor do erro inline.
+    pub error_fg: Rgba8,
+    /// Itens visíveis filtrados via `frizbee`, reciclados em `FrameScratch::picker_item_pool`.
+    pub items: Vec<PickerItemVisual>,
+    /// Botões fixos de rodapé (`Hidden`, `Confirm`, `Cancel`).
+    pub buttons: [OverlayButtonVisual; 3],
+}
+
 /// Linha individual visível projetada dentro da [`SidebarFrame`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidebarRowVisual {
@@ -584,10 +645,157 @@ pub struct SidebarRowVisual {
     pub chevron_fg: Rgba8,
 }
 
+/// Botão interativo e `Copy` do painel de busca global no workspace (zero alocações por frame).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkspaceSearchButtonVisual {
+    /// Identificador semântico para roteamento de clique.
+    pub id: WorkspaceSearchButtonId,
+    /// Retângulo do botão.
+    pub rect: Rect,
+    /// Rótulo curto estático (`"Aa"`, `".*"`, `"Rep"`, `"Replace All"`, `"Dock"`, `"×"`, etc.).
+    pub label: &'static str,
+    /// Indica estado ativo/pressionado ou aba atualmente selecionada.
+    pub is_active: bool,
+    /// Cor de fundo do botão.
+    pub bg: Rgba8,
+    /// Cor da borda do botão.
+    pub border_color: Rgba8,
+    /// Cor do texto do botão.
+    pub fg: Rgba8,
+}
+
+/// Linha visível individual (`Copy`, zero alocações) projetada pelo painel de busca global.
+///
+/// Todas as strings (caminhos, snippets de linha e previews de substituição)
+/// referenciam fatias contíguas em [`WorkspaceSearchPanelFrame::text_arena`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkspaceSearchRowVisual {
+    /// Índice na lista achatada [`crate::WorkspaceSearchState::visible_rows`].
+    pub visible_index: usize,
+    /// Retângulo externo da linha.
+    pub rect: Rect,
+    /// Retângulo clicável do checkbox (`[x]` / `[-]` / `[ ]`).
+    pub checkbox_rect: Rect,
+    /// `true` quando representa cabeçalho de arquivo; `false` para linha de ocorrência.
+    pub is_file_header: bool,
+    /// Estado de expansão em cabeçalhos de arquivo (`▸`/`▾`).
+    pub is_expanded: bool,
+    /// Estado marcado (`[x]`) para substituição global.
+    pub is_checked: bool,
+    /// Estado parcial (`[-]`) em cabeçalho com apenas parte das ocorrências marcadas.
+    pub is_indeterminate: bool,
+    /// Linha selecionada no teclado.
+    pub is_selected: bool,
+    /// Linha sob o ponteiro do mouse.
+    pub is_hovered: bool,
+    /// Origem de buffer vivo com edições não salvas (`*`).
+    pub is_dirty: bool,
+    /// Arquivo marcado como `stale` / conflito na última tentativa de replace.
+    pub is_stale: bool,
+    /// Número 1-based da linha (em `MatchRow`) ou contagem de matches (em `FileHeader`).
+    pub line_or_count: u32,
+    /// Intervalo `(offset, len)` em [`WorkspaceSearchPanelFrame::text_arena`] do texto base.
+    pub text_range: (u32, u32),
+    /// Intervalo `(offset, len)` dentro da fatia `text_range` destacando o termo casado.
+    pub highlight_range: (u16, u16),
+    /// Intervalo `(offset, len)` em [`WorkspaceSearchPanelFrame::text_arena`] com preview inline de substituição.
+    pub replace_range: (u32, u32),
+    /// Fundo opcional (seleção ou hover).
+    pub bg: Option<Rgba8>,
+    /// Cor principal do texto.
+    pub fg: Rgba8,
+    /// Cor de destaque do trecho casado ou contagem.
+    pub match_fg: Rgba8,
+    /// Cor de realce de adição/preview da substituição.
+    pub replace_fg: Rgba8,
+    /// Cor secundária para prefixos `Ln:` / caminhos esmaecidos / bordas de checkbox.
+    pub dim_fg: Rgba8,
+}
+
+/// Quadro visual completo reciclável do painel de busca e substituição global (`Pilar 3`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceSearchPanelFrame {
+    /// Retângulo externo total ocupado pelo painel (sidebar ou `BottomDock`).
+    pub bounds: Rect,
+    /// Retângulo do cabeçalho superior.
+    pub header_rect: Rect,
+    /// Retângulo útil rolável da lista virtualizada de resultados.
+    pub list_rect: Rect,
+    /// Retângulo da faixa compacta de status/resumo.
+    pub status_rect: Rect,
+    /// Caixas `MiniInputVisual` recicladas: `[0]=Query, [1]=Replace, [2]=Include, [3]=Exclude`.
+    pub inputs: [MiniInputVisual; 4],
+    /// Máscara de visibilidade por índice em [`Self::inputs`].
+    pub visible_inputs: [bool; 4],
+    /// Botões visuais `Copy` com capacidades recicladas no `FrameScratch`.
+    pub buttons: Vec<WorkspaceSearchButtonVisual>,
+    /// Arena UTF-8 contígua reciclável contendo todas as strings das linhas visíveis.
+    pub text_arena: String,
+    /// Texto de resumo/erro reciclado sem realocações.
+    pub status_text: String,
+    /// Linhas visíveis recortadas `visible_rows[first_vis..last_vis]`.
+    pub rows: Vec<WorkspaceSearchRowVisual>,
+    /// Scrollbar vertical opcional quando o conteúdo excede `list_rect.height`.
+    pub scrollbar_v: Option<ScrollbarVisual>,
+    /// Cor de fundo do painel.
+    pub background: Rgba8,
+    /// Cor de bordas/divisores internos.
+    pub divider_color: Rgba8,
+    /// Cor padrão do texto de cabeçalho.
+    pub header_fg: Rgba8,
+    /// Cor do texto de resumo (ou vermelho em erro de regex).
+    pub status_fg: Rgba8,
+    /// Cor de destaque de match.
+    pub match_fg: Rgba8,
+    /// Cor de destaque de fundo de match.
+    pub match_bg: Rgba8,
+    /// Cor do preview de substituição inline.
+    pub replace_fg: Rgba8,
+    /// Cor de realce de foco ativo.
+    pub accent_color: Rgba8,
+    /// Cor de erro semântico.
+    pub error_fg: Rgba8,
+    /// `true` quando `FocusTarget::WorkspaceSearch` detém foco de teclado.
+    pub is_focused: bool,
+}
+
+impl WorkspaceSearchPanelFrame {
+    /// Retorna a fatia base de texto de uma linha visual a partir de [`Self::text_arena`].
+    #[inline]
+    #[must_use]
+    pub fn row_text(&self, row: &WorkspaceSearchRowVisual) -> &str {
+        let start = row.text_range.0 as usize;
+        let end = start
+            .saturating_add(row.text_range.1 as usize)
+            .min(self.text_arena.len());
+        self.text_arena.get(start..end).unwrap_or("")
+    }
+
+    /// Retorna a fatia formatada de preview de substituição inline, se houver.
+    #[inline]
+    #[must_use]
+    pub fn row_replace_preview(&self, row: &WorkspaceSearchRowVisual) -> &str {
+        if row.replace_range.1 == 0 {
+            return "";
+        }
+        let start = row.replace_range.0 as usize;
+        let end = start
+            .saturating_add(row.replace_range.1 as usize)
+            .min(self.text_arena.len());
+        self.text_arena.get(start..end).unwrap_or("")
+    }
+}
+
 /// Quadro visual do Explorador de Arquivos Virtualizado (`SidebarDock`), projetado nos
 /// mesmos 2 draw calls GPU (`QuadInstance` 32 B + `GlyphInstance` 32 B) com `clip_rect` estrito.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidebarFrame {
+    /// Conteúdo atualmente projetado na barra lateral (`Explorer` ou `Search`).
+    pub mode: SidebarMode,
+    /// Abas clicáveis do cabeçalho da barra lateral (`[Files, Search]`).
+    pub mode_tabs: [Option<WorkspaceSearchButtonVisual>; 2],
+    /// Conteúdo completo do painel de busca global quando `mode == SidebarMode::Search`.
+    pub search_panel: Option<WorkspaceSearchPanelFrame>,
     /// Retângulo total da barra lateral.
     pub bounds: Rect,
     /// Retângulo do cabeçalho superior (nome do workspace).
@@ -635,6 +843,10 @@ pub enum OverlayFrame {
     Rename(RenameOverlayFrame),
     /// Prompt modal de operações de arquivo do explorador (`Create` / `Rename` / `Delete`).
     FileOpPrompt(FileOpPromptFrame),
+    /// Confirmação determinística para fechamento de documentos sujos (`PendingCloseQueue`).
+    DirtyConfirm(DirtyConfirmOverlayFrame),
+    /// Seletor headless de arquivos e diretórios (`PathPicker`).
+    PathPicker(PathPickerOverlayFrame),
 }
 
 impl OverlayFrame {
@@ -649,6 +861,8 @@ impl OverlayFrame {
             Self::SignatureHelp(s) => s.bounds,
             Self::Rename(r) => r.bounds,
             Self::FileOpPrompt(fp) => fp.bounds,
+            Self::DirtyConfirm(dc) => dc.bounds,
+            Self::PathPicker(pp) => pp.bounds,
         }
     }
 }
@@ -698,8 +912,74 @@ pub struct PaneRenderFrame {
     pub cursors: Vec<CursorVisual>,
     /// Composição IME ativa neste painel, quando presente.
     pub ime_preedit: Option<ImePreeditVisual>,
+    /// Banner não bloqueante de conflito externo em disco no topo do painel, quando ativo.
+    pub conflict_banner: Option<PaneConflictBannerFrame>,
     /// Barra de rolagem vertical do painel, quando habilitada.
     pub scrollbar_v: Option<ScrollbarVisual>,
+}
+
+/// Ação de botão no banner não bloqueante de conflito externo em disco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConflictBannerAction {
+    /// Recarregar conteúdo do disco via `ChangeSet` reversível no topo do `History`.
+    ReloadFromDisk,
+    /// Manter alterações locais e dispensar o aviso.
+    KeepLocal,
+    /// Abrir aba somente-leitura com diff unificado `imara-diff`.
+    ViewDiff,
+}
+
+impl ConflictBannerAction {
+    /// Rótulo curto exibido no botão do banner.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReloadFromDisk => "Reload from Disk",
+            Self::KeepLocal => "Keep Local",
+            Self::ViewDiff => "View Diff",
+        }
+    }
+}
+
+/// Botão clicável dentro de [`PaneConflictBannerFrame`] (sem alocações na heap).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConflictBannerButtonVisual {
+    /// Ação executada ao clicar neste botão.
+    pub action: ConflictBannerAction,
+    /// Retângulo delimitador do botão em pixels/células.
+    pub rect: Rect,
+    /// Texto curto do botão.
+    pub label: &'static str,
+    /// Cor de fundo do botão.
+    pub bg: Rgba8,
+    /// Cor da borda do botão.
+    pub border_color: Rgba8,
+    /// Cor do texto do botão.
+    pub fg: Rgba8,
+}
+
+/// Banner não bloqueante no topo do `Pane` para resolução de conflito externo em disco.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneConflictBannerFrame {
+    /// Documento associado ao banner.
+    pub doc_id: DocumentId,
+    /// Retângulo completo da barra de aviso.
+    pub bounds: Rect,
+    /// Retângulo da mensagem informativa à esquerda.
+    pub message_rect: Rect,
+    /// Texto curto descritivo estático (zero alocações).
+    pub message: &'static str,
+    /// Cor de fundo da faixa de aviso.
+    pub bg: Rgba8,
+    /// Cor da borda inferior separadora.
+    pub border_color: Rgba8,
+    /// Cor do texto da mensagem.
+    pub fg: Rgba8,
+    /// Botões visíveis à direita (`0..button_count as usize`).
+    pub buttons: [ConflictBannerButtonVisual; 3],
+    /// Quantidade de botões ativos em `buttons` (`1..=3`).
+    pub button_count: u8,
 }
 
 /// Quadro semântico da barra de status na base do viewport.
@@ -799,14 +1079,20 @@ pub struct TermPaneRenderFrame {
 /// Quadro visual completo do painel inferior ortogonal (`BottomDock`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BottomDockFrame {
+    /// Modo de conteúdo exibido no dock inferior (`Terminal` ou `Search`).
+    pub mode: BottomDockMode,
+    /// Abas alternadoras de modo (`[Terminal, Search]`) no cabeçalho/barra do dock.
+    pub mode_tabs: [Option<WorkspaceSearchButtonVisual>; 2],
     /// Retângulo total ocupado pelo dock.
     pub bounds: Rect,
     /// Retângulo do divisor horizontal acima do dock.
     pub divider_rect: Rect,
     /// Barra de abas dos terminais do dock.
     pub tab_bar: TabBarFrame,
-    /// Conteúdo do terminal ativo no dock.
-    pub terminal: TermPaneRenderFrame,
+    /// Conteúdo do terminal ativo no dock quando `mode == BottomDockMode::Terminal`.
+    pub terminal: Option<TermPaneRenderFrame>,
+    /// Conteúdo completo da busca global quando `mode == BottomDockMode::Search`.
+    pub search_panel: Option<WorkspaceSearchPanelFrame>,
 }
 
 /// Quadro completo e independente de GPU produzido por [`crate::EditorCore::build_render_frame`].

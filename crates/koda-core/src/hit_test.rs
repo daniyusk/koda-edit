@@ -9,9 +9,10 @@ use core::ops::Range;
 
 use koda_text::{ByteOffset, TextMeasurer, VisualSpanKind};
 
-use crate::arena::{BspNodeId, PaneId, TermId, ViewId};
+use crate::arena::{BspNodeId, DocumentId, PaneId, TermId, ViewId};
 use crate::overlay::FindField;
 use crate::render_frame::Rect;
+use crate::search_panel::SearchPanelField;
 use crate::workspace::SplitAxis;
 
 /// Intervalo máximo em milissegundos entre cliques consecutivos para compor
@@ -46,6 +47,43 @@ pub enum OverlayButtonId {
     FileOpConfirm,
     /// Cancelar operação de arquivo no prompt.
     FileOpCancel,
+    /// Salvar o documento sujo atual no modal `DirtyConfirm`.
+    DirtyConfirmSave,
+    /// Salvar o documento atual e todos os demais sujos na fila `DirtyConfirm`.
+    DirtyConfirmSaveAll,
+    /// Descartar alterações não salvas do documento atual em `DirtyConfirm`.
+    DirtyConfirmDontSave,
+    /// Cancelar o fechamento em `DirtyConfirm`.
+    DirtyConfirmCancel,
+    /// Alternar exibição de arquivos ocultos no `PathPicker`.
+    PathPickerToggleHidden,
+    /// Confirmar o caminho/seleção atual no `PathPicker`.
+    PathPickerConfirm,
+    /// Cancelar o `PathPicker`.
+    PathPickerCancel,
+}
+
+/// Identificador de botão ou aba interativa dentro do painel de busca global (`Pilar 3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkspaceSearchButtonId {
+    /// Alternar modo Explorador de Arquivos (`Explorer`) na sidebar.
+    SwitchToExplorer,
+    /// Alternar modo Busca Global (`Search`) na sidebar ou dock inferior.
+    SwitchToSearch,
+    /// Alternar modo Terminal Integrado (`Terminal`) no `BottomDock`.
+    SwitchToTerminal,
+    /// Alternar acoplamento entre barra lateral esquerda e `BottomDock`.
+    ToggleLocation,
+    /// Fechar ou ocultar o painel de busca global.
+    Close,
+    /// Exibir ou ocultar campo e preview inline de substituição.
+    ToggleReplace,
+    /// Alternar sensibilidade a maiúsculas/minúsculas (`Aa`).
+    CaseSensitive,
+    /// Alternar busca por expressão regular (`.*`).
+    Regex,
+    /// Executar `Replace All in Workspace` transacional nos itens marcados.
+    ReplaceAll,
 }
 
 /// Alvo lógico resolvido por [`HitLayout::hit_test`] em ordem reversa de Z-order.
@@ -67,6 +105,13 @@ pub enum HitTarget {
     },
     /// Item da lista do Picker (índice absoluto em `PickerState::items`).
     PickerItem(usize),
+    /// Campo de caminho editável do `PathPicker`.
+    PathPickerInput {
+        /// Retângulo interno de texto do campo.
+        text_rect: Rect,
+    },
+    /// Item da lista do `PathPicker` (índice absoluto em `PathPickerState::picker.items`).
+    PathPickerItem(usize),
     /// Item da lista do popup de Autocomplete LSP (índice absoluto em `CompletionSession::filtered`).
     CompletionItem(usize),
     /// Campo de entrada do prompt inline de Rename (`F2`).
@@ -113,6 +158,38 @@ pub enum HitTarget {
         node_id: u32,
         /// `true` quando o clique incidiu diretamente sobre a região do chevron `▸`/`▾`.
         is_chevron: bool,
+    },
+    /// Campo livre na barra de abas ou conteúdo do painel de busca global.
+    WorkspaceSearchArea,
+    /// Caixa editável (`Query` / `Replace` / `Include` / `Exclude`) do painel de busca global.
+    WorkspaceSearchInput {
+        /// Sub-campo clicado.
+        field: SearchPanelField,
+        /// Retângulo interno de texto do campo.
+        text_rect: Rect,
+    },
+    /// Botão ou aba interativa do painel de busca global (`Sidebar` ou `BottomDock`).
+    WorkspaceSearchButton(WorkspaceSearchButtonId),
+    /// Linha visível de arquivo ou ocorrência no painel de busca global.
+    WorkspaceSearchRow {
+        /// Índice em `WorkspaceSearchState::visible_rows`.
+        visible_index: usize,
+        /// `true` quando o clique acertou o checkbox `[x]` / `[-]` / `[ ]`.
+        is_checkbox: bool,
+        /// `true` quando o clique acertou o chevron `▸`/`▾` do grupo de arquivo.
+        is_chevron: bool,
+    },
+    /// Thumb da barra de rolagem vertical da lista de busca global.
+    WorkspaceSearchScrollbarThumb {
+        /// Retângulo da trilha completa.
+        track_rect: Rect,
+        /// Retângulo atual do thumb.
+        thumb_rect: Rect,
+    },
+    /// Trilha (fora do thumb) da scrollbar vertical da lista de busca global.
+    WorkspaceSearchScrollbarTrack {
+        /// Retângulo da trilha completa.
+        track_rect: Rect,
     },
     /// Área livre da barra lateral (foca a sidebar sem ativar linha).
     SidebarArea,
@@ -168,6 +245,20 @@ pub enum HitTarget {
     TabBar {
         /// Painel folha dono da barra.
         pane_id: PaneId,
+    },
+    /// Barra de aviso não bloqueante de conflito externo em disco no topo do painel.
+    PaneConflictBanner {
+        /// Painel que exibe o banner.
+        pane_id: PaneId,
+    },
+    /// Botão interativo do banner não bloqueante de conflito externo (`Reload` / `Keep` / `View Diff`).
+    PaneConflictButton {
+        /// Painel clicado.
+        pane_id: PaneId,
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Ação do botão clicado.
+        action: crate::render_frame::ConflictBannerAction,
     },
     /// Divisor entre sub-árvores BSP.
     PaneDivider {
@@ -433,8 +524,10 @@ pub struct HitLayout {
     divider_regions: Vec<HitRegion>,
     scrollbar_regions: Vec<HitRegion>,
     sidebar_regions: Vec<HitRegion>,
+    search_panel_regions: Vec<HitRegion>,
     terminal_regions: Vec<HitRegion>,
     sidebar_bounds: Option<Rect>,
+    bottom_dock_bounds: Option<Rect>,
     pane_rows: Vec<HitPaneRows>,
     pane_rows_pool: Vec<HitPaneRows>,
     row_pool: Vec<HitRow>,
@@ -449,8 +542,10 @@ impl HitLayout {
         self.divider_regions.clear();
         self.scrollbar_regions.clear();
         self.sidebar_regions.clear();
+        self.search_panel_regions.clear();
         self.terminal_regions.clear();
         self.sidebar_bounds = None;
+        self.bottom_dock_bounds = None;
         while let Some(mut pane) = self.pane_rows.pop() {
             pane.text_buf.clear();
             while let Some(mut row) = pane.rows.pop() {
@@ -523,6 +618,45 @@ impl HitLayout {
     #[must_use]
     pub const fn sidebar_bounds(&self) -> Option<Rect> {
         self.sidebar_bounds
+    }
+
+    /// Registra o retângulo externo atual do `BottomDock` (para roteamento de scroll/hover).
+    #[inline]
+    pub fn set_bottom_dock_bounds(&mut self, rect: Option<Rect>) {
+        self.bottom_dock_bounds = rect.filter(|r| !r.is_empty());
+    }
+
+    /// Retorna o retângulo externo atual do `BottomDock`, se visível.
+    #[inline]
+    #[must_use]
+    pub const fn bottom_dock_bounds(&self) -> Option<Rect> {
+        self.bottom_dock_bounds
+    }
+
+    /// Registra uma região interativa do painel de busca global (`Sidebar` ou `BottomDock`).
+    pub fn push_search_panel(&mut self, rect: Rect, target: HitTarget) {
+        if !rect.is_empty() {
+            self.search_panel_regions.push(HitRegion { rect, target });
+        }
+    }
+
+    /// Registra trilha e thumb da scrollbar vertical da lista de busca global.
+    pub fn push_search_scrollbar(&mut self, track_rect: Rect, thumb_rect: Rect) {
+        if !track_rect.is_empty() {
+            self.scrollbar_regions.push(HitRegion {
+                rect: track_rect,
+                target: HitTarget::WorkspaceSearchScrollbarTrack { track_rect },
+            });
+        }
+        if !thumb_rect.is_empty() {
+            self.scrollbar_regions.push(HitRegion {
+                rect: thumb_rect,
+                target: HitTarget::WorkspaceSearchScrollbarThumb {
+                    track_rect,
+                    thumb_rect,
+                },
+            });
+        }
     }
 
     /// Registra uma região interativa dentro da barra lateral.
@@ -754,6 +888,14 @@ impl HitLayout {
             return Some(region.target);
         }
         if let Some(region) = self
+            .search_panel_regions
+            .iter()
+            .rev()
+            .find(|r| r.rect.contains(x, y))
+        {
+            return Some(region.target);
+        }
+        if let Some(region) = self
             .terminal_regions
             .iter()
             .rev()
@@ -886,6 +1028,15 @@ pub enum DragState {
     },
     /// Arraste do thumb da scrollbar vertical da barra lateral.
     SidebarScrollbarThumb {
+        /// Retângulo da trilha vertical.
+        track_rect: Rect,
+        /// Altura do thumb no início do arraste.
+        thumb_height: f32,
+        /// Deslocamento vertical entre o clique e o topo do thumb.
+        grab_offset_y: f32,
+    },
+    /// Arraste do thumb da scrollbar vertical do painel de busca global.
+    WorkspaceSearchScrollbarThumb {
         /// Retângulo da trilha vertical.
         track_rect: Rect,
         /// Altura do thumb no início do arraste.

@@ -10,11 +10,13 @@ use compact_str::CompactString;
 #[cfg(feature = "syntax")]
 use koda_core::SyntaxMode;
 use koda_core::{
-    ConfigDiagnostic, DirEntryData, DocumentId, EditorConfig, FormatTrigger, GitBlameInfo,
-    GitHeadInfo, GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding,
-    LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
-    LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerItem, PickerKind, PluginMarkBatch,
-    RecoveryMode, TermId, TermViewportSnapshot, TrustState,
+    ConfigDiagnostic, DirEntryData, DocumentId, EditorConfig, ExternalCheckTarget, FileFingerprint,
+    FormatTrigger, GitBlameInfo, GitHeadInfo, GitHunkIndex, LineEnding, LspContentChange,
+    LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp,
+    LspResponsePayload, LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerDirEntry,
+    PickerItem, PickerKind, PluginMarkBatch, RecoveryMode, SearchFileBatch, TermId,
+    TermViewportSnapshot, TrustState, WorkspaceReplaceReport, WorkspaceReplaceRequest,
+    WorkspaceSearchRequest,
 };
 use koda_plugin::{DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState};
 #[cfg(feature = "syntax")]
@@ -24,6 +26,9 @@ use koda_text::{
 };
 
 use super::plugin_worker::RegisteredPlugin;
+use crate::session_store::{
+    RecentWorkspaceEntry, SessionLockGuard, SessionRecord, SessionStore, SessionWriteOptions,
+};
 
 /// Trabalho submetido pela thread principal ao [`WorkerHub`](super::WorkerHub).
 #[derive(Debug)]
@@ -518,6 +523,8 @@ pub enum WorkerJob {
         doc_id: DocumentId,
         /// Caminho base do arquivo em disco (`None` para `[untitled]`).
         path: Option<PathBuf>,
+        /// UUID persistente quando `[untitled]` e `recovery.mode != "off"`.
+        wal_uuid: Option<[u8; 16]>,
         /// Transação aplicada.
         changeset: ChangeSet,
     },
@@ -533,13 +540,114 @@ pub enum WorkerJob {
         /// Documento fechado sem crash.
         doc_id: DocumentId,
     },
-    /// Verifica e recupera eventual WAL pendente ao abrir `path`.
+    /// Recuperação de Crash-Recovery WAL ao abrir `path`.
     WalRecoverDocument {
         /// Documento aberto.
         doc_id: DocumentId,
         /// Caminho do arquivo base em disco.
         path: PathBuf,
     },
+    /// Recuperação de rascunho `[untitled]` persistido na sessão pelo UUID do WAL.
+    WalRecoverUntitled {
+        /// Documento `[untitled]` recém-criado.
+        doc_id: DocumentId,
+        /// UUID determinístico do arquivo WAL.
+        wal_uuid: [u8; 16],
+    },
+    /// Carrega `sessions/<blake3_16hex>.ksess` adquirindo sidecar `.lock` não bloqueante.
+    LoadSession {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Diretório raiz do workspace.
+        workspace_root: PathBuf,
+    },
+    /// Persiste instantâneo `KODASESS v1` em worker I/O quando detentor do lock.
+    SaveSession {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Diretório raiz do workspace.
+        workspace_root: PathBuf,
+        /// Payload binário serializável.
+        record: SessionRecord,
+        /// Opções de privacidade (`persist_search_history`).
+        options: SessionWriteOptions,
+        /// Indica propriedade exclusiva do sidecar `.lock`.
+        session_writer: bool,
+    },
+    /// Registra/promove workspace em `recent_workspaces.toml` sob `recent.lock`.
+    RecordRecentWorkspace {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Diretório raiz do workspace aberto.
+        workspace_root: PathBuf,
+        /// Teto configurável de entradas mantidas.
+        max_entries: usize,
+    },
+    /// Carrega a lista ordenada de workspaces recentes para `PickerKind::RecentWorkspaces`.
+    LoadRecentWorkspaces {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Geração monotônica do picker aberto.
+        generation: u64,
+        /// Sequência monotônica de submissão para impedir sobrescrita fora de ordem entre workers.
+        seq: u64,
+        /// Teto configurável de entradas.
+        max_entries: usize,
+    },
+    /// Remove caminhos inexistentes de `recent_workspaces.toml` em background.
+    PruneRecentWorkspaces {
+        /// Loja configurada de sessão e estado.
+        store: SessionStore,
+        /// Sequência monotônica de submissão.
+        seq: u64,
+        /// Teto configurável após poda.
+        max_entries: usize,
+    },
+    /// Lista entradas imediatas de um diretório para [`koda_core::PathPickerState`].
+    ListDirectoryForPicker {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Diretório alvo da listagem.
+        dir: PathBuf,
+        /// Indica se entradas ocultas devem ser incluídas.
+        show_hidden: bool,
+    },
+    /// Inicia busca paralela híbrida no workspace (`BufferSnapshot` + disco sem `mmap`).
+    StartWorkspaceSearch(Box<WorkspaceSearchRequest>),
+    /// Cancela instantaneamente a busca global ativa via `AtomicU64`.
+    CancelWorkspaceSearch {
+        /// Nova geração canceladora.
+        search_gen: u64,
+    },
+    /// Executa transacionalmente `Replace All in Workspace` (documentos vivos + disco seguro).
+    ApplyWorkspaceReplace(Box<WorkspaceReplaceRequest>),
+    /// Verifica modificações externas em disco comparando [`FileFingerprint`] (`112 B`).
+    CheckExternalModifications {
+        /// Lista de documentos com caminho em disco para checar.
+        targets: Vec<ExternalCheckTarget>,
+    },
+    /// Recarrega explicitamente um arquivo do disco, usando diff incremental se Tier 1.
+    ReloadDocumentWithDiff {
+        /// Documento destino.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
+        /// Snapshot atual quando elegível para diff reversível Tier 1 (`<= 4 MiB`).
+        snapshot: Option<BufferSnapshot>,
+        /// `true` quando disparado explicitamente pelo usuário (`Reload from Disk`).
+        force_reload: bool,
+    },
+    /// Calcula unified diff `imara-diff` entre disco e `local_snapshot` para `View Diff`.
+    ComputeExternalDiff {
+        /// Documento em conflito.
+        doc_id: DocumentId,
+        /// Caminho do arquivo em disco.
+        path: PathBuf,
+        /// Snapshot atual do buffer local em memória.
+        local_snapshot: BufferSnapshot,
+    },
+    /// Inicia drenagem em streaming de `stdin` (FD 0) com promoção Tier 2 cifrada `> 64 MiB`.
+    StartStdinStream,
     /// Descarrega imediatamente o lote pendente do WAL (uso exclusivo em testes).
     #[cfg(test)]
     WalFlushNow(crossbeam_channel::Sender<()>),
@@ -554,6 +662,8 @@ pub enum WorkerEvent {
         path: PathBuf,
         /// Buffer carregado (Tier 1 ou Tier 2).
         buffer: TextBuffer,
+        /// [`FileFingerprint`] (`112 B`) calculado no instante da abertura.
+        fingerprint: Option<FileFingerprint>,
     },
     /// Recarregamento externo concluído com sucesso.
     FileReloaded {
@@ -561,6 +671,10 @@ pub enum WorkerEvent {
         doc_id: DocumentId,
         /// Novo conteúdo carregado do disco.
         buffer: TextBuffer,
+        /// [`FileFingerprint`] (`112 B`) do novo conteúdo em disco.
+        fingerprint: Option<FileFingerprint>,
+        /// `true` quando disparado pelo usuário em documento com alterações locais.
+        force_reload: bool,
     },
     /// Progresso incremental ou conclusão da indexação Tier 2 em background (notificação *push*).
     IndexingUpdated,
@@ -573,6 +687,8 @@ pub enum WorkerEvent {
         /// Nova geração imutável (`G+1`) já 100% indexada em passagem única,
         /// quando o documento usa armazenamento Tier 2 / excede o limiar.
         rebound_buffer: Option<TextBuffer>,
+        /// [`FileFingerprint`] (`112 B`) recalculado imediatamente após gravação.
+        fingerprint: Option<FileFingerprint>,
     },
     /// Alteração externa confirmada após debounce no diretório pai.
     ExternalFileChanged {
@@ -948,6 +1064,139 @@ pub enum WorkerEvent {
         /// Caminho relacionado ao erro.
         path: PathBuf,
         /// Mensagem descritiva do erro.
+        message: String,
+    },
+    /// Falha ao salvar um [`BufferSnapshot`] específico (aborta `PendingCloseQueue` imediatamente).
+    SaveFailed {
+        /// Documento cujo salvamento falhou.
+        doc_id: DocumentId,
+        /// Revisão associada à tentativa que falhou.
+        rev: u64,
+        /// Caminho de destino.
+        path: PathBuf,
+        /// Mensagem descritiva do erro.
+        message: String,
+    },
+    /// Resultado assíncrono de [`WorkerJob::ListDirectoryForPicker`].
+    PickerDirListed {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Diretório listado.
+        dir: PathBuf,
+        /// Entradas ordenadas encontradas em `dir`.
+        entries: Vec<PickerDirEntry>,
+    },
+    /// Falha recuperável ao listar diretório em [`WorkerJob::ListDirectoryForPicker`].
+    PickerDirListFailed {
+        /// Identificador monotônico da requisição.
+        req_id: u64,
+        /// Mensagem legível do erro de E/S.
+        message: CompactString,
+    },
+    /// Recuperação concluída para rascunho `[untitled]` referenciado por `wal_uuid`.
+    WalRecoveredUntitled {
+        /// Documento `[untitled]` criado na sessão.
+        doc_id: DocumentId,
+        /// UUID do arquivo WAL recuperado.
+        wal_uuid: [u8; 16],
+        /// Buffer reconstituído com todas as transações íntegras.
+        buffer: TextBuffer,
+        /// Quantidade de registros aplicados.
+        recovered_records: usize,
+    },
+    /// Conclusão da leitura assíncrona de `sessions/<blake3_16hex>.ksess` + sidecar `.lock`.
+    SessionLoaded {
+        /// Workspace alvo.
+        workspace_root: PathBuf,
+        /// `true` se o sidecar `.lock` exclusivo foi adquirido.
+        session_writer: bool,
+        /// Guard do sidecar mantido em vida durante a sessão primária.
+        lock_guard: Option<SessionLockGuard>,
+        /// Registro deserializado caso íntegro (`None` se ausente/efêmero/corrompido).
+        record: Option<SessionRecord>,
+        /// Aviso não-fatal caso o `.ksess` anterior tenha falhado na verificação `BLAKE3`.
+        error: Option<String>,
+    },
+    /// Lista ordenada de workspaces recentes carregada ou atualizada após poda em background.
+    RecentWorkspacesLoaded {
+        /// Geração do picker (`0` em atualização silenciosa vinda de `PruneRecentWorkspaces`).
+        generation: u64,
+        /// Sequência monotônica do trabalho que originou esta resposta.
+        seq: u64,
+        /// Entradas ordenadas por último acesso descendente.
+        entries: Vec<RecentWorkspaceEntry>,
+    },
+    /// Lote da busca paralela global no workspace (Estágio 1 imediato ou lotes de disco).
+    WorkspaceSearchBatch {
+        /// Geração correspondente.
+        search_gen: u64,
+        /// Grupos de arquivos e matches encontrados neste lote.
+        files: Vec<SearchFileBatch>,
+        /// `true` quando atingiu `max_matches`.
+        truncated: bool,
+    },
+    /// Conclusão da execução de busca global no workspace.
+    WorkspaceSearchFinished {
+        /// Geração correspondente.
+        search_gen: u64,
+        /// `true` quando atingiu `max_matches`.
+        truncated: bool,
+        /// Erro de sintaxe em regex/glob, se houver.
+        regex_error: Option<String>,
+    },
+    /// Relatório final da substituição global no workspace.
+    WorkspaceReplaceFinished(WorkspaceReplaceReport),
+    /// Recarga incremental via `imara-diff` preservando cursores, scroll, `MarkTree` e `History`.
+    ExternalFileDiffReload {
+        /// Documento alvo.
+        doc_id: DocumentId,
+        /// Revisão esperada no instante de captura do snapshot base.
+        expected_revision: u64,
+        /// `ChangeSet` mínimo calculado fora da thread principal.
+        changeset: ChangeSet,
+        /// Novo [`FileFingerprint`] observado em disco.
+        fingerprint: FileFingerprint,
+        /// Terminação de linha detectada na versão do disco.
+        line_ending: Option<LineEnding>,
+        /// `true` quando escolhido explicitamente via `Reload from Disk`.
+        force_clean_on_dirty: bool,
+    },
+    /// Atualiza apenas o [`FileFingerprint`] quando mtime mudou sem alteração textual.
+    ExternalFileFingerprintSynced {
+        /// Documento sincronizado.
+        doc_id: DocumentId,
+        /// Novo [`FileFingerprint`] em disco.
+        fingerprint: FileFingerprint,
+    },
+    /// Modificação externa detectada em documento sujo (`ExternalConflict::ModifiedOnDisk`).
+    ExternalFileConflict {
+        /// Documento afetado.
+        doc_id: DocumentId,
+        /// [`FileFingerprint`] observado no arquivo modificado em disco.
+        fingerprint: Option<FileFingerprint>,
+    },
+    /// Arquivo em disco foi removido ou renomeado externamente (`ExternalConflict::DeletedOnDisk`).
+    ExternalFileDeleted {
+        /// Documento afetado.
+        doc_id: DocumentId,
+    },
+    /// Unified diff gerado via `imara-diff` pronto para abertura em aba somente-leitura.
+    ExternalDiffReady {
+        /// Documento origem em conflito.
+        doc_id: DocumentId,
+        /// Título da aba somente-leitura.
+        title: CompactString,
+        /// Texto formatado em unified diff.
+        diff_text: String,
+    },
+    /// Conclusão do streaming de `stdin` em background (Tier 1 ou Tier 2 `BackingStore` cifrado).
+    StdinLoaded {
+        /// Buffer carregado do stream `stdin`.
+        buffer: TextBuffer,
+    },
+    /// Falha ao ler fluxo `stdin`.
+    StdinFailed {
+        /// Descrição do erro reportado pelo worker.
         message: String,
     },
 }

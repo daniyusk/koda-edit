@@ -133,6 +133,28 @@ impl Default for RecoveryConfig {
     }
 }
 
+/// Configurações de persistência de sessão e histórico recente (`[session]` em `config.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionSettingsConfig {
+    /// Habilita persistência de sessão (`sessions/*.ksess`), histórico recente e WAL (padrão `true`).
+    pub enabled: bool,
+    /// Opt-in explícito de privacidade para persistir termos de busca/substituição em `0x0003 (FIND_HIST)` (padrão `false`).
+    pub persist_search_history: bool,
+    /// Quantidade máxima de projetos mantidos em `recent_workspaces.toml` (`1..=100`, padrão `20`).
+    pub max_recent_workspaces: usize,
+}
+
+impl Default for SessionSettingsConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            persist_search_history: false,
+            max_recent_workspaces: 20,
+        }
+    }
+}
+
 /// Teto padrão em bytes para exportação ao clipboard do SO (`128 MiB`).
 pub const DEFAULT_CLIPBOARD_OS_MAX_BYTES: usize = 128 * 1024 * 1024;
 
@@ -299,6 +321,10 @@ pub struct EditorConfig {
     pub max_search_matches: usize,
     /// Orçamento máximo de materialização em RAM antes de `Replace All` fazer streaming em disco.
     pub replace_all_ram_budget_bytes: usize,
+    /// Tamanho máximo por arquivo em disco varrido na busca global do workspace (padrão `4 MiB`).
+    pub max_workspace_search_file_bytes: usize,
+    /// Teto máximo de ocorrências emitidas na busca global (`20_000` padrão, configurável até `50_000`).
+    pub max_workspace_search_matches: usize,
 
     // --- Tetos de segurança da Fase 4 (ADR-004) ---
     /// Limite máximo de bytes do documento para habilitar sincronização LSP (`didOpen`/`didChange`).
@@ -347,6 +373,10 @@ pub struct EditorConfig {
     // --- Crash-Recovery WAL Opt-in da Fase 7 (ADR-010) ---
     /// Configurações de recuperação após falha (`[recovery]`).
     pub recovery: RecoveryConfig,
+
+    // --- Persistência de Sessão da Fase 7 (ADR-013) ---
+    /// Configurações de sessão e workspaces recentes (`[session]`).
+    pub session: SessionSettingsConfig,
 }
 
 impl Default for EditorConfig {
@@ -372,6 +402,8 @@ impl Default for EditorConfig {
             max_syntax_line_bytes: 20 * 1024,
             max_search_matches: 10_000,
             replace_all_ram_budget_bytes: 32 * 1024 * 1024,
+            max_workspace_search_file_bytes: 4 * 1024 * 1024,
+            max_workspace_search_matches: 20_000,
             max_lsp_bytes: 2 * 1024 * 1024,
             max_lsp_line_bytes: 20 * 1024,
             format_on_save: false,
@@ -389,6 +421,7 @@ impl Default for EditorConfig {
             tui: TuiConfig::default(),
             terminal: TerminalConfig::default(),
             recovery: RecoveryConfig::default(),
+            session: SessionSettingsConfig::default(),
         }
     }
 }
@@ -409,7 +442,9 @@ pub const fn default_config_toml_template() -> &'static str {
         "size = 14.0             # 8.0..=72.0\n\n",
         "[search]\n",
         "max_matches = 10000\n",
-        "replace_all_ram_budget_mb = 32\n\n",
+        "replace_all_ram_budget_mb = 32\n",
+        "max_file_bytes = 4194304       # 4 MiB\n",
+        "max_workspace_matches = 20000  # 100..=50000\n\n",
         "[syntax]\n",
         "max_bytes = 2097152     # 2 MiB\n",
         "max_line_bytes = 20480  # 20 KiB\n\n",
@@ -446,7 +481,11 @@ pub const fn default_config_toml_template() -> &'static str {
         "intercept_keys = [\"Ctrl+`\", \"Ctrl+Shift+C\", \"Ctrl+Shift+V\", \"Ctrl+Shift+Up\", \"Ctrl+Shift+Down\", \"Ctrl+Shift+Space\", \"Ctrl+PageUp\", \"Ctrl+PageDown\"]\n\n",
         "[recovery]\n",
         "mode = \"off\"                  # \"off\" | \"keychain\" | \"local_0600\"\n",
-        "flush_interval_ms = 1500      # 500..=10000\n",
+        "flush_interval_ms = 1500      # 500..=10000\n\n",
+        "[session]\n",
+        "enabled = true                # false disables .ksess, recent_workspaces.toml and WAL\n",
+        "persist_search_history = false\n",
+        "max_recent_workspaces = 20    # 1..=100\n",
     )
 }
 
@@ -570,6 +609,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [recovery]",
+                    &mut diagnostics,
+                ),
+            },
+            "session" => match item.as_table() {
+                Some(table) => parse_session_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [session]",
                     &mut diagnostics,
                 ),
             },
@@ -771,6 +819,40 @@ fn parse_search_section(
                     source,
                     item.span(),
                     "search.replace_all_ram_budget_mb must be an integer",
+                    diagnostics,
+                ),
+            },
+            "max_file_bytes" => match item.as_i64() {
+                Some(v) if (64 * 1024..=64 * 1024 * 1024).contains(&v) => {
+                    cfg.max_workspace_search_file_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "search.max_file_bytes must be between 65536 and 67108864",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "search.max_file_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            "max_workspace_matches" => match item.as_i64() {
+                Some(v) if (100..=50_000).contains(&v) => {
+                    cfg.max_workspace_search_matches = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "search.max_workspace_matches must be between 100 and 50000",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "search.max_workspace_matches must be an integer",
                     diagnostics,
                 ),
             },
@@ -1414,6 +1496,57 @@ fn parse_recovery_section(
     }
 }
 
+fn parse_session_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    for (key, item) in table {
+        match key.name {
+            "enabled" => match item.as_bool() {
+                Some(b) => cfg.session.enabled = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "session.enabled must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "persist_search_history" => match item.as_bool() {
+                Some(b) => cfg.session.persist_search_history = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "session.persist_search_history must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "max_recent_workspaces" => match item.as_i64() {
+                Some(v) if (1..=100).contains(&v) => cfg.session.max_recent_workspaces = v as usize,
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "session.max_recent_workspaces must be between 1 and 100",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "session.max_recent_workspaces must be an integer",
+                    diagnostics,
+                ),
+            },
+            other => push_diag(
+                source,
+                key.span,
+                &format!("unknown key 'session.{other}'"),
+                diagnostics,
+            ),
+        }
+    }
+}
+
 #[inline]
 fn item_as_f32(item: &Item<'_>) -> Option<f32> {
     match item.value() {
@@ -1613,6 +1746,28 @@ mode = "keychain"
 
         let bad =
             parse_editor_config_toml("[recovery]\nmode = \"plain\"\nflush_interval_ms = 10\n");
+        assert!(bad.config.is_none());
+        assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
+    }
+
+    #[test]
+    fn parses_session_section_defaults_overrides_and_diagnostics() {
+        let defaults = EditorConfig::default();
+        assert!(defaults.session.enabled);
+        assert!(!defaults.session.persist_search_history);
+        assert_eq!(defaults.session.max_recent_workspaces, 20);
+
+        let parsed = parse_editor_config_toml(
+            "[session]\nenabled = false\npersist_search_history = true\nmax_recent_workspaces = 35\n",
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let cfg = parsed.config.expect("valid [session]");
+        assert!(!cfg.session.enabled);
+        assert!(cfg.session.persist_search_history);
+        assert_eq!(cfg.session.max_recent_workspaces, 35);
+
+        let bad =
+            parse_editor_config_toml("[session]\nenabled = \"yes\"\nmax_recent_workspaces = 500\n");
         assert!(bad.config.is_none());
         assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
     }

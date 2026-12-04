@@ -11,10 +11,11 @@
 use core::fmt::Write;
 
 use koda_core::{
-    CompletionOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame, FoldIndicator,
-    GitGutterMarkerKind, HoverCardFrame, MiniInputVisual, OverlayFrame, PaneRenderFrame,
-    PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, Rgba8, SidebarFrame,
-    SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, TrustState,
+    CompletionOverlayFrame, DirtyConfirmOverlayFrame, FileOpPromptFrame, FindReplaceOverlayFrame,
+    FoldIndicator, GitGutterMarkerKind, HoverCardFrame, MiniInputVisual, OverlayButtonVisual,
+    OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame, PathPickerOverlayFrame,
+    PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, Rgba8,
+    SidebarFrame, SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, TrustState,
     chrome_layout::{
         CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX, OVERLAY_CORNER_RADIUS_PX,
         compute_gutter_slots, compute_sidebar_row_geometry, format_status_bar_segments,
@@ -203,6 +204,12 @@ impl SceneBuilder {
                 OverlayFrame::FileOpPrompt(fp) => {
                     self.emit_file_op_prompt_overlay(fp, text, subpixel_lcd);
                 }
+                OverlayFrame::DirtyConfirm(dc) => {
+                    self.emit_dirty_confirm_overlay(dc, text, subpixel_lcd);
+                }
+                OverlayFrame::PathPicker(pp) => {
+                    self.emit_path_picker_overlay(pp, text, subpixel_lcd);
+                }
             }
         }
 
@@ -373,6 +380,10 @@ impl SceneBuilder {
                 pane.gutter_rect.height,
                 divider_color,
             ));
+        }
+
+        if let Some(ref banner) = pane.conflict_banner {
+            self.emit_pane_conflict_banner(banner, text, subpixel_lcd);
         }
 
         let metrics = text.metrics();
@@ -872,81 +883,90 @@ impl SceneBuilder {
         }
 
         for item in &picker.items {
-            if let Some(bg) = item.bg {
-                self.quads.push(QuadInstance::rounded(
-                    item.rect.x,
-                    item.rect.y,
-                    item.rect.width,
-                    item.rect.height,
-                    bg,
-                    CONTROL_CORNER_RADIUS_PX,
-                ));
-            }
+            self.emit_picker_item_row(item, text, subpixel_lcd);
+        }
+    }
 
-            let baseline_y = compute_baseline_y(
+    fn emit_picker_item_row(
+        &mut self,
+        item: &PickerItemVisual,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        let metrics = text.metrics();
+        if let Some(bg) = item.bg {
+            self.quads.push(QuadInstance::rounded(
+                item.rect.x,
                 item.rect.y,
+                item.rect.width,
                 item.rect.height,
-                metrics.ascent,
-                metrics.descent,
+                bg,
+                CONTROL_CORNER_RADIUS_PX,
+            ));
+        }
+
+        let baseline_y = compute_baseline_y(
+            item.rect.y,
+            item.rect.height,
+            metrics.ascent,
+            metrics.descent,
+        );
+
+        let mut label_right = item.rect.right() - 8.0;
+        if let Some(ref detail) = item.detail
+            && !detail.is_empty()
+        {
+            let dw = text.shape_into(detail, FontStyleKey::default(), &mut self.shaped_scratch);
+            let dx = (item.rect.right() - 8.0 - dw).max(item.rect.x + 8.0);
+            self.emit_shaped_glyphs(
+                dx,
+                baseline_y,
+                item.detail_fg,
+                item.rect,
+                text,
+                subpixel_lcd,
+                false,
             );
+            label_right = (dx - 10.0).max(item.rect.x + 8.0);
+        }
 
-            // Detalhe alinhado à direita (atalho ou diretório).
-            let mut label_right = item.rect.right() - 8.0;
-            if let Some(ref detail) = item.detail
-                && !detail.is_empty()
-            {
-                let dw = text.shape_into(detail, FontStyleKey::default(), &mut self.shaped_scratch);
-                let dx = (item.rect.right() - 8.0 - dw).max(item.rect.x + 8.0);
-                self.emit_shaped_glyphs(
-                    dx,
-                    baseline_y,
-                    item.detail_fg,
-                    item.rect,
-                    text,
-                    subpixel_lcd,
-                    false,
-                );
-                label_right = (dx - 10.0).max(item.rect.x + 8.0);
-            }
+        let label_clip = Rect::new(
+            item.rect.x + 8.0,
+            item.rect.y,
+            (label_right - (item.rect.x + 8.0)).max(0.0),
+            item.rect.height,
+        );
+        if label_clip.is_empty() {
+            return;
+        }
 
-            let label_clip = Rect::new(
-                item.rect.x + 8.0,
-                item.rect.y,
-                (label_right - (item.rect.x + 8.0)).max(0.0),
-                item.rect.height,
+        if item.match_indices.is_empty() {
+            text.shape_into(
+                &item.label,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
             );
-            if label_clip.is_empty() {
-                continue;
-            }
-
-            if item.match_indices.is_empty() {
-                text.shape_into(
-                    &item.label,
-                    FontStyleKey::default(),
-                    &mut self.shaped_scratch,
-                );
-                self.emit_shaped_glyphs(
-                    label_clip.x,
-                    baseline_y,
-                    item.fg,
-                    label_clip,
-                    text,
-                    subpixel_lcd,
-                    false,
-                );
-            } else {
-                self.emit_fuzzy_highlighted_label(
-                    &item.label,
-                    &item.match_indices,
-                    label_clip.x,
-                    baseline_y,
-                    item.fg,
-                    item.match_fg,
-                    label_clip,
-                    text,
-                    subpixel_lcd,
-                );
-            }
+            self.emit_shaped_glyphs(
+                label_clip.x,
+                baseline_y,
+                item.fg,
+                label_clip,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        } else {
+            self.emit_fuzzy_highlighted_label(
+                &item.label,
+                &item.match_indices,
+                label_clip.x,
+                baseline_y,
+                item.fg,
+                item.match_fg,
+                label_clip,
+                text,
+                subpixel_lcd,
+            );
         }
     }
 
@@ -1309,6 +1329,19 @@ impl SceneBuilder {
         if sidebar.bounds.is_empty() {
             return;
         }
+        if let Some(ref search_panel) = sidebar.search_panel {
+            self.emit_workspace_search_panel(search_panel, chrome, text, subpixel_lcd, true);
+            if !sidebar.divider_rect.is_empty() {
+                self.quads.push(QuadInstance::solid(
+                    sidebar.divider_rect.x,
+                    sidebar.divider_rect.y,
+                    sidebar.divider_rect.width,
+                    sidebar.divider_rect.height,
+                    sidebar.divider_color,
+                ));
+            }
+            return;
+        }
 
         // 1. Pass 1: fundo da sidebar, separador do cabeçalho, acento de foco e divisor vertical de 1 px.
         self.quads.push(QuadInstance::solid(
@@ -1383,6 +1416,22 @@ impl SceneBuilder {
                 subpixel_lcd,
                 true,
             );
+        }
+        if let Some(tab) = sidebar.mode_tabs[1]
+            && !tab.rect.is_empty()
+        {
+            self.quads.push(QuadInstance::bordered(
+                [tab.rect.x, tab.rect.y, tab.rect.width, tab.rect.height],
+                tab.bg,
+                tab.border_color,
+                1.0,
+                CONTROL_CORNER_RADIUS_PX,
+            ));
+            let bw = text.shape_into(tab.label, FontStyleKey::default(), &mut self.shaped_scratch);
+            let bx = tab.rect.x + (tab.rect.width - bw).max(0.0) * 0.5;
+            let by =
+                compute_baseline_y(tab.rect.y, tab.rect.height, metrics.ascent, metrics.descent);
+            self.emit_shaped_glyphs(bx, by, tab.fg, tab.rect, text, subpixel_lcd, true);
         }
 
         // 3. Filtro rápido inline (`/`), quando ativo.
@@ -1643,7 +1692,238 @@ impl SceneBuilder {
             );
         }
 
-        for btn in &prompt.buttons {
+        self.emit_overlay_buttons(&prompt.buttons, text, subpixel_lcd);
+    }
+
+    fn emit_dirty_confirm_overlay(
+        &mut self,
+        dc: &DirtyConfirmOverlayFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        self.quads.push(QuadInstance::bordered(
+            [dc.bounds.x, dc.bounds.y, dc.bounds.width, dc.bounds.height],
+            dc.bg,
+            dc.border_color,
+            1.5,
+            OVERLAY_CORNER_RADIUS_PX,
+        ));
+
+        let metrics = text.metrics();
+        let title_base = compute_baseline_y(
+            dc.title_rect.y,
+            dc.title_rect.height,
+            metrics.ascent,
+            metrics.descent,
+        );
+        text.shape_into(
+            &dc.title,
+            FontStyleKey {
+                bold: true,
+                italic: false,
+            },
+            &mut self.shaped_scratch,
+        );
+        self.emit_shaped_glyphs(
+            dc.title_rect.x,
+            title_base,
+            dc.title_fg,
+            dc.title_rect,
+            text,
+            subpixel_lcd,
+            false,
+        );
+
+        let msg_base = compute_baseline_y(
+            dc.message_rect.y,
+            dc.message_rect.height,
+            metrics.ascent,
+            metrics.descent,
+        );
+        text.shape_into(
+            &dc.message,
+            FontStyleKey::default(),
+            &mut self.shaped_scratch,
+        );
+        self.emit_shaped_glyphs(
+            dc.message_rect.x,
+            msg_base,
+            dc.message_fg,
+            dc.message_rect,
+            text,
+            subpixel_lcd,
+            false,
+        );
+
+        self.emit_overlay_buttons(&dc.buttons, text, subpixel_lcd);
+    }
+
+    fn emit_path_picker_overlay(
+        &mut self,
+        pp: &PathPickerOverlayFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        self.quads.push(QuadInstance::bordered(
+            [pp.bounds.x, pp.bounds.y, pp.bounds.width, pp.bounds.height],
+            pp.bg,
+            pp.border_color,
+            1.0,
+            OVERLAY_CORNER_RADIUS_PX,
+        ));
+
+        let metrics = text.metrics();
+        let title_base = compute_baseline_y(
+            pp.title_rect.y,
+            pp.title_rect.height,
+            metrics.ascent,
+            metrics.descent,
+        );
+        text.shape_into(
+            &pp.title,
+            FontStyleKey {
+                bold: true,
+                italic: false,
+            },
+            &mut self.shaped_scratch,
+        );
+        self.emit_shaped_glyphs(
+            pp.title_rect.x,
+            title_base,
+            pp.title_fg,
+            pp.title_rect,
+            text,
+            subpixel_lcd,
+            false,
+        );
+
+        self.emit_mini_input(&pp.input, text, subpixel_lcd);
+
+        if !pp.status_text.is_empty() && !pp.status_rect.is_empty() {
+            let status_base = compute_baseline_y(
+                pp.status_rect.y,
+                pp.status_rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+            let sw = text.shape_into(
+                &pp.status_text,
+                FontStyleKey::default(),
+                &mut self.shaped_scratch,
+            );
+            let sx = (pp.status_rect.right() - sw - 4.0).max(pp.status_rect.x);
+            self.emit_shaped_glyphs(
+                sx,
+                status_base,
+                pp.status_fg,
+                pp.status_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+
+        if let (Some(err_text), Some(err_rect)) = (&pp.error, pp.error_rect) {
+            let err_base =
+                compute_baseline_y(err_rect.y, err_rect.height, metrics.ascent, metrics.descent);
+            text.shape_into(err_text, FontStyleKey::default(), &mut self.shaped_scratch);
+            self.emit_shaped_glyphs(
+                err_rect.x,
+                err_base,
+                pp.error_fg,
+                err_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+
+        for item in &pp.items {
+            self.emit_picker_item_row(item, text, subpixel_lcd);
+        }
+
+        self.emit_overlay_buttons(&pp.buttons, text, subpixel_lcd);
+    }
+
+    fn emit_pane_conflict_banner(
+        &mut self,
+        banner: &PaneConflictBannerFrame,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        if banner.bounds.is_empty() {
+            return;
+        }
+        self.quads.push(QuadInstance::solid(
+            banner.bounds.x,
+            banner.bounds.y,
+            banner.bounds.width,
+            banner.bounds.height,
+            banner.bg,
+        ));
+        self.quads.push(QuadInstance::solid(
+            banner.bounds.x,
+            (banner.bounds.bottom() - 1.0).max(banner.bounds.y),
+            banner.bounds.width,
+            1.0,
+            banner.border_color,
+        ));
+
+        let metrics = text.metrics();
+        if !banner.message_rect.is_empty() {
+            let baseline_y = compute_baseline_y(
+                banner.message_rect.y,
+                banner.message_rect.height,
+                metrics.ascent,
+                metrics.descent,
+            );
+            text.shape_into(
+                banner.message,
+                FontStyleKey {
+                    bold: true,
+                    italic: false,
+                },
+                &mut self.shaped_scratch,
+            );
+            self.emit_shaped_glyphs(
+                banner.message_rect.x,
+                baseline_y,
+                banner.fg,
+                banner.message_rect,
+                text,
+                subpixel_lcd,
+                false,
+            );
+        }
+
+        let count = usize::from(banner.button_count).min(banner.buttons.len());
+        for btn in &banner.buttons[..count] {
+            if btn.rect.is_empty() {
+                continue;
+            }
+            self.quads.push(QuadInstance::bordered(
+                [btn.rect.x, btn.rect.y, btn.rect.width, btn.rect.height],
+                btn.bg,
+                btn.border_color,
+                1.0,
+                CONTROL_CORNER_RADIUS_PX,
+            ));
+            let bw = text.shape_into(btn.label, FontStyleKey::default(), &mut self.shaped_scratch);
+            let bx = btn.rect.x + (btn.rect.width - bw).max(0.0) * 0.5;
+            let by =
+                compute_baseline_y(btn.rect.y, btn.rect.height, metrics.ascent, metrics.descent);
+            self.emit_shaped_glyphs(bx, by, btn.fg, btn.rect, text, subpixel_lcd, false);
+        }
+    }
+
+    fn emit_overlay_buttons(
+        &mut self,
+        buttons: &[OverlayButtonVisual],
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        let metrics = text.metrics();
+        for btn in buttons {
             self.quads.push(QuadInstance::bordered(
                 [btn.rect.x, btn.rect.y, btn.rect.width, btn.rect.height],
                 btn.bg,
@@ -1728,7 +2008,7 @@ impl SceneBuilder {
         }
     }
 
-    fn emit_mini_input_occluded(
+    pub(crate) fn emit_mini_input_occluded(
         &mut self,
         input: &MiniInputVisual,
         text: &mut TextSystem,

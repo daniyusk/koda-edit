@@ -9,11 +9,16 @@
 
 #![deny(unsafe_code)]
 
+pub mod cli;
 pub mod cli_tools;
 #[allow(unsafe_code)]
 pub mod crash;
+#[allow(unsafe_code)]
+pub mod fingerprint;
 pub mod ports;
 pub mod session;
+mod session_bridge;
+pub mod session_store;
 #[cfg(feature = "term")]
 pub mod term_hub;
 pub mod ui_bridge;
@@ -40,7 +45,7 @@ pub use ui_bridge::{apply_trust_and_catalog, open_external_url, resolve_config_p
 pub use workers::{
     FileIntegrityAnchor, OsWalKeyStore, RegisteredPlugin, WalEngine, WalKeyStore,
     WalRecoveryOutcome, WorkerEvent, WorkerHub, WorkerJob, default_wal_dir, recover_wal_from_file,
-    wal_file_path_for,
+    wal_file_path_for, wal_file_path_for_uuid,
 };
 
 use core::fmt;

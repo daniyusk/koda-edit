@@ -7,6 +7,7 @@
 //! - [`watcher_worker`]: `notify 9.0.0` no diretório pai com debounce explícito.
 
 mod file_tree_worker;
+mod fingerprint;
 mod format_worker;
 #[cfg(feature = "git")]
 mod git_worker;
@@ -24,6 +25,7 @@ mod syntax_worker;
 mod wal;
 mod watcher_worker;
 mod workspace_edit_worker;
+mod workspace_search;
 
 pub use plugin_worker::RegisteredPlugin;
 pub use pool::WorkerHub;
@@ -59,6 +61,7 @@ use syntax_worker::SyntaxJob;
 use wal::WalJob;
 use watcher_worker::WatcherCmd;
 use workspace_edit_worker::WorkspaceEditJob;
+use workspace_search::WorkspaceSearchJob;
 
 impl WorkerHub {
     /// Submete um [`WorkerJob`] para execução fora da thread principal.
@@ -110,6 +113,15 @@ impl WorkerHub {
             }
             WorkerJob::CancelSearch { generation } => {
                 self.active_search_gen.store(generation, Ordering::Relaxed);
+            }
+            WorkerJob::StartWorkspaceSearch(req) => {
+                self.active_ws_search_gen
+                    .store(req.search_gen, Ordering::Release);
+                self.send_workspace_search(WorkspaceSearchJob::Search(req));
+            }
+            WorkerJob::CancelWorkspaceSearch { search_gen } => {
+                self.active_ws_search_gen
+                    .store(search_gen, Ordering::Release);
             }
             WorkerJob::StartReplaceAll {
                 generation,

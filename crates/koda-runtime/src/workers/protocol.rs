@@ -14,7 +14,8 @@ use koda_core::{
     GitHeadInfo, GitHunkIndex, LspContentChange, LspDiagnosticInput, LspPositionEncoding,
     LspRequestKind, LspRequestPayload, LspResourceOp, LspResponsePayload,
     LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerDirEntry, PickerItem, PickerKind,
-    PluginMarkBatch, RecoveryMode, TermId, TermViewportSnapshot, TrustState,
+    PluginMarkBatch, RecoveryMode, SearchFileBatch, TermId, TermViewportSnapshot, TrustState,
+    WorkspaceSearchRequest,
 };
 use koda_plugin::{DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState};
 #[cfg(feature = "syntax")]
@@ -610,6 +611,13 @@ pub enum WorkerJob {
         /// Indica se entradas ocultas devem ser incluídas.
         show_hidden: bool,
     },
+    /// Inicia busca paralela híbrida no workspace (`BufferSnapshot` + disco sem `mmap`).
+    StartWorkspaceSearch(Box<WorkspaceSearchRequest>),
+    /// Cancela instantaneamente a busca global ativa via `AtomicU64`.
+    CancelWorkspaceSearch {
+        /// Nova geração canceladora.
+        search_gen: u64,
+    },
     /// Descarrega imediatamente o lote pendente do WAL (uso exclusivo em testes).
     #[cfg(test)]
     WalFlushNow(crossbeam_channel::Sender<()>),
@@ -1079,5 +1087,23 @@ pub enum WorkerEvent {
         seq: u64,
         /// Entradas ordenadas por último acesso descendente.
         entries: Vec<RecentWorkspaceEntry>,
+    },
+    /// Lote da busca paralela global no workspace (Estágio 1 imediato ou lotes de disco).
+    WorkspaceSearchBatch {
+        /// Geração correspondente.
+        search_gen: u64,
+        /// Grupos de arquivos e matches encontrados neste lote.
+        files: Vec<SearchFileBatch>,
+        /// `true` quando atingiu `max_matches`.
+        truncated: bool,
+    },
+    /// Conclusão da execução de busca global no workspace.
+    WorkspaceSearchFinished {
+        /// Geração correspondente.
+        search_gen: u64,
+        /// `true` quando atingiu `max_matches`.
+        truncated: bool,
+        /// Erro de sintaxe em regex/glob, se houver.
+        regex_error: Option<String>,
     },
 }

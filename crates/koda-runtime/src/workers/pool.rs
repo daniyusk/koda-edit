@@ -39,6 +39,7 @@ use super::syntax_worker::{SyntaxJob, run_syntax_worker};
 use super::wal::{OsWalKeyStore, WalJob, WalKeyStore, default_wal_dir, run_wal_worker};
 use super::watcher_worker::{SelfSaveMap, SharedLazyTx, WatcherCmd, run_watcher_thread};
 use super::workspace_edit_worker::{WorkspaceEditJob, run_workspace_edit_worker};
+use super::workspace_search::{WorkspaceSearchJob, run_workspace_search_worker};
 
 /// Quantidade de threads dedicadas a I/O de abertura e salvamento.
 const IO_WORKER_COUNT: usize = 2;
@@ -171,6 +172,7 @@ pub struct WorkerHub {
     trash_adapter: Arc<dyn TrashAdapter>,
     plugin_engine_factory: Arc<dyn PluginEngineFactory>,
     search_slot: Mutex<LazyWorkerSlot<SearchJob>>,
+    ws_search_slot: Mutex<LazyWorkerSlot<WorkspaceSearchJob>>,
     pub(super) picker_slot: Mutex<PickerLazyState>,
     #[cfg(feature = "syntax")]
     pub(super) syntax_slot: Mutex<SyntaxLazyState>,
@@ -190,6 +192,7 @@ pub struct WorkerHub {
     #[cfg(feature = "git")]
     watch_git_tx: SharedLazyTx<GitJob>,
     pub(super) active_search_gen: Arc<AtomicU64>,
+    pub(super) active_ws_search_gen: Arc<AtomicU64>,
     pub(super) active_picker_gen: Arc<AtomicU64>,
     #[cfg(feature = "syntax")]
     pub(super) syntax_cancels: Mutex<HashMap<DocumentId, Arc<AtomicBool>>>,
@@ -217,6 +220,7 @@ impl WorkerHub {
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
+        let active_ws_search_gen = Arc::new(AtomicU64::new(0));
         let active_picker_gen = Arc::new(AtomicU64::new(0));
         let watch_ft_tx: SharedLazyTx<FileTreeJob> = Arc::new(Mutex::new(None));
         #[cfg(feature = "git")]
@@ -266,6 +270,7 @@ impl WorkerHub {
             trash_adapter: ports.trash,
             plugin_engine_factory: ports.plugin_engines,
             search_slot: Mutex::new(LazyWorkerSlot::default()),
+            ws_search_slot: Mutex::new(LazyWorkerSlot::default()),
             picker_slot: Mutex::new(PickerLazyState::default()),
             #[cfg(feature = "syntax")]
             syntax_slot: Mutex::new(SyntaxLazyState::default()),
@@ -285,6 +290,7 @@ impl WorkerHub {
             #[cfg(feature = "git")]
             watch_git_tx,
             active_search_gen,
+            active_ws_search_gen,
             active_picker_gen,
             #[cfg(feature = "syntax")]
             syntax_cancels: Mutex::new(HashMap::new()),
@@ -302,6 +308,7 @@ impl WorkerHub {
     pub fn spawned_thread_count(&self) -> usize {
         let mut count = self.io_threads.len() + usize::from(self.watcher_thread.is_some());
         count += usize::from(self.search_slot.lock().is_ok_and(|g| g.is_spawned()));
+        count += usize::from(self.ws_search_slot.lock().is_ok_and(|g| g.is_spawned()));
         count += usize::from(self.picker_slot.lock().is_ok_and(|g| g.slot.is_spawned()));
         #[cfg(feature = "syntax")]
         {
@@ -408,6 +415,17 @@ impl WorkerHub {
             true,
             "koda-search-worker",
             move |rx, tx, wake| run_search_worker(rx, tx, wake, gen_arc),
+        );
+    }
+
+    pub(super) fn send_workspace_search(&self, job: WorkspaceSearchJob) {
+        let gen_arc = Arc::clone(&self.active_ws_search_gen);
+        self.send_simple(
+            &self.ws_search_slot,
+            job,
+            true,
+            "koda-ws-search-worker",
+            move |rx, tx, wake| run_workspace_search_worker(rx, tx, wake, gen_arc),
         );
     }
 
@@ -730,6 +748,7 @@ impl WorkerHub {
     pub fn shutdown(&mut self) {
         self.shutting_down.store(true, Ordering::Release);
         self.active_search_gen.fetch_add(1, Ordering::Relaxed);
+        self.active_ws_search_gen.fetch_add(1, Ordering::Release);
         self.active_picker_gen.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "syntax")]
         cancel_all(&self.syntax_cancels);
@@ -752,6 +771,7 @@ impl WorkerHub {
                 s.tx.take();
                 s.handle.take()
             }),
+            shutdown_slot(&self.ws_search_slot, WorkspaceSearchJob::Shutdown),
             #[cfg(feature = "syntax")]
             shutdown_mapped_slot(
                 &self.syntax_slot,

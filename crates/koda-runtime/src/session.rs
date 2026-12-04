@@ -813,6 +813,12 @@ impl<H: UiHost> SessionDriver<H> {
                     });
                 }
             }
+            RuntimeEffect::StartWorkspaceSearch(mut req) => {
+                if req.workspace_root.is_none() {
+                    req.workspace_root = Some(self.workspace_root.clone());
+                }
+                self.workers.submit(WorkerJob::StartWorkspaceSearch(req));
+            }
             other => {
                 if !self.editor.is_session_enabled()
                     && matches!(
@@ -1489,7 +1495,11 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
             dir,
             show_hidden,
         },
-        RuntimeEffect::CloseSyntax { .. }
+        RuntimeEffect::CancelWorkspaceSearch { search_gen } => {
+            WorkerJob::CancelWorkspaceSearch { search_gen }
+        }
+        RuntimeEffect::StartWorkspaceSearch(_)
+        | RuntimeEffect::CloseSyntax { .. }
         | RuntimeEffect::TrustWorkspace
         | RuntimeEffect::UntrustWorkspace
         | RuntimeEffect::FormatBuffer { .. }
@@ -1502,8 +1512,6 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         | RuntimeEffect::RecordRecentWorkspace { .. }
         | RuntimeEffect::LoadRecentWorkspaces { .. }
         | RuntimeEffect::PruneRecentWorkspaces { .. }
-        | RuntimeEffect::StartWorkspaceSearch(_)
-        | RuntimeEffect::CancelWorkspaceSearch { .. }
         | RuntimeEffect::ApplyWorkspaceReplace(_) => return None,
     })
 }
@@ -1877,6 +1885,30 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
         WorkerEvent::PickerDirListFailed { req_id, message } => (
             InputEvent::PickerDirListFailed { req_id, message },
             HostDirtyHint::CONTENT | HostDirtyHint::LAYOUT,
+        ),
+        WorkerEvent::WorkspaceSearchBatch {
+            search_gen,
+            files,
+            truncated,
+        } => (
+            InputEvent::WorkspaceSearchBatch {
+                search_gen,
+                files,
+                truncated,
+            },
+            HostDirtyHint::CONTENT,
+        ),
+        WorkerEvent::WorkspaceSearchFinished {
+            search_gen,
+            truncated,
+            regex_error,
+        } => (
+            InputEvent::WorkspaceSearchFinished {
+                search_gen,
+                truncated,
+                regex_error,
+            },
+            HostDirtyHint::CONTENT,
         ),
         _ => return None,
     })

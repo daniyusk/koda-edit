@@ -162,6 +162,7 @@ pub struct SessionDriver<H: UiHost> {
     auto_scroll_interval: Duration,
     lsp_flush_due: Option<Instant>,
     git_diff_debounce_due: Option<Instant>,
+    workspace_search_debounce_due: Option<Instant>,
     hover_dwell_due: Option<Instant>,
     pending_term_resizes: Vec<CoreEffect>,
 
@@ -296,6 +297,7 @@ impl<H: UiHost> SessionDriver<H> {
             auto_scroll_interval: Duration::from_millis(16),
             lsp_flush_due: None,
             git_diff_debounce_due: None,
+            workspace_search_debounce_due: None,
             hover_dwell_due: None,
             pending_term_resizes: Vec::new(),
             host,
@@ -442,6 +444,7 @@ impl<H: UiHost> SessionDriver<H> {
         [
             self.lsp_flush_due,
             self.git_diff_debounce_due,
+            self.workspace_search_debounce_due,
             self.hover_dwell_due,
             self.auto_scroll_next,
         ]
@@ -469,6 +472,15 @@ impl<H: UiHost> SessionDriver<H> {
         {
             self.git_diff_debounce_due = None;
             self.dispatch(InputEvent::GitDiffDebounceTick, HostDirtyHint::empty());
+        }
+        if let Some(due) = self.workspace_search_debounce_due
+            && now >= due
+        {
+            self.workspace_search_debounce_due = None;
+            self.dispatch(
+                InputEvent::WorkspaceSearchDebounceTick,
+                HostDirtyHint::CONTENT,
+            );
         }
         if let Some(due) = self.hover_dwell_due
             && now >= due
@@ -602,6 +614,10 @@ impl<H: UiHost> SessionDriver<H> {
             HostEffect::ScheduleGitDiffDebounce { active, delay_ms } => {
                 self.git_diff_debounce_due = active
                     .then(|| now + Duration::from_millis(u64::from(delay_ms.clamp(16, 2_000))));
+            }
+            HostEffect::ScheduleWorkspaceSearchDebounce { active, delay_ms } => {
+                self.workspace_search_debounce_due =
+                    active.then(|| now + Duration::from_millis(delay_ms.clamp(16, 2_000)));
             }
         }
     }
@@ -1485,7 +1501,10 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         | RuntimeEffect::SaveSession { .. }
         | RuntimeEffect::RecordRecentWorkspace { .. }
         | RuntimeEffect::LoadRecentWorkspaces { .. }
-        | RuntimeEffect::PruneRecentWorkspaces { .. } => return None,
+        | RuntimeEffect::PruneRecentWorkspaces { .. }
+        | RuntimeEffect::StartWorkspaceSearch(_)
+        | RuntimeEffect::CancelWorkspaceSearch { .. }
+        | RuntimeEffect::ApplyWorkspaceReplace(_) => return None,
     })
 }
 

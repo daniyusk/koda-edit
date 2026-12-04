@@ -321,6 +321,10 @@ pub struct EditorConfig {
     pub max_search_matches: usize,
     /// Orçamento máximo de materialização em RAM antes de `Replace All` fazer streaming em disco.
     pub replace_all_ram_budget_bytes: usize,
+    /// Tamanho máximo por arquivo em disco varrido na busca global do workspace (padrão `4 MiB`).
+    pub max_workspace_search_file_bytes: usize,
+    /// Teto máximo de ocorrências emitidas na busca global (`20_000` padrão, configurável até `50_000`).
+    pub max_workspace_search_matches: usize,
 
     // --- Tetos de segurança da Fase 4 (ADR-004) ---
     /// Limite máximo de bytes do documento para habilitar sincronização LSP (`didOpen`/`didChange`).
@@ -398,6 +402,8 @@ impl Default for EditorConfig {
             max_syntax_line_bytes: 20 * 1024,
             max_search_matches: 10_000,
             replace_all_ram_budget_bytes: 32 * 1024 * 1024,
+            max_workspace_search_file_bytes: 4 * 1024 * 1024,
+            max_workspace_search_matches: 20_000,
             max_lsp_bytes: 2 * 1024 * 1024,
             max_lsp_line_bytes: 20 * 1024,
             format_on_save: false,
@@ -436,7 +442,9 @@ pub const fn default_config_toml_template() -> &'static str {
         "size = 14.0             # 8.0..=72.0\n\n",
         "[search]\n",
         "max_matches = 10000\n",
-        "replace_all_ram_budget_mb = 32\n\n",
+        "replace_all_ram_budget_mb = 32\n",
+        "max_file_bytes = 4194304       # 4 MiB\n",
+        "max_workspace_matches = 20000  # 100..=50000\n\n",
         "[syntax]\n",
         "max_bytes = 2097152     # 2 MiB\n",
         "max_line_bytes = 20480  # 20 KiB\n\n",
@@ -811,6 +819,40 @@ fn parse_search_section(
                     source,
                     item.span(),
                     "search.replace_all_ram_budget_mb must be an integer",
+                    diagnostics,
+                ),
+            },
+            "max_file_bytes" => match item.as_i64() {
+                Some(v) if (64 * 1024..=64 * 1024 * 1024).contains(&v) => {
+                    cfg.max_workspace_search_file_bytes = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "search.max_file_bytes must be between 65536 and 67108864",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "search.max_file_bytes must be an integer",
+                    diagnostics,
+                ),
+            },
+            "max_workspace_matches" => match item.as_i64() {
+                Some(v) if (100..=50_000).contains(&v) => {
+                    cfg.max_workspace_search_matches = v as usize;
+                }
+                Some(_) => push_diag(
+                    source,
+                    item.span(),
+                    "search.max_workspace_matches must be between 100 and 50000",
+                    diagnostics,
+                ),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "search.max_workspace_matches must be an integer",
                     diagnostics,
                 ),
             },

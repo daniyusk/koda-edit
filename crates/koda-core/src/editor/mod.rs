@@ -19,9 +19,11 @@ mod path_dialog;
 mod recent_picker;
 mod render_build;
 mod render_build_dialogs;
+mod render_build_search;
 mod scratch;
 mod session_restore;
 mod session_state;
+mod workspace_search_ctrl;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,12 +42,13 @@ use crate::git::{GitHeadInfo, GitStatusIndex};
 use crate::hit_test::{HitLayout, HitTarget};
 use crate::input::{ImeEvent, InputEvent};
 use crate::keymap::{FocusTarget, KeyContext, KeyResolution, KeyResolver};
-use crate::layout::{BottomDock, LayoutRoot, SidebarDock};
+use crate::layout::{BottomDock, BottomDockMode, LayoutRoot, SidebarDock, SidebarMode};
 use crate::lsp::{LspPositionEncoding, LspSyncStatus, detect_lsp_language_id};
 use crate::overlay::{
     FindReplaceState, HoverCardState, OverlayKind, PickerState, RegisteredCommand,
     RenamePromptState, SignatureHelpState,
 };
+use crate::search_panel::WorkspaceSearchState;
 use crate::snippet::{DeclarativeSnippet, SnippetSession};
 use crate::syntax::SyntaxMode;
 use crate::terminal::TerminalSessionState;
@@ -335,6 +338,18 @@ impl EditorCore {
     #[inline]
     pub const fn find_state(&self) -> &FindReplaceState {
         self.find.state()
+    }
+
+    /// Estado headless SoA+Arenas do painel de busca e substituição global no workspace.
+    #[inline]
+    pub const fn workspace_search(&self) -> &WorkspaceSearchState {
+        self.dock.workspace_search()
+    }
+
+    /// Acesso mutável ao painel de busca e substituição global (`WorkspaceSearchState`).
+    #[inline]
+    pub fn workspace_search_mut(&mut self) -> &mut WorkspaceSearchState {
+        self.dock.workspace_search_mut()
     }
 
     /// Estado atual do Picker (`Command Palette` / `Quick Open`), se aberto.
@@ -633,6 +648,8 @@ impl EditorCore {
             self.handle_overlay_key(stroke, text, measurer, effects);
         } else if focus == FocusTarget::Sidebar && self.dock.file_tree().is_filter_active() {
             self.handle_sidebar_filter_key(stroke, text, effects);
+        } else if focus == FocusTarget::WorkspaceSearch {
+            self.handle_workspace_search_key(stroke, text, measurer, effects);
         } else if let FocusTarget::Terminal(term_id) = focus {
             self.handle_key_in_terminal(term_id, stroke, text, measurer, effects);
         } else if let FocusTarget::TerminalCopyMode(term_id) = focus {
@@ -656,6 +673,8 @@ impl EditorCore {
             self.handle_overlay_ime(ime_event, effects);
         } else if focus == FocusTarget::Sidebar && self.dock.file_tree().is_filter_active() {
             self.handle_sidebar_filter_ime(ime_event);
+        } else if focus == FocusTarget::WorkspaceSearch {
+            self.handle_workspace_search_ime(ime_event, effects);
         } else {
             self.handle_ime(ime_event, measurer, effects);
         }
@@ -675,6 +694,11 @@ impl EditorCore {
             .input
             .hit_layout()
             .sidebar_bounds()
+            .is_some_and(|r| r.contains(px, py));
+        let pointer_in_bottom_dock = self
+            .input
+            .hit_layout()
+            .bottom_dock_bounds()
             .is_some_and(|r| r.contains(px, py));
         let pointer_in_terminal = match self.input.hit_layout().hit_test(px, py) {
             Some(HitTarget::TerminalArea { term_id, .. }) => Some(term_id),
@@ -713,7 +737,20 @@ impl EditorCore {
         {
             let rh = self.sidebar_row_height_px();
             let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
-            let applied_dy = self.dock.file_tree_mut().scroll_by_px(dy_px, rh);
+            let applied_dy = if self.dock.sidebar_dock().mode == SidebarMode::Search {
+                self.dock.workspace_search_mut().scroll_by_px(dy_px, rh)
+            } else {
+                self.dock.file_tree_mut().scroll_by_px(dy_px, rh)
+            };
+            self.input.set_last_scroll_applied((0.0, applied_dy));
+        } else if (pointer_in_bottom_dock
+            && self.dock.bottom_dock().visible
+            && self.dock.bottom_dock().mode == BottomDockMode::Search)
+            || self.input.focus() == FocusTarget::WorkspaceSearch
+        {
+            let rh = self.sidebar_row_height_px();
+            let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
+            let applied_dy = self.dock.workspace_search_mut().scroll_by_px(dy_px, rh);
             self.input.set_last_scroll_applied((0.0, applied_dy));
         } else if let Some(tid) = pointer_in_terminal.or(self.active_focused_term_id()) {
             self.handle_terminal_scroll(tid, dy, in_pixels, effects);
@@ -1234,6 +1271,33 @@ impl EditorCore {
                 generation,
                 entries,
             } => self.handle_recent_workspaces_loaded(generation, entries),
+            InputEvent::WorkspaceSearchDebounceTick => {
+                self.dispatch_workspace_search(effects);
+            }
+            InputEvent::WorkspaceSearchBatch {
+                search_gen,
+                files,
+                truncated,
+            } => {
+                let _ = self
+                    .dock
+                    .workspace_search_mut()
+                    .append_batch(search_gen, files, truncated);
+            }
+            InputEvent::WorkspaceSearchFinished {
+                search_gen,
+                truncated,
+                regex_error,
+            } => {
+                let _ = self.dock.workspace_search_mut().finish_search(
+                    search_gen,
+                    truncated,
+                    regex_error,
+                );
+            }
+            InputEvent::WorkspaceReplaceFinished(report) => {
+                self.apply_workspace_replace_report(report, measurer, effects);
+            }
             _ => {}
         }
     }

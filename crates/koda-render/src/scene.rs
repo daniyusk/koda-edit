@@ -1325,6 +1325,19 @@ impl SceneBuilder {
         if sidebar.bounds.is_empty() {
             return;
         }
+        if let Some(ref search_panel) = sidebar.search_panel {
+            self.emit_workspace_search_panel(search_panel, chrome, text, subpixel_lcd, true);
+            if !sidebar.divider_rect.is_empty() {
+                self.quads.push(QuadInstance::solid(
+                    sidebar.divider_rect.x,
+                    sidebar.divider_rect.y,
+                    sidebar.divider_rect.width,
+                    sidebar.divider_rect.height,
+                    sidebar.divider_color,
+                ));
+            }
+            return;
+        }
 
         // 1. Pass 1: fundo da sidebar, separador do cabeçalho, acento de foco e divisor vertical de 1 px.
         self.quads.push(QuadInstance::solid(
@@ -1399,6 +1412,21 @@ impl SceneBuilder {
                 subpixel_lcd,
                 true,
             );
+        }
+        if let Some(tab) = sidebar.mode_tabs[1]
+            && !tab.rect.is_empty()
+        {
+            self.quads.push(QuadInstance::bordered(
+                [tab.rect.x, tab.rect.y, tab.rect.width, tab.rect.height],
+                tab.bg,
+                tab.border_color,
+                1.0,
+                CONTROL_CORNER_RADIUS_PX,
+            ));
+            let bw = text.shape_into(tab.label, FontStyleKey::default(), &mut self.shaped_scratch);
+            let bx = tab.rect.x + (tab.rect.width - bw).max(0.0) * 0.5;
+            let by = compute_baseline_y(tab.rect.y, tab.rect.height, metrics.ascent, metrics.descent);
+            self.emit_shaped_glyphs(bx, by, tab.fg, tab.rect, text, subpixel_lcd, true);
         }
 
         // 3. Filtro rápido inline (`/`), quando ativo.
@@ -1904,7 +1932,7 @@ impl SceneBuilder {
         }
     }
 
-    fn emit_mini_input_occluded(
+    pub(crate) fn emit_mini_input_occluded(
         &mut self,
         input: &MiniInputVisual,
         text: &mut TextSystem,

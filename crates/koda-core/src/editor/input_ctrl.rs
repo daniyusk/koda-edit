@@ -336,6 +336,10 @@ impl EditorCore {
             return;
         };
 
+        if self.handle_workspace_search_pointer_target(target, x, y, mods, measurer, effects) {
+            return;
+        }
+
         match target {
             HitTarget::FindInput { field, text_rect } => {
                 self.input.reset_clicks();
@@ -829,6 +833,12 @@ impl EditorCore {
                 }));
                 self.validate_snippet_cursor_after_move();
             }
+            HitTarget::WorkspaceSearchArea
+            | HitTarget::WorkspaceSearchInput { .. }
+            | HitTarget::WorkspaceSearchButton(_)
+            | HitTarget::WorkspaceSearchRow { .. }
+            | HitTarget::WorkspaceSearchScrollbarThumb { .. }
+            | HitTarget::WorkspaceSearchScrollbarTrack { .. } => {}
         }
     }
 
@@ -860,6 +870,19 @@ impl EditorCore {
                 let frac = (f64::from(top) / f64::from(usable)).clamp(0.0, 1.0);
                 let rh = self.sidebar_row_height_px();
                 self.dock.file_tree_mut().scroll_to_fraction(frac, rh);
+            }
+            DragState::WorkspaceSearchScrollbarThumb {
+                track_rect,
+                thumb_height,
+                grab_offset_y,
+            } => {
+                let usable = (track_rect.height - thumb_height).max(1.0);
+                let top = y - grab_offset_y - track_rect.y;
+                let frac = (f64::from(top) / f64::from(usable)).clamp(0.0, 1.0);
+                let rh = self.sidebar_row_height_px();
+                self.dock
+                    .workspace_search_mut()
+                    .scroll_to_fraction(frac, rh);
             }
             DragState::PaneDivider {
                 node_id,

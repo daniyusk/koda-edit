@@ -23,9 +23,9 @@ use crate::git::{
     GIT_STATUS_ADDED, GIT_STATUS_CONFLICT, GIT_STATUS_DELETED, GIT_STATUS_MODIFIED,
     GIT_STATUS_RENAMED, GIT_STATUS_UNTRACKED, GitHeadInfo, GitHunkKind, GitStatusIndex,
 };
-use crate::hit_test::{DragState, HitSpan, HitTarget, OverlayButtonId};
+use crate::hit_test::{DragState, HitSpan, HitTarget, OverlayButtonId, WorkspaceSearchButtonId};
 use crate::keymap::FocusTarget;
-use crate::layout::resolve_layout_parts_into;
+use crate::layout::{BottomDockMode, SidebarMode, resolve_layout_parts_into};
 use crate::lsp::{DiagnosticCounts, DiagnosticSeverity, LspSyncStatus};
 use crate::overlay::{ActiveOverlay, FileOpKind, FindField, MiniInput, PickerState};
 use crate::render_frame::{
@@ -35,7 +35,7 @@ use crate::render_frame::{
     MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PickerItemVisual, Rect,
     RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual, SearchHighlightRect,
     SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame,
-    TabBarFrame, TabItemVisual, TermPaneRenderFrame,
+    TabBarFrame, TabItemVisual, TermPaneRenderFrame, WorkspaceSearchButtonVisual,
 };
 use crate::syntax::{HighlightSpan, SyntaxHighlighter};
 use crate::terminal::{TerminalCursorShape, TerminalHoverLink};
@@ -161,7 +161,10 @@ impl EditorCore {
         for idx in 0..pane_count {
             let layout = self.scratch.pane_layout_at(idx);
             let is_focused = active_pane == Some(layout.pane_id)
-                && !matches!(focus, FocusTarget::Sidebar | FocusTarget::Overlay);
+                && !matches!(
+                    focus,
+                    FocusTarget::Sidebar | FocusTarget::WorkspaceSearch | FocusTarget::Overlay
+                );
             let (tab_bar_opt, content_rect) = split_pane_tab_bar_rect(&metrics, layout.rect);
             if let Some(tb_rect) = tab_bar_opt
                 && let Some(tab_bar) =
@@ -205,6 +208,7 @@ impl EditorCore {
         out.bottom_dock = if let (Some(bd_rect), Some(bd_div_rect)) =
             (bottom_dock_rect, bottom_dock_divider_rect)
         {
+            self.input.hit_layout_mut().set_bottom_dock_bounds(Some(bd_rect));
             let right_x = sidebar_divider_rect.map_or(workspace_rect.x, |r| r.right());
             let area_bounds = Rect::new(
                 right_x,
@@ -212,8 +216,9 @@ impl EditorCore {
                 (workspace_rect.right() - right_x).max(0.0),
                 workspace_rect.height,
             );
-            self.build_bottom_dock_frame(&metrics, bd_rect, bd_div_rect, area_bounds)
+            self.build_bottom_dock_frame(&metrics, bd_rect, bd_div_rect, area_bounds, measurer)
         } else {
+            self.input.hit_layout_mut().set_bottom_dock_bounds(None);
             None
         };
 
@@ -1325,6 +1330,33 @@ impl EditorCore {
         workspace_bounds: Rect,
         measurer: &dyn TextMeasurer,
     ) -> SidebarFrame {
+        let mode = self.dock.sidebar_dock().mode;
+        if mode == SidebarMode::Search {
+            self.input.hit_layout_mut().set_sidebar_bounds(Some(sidebar_rect));
+            self.input
+                .hit_layout_mut()
+                .push_sidebar_divider(divider_rect, workspace_bounds);
+            let search_panel =
+                self.build_workspace_search_panel_frame(metrics, sidebar_rect, false, measurer);
+            let theme = self.session.theme();
+            let mut sb = self.scratch.take_sidebar_frame();
+            sb.mode = SidebarMode::Search;
+            sb.bounds = sidebar_rect;
+            sb.header_rect = search_panel.header_rect;
+            sb.header_title.clear();
+            sb.filter_input = None;
+            sb.list_rect = search_panel.list_rect;
+            sb.divider_rect = divider_rect;
+            sb.background = theme.bg_or_fg(ThemeRole::SidebarBg);
+            sb.divider_color = theme.bg_or_fg(ThemeRole::PaneDivider);
+            sb.header_fg = theme.style(ThemeRole::SidebarHeaderFg).fg;
+            sb.match_fg = theme.style(ThemeRole::OverlayMatchFg).fg;
+            sb.is_focused = self.input.focus() == FocusTarget::WorkspaceSearch;
+            sb.accent_color = theme.style(ThemeRole::TabAccent).fg;
+            sb.search_panel = Some(search_panel);
+            return sb;
+        }
+
         let focus = self.input.focus();
         let is_dragging_thumb = matches!(
             self.input.drag_state(),
@@ -1339,6 +1371,38 @@ impl EditorCore {
         hit_layout.set_sidebar_bounds(Some(sidebar_rect));
         hit_layout.push_sidebar(sidebar_rect, HitTarget::SidebarArea);
         hit_layout.push_sidebar_divider(divider_rect, workspace_bounds);
+
+        let search_btn_w = if metrics.cell_mode {
+            8.0
+        } else {
+            metrics.find_btn_w * 2.2
+        };
+        let search_tab_rect = if sb_geom.header_rect.width >= search_btn_w + metrics.sidebar_pad_x * 2.0
+            && sb_geom.header_rect.height > 0.0
+        {
+            let pad = metrics.sidebar_pad_x;
+            let r = Rect::new(
+                sb_geom.header_rect.right() - pad - search_btn_w,
+                sb_geom.header_rect.y,
+                search_btn_w,
+                sb_geom.header_rect.height,
+            );
+            hit_layout.push_sidebar(
+                r,
+                HitTarget::WorkspaceSearchButton(WorkspaceSearchButtonId::SwitchToSearch),
+            );
+            Some(WorkspaceSearchButtonVisual {
+                id: WorkspaceSearchButtonId::SwitchToSearch,
+                rect: r,
+                label: "Search",
+                is_active: false,
+                bg: theme.bg_or_fg(ThemeRole::OverlayInputBg),
+                border_color: theme.bg_or_fg(ThemeRole::PaneDivider),
+                fg: theme.style(ThemeRole::SidebarIgnoredFg).fg,
+            })
+        } else {
+            None
+        };
 
         let filter_input = sb_geom.filter_box_rect.map(|box_rect| {
             let input_bg = theme.bg_or_fg(ThemeRole::OverlayInputBg);
@@ -1390,7 +1454,25 @@ impl EditorCore {
 
         let selected_node = file_tree.selected_node();
         let hovered_row = file_tree.hovered_row();
-        let mut rows = Vec::with_capacity(end_idx.saturating_sub(first_idx));
+        let mut sb = self.scratch.take_sidebar_frame();
+        sb.mode = SidebarMode::Explorer;
+        sb.mode_tabs = [None, search_tab_rect];
+        sb.search_panel = None;
+        sb.bounds = sidebar_rect;
+        sb.header_rect = sb_geom.header_rect;
+        sb.header_title.clear();
+        for ch in file_tree.root_name().chars().flat_map(|c| c.to_uppercase()) {
+            sb.header_title.push(ch);
+        }
+        sb.filter_input = filter_input;
+        sb.list_rect = list_rect;
+        sb.divider_rect = divider_rect;
+        sb.background = bg;
+        sb.divider_color = theme.bg_or_fg(ThemeRole::PaneDivider);
+        sb.header_fg = theme.style(ThemeRole::SidebarHeaderFg).fg;
+        sb.match_fg = theme.style(ThemeRole::OverlayMatchFg).fg;
+        sb.is_focused = focus == FocusTarget::Sidebar;
+        sb.accent_color = theme.style(ThemeRole::TabAccent).fg;
 
         for idx in first_idx..end_idx {
             let Some(disp) = file_tree.display_row(idx) else {
@@ -1456,31 +1538,54 @@ impl EditorCore {
                 );
             }
 
-            rows.push(SidebarRowVisual {
-                visible_index: idx,
-                rect: row_rect,
-                depth: disp.visual_depth,
-                label: disp.label,
-                match_indices: disp.match_indices,
-                is_dir: node.is_dir(),
-                is_expanded: node.is_expanded(),
-                is_symlink: node.is_symlink(),
-                is_cycle: node.is_symlink_cycle(),
-                is_ignored: node.is_ignored(),
-                is_selected,
-                is_hovered,
-                git_badge,
-                bg: row_bg,
-                fg: row_fg,
-                chevron_fg: if node.is_symlink_cycle() {
-                    error_fg
-                } else {
-                    chevron_fg
-                },
-            });
+            let mut row = if let Some(mut recycled) = self.scratch.take_sidebar_row() {
+                recycled.label.clear();
+                recycled.label.push_str(disp.label.as_str());
+                recycled.match_indices.clear();
+                recycled.match_indices.extend_from_slice(&disp.match_indices);
+                recycled
+            } else {
+                SidebarRowVisual {
+                    visible_index: idx,
+                    rect: row_rect,
+                    depth: disp.visual_depth,
+                    label: disp.label,
+                    match_indices: disp.match_indices,
+                    is_dir: node.is_dir(),
+                    is_expanded: node.is_expanded(),
+                    is_symlink: node.is_symlink(),
+                    is_cycle: node.is_symlink_cycle(),
+                    is_ignored: node.is_ignored(),
+                    is_selected,
+                    is_hovered,
+                    git_badge,
+                    bg: row_bg,
+                    fg: row_fg,
+                    chevron_fg,
+                }
+            };
+            row.visible_index = idx;
+            row.rect = row_rect;
+            row.depth = disp.visual_depth;
+            row.is_dir = node.is_dir();
+            row.is_expanded = node.is_expanded();
+            row.is_symlink = node.is_symlink();
+            row.is_cycle = node.is_symlink_cycle();
+            row.is_ignored = node.is_ignored();
+            row.is_selected = is_selected;
+            row.is_hovered = is_hovered;
+            row.git_badge = git_badge;
+            row.bg = row_bg;
+            row.fg = row_fg;
+            row.chevron_fg = if node.is_symlink_cycle() {
+                error_fg
+            } else {
+                chevron_fg
+            };
+            sb.rows.push(row);
         }
 
-        let scrollbar_v = sb_geom.scrollbar_track.map(|track_rect| {
+        sb.scrollbar_v = sb_geom.scrollbar_track.map(|track_rect| {
             let thumb_h = ((f64::from(list_h) / content_h.max(1.0)) * f64::from(list_h))
                 .clamp(f64::from(metrics.sidebar_min_thumb), f64::from(list_h))
                 .round() as f32;
@@ -1506,22 +1611,7 @@ impl EditorCore {
             }
         });
 
-        SidebarFrame {
-            bounds: sidebar_rect,
-            header_rect: sb_geom.header_rect,
-            header_title: CompactString::new(file_tree.root_name().to_uppercase()),
-            filter_input,
-            list_rect,
-            divider_rect,
-            background: bg,
-            divider_color: theme.bg_or_fg(ThemeRole::PaneDivider),
-            header_fg: theme.style(ThemeRole::SidebarHeaderFg).fg,
-            match_fg: theme.style(ThemeRole::OverlayMatchFg).fg,
-            is_focused: focus == FocusTarget::Sidebar,
-            accent_color: theme.style(ThemeRole::TabAccent).fg,
-            rows,
-            scrollbar_v,
-        }
+        sb
     }
 
     pub(crate) fn build_file_op_prompt_overlay(
@@ -1867,12 +1957,28 @@ impl EditorCore {
         dock_rect: Rect,
         divider_rect: Rect,
         area_bounds: Rect,
+        measurer: &dyn TextMeasurer,
     ) -> Option<BottomDockFrame> {
-        let active_tid = self.dock.bottom_dock().active_term_id()?;
+        let mode = self.dock.bottom_dock().mode;
         self.input
             .hit_layout_mut()
             .push_bottom_dock_divider(divider_rect, area_bounds);
 
+        if mode == BottomDockMode::Search {
+            let search_panel =
+                self.build_workspace_search_panel_frame(metrics, dock_rect, true, measurer);
+            let empty_tb = self
+                .scratch
+                .take_tab_bar(PaneId::from_parts(0, core::num::NonZeroU32::MIN));
+            let mut frame = self.scratch.take_bottom_dock_frame(empty_tb);
+            frame.mode = BottomDockMode::Search;
+            frame.bounds = dock_rect;
+            frame.divider_rect = divider_rect;
+            frame.search_panel = Some(search_panel);
+            return Some(frame);
+        }
+
+        let active_tid = self.dock.bottom_dock().active_term_id()?;
         let (tab_rect, term_rect) = split_bottom_dock_rects(metrics, dock_rect);
 
         let is_focused = matches!(
@@ -1883,12 +1989,12 @@ impl EditorCore {
         let tab_bar = self.build_bottom_dock_tab_bar(metrics, tab_rect, is_focused);
         let terminal = self.build_term_pane_frame(metrics, active_tid, None, term_rect, is_focused);
 
-        Some(BottomDockFrame {
-            bounds: dock_rect,
-            divider_rect,
-            tab_bar,
-            terminal,
-        })
+        let mut frame = self.scratch.take_bottom_dock_frame(tab_bar);
+        frame.mode = BottomDockMode::Terminal;
+        frame.bounds = dock_rect;
+        frame.divider_rect = divider_rect;
+        frame.terminal = Some(terminal);
+        Some(frame)
     }
 
     fn build_bottom_dock_tab_bar(

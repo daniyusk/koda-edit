@@ -33,8 +33,14 @@ impl SceneBuilder {
                 divider_color,
             ));
         }
-        self.emit_tab_bar(&dock.tab_bar, chrome, text, subpixel_lcd);
-        self.emit_term_pane(&dock.terminal, text, subpixel_lcd);
+        if let Some(ref search_panel) = dock.search_panel {
+            self.emit_workspace_search_panel(search_panel, chrome, text, subpixel_lcd, false);
+        } else {
+            self.emit_tab_bar(&dock.tab_bar, chrome, text, subpixel_lcd);
+            if let Some(ref terminal) = dock.terminal {
+                self.emit_term_pane(terminal, text, subpixel_lcd);
+            }
+        }
     }
 
     /// Projeta [`TermPaneRenderFrame`] nos exatamente 2 draw calls GPU usando

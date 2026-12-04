@@ -532,6 +532,41 @@ impl EditorCore {
                 self.jump_to_match(!shift, measurer);
                 return;
             }
+            CoreKey::Character('f')
+                if ctrl
+                    && shift
+                    && !alt
+                    && !matches!(
+                        self.overlays.active_kind(),
+                        Some(OverlayKind::DirtyConfirm | OverlayKind::PathPicker)
+                    ) =>
+            {
+                self.open_workspace_search(false, effects);
+                return;
+            }
+            CoreKey::Character('h')
+                if ctrl
+                    && shift
+                    && !alt
+                    && !matches!(
+                        self.overlays.active_kind(),
+                        Some(OverlayKind::DirtyConfirm | OverlayKind::PathPicker)
+                    ) =>
+            {
+                self.open_workspace_search(true, effects);
+                return;
+            }
+            CoreKey::Named(NamedKey::F(4))
+                if !ctrl
+                    && !alt
+                    && !matches!(
+                        self.overlays.active_kind(),
+                        Some(OverlayKind::DirtyConfirm | OverlayKind::PathPicker)
+                    ) =>
+            {
+                self.step_workspace_search_result(!shift, measurer, effects);
+                return;
+            }
             _ => {}
         }
 

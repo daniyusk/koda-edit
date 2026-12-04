@@ -993,6 +993,32 @@ impl EditorCore {
             Action::PrevPrompt => self.jump_prompt_mark(true, effects),
             Action::NextPrompt => self.jump_prompt_mark(false, effects),
             Action::CopyLastCommandOutput => self.copy_last_command_output(effects),
+            Action::OpenWorkspaceSearch => self.open_workspace_search(false, effects),
+            Action::OpenWorkspaceReplace => self.open_workspace_search(true, effects),
+            Action::WorkspaceSearchNext => {
+                self.step_workspace_search_result(true, measurer, effects);
+            }
+            Action::WorkspaceSearchPrev => {
+                self.step_workspace_search_result(false, measurer, effects);
+            }
+            Action::ToggleSidebarMode => self.toggle_sidebar_mode(),
+            Action::ToggleWorkspaceSearchLocation => self.toggle_workspace_search_location(),
+            Action::WorkspaceSearchToggleReplace => {
+                self.dock.workspace_search_mut().show_replace =
+                    !self.dock.workspace_search().show_replace;
+            }
+            Action::WorkspaceSearchToggleCaseSensitive => {
+                self.dock.workspace_search_mut().case_sensitive =
+                    !self.dock.workspace_search().case_sensitive;
+                self.dispatch_workspace_search(effects);
+            }
+            Action::WorkspaceSearchToggleRegex => {
+                self.dock.workspace_search_mut().use_regex =
+                    !self.dock.workspace_search().use_regex;
+                self.dispatch_workspace_search(effects);
+            }
+            Action::WorkspaceSearchExecute => self.dispatch_workspace_search(effects),
+            Action::WorkspaceSearchReplaceAll => self.trigger_workspace_replace_all(effects),
             Action::Dynamic(name) => self.execute_dynamic_action(name, effects),
         }
     }
@@ -2914,6 +2940,17 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "file.open_config" => Action::OpenConfig,
         "edit.find" => Action::OpenFind,
         "edit.replace" => Action::OpenReplace,
+        "search.workspace_find" => Action::OpenWorkspaceSearch,
+        "search.workspace_replace" => Action::OpenWorkspaceReplace,
+        "search.workspace_next" => Action::WorkspaceSearchNext,
+        "search.workspace_prev" => Action::WorkspaceSearchPrev,
+        "search.toggle_location" => Action::ToggleWorkspaceSearchLocation,
+        "view.toggle_sidebar_mode" => Action::ToggleSidebarMode,
+        "search.toggle_replace" => Action::WorkspaceSearchToggleReplace,
+        "search.toggle_case" => Action::WorkspaceSearchToggleCaseSensitive,
+        "search.toggle_regex" => Action::WorkspaceSearchToggleRegex,
+        "search.execute" => Action::WorkspaceSearchExecute,
+        "search.replace_all" => Action::WorkspaceSearchReplaceAll,
         "edit.undo" => Action::Undo,
         "edit.redo" => Action::Redo,
         "edit.select_all" => Action::SelectAll,

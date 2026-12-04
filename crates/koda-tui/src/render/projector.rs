@@ -176,6 +176,10 @@ impl FrameProjector {
     ) {
         let cols = grid.cols();
         let rows = grid.rows();
+        if let Some(ref search_panel) = sidebar.search_panel {
+            self.project_workspace_search_panel(search_panel, chrome, grid, out);
+            return;
+        }
         let (bx0, by0, bx1, by1) = rect_bounds(sidebar.bounds, cols, rows);
         if bx0 >= bx1 || by0 >= by1 {
             return;
@@ -888,10 +892,16 @@ impl FrameProjector {
         grid: &mut CellGrid,
         out: &mut ProjectionOutput,
     ) {
-        if !dock.tab_bar.rect.is_empty() {
-            self.project_tab_bar(&dock.tab_bar, chrome, clear_bg, grid);
+        if let Some(ref search_panel) = dock.search_panel {
+            self.project_workspace_search_panel(search_panel, chrome, grid, out);
+        } else {
+            if !dock.tab_bar.rect.is_empty() {
+                self.project_tab_bar(&dock.tab_bar, chrome, clear_bg, grid);
+            }
+            if let Some(ref terminal) = dock.terminal {
+                self.project_term_pane(terminal, grid, out);
+            }
         }
-        self.project_term_pane(&dock.terminal, grid, out);
     }
 
     fn project_term_pane(
@@ -1546,7 +1556,7 @@ impl FrameProjector {
         }
     }
 
-    fn project_mini_input(
+    pub(crate) fn project_mini_input(
         &self,
         input: &MiniInputVisual,
         parent_bg: koda_core::Rgba8,
@@ -1860,7 +1870,7 @@ fn write_pan_clipped_str(
 }
 
 #[inline]
-fn coord_round(v: f32, max: u16) -> u16 {
+pub(crate) fn coord_round(v: f32, max: u16) -> u16 {
     if !v.is_finite() || v <= 0.0 {
         0
     } else if v >= f32::from(max) {
@@ -1871,7 +1881,7 @@ fn coord_round(v: f32, max: u16) -> u16 {
 }
 
 #[inline]
-fn rect_bounds(rect: Rect, cols: u16, rows: u16) -> (u16, u16, u16, u16) {
+pub(crate) fn rect_bounds(rect: Rect, cols: u16, rows: u16) -> (u16, u16, u16, u16) {
     (
         coord_round(rect.x, cols),
         coord_round(rect.y, rows),

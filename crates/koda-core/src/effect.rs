@@ -14,6 +14,7 @@ use koda_text::{BufferSnapshot, ChangeSet, PluginId, PluginMarkSpec, RevisionId,
 
 use crate::config::RecoveryMode;
 use crate::dialog::FileDialogRequest;
+use crate::search_protocol::{WorkspaceReplaceRequest, WorkspaceSearchRequest};
 
 /// Limiar em bytes até o qual cópias para o clipboard são materializadas inline
 /// em [`CompactString`] sem reter um [`BufferSnapshot`] (`4 KiB`).
@@ -883,6 +884,15 @@ pub enum RuntimeEffect {
         /// Teto configurável de entradas mantidas após poda.
         max_entries: usize,
     },
+    /// Inicia busca paralela híbrida (buffers vivos + disco sequencial sem `mmap`) em background.
+    StartWorkspaceSearch(Box<WorkspaceSearchRequest>),
+    /// Cancela cooperativamente uma busca global em andamento pela sua geração.
+    CancelWorkspaceSearch {
+        /// Geração da busca encerrada ou substituída.
+        search_gen: u64,
+    },
+    /// Executa transação atômica de substituição global (`open_docs` + disco validado por fingerprint).
+    ApplyWorkspaceReplace(Box<WorkspaceReplaceRequest>),
 }
 
 /// Efeito colateral emitido pelo núcleo headless exclusivamente para o frontend
@@ -931,6 +941,13 @@ pub enum HostEffect {
         active: bool,
         /// Atraso alvo em milissegundos (padrão `200`).
         delay_ms: u32,
+    },
+    /// Ativa ou desativa o timer curto de *debounce* (`80–120 ms`) para busca global no workspace.
+    ScheduleWorkspaceSearchDebounce {
+        /// `true` para agendar `InputEvent::WorkspaceSearchDebounceTick`; `false` para cancelar.
+        active: bool,
+        /// Atraso alvo em milissegundos (padrão `100`).
+        delay_ms: u64,
     },
 }
 

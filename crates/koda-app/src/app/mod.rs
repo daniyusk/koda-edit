@@ -835,6 +835,8 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             })
                             | Some(HitTarget::BottomDockDivider { .. }) => CursorIcon::NsResize,
                             Some(HitTarget::SidebarRow { .. })
+                            | Some(HitTarget::WorkspaceSearchRow { .. })
+                            | Some(HitTarget::WorkspaceSearchButton(_))
                             | Some(HitTarget::OverlayButton(_))
                             | Some(HitTarget::TabItem { .. })
                             | Some(HitTarget::TabClose { .. })
@@ -846,22 +848,32 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             | Some(HitTarget::PickerInput { .. })
                             | Some(HitTarget::RenameInput { .. })
                             | Some(HitTarget::FileOpPromptInput { .. })
-                            | Some(HitTarget::SidebarFilterInput { .. }) => CursorIcon::Text,
+                            | Some(HitTarget::SidebarFilterInput { .. })
+                            | Some(HitTarget::WorkspaceSearchInput { .. }) => CursorIcon::Text,
                             _ => CursorIcon::Default,
                         };
                         window.set_cursor(icon);
                     }
 
                     let prev_hover = self.session.editor().file_tree().hovered_row();
+                    let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
                     let in_sidebar = self
                         .session
                         .editor()
                         .hit_layout()
                         .sidebar_bounds()
                         .is_some_and(|r| r.contains(self.cursor_pos_px.0, self.cursor_pos_px.1));
+                    let in_bottom_dock = self
+                        .session
+                        .editor()
+                        .hit_layout()
+                        .bottom_dock_bounds()
+                        .is_some_and(|r| r.contains(self.cursor_pos_px.0, self.cursor_pos_px.1));
                     let in_terminal = matches!(hit, Some(HitTarget::TerminalArea { .. }));
                     if in_sidebar
+                        || in_bottom_dock
                         || prev_hover.is_some()
+                        || prev_ws_hover.is_some()
                         || (in_terminal && self.modifiers.contains(Modifiers::CTRL))
                     {
                         self.session.dispatch(

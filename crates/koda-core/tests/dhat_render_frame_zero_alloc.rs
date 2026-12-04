@@ -16,7 +16,8 @@ use compact_str::CompactString;
 use koda_core::{
     Action, BaseBlob, DiagnosticSeverity, DocumentId, EditorCore, GitHeadInfo, GitHunk,
     GitHunkIndex, HighlightSpan, InputEvent, LspDiagnosticInput, LspPosition, LspPositionEncoding,
-    LspRange, PickerItem, PickerKind, PickerState, RenderFrame, SyntaxHighlighter, TrustState,
+    LspRange, PickerItem, PickerKind, PickerState, RenderFrame, SearchBatchMatch, SearchFileBatch,
+    SearchFileFlags, SyntaxHighlighter, TrustState,
 };
 use koda_text::{BufferSnapshot, ByteOffset, MonospaceMeasurer, TextBuffer};
 
@@ -421,4 +422,133 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
         "DirtyConfirm deve executar com 0 alocações por frame"
     );
     assert_eq!(after_dc.total_bytes - before_dc.total_bytes, 0);
+
+    // Painel WorkspaceSearch populado (Sidebar + BottomDock com replace inline > 24 B) deve manter 0 alocações/frame.
+    let _ = core.dispatch(InputEvent::Action(Action::CloseOverlay), &measurer);
+    let _ = core.dispatch(InputEvent::Action(Action::OpenWorkspaceReplace), &measurer);
+    {
+        let ws = core.workspace_search_mut();
+        ws.query
+            .set_text("long_search_query_exceeding_twenty_four_bytes", false);
+        ws.replace
+            .set_text("long_replacement_string_exceeding_24_bytes", false);
+        ws.include_glob.set_text("crates/**/*.rs,src/**/*.rs", false);
+        ws.exclude_glob.set_text("target/**,node_modules/**", false);
+    }
+    let search_gen = core.workspace_search_mut().begin_search(Some(PathBuf::from("/workspace")));
+    let mut batch_files = Vec::new();
+    for f in 0..8usize {
+        let mut matches = Vec::new();
+        for m in 0..5usize {
+            matches.push(SearchBatchMatch {
+                byte_start: ((f * 5 + m) * 200) as u64,
+                match_len: 43,
+                line_number: (m * 10 + 1) as u32,
+                preview: format!(
+                    "let value_{m} = long_search_query_exceeding_twenty_four_bytes(arg_{f}); // trailing context exceeding 80 bytes"
+                ),
+                preview_match_start: 14,
+                preview_match_len: 43,
+            });
+        }
+        batch_files.push(SearchFileBatch {
+            full_path: format!(
+                "/workspace/crates/very_long_crate_subdir/src/module_number_{f}_exceeding_24_bytes.rs"
+            ),
+            display_prefix_len: 11,
+            doc_id: None,
+            expected_rev: 0,
+            fingerprint: None,
+            flags: SearchFileFlags::EXPANDED,
+            matches,
+        });
+    }
+    core.dispatch(
+        InputEvent::WorkspaceSearchBatch {
+            search_gen,
+            files: batch_files,
+            truncated: false,
+        },
+        &measurer,
+    );
+    core.dispatch(
+        InputEvent::WorkspaceSearchFinished {
+            search_gen,
+            truncated: false,
+            regex_error: None,
+        },
+        &measurer,
+    );
+
+    // 1) Sidebar Search populado -> 0 blocos / 0 bytes por frame.
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(
+        frame
+            .sidebar
+            .as_ref()
+            .and_then(|sb| sb.search_panel.as_ref())
+            .is_some_and(|sp| !sp.rows.is_empty()),
+        "Sidebar search_panel deve estar populado no frame"
+    );
+    let before_ws_sb = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_ws_sb = dhat::HeapStats::get();
+    assert_eq!(
+        after_ws_sb.total_blocks - before_ws_sb.total_blocks,
+        0,
+        "WorkspaceSearch na Sidebar deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_ws_sb.total_bytes - before_ws_sb.total_bytes, 0);
+
+    // 2) BottomDock Search populado -> 0 blocos / 0 bytes por frame.
+    let _ = core.dispatch(
+        InputEvent::Action(Action::ToggleWorkspaceSearchLocation),
+        &measurer,
+    );
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(
+        frame
+            .bottom_dock
+            .as_ref()
+            .and_then(|bd| bd.search_panel.as_ref())
+            .is_some_and(|sp| !sp.rows.is_empty()),
+        "BottomDock search_panel deve estar populado no frame"
+    );
+    let before_ws_bd = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_ws_bd = dhat::HeapStats::get();
+    assert_eq!(
+        after_ws_bd.total_blocks - before_ws_bd.total_blocks,
+        0,
+        "WorkspaceSearch no BottomDock deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_ws_bd.total_bytes - before_ws_bd.total_bytes, 0);
 }

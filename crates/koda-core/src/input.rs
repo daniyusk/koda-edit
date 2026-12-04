@@ -24,6 +24,7 @@ use crate::lsp::{
     LspServerCapabilitiesSummary,
 };
 use crate::overlay::{PickerItem, PickerKind};
+use crate::search_protocol::{SearchFileBatch, WorkspaceReplaceReport};
 use crate::syntax::SyntaxMode;
 use crate::terminal::TermViewportSnapshot;
 use crate::trust::{CommandOrigin, TrustState};
@@ -581,4 +582,26 @@ pub enum InputEvent {
         /// Entradas ordenadas por último acesso descendente.
         entries: Vec<crate::session_types::RecentWorkspaceItem>,
     },
+    /// Disparo do timer coalescido de *debounce* (`100 ms`) para iniciar busca global.
+    WorkspaceSearchDebounceTick,
+    /// Lote parcial ou imediato (Estágio 1 buffers vivos ou chunk de 16 ms / 512 matches) da busca global.
+    WorkspaceSearchBatch {
+        /// Geração associada à busca (lotes obsoletos são descartados em `O(1)`).
+        search_gen: u64,
+        /// Grupos de arquivos e ocorrências deste lote.
+        files: Vec<SearchFileBatch>,
+        /// `true` se o teto global de ocorrências foi atingido neste lote.
+        truncated: bool,
+    },
+    /// Conclusão da execução paralela de busca global no workspace.
+    WorkspaceSearchFinished {
+        /// Geração associada à busca.
+        search_gen: u64,
+        /// `true` se os resultados atingiram o teto máximo configurável.
+        truncated: bool,
+        /// Erro de compilação de expressão regular, se houver.
+        regex_error: Option<String>,
+    },
+    /// Conclusão do pipeline transacional de `Replace All in Workspace`.
+    WorkspaceReplaceFinished(WorkspaceReplaceReport),
 }

@@ -18,9 +18,10 @@ use crate::file_tree::{
 use crate::hit_test::{DragState, HitTarget};
 use crate::input::ImeEvent;
 use crate::keymap::{EditorMode, FocusTarget, KeyResolution};
-use crate::layout::{BottomDock, SidebarDock};
+use crate::layout::{BottomDock, BottomDockMode, SidebarDock, SidebarMode};
 use crate::overlay::{FileOpKind, FileOpPromptState, MiniInput};
 use crate::render_frame::Rect;
+use crate::search_panel::{WorkspaceSearchLocation, WorkspaceSearchState};
 use crate::terminal::{
     TermViewportSnapshot, TerminalCopyState, TerminalHoverLink, TerminalMouseMode,
     TerminalPromptMarkKind, TerminalSelection, TerminalSessionState, detect_file_line_at_col,
@@ -41,6 +42,7 @@ pub(crate) struct DockState {
     pending_term_resizes: Vec<(TermId, u16, u16)>,
     pending_open_at: Option<(PathBuf, u32, Option<u32>)>,
     file_tree: FileTreeState,
+    workspace_search: WorkspaceSearchState,
 }
 
 impl Default for DockState {
@@ -60,6 +62,7 @@ impl DockState {
             pending_term_resizes: Vec::new(),
             pending_open_at: None,
             file_tree: FileTreeState::new(),
+            workspace_search: WorkspaceSearchState::new(),
         }
     }
 
@@ -106,6 +109,16 @@ impl DockState {
     #[inline]
     pub(crate) fn file_tree_mut(&mut self) -> &mut FileTreeState {
         &mut self.file_tree
+    }
+
+    #[inline]
+    pub(crate) const fn workspace_search(&self) -> &WorkspaceSearchState {
+        &self.workspace_search
+    }
+
+    #[inline]
+    pub(crate) fn workspace_search_mut(&mut self) -> &mut WorkspaceSearchState {
+        &mut self.workspace_search
     }
 
     #[inline]
@@ -249,7 +262,11 @@ impl EditorCore {
     /// Alterna a visibilidade do `SidebarDock` (`Ctrl+B`) sem alterar proporções BSP.
     pub(crate) fn toggle_sidebar(&mut self) {
         let now_visible = self.dock.sidebar_dock_mut().toggle();
-        if !now_visible && self.input.focus() == FocusTarget::Sidebar {
+        if !now_visible
+            && (self.input.focus() == FocusTarget::Sidebar
+                || (self.input.focus() == FocusTarget::WorkspaceSearch
+                    && self.dock.workspace_search().location() == WorkspaceSearchLocation::Sidebar))
+        {
             self.dock.file_tree_mut().clear_filter();
             self.input.set_focus(FocusTarget::Editor);
         }
@@ -260,7 +277,12 @@ impl EditorCore {
         self.dock.sidebar_dock_mut().set_visible(true);
         self.overlays.close_modal();
         self.input.set_mode(EditorMode::Normal);
-        self.input.set_focus(FocusTarget::Sidebar);
+        let focus = if self.dock.sidebar_dock().mode == SidebarMode::Search {
+            FocusTarget::WorkspaceSearch
+        } else {
+            FocusTarget::Sidebar
+        };
+        self.input.set_focus(focus);
     }
 
     /// Retorna o foco de teclado ao editor ativo (`Ctrl+1` ou `Escape` na sidebar).
@@ -877,14 +899,16 @@ impl EditorCore {
         self.input.set_focus(focus);
     }
 
-    /// Atualiza hover da sidebar em `InputEvent::PointerMove`.
+    /// Atualiza hover da sidebar e painel de busca global em `InputEvent::PointerMove`.
     pub(crate) fn handle_pointer_move(&mut self, x: f32, y: f32) {
         self.input.set_last_pointer_px((x, y));
-        let hovered = match self.input.hit_layout().hit_test(x, y) {
+        let hit = self.input.hit_layout().hit_test(x, y);
+        let hovered = match hit {
             Some(HitTarget::SidebarRow { visible_index, .. }) => Some(visible_index),
             _ => None,
         };
         self.dock.file_tree_mut().set_hovered_row(hovered);
+        self.dock.update_workspace_search_hover(hit);
     }
 
     /// Retira quaisquer efeitos de redimensionamento de terminal detectados durante o layout.
@@ -972,6 +996,7 @@ impl EditorCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         if self.dock.bottom_dock().visible
+            && self.dock.bottom_dock().mode == BottomDockMode::Terminal
             && let Some(active_tid) = self.dock.bottom_dock().active_term_id()
             && matches!(
                 self.input.focus(),
@@ -997,6 +1022,7 @@ impl EditorCore {
         }
 
         self.dock.apply_terminal_dock_height_default(&metrics);
+        self.dock.bottom_dock_mut().mode = BottomDockMode::Terminal;
         self.dock.bottom_dock_mut().visible = true;
         self.overlays.close_modal();
         self.input.set_mode(EditorMode::Normal);

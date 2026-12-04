@@ -539,6 +539,30 @@ pub enum Action {
     /// Copia a saída do último comando delimitado por `OSC 133` (`C..D`) para a área de transferência.
     CopyLastCommandOutput,
 
+    // --- Busca e Substituição Global no Workspace (Fase 7 / Pilar 3) ---
+    /// Abre e foca o painel de busca global no workspace (`Ctrl+Shift+F`).
+    OpenWorkspaceSearch,
+    /// Abre e foca o painel de substituição global no workspace (`Ctrl+Shift+H`).
+    OpenWorkspaceReplace,
+    /// Salta para a próxima ocorrência encontrada no workspace (`F4`).
+    WorkspaceSearchNext,
+    /// Salta para a ocorrência anterior encontrada no workspace (`Shift+F4`).
+    WorkspaceSearchPrev,
+    /// Alterna o conteúdo da barra lateral entre Explorador (`Explorer`) e Busca (`Search`).
+    ToggleSidebarMode,
+    /// Move o painel de busca global entre a barra lateral esquerda e o `BottomDock`.
+    ToggleWorkspaceSearchLocation,
+    /// Alterna a exibição do campo de substituição no painel de busca global.
+    WorkspaceSearchToggleReplace,
+    /// Alterna sensibilidade a maiúsculas/minúsculas na busca global.
+    WorkspaceSearchToggleCaseSensitive,
+    /// Alterna modo expressão regular na busca global.
+    WorkspaceSearchToggleRegex,
+    /// Dispara imediatamente a busca global no workspace com os filtros atuais.
+    WorkspaceSearchExecute,
+    /// Executa substituição transacional em massa sobre arquivos/ocorrências marcados.
+    WorkspaceSearchReplaceAll,
+
     // --- Extensão dinâmica ---
     /// Comando dinâmico identificado por nome (inline até 24 B sem alocação).
     Dynamic(CompactString),

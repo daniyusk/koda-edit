@@ -570,6 +570,36 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         shortcut: "Ctrl+H",
     },
     CommandSpec {
+        id: "search.workspace_find",
+        label: "Search: Find in Workspace",
+        shortcut: "Ctrl+Shift+F",
+    },
+    CommandSpec {
+        id: "search.workspace_replace",
+        label: "Search: Replace in Workspace",
+        shortcut: "Ctrl+Shift+H",
+    },
+    CommandSpec {
+        id: "search.workspace_next",
+        label: "Search: Next Workspace Result",
+        shortcut: "F4",
+    },
+    CommandSpec {
+        id: "search.workspace_prev",
+        label: "Search: Previous Workspace Result",
+        shortcut: "Shift+F4",
+    },
+    CommandSpec {
+        id: "search.toggle_location",
+        label: "Search: Toggle Panel Location (Sidebar / Bottom Dock)",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "view.toggle_sidebar_mode",
+        label: "View: Toggle Sidebar Explorer / Search",
+        shortcut: "",
+    },
+    CommandSpec {
         id: "edit.undo",
         label: "Edit: Undo",
         shortcut: "Ctrl+Z",

@@ -39,11 +39,33 @@ pub const SIDEBAR_DIVIDER_PX: f32 = 1.0;
 /// Largura mínima preservada para a área BSP (pixels lógicos) quando a janela encolhe.
 const MIN_BSP_WIDTH_LOGICAL_PX: f32 = 120.0;
 
+/// Modo de conteúdo ativo exibido na barra lateral esquerda (`SidebarDock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarMode {
+    /// Explorador de arquivos virtualizado (`FileTree`).
+    #[default]
+    Explorer,
+    /// Painel de busca e substituição global no workspace.
+    Search,
+}
+
+/// Modo de conteúdo ativo exibido no painel inferior (`BottomDock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BottomDockMode {
+    /// Abas de terminal integrado.
+    #[default]
+    Terminal,
+    /// Painel de busca e substituição global no workspace.
+    Search,
+}
+
 /// Estado geométrico ortogonal da barra lateral acoplada à esquerda do workspace.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SidebarDock {
     /// Indica se a barra lateral está visível na tela.
     pub visible: bool,
+    /// Conteúdo atualmente ativo (`Explorer` ou `Search`).
+    pub mode: SidebarMode,
     /// Largura atual em pixels lógicos (clamped em `[min_width_px, max_width_px]`).
     pub width_logical_px: f32,
     /// Largura mínima permitida em pixels lógicos (`160.0`).
@@ -66,6 +88,7 @@ impl SidebarDock {
     pub const fn new(visible: bool) -> Self {
         Self {
             visible,
+            mode: SidebarMode::Explorer,
             width_logical_px: SIDEBAR_DEFAULT_WIDTH_PX,
             min_width_px: SIDEBAR_MIN_WIDTH_PX,
             max_width_px: SIDEBAR_MAX_WIDTH_PX,
@@ -168,11 +191,13 @@ impl SidebarDock {
     }
 }
 
-/// Estado geométrico ortogonal do painel inferior de terminais (`BottomDock`).
+/// Estado geométrico ortogonal do painel inferior (`BottomDock`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BottomDock {
     /// Indica se o painel inferior está visível na tela.
     pub visible: bool,
+    /// Conteúdo atualmente ativo no dock inferior (`Terminal` ou `Search`).
+    pub mode: BottomDockMode,
     /// Altura atual em pixels lógicos (ou linhas em modo célula TUI).
     pub height_logical_px: f32,
     /// Altura mínima permitida.
@@ -200,6 +225,7 @@ impl BottomDock {
     pub const fn new(visible: bool) -> Self {
         Self {
             visible,
+            mode: BottomDockMode::Terminal,
             height_logical_px: BOTTOM_DOCK_DEFAULT_HEIGHT_PX,
             min_height_px: BOTTOM_DOCK_MIN_HEIGHT_PX,
             max_height_px: BOTTOM_DOCK_MAX_HEIGHT_PX,
@@ -264,7 +290,11 @@ impl BottomDock {
         bounds: Rect,
         scale_factor: f32,
     ) -> (Option<Rect>, Option<Rect>, Rect) {
-        if !self.visible || self.tabs.is_empty() || bounds.is_empty() {
+        let has_content = match self.mode {
+            BottomDockMode::Terminal => !self.tabs.is_empty(),
+            BottomDockMode::Search => true,
+        };
+        if !self.visible || !has_content || bounds.is_empty() {
             return (None, None, bounds);
         }
         let sf = sanitize_scale(scale_factor);

@@ -9,6 +9,7 @@
 
 pub mod metrics;
 pub mod overlays;
+pub mod search_panel;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tabs;
@@ -22,6 +23,10 @@ pub use overlays::{
     PickerOverlayGeometry, compute_card_bounds, compute_completion_bounds,
     compute_dirty_confirm_overlay_geometry, compute_find_overlay_geometry,
     compute_path_picker_overlay_geometry, compute_picker_overlay_geometry, compute_rename_bounds,
+};
+pub use search_panel::{
+    SearchRowGeometry, WorkspaceSearchChromeGeometry, compute_search_row_geometry,
+    compute_workspace_search_chrome,
 };
 pub use sidebar::{
     SidebarChromeGeometry, SidebarRowGeometry, compute_sidebar_chrome, compute_sidebar_row_geometry,

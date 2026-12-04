@@ -36,6 +36,8 @@ pub mod overlay;
 pub mod path_picker;
 pub mod pending_close;
 pub mod render_frame;
+pub mod search_panel;
+pub mod search_protocol;
 pub mod session_types;
 pub mod snippet;
 pub mod syntax;
@@ -85,7 +87,7 @@ pub use git::{
 pub use hit_test::{
     ClickTracker, DIVIDER_HIT_SLOP_PX, DragState, HitLayout, HitPaneRows, HitRow, HitSpan,
     HitTarget, MULTI_CLICK_MAX_DIST_PX, MULTI_CLICK_MAX_DT_MS, OverlayButtonId,
-    SelectionGranularity,
+    SelectionGranularity, WorkspaceSearchButtonId,
 };
 pub use input::{ImeEvent, InputEvent};
 pub use keymap::{
@@ -94,9 +96,9 @@ pub use keymap::{
 };
 pub use layout::{
     BOTTOM_DOCK_DEFAULT_HEIGHT_PX, BOTTOM_DOCK_DIVIDER_PX, BOTTOM_DOCK_MAX_HEIGHT_PX,
-    BOTTOM_DOCK_MIN_HEIGHT_PX, BottomDock, LayoutRoot, ResolvedLayout, SIDEBAR_DEFAULT_WIDTH_PX,
-    SIDEBAR_DIVIDER_PX, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX, SidebarDock,
-    resolve_layout_parts_into, resolve_sidebar_split,
+    BOTTOM_DOCK_MIN_HEIGHT_PX, BottomDock, BottomDockMode, LayoutRoot, ResolvedLayout,
+    SIDEBAR_DEFAULT_WIDTH_PX, SIDEBAR_DIVIDER_PX, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX,
+    SidebarDock, SidebarMode, resolve_layout_parts_into, resolve_sidebar_split,
 };
 pub use lsp::{
     DiagnosticCode, DiagnosticCounts, DiagnosticPayload, DiagnosticRelatedInfo, DiagnosticSeverity,
@@ -134,7 +136,19 @@ pub use render_frame::{
     PathPickerOverlayFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame,
     RenderFrame, RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect,
     SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame,
-    TabItemVisual, TermPaneRenderFrame,
+    TabItemVisual, TermPaneRenderFrame, WorkspaceSearchButtonVisual, WorkspaceSearchPanelFrame,
+    WorkspaceSearchRowVisual,
+};
+pub use search_panel::{
+    MAX_WORKSPACE_SEARCH_MATCH_CAP, MAX_WORKSPACE_SEARCH_PREVIEW_BYTES, SearchFileGuard,
+    SearchFileGroup, SearchMatchRow, SearchPanelField, SearchRowKind, SearchVisibleRow,
+    WORKSPACE_SEARCH_DEBOUNCE_MS, WorkspaceSearchLocation, WorkspaceSearchState,
+};
+pub use search_protocol::{
+    DiskFileReplaceTarget, FP_FLAG_HAS_HASHES, FP_FLAG_IS_SYMLINK, FileFingerprint,
+    LiveSearchBuffer, OpenDocReplacePatch, OpenDocReplaceTarget, SearchBatchMatch, SearchFileBatch,
+    SearchFileFlags, SearchMatchFlags, WorkspaceReplaceIssue, WorkspaceReplaceReport,
+    WorkspaceReplaceRequest, WorkspaceReplaceSpan, WorkspaceSearchRequest,
 };
 pub use crate::session_types::{
     DEFAULT_MAX_RECENT_WORKSPACES, MAX_FIND_HISTORY_TERMS, MAX_HISTORY_TERM_BYTES,

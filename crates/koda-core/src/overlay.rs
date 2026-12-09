@@ -530,8 +530,58 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         shortcut: "Ctrl+Shift+S",
     },
     CommandSpec {
+        id: "file.save_all",
+        label: "File: Save All",
+        shortcut: "Ctrl+K S",
+    },
+    CommandSpec {
+        id: "file.new_file",
+        label: "File: New File in Folder...",
+        shortcut: "Ctrl+Alt+N",
+    },
+    CommandSpec {
+        id: "file.close_folder",
+        label: "File: Close Folder",
+        shortcut: "Ctrl+K F",
+    },
+    CommandSpec {
+        id: "edit.cut",
+        label: "Edit: Cut",
+        shortcut: "Ctrl+X",
+    },
+    CommandSpec {
+        id: "edit.copy",
+        label: "Edit: Copy",
+        shortcut: "Ctrl+C",
+    },
+    CommandSpec {
+        id: "edit.paste",
+        label: "Edit: Paste",
+        shortcut: "Ctrl+V",
+    },
+    CommandSpec {
+        id: "view.command_palette",
+        label: "View: Command Palette",
+        shortcut: "Ctrl+Shift+P",
+    },
+    CommandSpec {
+        id: "view.explorer",
+        label: "View: Show Explorer",
+        shortcut: "Ctrl+Shift+E",
+    },
+    CommandSpec {
+        id: "explorer.refresh",
+        label: "Explorer: Refresh",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "explorer.collapse_all",
+        label: "Explorer: Collapse Folders",
+        shortcut: "",
+    },
+    CommandSpec {
         id: "file.new_tab",
-        label: "File: New Tab",
+        label: "File: New Text File",
         shortcut: "Ctrl+T",
     },
     CommandSpec {
@@ -1136,6 +1186,8 @@ pub enum OverlayKind {
     DirtyConfirm,
     /// Seletor modal headless de arquivos e diretórios com `MiniInput` e `frizbee`.
     PathPicker,
+    /// Menu suspenso da barra superior ou menu de contexto.
+    Menu,
 }
 
 /// Alias de compatibilidade para código legado que referenciava `ActiveOverlay`.

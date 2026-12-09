@@ -17,6 +17,8 @@
 pub mod action;
 pub mod arena;
 pub mod cell;
+pub mod chrome_frame;
+pub mod chrome_ids;
 pub mod chrome_layout;
 pub mod completion;
 pub mod config;
@@ -33,6 +35,7 @@ pub mod input;
 pub mod keymap;
 pub mod layout;
 pub mod lsp;
+pub mod menu;
 pub mod overlay;
 pub mod path_picker;
 pub mod pending_close;
@@ -40,6 +43,7 @@ pub mod render_frame;
 pub mod search_panel;
 pub mod search_protocol;
 pub mod session_types;
+pub mod shortcut_label;
 pub mod snippet;
 pub mod syntax;
 pub mod terminal;
@@ -56,6 +60,11 @@ pub use crate::session_types::{
 pub use action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey, PhysicalCode};
 pub use arena::{Arena, ArenaKey, BspNodeId, DocumentId, PaneId, TermId, ViewId};
 pub use cell::{CellFlags, CellStyle, OVERFLOW_LEN_SENTINEL, PackedColor, ScreenCell, blend_over};
+pub use chrome_frame::{
+    ChromeControlFrame, MenuItemFrame, MenuOverlayFrame, TopBarFrame, WelcomeActionFrame,
+    WelcomeFrame, WelcomeRecentFrame,
+};
+pub use chrome_ids::{ChromeButtonId, ChromeIcon, ExplorerHeaderAction, WelcomeAction};
 pub use chrome_layout::ChromeMetrics;
 pub use completion::{
     CompletionApplyPlan, CompletionSession, FilteredCompletion, MAX_COMPLETION_VISIBLE_ROWS,
@@ -128,6 +137,7 @@ pub use lsp::{
     extract_pre_edit_lsp_events, lsp_position_from_offset, lsp_position_to_byte,
     lsp_range_to_byte_range, snapshot_to_full_lsp_change, text_edits_to_lsp_changes,
 };
+pub use menu::{MenuEntrySpec, MenuId, MenuItemState, MenuState};
 pub use overlay::{
     ActiveOverlay, BUILTIN_COMMANDS, CommandSpec, FileOpKind, FileOpPromptState, FindField,
     FindReplaceState, HoverCardState, MAX_VIEWPORT_SYNC_MATCHES, MiniInput, OverlayKind,
@@ -161,6 +171,7 @@ pub use search_protocol::{
     SearchFileFlags, SearchMatchFlags, WorkspaceReplaceIssue, WorkspaceReplaceReport,
     WorkspaceReplaceRequest, WorkspaceReplaceSpan, WorkspaceSearchRequest,
 };
+pub use shortcut_label::{ShortcutStyle, format_sequence, shortcut_label};
 pub use snippet::{
     DeclarativeSnippet, ParsedSnippet, ParsedTabStopGroup, SnippetCatalog, SnippetSession,
     parse_snippet,

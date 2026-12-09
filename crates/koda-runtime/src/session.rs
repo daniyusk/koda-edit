@@ -276,6 +276,15 @@ impl<H: UiHost> SessionDriver<H> {
                 workspace_root: workspace_root.clone(),
             });
         }
+        if initial_enabled && session_store.is_enabled() {
+            // Alimenta a lista `Recent` da tela inicial (seq 0 precede qualquer picker).
+            workers.submit(WorkerJob::LoadRecentWorkspaces {
+                store: session_store.clone(),
+                generation: 0,
+                seq: 0,
+                max_entries: editor.config().session.max_recent_workspaces,
+            });
+        }
 
         editor.set_host_capabilities(host.capabilities());
 

@@ -30,6 +30,12 @@ pub enum CloseScope {
     },
     /// Closing the whole application (`CloseRequested` / `Ctrl+Q`).
     Quit,
+    /// `File > Save All`: saves every dirty document (prompting for a path when
+    /// needed) and closes nothing.
+    SaveAll,
+    /// Closing the current workspace folder (`Close Folder`) or switching to
+    /// [`PendingCloseQueue::switch_target`] (`Open Folder` / `Open Recent`).
+    SwitchWorkspace,
 }
 
 /// Single dirty document awaiting user resolution before its close scope completes.
@@ -111,6 +117,9 @@ pub struct PendingCloseQueue {
     pub awaiting_save_doc: Option<DocumentId>,
     /// Set when a secondary `CloseRequested` arrives while a save or dialog is in flight.
     pub deferred_quit_after_step: bool,
+    /// Workspace opened once a [`CloseScope::SwitchWorkspace`] flow completes
+    /// (`None` closes the folder).
+    pub switch_target: Option<std::path::PathBuf>,
 }
 
 impl PendingCloseQueue {
@@ -133,6 +142,7 @@ impl PendingCloseQueue {
             save_all: false,
             awaiting_save_doc: None,
             deferred_quit_after_step: false,
+            switch_target: None,
         }
     }
 

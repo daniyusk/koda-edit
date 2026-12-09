@@ -1639,6 +1639,17 @@ impl Workspace {
     }
 }
 
+/// Forma de exibição de um caminho: remove o prefixo verbatim do Windows
+/// (`\\?\C:\x` → `C:\x`, `\\?\UNC\srv\s` → `\\srv\s`) sem alocar no caso comum.
+#[must_use]
+pub fn display_path(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{unc}"))
+    } else {
+        std::borrow::Cow::Borrowed(raw.strip_prefix(r"\\?\").unwrap_or(raw))
+    }
+}
+
 /// Compara dois caminhos considerando case-insensitivity e prefixos verbatim (`\\?\`) no Windows.
 pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]

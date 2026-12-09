@@ -235,6 +235,14 @@ impl EditorCore {
 
         out.status_bar = status_rect
             .map(|rect| self.build_status_bar(rect, active_cursor_point, recycled_status));
+        out.top_bar = crate::chrome_layout::top_bar_rect(&metrics, width, height)
+            .map(|rect| self.build_top_bar_frame(&metrics, rect, measurer));
+        if out.top_bar.is_some()
+            && self.welcome_visible()
+            && let Some(area) = out.panes.first().map(|p| p.bounds)
+        {
+            self.build_welcome_frame(&metrics, area, out);
+        }
         self.build_overlays_into(
             &metrics,
             bsp_rect,
@@ -242,6 +250,7 @@ impl EditorCore {
             measurer,
             &mut out.overlays,
         );
+        self.build_menu_overlay(&metrics, Rect::new(0.0, 0.0, width, height), measurer, out);
 
         out.viewport_px = (width, height);
         out.clear_color = self.session.theme().bg_or_fg(ThemeRole::EditorBg);
@@ -1373,16 +1382,23 @@ impl EditorCore {
         let filter_active = self.dock.file_tree().is_filter_active();
         let total_rows = self.dock.file_tree().display_row_count();
         let sb_geom = compute_sidebar_chrome(metrics, sidebar_rect, filter_active, total_rows);
+        let explorer = self.explorer_controls(metrics, sb_geom.header_rect, sb_geom.list_rect);
 
         let hit_layout = self.input.hit_layout_mut();
         hit_layout.set_sidebar_bounds(Some(sidebar_rect));
         hit_layout.push_sidebar(sidebar_rect, HitTarget::SidebarArea);
         hit_layout.push_sidebar_divider(divider_rect, workspace_bounds);
 
-        let header_tabs = build_sidebar_header_tabs(metrics, sb_geom.header_rect, theme);
+        let header_tabs = build_sidebar_header_tabs(
+            metrics,
+            sb_geom.header_rect,
+            explorer.tabs_right_limit,
+            theme,
+        );
         for tab in header_tabs.tabs.iter().flatten() {
             hit_layout.push_sidebar(tab.rect, HitTarget::WorkspaceSearchButton(tab.id));
         }
+        explorer.push_hits(hit_layout);
 
         let filter_input = sb_geom.filter_box_rect.map(|box_rect| {
             let input_bg = theme.bg_or_fg(ThemeRole::OverlayInputBg);
@@ -1464,6 +1480,8 @@ impl EditorCore {
         sb.match_fg = theme.style(ThemeRole::OverlayMatchFg).fg;
         sb.is_focused = focus == FocusTarget::Sidebar;
         sb.accent_color = theme.style(ThemeRole::TabAccent).fg;
+        sb.header_actions = explorer.header;
+        sb.open_folder = explorer.open_folder;
 
         for idx in first_idx..end_idx {
             let Some(disp) = file_tree.display_row(idx) else {

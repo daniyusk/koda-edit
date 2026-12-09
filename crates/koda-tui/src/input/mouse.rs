@@ -35,6 +35,7 @@ pub fn translate_mouse_event(
         }),
         MouseEventKind::Drag(MouseButton::Left) => Some(InputEvent::PointerDrag { x, y }),
         MouseEventKind::Up(MouseButton::Left) => Some(InputEvent::PointerUp { x, y }),
+        MouseEventKind::Down(MouseButton::Right) => Some(InputEvent::ContextMenu { x, y }),
         MouseEventKind::Moved if mouse_hover_enabled => Some(InputEvent::PointerMove { x, y }),
         MouseEventKind::ScrollUp => Some(InputEvent::Scroll {
             dx: 0.0,

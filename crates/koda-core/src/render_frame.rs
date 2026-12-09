@@ -841,6 +841,11 @@ pub struct SidebarFrame {
     pub rows: Vec<SidebarRowVisual>,
     /// Barra de rolagem vertical da sidebar, quando o conteúdo excede `list_rect.height`.
     pub scrollbar_v: Option<ScrollbarVisual>,
+    /// Ações do cabeçalho do Explorador (`rect` vazio quando ocultas).
+    pub header_actions:
+        [crate::ChromeControlFrame; crate::chrome_layout::EXPLORER_HEADER_ACTION_COUNT],
+    /// Botão `Open Folder` quando nenhuma pasta está aberta (modo pixel).
+    pub open_folder: Option<crate::ChromeControlFrame>,
 }
 
 /// Quadro visual de um overlay flutuante exportado em [`RenderFrame::overlays`].
@@ -864,6 +869,8 @@ pub enum OverlayFrame {
     DirtyConfirm(DirtyConfirmOverlayFrame),
     /// Seletor headless de arquivos e diretórios (`PathPicker`).
     PathPicker(PathPickerOverlayFrame),
+    /// Menu suspenso da barra superior ou de contexto.
+    Menu(crate::chrome_frame::MenuOverlayFrame),
 }
 
 impl OverlayFrame {
@@ -880,6 +887,7 @@ impl OverlayFrame {
             Self::FileOpPrompt(fp) => fp.bounds,
             Self::DirtyConfirm(dc) => dc.bounds,
             Self::PathPicker(pp) => pp.bounds,
+            Self::Menu(m) => m.bounds,
         }
     }
 }
@@ -1161,4 +1169,8 @@ pub struct RenderFrame {
     pub overlays: Vec<OverlayFrame>,
     /// Dica flutuante sob o ponteiro (abas e nomes truncados), sempre acima de tudo.
     pub tooltip: Option<TooltipFrame>,
+    /// Barra superior com menus e ações frequentes (desktop), quando visível.
+    pub top_bar: Option<crate::chrome_frame::TopBarFrame>,
+    /// Tela inicial sobre um documento vazio sem caminho, quando visível.
+    pub welcome: Option<crate::chrome_frame::WelcomeFrame>,
 }

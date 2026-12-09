@@ -385,6 +385,21 @@ pub enum Action {
     CloseView,
     /// Abre uma nova aba vazia no painel ativo (`Ctrl+T`).
     NewTab,
+    /// Cria um arquivo em disco na pasta selecionada do Explorador (ou raiz do workspace);
+    /// sem workspace aberto, equivale a [`Action::NewTab`].
+    NewFile,
+    /// Grava todos os documentos modificados, solicitando caminho para os que não têm.
+    SaveAll,
+    /// Fecha o workspace atual, oferecendo salvar documentos modificados antes.
+    CloseFolder,
+    /// Abre um menu da barra superior com teclado (`Alt+F`, `F10`, ...).
+    OpenMenu(crate::menu::MenuId),
+    /// Mostra o Explorador na barra lateral e foca a árvore.
+    ShowExplorer,
+    /// Recarrega do disco todas as pastas expandidas do Explorador.
+    ExplorerRefresh,
+    /// Recolhe todas as pastas expandidas do Explorador.
+    ExplorerCollapseAll,
     /// Fecha a aba ativa no painel focado (`Ctrl+W`).
     CloseTab,
     /// Solicita encerramento da aplicação com confirmação de abas sujas (`Ctrl+Q`).

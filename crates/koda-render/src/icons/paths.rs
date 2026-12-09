@@ -181,6 +181,51 @@ pub(crate) const PANEL_LEFT: &[Layer] = &[
     ),
     f("M3.5 3.1 H6.4 V12.9 H3.5 A0.9 0.9 0 0 1 2.6 12 V4 A0.9 0.9 0 0 1 3.5 3.1 Z"),
 ];
+/// Moldura arredondada compartilhada por ícones de painel (divisão, terminal).
+const FRAME: &str = "M3.5 2.5 H12.5 A1.5 1.5 0 0 1 14 4 V12 A1.5 1.5 0 0 1 12.5 13.5 H3.5 A1.5 1.5 0 0 1 2 12 V4 A1.5 1.5 0 0 1 3.5 2.5 Z";
+/// Editor dividido à direita.
+pub(crate) const SPLIT_RIGHT: &[Layer] = &[s(FRAME), s("M8 2.75 V13.25")];
+/// Terminal integrado (prompt `>_`).
+pub(crate) const TERMINAL: &[Layer] =
+    &[s(FRAME), s("M5 6.25 L7 8.25 L5 10.25"), s("M8.5 10.25 H11")];
+/// Novo arquivo (folha com `+`).
+pub(crate) const NEW_FILE: &[Layer] = &[
+    s("M8.25 14.25 H4.25 A1 1 0 0 1 3.25 13.25 V2.75 A1 1 0 0 1 4.25 1.75 H9.25 L12.75 5.25 V8.25"),
+    s("M9.25 1.75 V5.25 H12.75"),
+    s("M12 10.25 V14.75 M9.75 12.5 H14.25"),
+];
+/// Nova pasta (pasta com `+`).
+pub(crate) const NEW_FOLDER: &[Layer] = &[
+    s(
+        "M8 13 H2.75 A1 1 0 0 1 1.75 12 V4.25 A1 1 0 0 1 2.75 3.25 H6.25 L7.75 4.75 H13.25 A1 1 0 0 1 14.25 5.75 V8",
+    ),
+    s("M12 9.75 V14.25 M9.75 12 H14.25"),
+];
+/// Atualizar (seta circular).
+pub(crate) const REFRESH: &[Layer] = &[
+    s("M12.9 6 A5.25 5.25 0 1 0 13.25 8.5"),
+    s("M13.25 2.75 V6 H10"),
+];
+/// Recolher todas as pastas.
+pub(crate) const COLLAPSE_ALL: &[Layer] = &[
+    s("M5.5 2.25 H12.75 A1 1 0 0 1 13.75 3.25 V10.5"),
+    s(
+        "M3.25 4.75 H10.25 A1 1 0 0 1 11.25 5.75 V12.75 A1 1 0 0 1 10.25 13.75 H3.25 A1 1 0 0 1 2.25 12.75 V5.75 A1 1 0 0 1 3.25 4.75 Z",
+    ),
+    s("M4.5 9.25 H9"),
+];
+/// Adicionar (`+`).
+pub(crate) const PLUS: &[Layer] = &[s("M8 3.25 V12.75 M3.25 8 H12.75")];
+/// Remover (`−`).
+pub(crate) const MINUS: &[Layer] = &[s("M3.25 8 H12.75")];
+/// Confirmar (`✓`).
+pub(crate) const CHECK: &[Layer] = &[s("M3 8.5 L6.5 12 L13 4.5")];
+/// Histórico / recentes (relógio com seta).
+pub(crate) const HISTORY: &[Layer] = &[
+    s("M2.75 8 A5.25 5.25 0 1 0 4.3 4.3"),
+    s("M2.25 2.5 V5.25 H5"),
+    s("M8 5.25 V8.25 L10 9.75"),
+];
 pub(crate) const DIRTY_DOT: &[Layer] = &[f(
     "M4.75 8 A3.25 3.25 0 1 0 11.25 8 A3.25 3.25 0 1 0 4.75 8 Z",
 )];

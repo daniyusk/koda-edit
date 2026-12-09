@@ -9,18 +9,23 @@
 //!   e [`HitLayout`] em `O(log N + W_viewport)` com 0 alocações em regime estacionário.
 
 mod actions;
+mod chrome_ctrl;
 mod close_queue;
 mod dock_state;
 mod external_conflict;
+mod file_commands;
 mod find_session;
 mod input_ctrl;
 mod lsp_coord;
+mod menu_ctrl;
 mod overlay_stack;
 mod path_dialog;
 mod recent_picker;
 mod render_build;
 mod render_build_chrome;
 mod render_build_dialogs;
+mod render_build_explorer;
+mod render_build_menu;
 mod render_build_search;
 mod scratch;
 mod session_restore;
@@ -595,6 +600,10 @@ impl EditorCore {
                 self.handle_pointer_drag(x, y, measurer, &mut effects);
             }
             InputEvent::PointerUp { .. } => self.handle_pointer_up(&mut effects),
+            InputEvent::ContextMenu { x, y } => {
+                self.input.set_last_pointer_px((x, y));
+                self.handle_context_menu(x, y, measurer);
+            }
             InputEvent::PointerHoverDwell { x, y } => {
                 self.handle_pointer_hover_dwell(x, y, measurer, &mut effects);
             }

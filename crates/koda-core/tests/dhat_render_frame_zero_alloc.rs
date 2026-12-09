@@ -54,6 +54,8 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
     let measurer = MonospaceMeasurer::new(9.0, 4);
     let mut core = EditorCore::new();
     core.set_trust_state(TrustState::Trusted);
+    // Barra superior do desktop (menus, Quick Open e botões) também a 0 alocações/frame.
+    core.config_mut().top_bar_height_px = 34.0;
 
     // Linhas > 48 bytes garantem que `CompactString` precisaria de heap se não fosse reciclado.
     let mut source = String::new();

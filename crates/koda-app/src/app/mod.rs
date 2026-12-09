@@ -49,6 +49,8 @@ const INITIAL_WINDOW_HEIGHT: f64 = 800.0;
 
 /// Altura base da barra de status em pixels lógicos.
 const BASE_STATUS_BAR_HEIGHT_PX: f32 = 24.0;
+/// Altura base da barra superior (menus, Quick Open e ações frequentes).
+const BASE_TOP_BAR_HEIGHT_PX: f32 = 34.0;
 
 /// Altura base da barra de abas em pixels lógicos.
 const BASE_TAB_BAR_HEIGHT_PX: f32 = 30.0;
@@ -249,6 +251,7 @@ impl DesktopHost {
         let mut scaled = (*base).clone();
         scaled.line_height_px = line_height;
         scaled.status_bar_height_px = (BASE_STATUS_BAR_HEIGHT_PX * sf).round();
+        scaled.top_bar_height_px = (BASE_TOP_BAR_HEIGHT_PX * sf).round();
         scaled.tab_bar_height_px = (BASE_TAB_BAR_HEIGHT_PX * sf).round();
         scaled.scrollbar_width_px = (BASE_SCROLLBAR_WIDTH_PX * sf).round().max(6.0);
         scaled.gutter_padding_px = (BASE_GUTTER_PADDING_PX * sf).round();
@@ -962,6 +965,16 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Right && state == ElementState::Pressed {
+                    self.session.cancel_hover_dwell();
+                    self.dispatch_core_event(
+                        InputEvent::ContextMenu {
+                            x: self.cursor_pos_px.0,
+                            y: self.cursor_pos_px.1,
+                        },
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+                    );
+                }
                 if button == MouseButton::Left {
                     self.session.cancel_hover_dwell();
                     match state {

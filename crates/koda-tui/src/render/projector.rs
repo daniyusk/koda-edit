@@ -1024,6 +1024,7 @@ impl FrameProjector {
             OverlayFrame::FileOpPrompt(fp) => self.project_file_op_prompt(fp, clear_bg, grid, out),
             OverlayFrame::DirtyConfirm(dc) => self.project_dirty_confirm(dc, clear_bg, grid),
             OverlayFrame::PathPicker(pp) => self.project_path_picker(pp, clear_bg, grid, out),
+            OverlayFrame::Menu(m) => super::menu::project_menu(m, clear_bg, grid),
         }
     }
 
@@ -1710,7 +1711,7 @@ impl FrameProjector {
     }
 }
 
-fn draw_panel_box(
+pub(crate) fn draw_panel_box(
     grid: &mut CellGrid,
     bounds: Rect,
     bg_rgba: koda_core::Rgba8,

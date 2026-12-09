@@ -533,6 +533,7 @@ impl SceneBuilder {
         }
         self.emit_sidebar_divider(sidebar);
         self.emit_sidebar_header(sidebar, chrome, text, subpixel_lcd);
+        self.emit_sidebar_controls(sidebar, chrome, text, subpixel_lcd);
 
         if let Some(ref filter) = sidebar.filter_input {
             self.emit_mini_input_occluded(filter, text, subpixel_lcd, true);

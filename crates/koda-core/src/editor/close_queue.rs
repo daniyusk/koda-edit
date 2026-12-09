@@ -1,8 +1,6 @@
 //! Controlador do fluxo determinístico de confirmação de abas sujas
 //! ([`PendingCloseQueue`] e `OverlayKind::DirtyConfirm`).
 
-use std::path::PathBuf;
-
 use compact_str::CompactString;
 
 use crate::action::{CoreKey, KeyStroke, Modifiers, NamedKey};
@@ -353,6 +351,11 @@ impl EditorCore {
         }
     }
 
+    /// Avança a fila de confirmação (usado pelos fluxos `Save All` / troca de pasta).
+    pub(crate) fn advance_pending_close_queue_pub(&mut self, effects: &mut Vec<CoreEffect>) {
+        self.advance_pending_close_queue(effects);
+    }
+
     fn advance_pending_close_queue(&mut self, effects: &mut Vec<CoreEffect>) {
         loop {
             let front = self
@@ -391,7 +394,7 @@ impl EditorCore {
         if self.input.focus() == FocusTarget::Overlay {
             self.input.set_focus(FocusTarget::Editor);
         }
-        self.finish_pending_close(done.scope, effects);
+        self.finish_pending_close(done, effects);
     }
 
     fn focus_pending_close_entry(&mut self, entry: PendingCloseEntry) {
@@ -434,8 +437,8 @@ impl EditorCore {
         self.input.set_focus(FocusTarget::Overlay);
     }
 
-    fn finish_pending_close(&mut self, scope: CloseScope, effects: &mut Vec<CoreEffect>) {
-        match scope {
+    fn finish_pending_close(&mut self, done: PendingCloseQueue, effects: &mut Vec<CoreEffect>) {
+        match done.scope {
             CloseScope::Tab { pane_id, view_id } => {
                 if let Some(tab_idx) = self.workspace.find_pane_tab_for_view(pane_id, view_id) {
                     self.close_clean_tab_immediately(pane_id, tab_idx, effects);
@@ -449,11 +452,14 @@ impl EditorCore {
             CloseScope::Quit => {
                 effects.push(HostEffect::ExitApp { exit_code: 0 }.into());
             }
+            CloseScope::SaveAll => {
+                self.session
+                    .set_status_notice(CompactString::const_new("All files saved"));
+                self.sync_focus_to_active_pane_item();
+            }
+            CloseScope::SwitchWorkspace => {
+                self.finish_switch_workspace(done.switch_target, effects);
+            }
         }
     }
 }
-
-/// Normaliza a path check used elsewhere if needed.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn _dummy_path_hint(_p: &PathBuf) {}

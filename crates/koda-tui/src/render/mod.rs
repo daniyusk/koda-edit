@@ -4,6 +4,7 @@ pub mod boxes;
 pub mod cell_grid;
 pub mod color;
 pub mod diff;
+pub(crate) mod menu;
 pub mod projector;
 pub mod search_panel;
 

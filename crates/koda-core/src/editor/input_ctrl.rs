@@ -45,6 +45,7 @@ pub(crate) struct InputController {
     last_pointer_px: (f32, f32),
     last_scroll_applied: (f32, f64),
     hovered_tab: Option<HoveredTab>,
+    hovered_chrome: Option<crate::chrome_ids::ChromeButtonId>,
 }
 
 /// Aba sob o ponteiro (`pane`, índice, `true` quando sobre o botão `×`).
@@ -80,6 +81,7 @@ impl InputController {
             last_pointer_px: (-1.0, -1.0),
             last_scroll_applied: (0.0, 0.0),
             hovered_tab: None,
+            hovered_chrome: None,
         }
     }
 
@@ -194,6 +196,23 @@ impl InputController {
     #[inline]
     pub(crate) const fn hovered_tab(&self) -> Option<HoveredTab> {
         self.hovered_tab
+    }
+
+    /// Controle do chrome sob o ponteiro.
+    #[inline]
+    pub(crate) const fn hovered_chrome(&self) -> Option<crate::chrome_ids::ChromeButtonId> {
+        self.hovered_chrome
+    }
+
+    /// Atualiza o controle do chrome sob o ponteiro; retorna `true` se mudou.
+    #[inline]
+    pub(crate) fn set_hovered_chrome(
+        &mut self,
+        id: Option<crate::chrome_ids::ChromeButtonId>,
+    ) -> bool {
+        let changed = self.hovered_chrome != id;
+        self.hovered_chrome = id;
+        changed
     }
 
     /// Atualiza a aba sob o ponteiro; retorna `true` se mudou.
@@ -371,6 +390,18 @@ impl EditorCore {
         }
 
         match target {
+            HitTarget::Chrome(id) => {
+                self.input.reset_clicks();
+                self.activate_chrome_button(id, measurer, effects);
+            }
+            HitTarget::MenuItem(idx) => {
+                self.input.reset_clicks();
+                self.activate_menu_item(idx, measurer, effects);
+            }
+            HitTarget::MenuBackdrop => {
+                self.input.reset_clicks();
+                self.close_menu();
+            }
             HitTarget::FindInput { field, text_rect } => {
                 self.input.reset_clicks();
                 self.overlays.open_find_replace();

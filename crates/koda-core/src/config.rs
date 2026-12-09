@@ -303,6 +303,9 @@ pub struct EditorConfig {
     pub gutter_padding_px: f32,
     /// Altura da barra de status inferior em pixels (`0.0` oculta a barra).
     pub status_bar_height_px: f32,
+    /// Altura da barra superior com menus e ações frequentes (`0.0` oculta; o frontend
+    /// desktop a habilita, o TUI usa `F10` para os menus).
+    pub top_bar_height_px: f32,
     /// Altura da barra de abas no topo de cada painel BSP (`0.0` oculta).
     pub tab_bar_height_px: f32,
     /// Largura da barra de rolagem vertical em pixels (`0.0` oculta).
@@ -394,6 +397,7 @@ impl Default for EditorConfig {
             clipboard_os_max_bytes: DEFAULT_CLIPBOARD_OS_MAX_BYTES,
             gutter_padding_px: 10.0,
             status_bar_height_px: 24.0,
+            top_bar_height_px: 0.0,
             tab_bar_height_px: 30.0,
             scrollbar_width_px: 10.0,
             pane_divider_px: 2.0,

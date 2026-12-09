@@ -255,3 +255,54 @@ pub fn compute_sidebar_header_slots(
         trailing_rect,
     }
 }
+
+/// Quantidade de botões de ação no cabeçalho do Explorador
+/// (`New File`, `New Folder`, `Refresh`, `Collapse Folders`).
+pub const EXPLORER_HEADER_ACTION_COUNT: usize = 4;
+
+/// Botões de ícone alinhados à direita do cabeçalho do Explorador (modo pixel).
+///
+/// Retorna retângulos vazios em modo célula ou quando o cabeçalho não comporta as
+/// ações sem esconder as abas `Files` / `Search` (mínimo: duas abas só-ícone).
+#[must_use]
+pub fn compute_explorer_header_actions(
+    metrics: &ChromeMetrics,
+    header_rect: Rect,
+) -> [Rect; EXPLORER_HEADER_ACTION_COUNT] {
+    let mut out = [Rect::ZERO; EXPLORER_HEADER_ACTION_COUNT];
+    if metrics.cell_mode || metrics.icon_size <= 0.0 || header_rect.height <= 0.0 {
+        return out;
+    }
+    let side = (metrics.icon_size + 8.0 * metrics.effective_scale)
+        .round()
+        .min(header_rect.height);
+    let pad = (metrics.sidebar_pad_x * 0.5).round();
+    let total = side * EXPLORER_HEADER_ACTION_COUNT as f32 + pad;
+    let tabs_min = sidebar_header_icon_tab_width(metrics) * 2.0 + metrics.sidebar_brand_w + pad;
+    if header_rect.width < total + tabs_min {
+        return out;
+    }
+    let y = header_rect.y + ((header_rect.height - side) * 0.5).round();
+    let mut x = header_rect.right() - total;
+    for slot in &mut out {
+        *slot = Rect::new(x, y, side, side);
+        x += side;
+    }
+    out
+}
+
+/// Botão `Open Folder` exibido no topo da lista quando nenhuma pasta está aberta.
+#[must_use]
+pub fn compute_sidebar_open_folder_button(metrics: &ChromeMetrics, list_rect: Rect) -> Rect {
+    let pad = metrics.sidebar_pad_x.max(1.0);
+    let h = if metrics.cell_mode {
+        1.0
+    } else {
+        (metrics.sidebar_row_h * 1.5).round()
+    };
+    let w = (list_rect.width - pad * 2.0).max(0.0);
+    if w <= 0.0 || list_rect.height < h + pad {
+        return Rect::ZERO;
+    }
+    Rect::new(list_rect.x + pad, list_rect.y + pad, w, h)
+}

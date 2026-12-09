@@ -152,6 +152,9 @@ impl SceneBuilder {
         for term in &frame.terminal_panes {
             self.emit_term_pane(term, text, subpixel_lcd);
         }
+        if let Some(ref welcome) = frame.welcome {
+            self.emit_welcome(welcome, &frame.chrome, text, subpixel_lcd);
+        }
 
         // 2. Barras de abas por folha BSP.
         for tab_bar in &frame.tab_bars {
@@ -187,6 +190,11 @@ impl SceneBuilder {
             );
         }
 
+        // 4b. Barra superior (menus e ações frequentes).
+        if let Some(ref bar) = frame.top_bar {
+            self.emit_top_bar(bar, &frame.chrome, text, subpixel_lcd);
+        }
+
         // 5. Overlays flutuantes (Find/Replace, Picker, Completion, Hover, SignatureHelp, Rename, FileOpPrompt).
         for overlay in &frame.overlays {
             match overlay {
@@ -216,6 +224,9 @@ impl SceneBuilder {
                 }
                 OverlayFrame::PathPicker(pp) => {
                     self.emit_path_picker_overlay(pp, text, subpixel_lcd);
+                }
+                OverlayFrame::Menu(m) => {
+                    self.emit_menu_overlay(m, &frame.chrome, text, subpixel_lcd);
                 }
             }
         }

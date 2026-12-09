@@ -42,6 +42,7 @@ pub(crate) struct FrameScratch {
     path_picker_pool: Vec<PathPickerOverlayFrame>,
     sidebar_pool: Option<SidebarFrame>,
     tooltip_pool: Option<TooltipFrame>,
+    welcome_pool: Option<crate::chrome_frame::WelcomeFrame>,
     sidebar_row_pool: Vec<SidebarRowVisual>,
     bottom_dock_pool: Option<BottomDockFrame>,
     search_panel_pool: Vec<WorkspaceSearchPanelFrame>,
@@ -51,6 +52,10 @@ impl FrameScratch {
     /// Recicla os vetores e spans de `frame` nos pools internos preservando capacidades.
     pub(crate) fn recycle_render_frame(&mut self, frame: &mut RenderFrame) {
         frame.dividers.clear();
+        frame.top_bar = None;
+        if let Some(welcome) = frame.welcome.take() {
+            self.welcome_pool = Some(welcome);
+        }
         if let Some(mut tip) = frame.tooltip.take() {
             tip.text.clear();
             self.tooltip_pool = Some(tip);
@@ -476,6 +481,9 @@ impl FrameScratch {
             sb.mode_tabs = [None, None];
             sb.rows.clear();
             sb.scrollbar_v = None;
+            sb.header_actions = [crate::ChromeControlFrame::EMPTY;
+                crate::chrome_layout::EXPLORER_HEADER_ACTION_COUNT];
+            sb.open_folder = None;
             sb
         } else {
             SidebarFrame {
@@ -498,6 +506,9 @@ impl FrameScratch {
                 accent_color: Rgba8::TRANSPARENT,
                 rows: Vec::with_capacity(32),
                 scrollbar_v: None,
+                header_actions: [crate::ChromeControlFrame::EMPTY;
+                    crate::chrome_layout::EXPLORER_HEADER_ACTION_COUNT],
+                open_folder: None,
             }
         }
     }
@@ -513,6 +524,11 @@ impl FrameScratch {
     pub(crate) fn return_tooltip(&mut self, mut tip: TooltipFrame) {
         tip.text.clear();
         self.tooltip_pool = Some(tip);
+    }
+
+    /// Retira o quadro reciclado da tela inicial (preserva capacidades de `Vec`/strings).
+    pub(crate) fn take_welcome(&mut self) -> crate::chrome_frame::WelcomeFrame {
+        self.welcome_pool.take().unwrap_or_default()
     }
 
     #[inline]

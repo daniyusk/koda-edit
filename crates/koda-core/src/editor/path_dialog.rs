@@ -183,8 +183,9 @@ impl EditorCore {
         }
     }
 
-    /// Processa abertura de pasta como nova raiz de workspace (`OpenFolder` / `RecentWorkspaces`).
-    pub(crate) fn handle_open_workspace_folder(
+    /// Aplica a abertura de pasta como nova raiz de workspace depois que a fila de
+    /// confirmação resolveu os documentos modificados (ver `handle_open_workspace_folder`).
+    pub(crate) fn apply_open_workspace_folder(
         &mut self,
         path: PathBuf,
         effects: &mut Vec<CoreEffect>,

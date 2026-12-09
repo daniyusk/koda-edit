@@ -251,6 +251,7 @@ impl EditorCore {
         let mut tip = self.scratch.take_tooltip();
         let anchor = self
             .tab_tooltip_text(frame, &mut tip.text)
+            .or_else(|| self.chrome_tooltip_text(frame, &mut tip.text))
             .or_else(|| sidebar_tooltip_text(frame, measurer, &mut tip.text));
         let Some(anchor) = anchor.filter(|_| !tip.text.is_empty()) else {
             tip.text.clear();
@@ -343,6 +344,7 @@ pub(super) struct SidebarHeaderTabs {
 pub(super) fn build_sidebar_header_tabs(
     metrics: &ChromeMetrics,
     header_rect: Rect,
+    right_limit_x: f32,
     theme: &Theme,
 ) -> SidebarHeaderTabs {
     const FILES: &str = "Files";
@@ -394,7 +396,7 @@ pub(super) fn build_sidebar_header_tabs(
     let slots = compute_sidebar_header_slots(
         metrics,
         header_rect,
-        header_rect.right(),
+        right_limit_x,
         [FILES.len(), SEARCH.len()],
     );
     let tab = |i: usize, id, label, active| {

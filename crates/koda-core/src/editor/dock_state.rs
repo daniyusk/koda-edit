@@ -939,6 +939,7 @@ impl EditorCore {
             _ => None,
         };
         self.input.set_hovered_tab(hovered_tab);
+        self.update_chrome_hover(hit);
     }
 
     /// Retira quaisquer efeitos de redimensionamento de terminal detectados durante o layout.

@@ -797,6 +797,13 @@ impl EditorCore {
                 self.input.set_focus(FocusTarget::Editor);
             }
             Action::CloseTab => self.request_close_active_tab(effects),
+            Action::NewFile => self.new_file_in_folder(measurer, effects),
+            Action::SaveAll => self.request_save_all(effects),
+            Action::CloseFolder => self.request_close_folder(effects),
+            Action::OpenMenu(menu) => self.open_bar_menu(menu, measurer),
+            Action::ShowExplorer => self.show_explorer(),
+            Action::ExplorerRefresh => self.handle_file_tree_rescan_expanded(effects),
+            Action::ExplorerCollapseAll => self.collapse_all_explorer_dirs(effects),
             Action::QuitRequested => self.request_close_app(effects),
             Action::QuitWithErrorCode => {
                 effects.push(HostEffect::ExitApp { exit_code: 1 }.into());
@@ -2963,6 +2970,16 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "file.save" => Action::Save,
         "file.save_as" => Action::SaveAs,
         "file.new_tab" => Action::NewTab,
+        "file.new_file" => Action::NewFile,
+        "file.save_all" => Action::SaveAll,
+        "file.close_folder" => Action::CloseFolder,
+        "edit.cut" => Action::Cut,
+        "edit.copy" => Action::Copy,
+        "edit.paste" => Action::Paste,
+        "view.command_palette" => Action::OpenCommandPalette,
+        "view.explorer" => Action::ShowExplorer,
+        "explorer.refresh" => Action::ExplorerRefresh,
+        "explorer.collapse_all" => Action::ExplorerCollapseAll,
         "file.close_tab" => Action::CloseTab,
         "view.close_pane" => Action::ClosePane,
         "app.quit" => Action::QuitRequested,

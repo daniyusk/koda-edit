@@ -142,6 +142,30 @@ pub struct ChromeMetrics {
     /// Altura de dicas flutuantes (*tooltips*).
     pub tooltip_h: f32,
 
+    // Barra superior e menus:
+    /// Altura da barra superior (`0.0` oculta, sempre `0.0` em célula).
+    pub top_bar_h: f32,
+    /// Padding horizontal da barra superior.
+    pub top_bar_pad_x: f32,
+    /// Padding horizontal interno de cada título de menu da barra superior.
+    pub top_bar_item_pad_x: f32,
+    /// Largura de cada botão de ícone da barra superior.
+    pub top_bar_button_w: f32,
+    /// Largura máxima da caixa de Quick Open no centro da barra superior.
+    pub top_bar_quick_open_max_w: f32,
+    /// Altura de uma entrada de menu.
+    pub menu_item_h: f32,
+    /// Altura de uma linha separadora de menu.
+    pub menu_sep_h: f32,
+    /// Padding horizontal interno do menu.
+    pub menu_pad_x: f32,
+    /// Padding vertical interno do menu.
+    pub menu_pad_y: f32,
+    /// Espaço mínimo entre rótulo e atalho em uma entrada de menu.
+    pub menu_shortcut_gap: f32,
+    /// Largura mínima do menu.
+    pub menu_min_w: f32,
+
     // MiniInput:
     /// Padding horizontal interno de [`crate::MiniInputVisual`].
     pub mini_pad_x: f32,
@@ -373,7 +397,12 @@ impl ChromeMetrics {
             sidebar_icon_w: if cell_mode { 0.0 } else { (16.0 * sf).round() },
             sidebar_icon_gap: if cell_mode { 0.0 } else { (6.0 * sf).round() },
             sidebar_header_tab_pad_x: if cell_mode { 1.0 } else { (8.0 * sf).round() },
-            sidebar_brand_w: if cell_mode { 0.0 } else { (24.0 * sf).round() },
+            // Com a barra superior a marca `K` migra para ela.
+            sidebar_brand_w: if cell_mode || config.top_bar_height_px > 0.0 {
+                0.0
+            } else {
+                (24.0 * sf).round()
+            },
 
             icon_size: if cell_mode { 0.0 } else { (16.0 * sf).round() },
             status_icon_size: if cell_mode { 0.0 } else { (14.0 * sf).round() },
@@ -383,6 +412,29 @@ impl ChromeMetrics {
             status_bar_item_gap: if cell_mode { 2.0 } else { (16.0 * sf).round() },
             status_bar_item_gap_min: if cell_mode { 1.0 } else { (8.0 * sf).round() },
             status_bar_icon_gap: if cell_mode { 1.0 } else { (5.0 * sf).round() },
+            top_bar_h: if cell_mode {
+                0.0
+            } else {
+                config.top_bar_height_px.max(0.0)
+            },
+            top_bar_pad_x: if cell_mode { 0.0 } else { (8.0 * sf).round() },
+            top_bar_item_pad_x: if cell_mode { 1.0 } else { (9.0 * sf).round() },
+            top_bar_button_w: if cell_mode { 3.0 } else { (30.0 * sf).round() },
+            top_bar_quick_open_max_w: if cell_mode { 0.0 } else { (440.0 * sf).round() },
+            menu_item_h: if cell_mode {
+                1.0
+            } else {
+                (config.line_height_px + 8.0 * sf).round()
+            },
+            menu_sep_h: if cell_mode { 1.0 } else { (9.0 * sf).round() },
+            menu_pad_x: if cell_mode { 1.0 } else { (12.0 * sf).round() },
+            menu_pad_y: if cell_mode { 1.0 } else { (5.0 * sf).round() },
+            menu_shortcut_gap: if cell_mode { 3.0 } else { (32.0 * sf).round() },
+            menu_min_w: if cell_mode {
+                24.0
+            } else {
+                (220.0 * sf).round()
+            },
             tooltip_pad_x: if cell_mode { 1.0 } else { (8.0 * sf).round() },
             tooltip_h: if cell_mode {
                 1.0

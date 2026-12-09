@@ -510,32 +510,36 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Tema escuro padrão de alto contraste do `koda-edit`, com paleta sintática
-    /// equilibrada para Rust, TOML e JSON.
+    /// Tema escuro padrão do `koda-edit` (identidade Koda: grafite `#17181C`, barra
+    /// lateral `#111317`, acento verde-lima `#A5E86F` e seleção azul-escuro `#1B283D`),
+    /// com paleta sintática equilibrada para Rust, TOML e JSON.
     pub const fn dark() -> Self {
-        let editor_bg = Rgba8::from_hex_rgb(0x16181D);
+        let editor_bg = Rgba8::from_hex_rgb(0x17181C);
         let editor_fg = Rgba8::from_hex_rgb(0xE6EAF0);
         let selection_bg = Rgba8::rgba(0x3B, 0x82, 0xF6, 0x55);
         let cursor_primary = Rgba8::from_hex_rgb(0x60A5FA);
         let cursor_secondary = Rgba8::rgba(0x60, 0xA5, 0xFA, 0xAA);
-        let gutter_bg = Rgba8::from_hex_rgb(0x13151A);
+        let gutter_bg = editor_bg;
         let gutter_fg = Rgba8::from_hex_rgb(0x647082);
         let gutter_active_fg = Rgba8::from_hex_rgb(0xCBD5E1);
-        let active_line_bg = Rgba8::from_hex_rgb(0x1E222B);
-        let pane_divider = Rgba8::from_hex_rgb(0x2A303C);
-        let status_bg = Rgba8::from_hex_rgb(0x101216);
-        let status_fg = Rgba8::from_hex_rgb(0xB8C2D1);
+        let active_line_bg = Rgba8::from_hex_rgb(0x1D1F25);
+        let pane_divider = Rgba8::from_hex_rgb(0x24272E);
+        let status_bg = Rgba8::from_hex_rgb(0x111317);
+        let status_fg = Rgba8::from_hex_rgb(0xA9B2C0);
         let preedit_bg = Rgba8::from_hex_rgb(0x252B37);
         let preedit_fg = Rgba8::from_hex_rgb(0xF8FAFC);
         let preedit_underline = Rgba8::from_hex_rgb(0xF59E0B);
         let tab_indicator = Rgba8::from_hex_rgb(0x3B4454);
 
-        let tab_bar_bg = Rgba8::from_hex_rgb(0x111318);
-        let tab_active_bg = Rgba8::from_hex_rgb(0x1B1F27);
+        let tab_bar_bg = Rgba8::from_hex_rgb(0x111317);
+        let tab_active_bg = editor_bg;
         let tab_active_fg = Rgba8::from_hex_rgb(0xF1F5F9);
-        let tab_inactive_fg = Rgba8::from_hex_rgb(0x8892A4);
-        let tab_accent = Rgba8::from_hex_rgb(0x60A5FA);
-        let sb_track = Rgba8::from_hex_rgb(0x13151A);
+        let tab_inactive_fg = Rgba8::from_hex_rgb(0x7D8696);
+        let tab_accent = Rgba8::from_hex_rgb(0xA5E86F);
+        let sidebar_bg = Rgba8::from_hex_rgb(0x111317);
+        let sidebar_selected_bg = Rgba8::from_hex_rgb(0x1B283D);
+        let sidebar_hover_bg = Rgba8::from_hex_rgb(0x181D26);
+        let sb_track = editor_bg;
         let sb_thumb = Rgba8::rgba(0x94, 0xA3, 0xB8, 0x55);
         let sb_thumb_active = Rgba8::rgba(0x94, 0xA3, 0xB8, 0xAA);
         let search_match = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x45);
@@ -556,7 +560,7 @@ impl Theme {
         let hover_code_bg = Rgba8::from_hex_rgb(0x13161D);
         let sig_active_fg = Rgba8::from_hex_rgb(0x93C5FD);
 
-        // Paleta sintática escura (inspirada em One Dark / Tokyo Night, alto contraste em #16181D).
+        // Paleta sintática escura (inspirada em One Dark / Tokyo Night, alto contraste em #17181C).
         let syn_comment = Rgba8::from_hex_rgb(0x6E7B8F);
         let syn_comment_doc = Rgba8::from_hex_rgb(0x8294AD);
         let syn_keyword = Rgba8::from_hex_rgb(0xC084FC);
@@ -639,12 +643,12 @@ impl Theme {
                 Style::fg(Rgba8::from_hex_rgb(0xEF4444)), // GitGutterDeleted
                 Style::fg(Rgba8::from_hex_rgb(0x64748B))
                     .with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)), // GitInlineBlameFg
-                Style::fg_bg(Rgba8::from_hex_rgb(0xCBD5E1), Rgba8::from_hex_rgb(0x111318)), // SidebarBg
-                Style::fg(Rgba8::from_hex_rgb(0xCBD5E1)), // SidebarFg
-                Style::fg_bg(Rgba8::from_hex_rgb(0xF8FAFC), Rgba8::from_hex_rgb(0x243045)), // SidebarSelectedBg
-                Style::fg_bg(Rgba8::from_hex_rgb(0xE2E8F0), Rgba8::from_hex_rgb(0x1A1F2B)), // SidebarHoverBg
+                Style::fg_bg(Rgba8::from_hex_rgb(0xC5CDD9), sidebar_bg), // SidebarBg
+                Style::fg(Rgba8::from_hex_rgb(0xC5CDD9)), // SidebarFg
+                Style::fg_bg(Rgba8::from_hex_rgb(0xF8FAFC), sidebar_selected_bg), // SidebarSelectedBg
+                Style::fg_bg(Rgba8::from_hex_rgb(0xE2E8F0), sidebar_hover_bg),    // SidebarHoverBg
                 Style::fg(Rgba8::from_hex_rgb(0x5E6A7D)).with_attrs(StyleAttrs::DIM), // SidebarIgnoredFg
-                Style::fg(Rgba8::from_hex_rgb(0x94A3B8)).with_attrs(StyleAttrs::BOLD), // SidebarHeaderFg
+                Style::fg(Rgba8::from_hex_rgb(0x8A94A6)).with_attrs(StyleAttrs::BOLD), // SidebarHeaderFg
                 Style::fg(Rgba8::from_hex_rgb(0x4ADE80)).with_attrs(StyleAttrs::BOLD), // GitStatusAdded
                 Style::fg(Rgba8::from_hex_rgb(0x60A5FA)).with_attrs(StyleAttrs::BOLD), // GitStatusModified
                 Style::fg(Rgba8::from_hex_rgb(0xF87171)).with_attrs(StyleAttrs::BOLD), // GitStatusDeleted
@@ -962,7 +966,7 @@ mod tests {
         let mut theme = Theme::dark();
         assert_eq!(
             theme.bg_or_fg(ThemeRole::EditorBg),
-            Rgba8::from_hex_rgb(0x16181D)
+            Rgba8::from_hex_rgb(0x17181C)
         );
         assert_eq!(
             theme.style(ThemeRole::PreeditUnderline).fg,

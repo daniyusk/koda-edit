@@ -40,6 +40,10 @@ pub use shaper::{ShapedGlyph, TextShaper};
 /// de `fontique::Collection`, `SourceCache`, blobs de fontes e `fallback_cache`.
 pub type SharedFontManager = Rc<RefCell<FontManager>>;
 
+/// Identificador reservado de "face" para ícones vetoriais do chrome no [`GlyphAtlas`]
+/// (nunca atribuído pelo [`FontManager`], que indexa faces a partir de `0`).
+pub const ICON_FONT_ID: FontId = FontId(u16::MAX);
+
 /// Fachada tipográfica coesa que coordena descoberta, shaping, rasterização e atlas.
 #[derive(Debug)]
 pub struct TextSystem {
@@ -195,6 +199,32 @@ impl TextSystem {
             },
         )?;
 
+        self.atlas.insert(key, &raster)
+    }
+
+    /// Obtém (ou rasteriza uma única vez e insere no [`GlyphAtlas`]) o ícone vetorial
+    /// `icon` em `size_px × size_px`. Ícones de traço vão ao plano `Mono` (tingidos pela
+    /// cor da instância); a marca policromática vai ao plano `Color`.
+    pub fn get_or_rasterize_icon(
+        &mut self,
+        icon: crate::icons::IconId,
+        size_px: u16,
+    ) -> Option<CachedGlyph> {
+        let key = GlyphKey {
+            font_id: ICON_FONT_ID,
+            glyph_id: u32::from(icon as u8),
+            size_q4: size_px.saturating_mul(4),
+            subpixel_bin: 0,
+            kind: if icon.is_color() {
+                GlyphAtlasKind::Color
+            } else {
+                GlyphAtlasKind::Mono
+            },
+        };
+        if let Some(hit) = self.atlas.get(&key) {
+            return Some(hit);
+        }
+        let raster = crate::icons::rasterize_icon(icon, size_px)?;
         self.atlas.insert(key, &raster)
     }
 

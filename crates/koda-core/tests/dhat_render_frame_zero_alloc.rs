@@ -211,6 +211,57 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
         core.build_render_frame_with_syntax((1280.0, 800.0), &measurer, Some(&mut highlighter));
     assert_eq!(frame, fresh);
 
+    // Hover sobre a aba (nome > 24 B) liga o realce de hover e o tooltip com o
+    // caminho completo: ambos devem reutilizar buffers reciclados (0 alocações/frame).
+    let tab_rect = frame.tab_bars[0].tabs[0].rect;
+    core.dispatch(
+        InputEvent::PointerMove {
+            x: tab_rect.x + tab_rect.width * 0.3,
+            y: tab_rect.y + tab_rect.height * 0.5,
+        },
+        &measurer,
+    );
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(frame.tab_bars[0].tabs[0].is_hovered);
+    assert!(
+        frame
+            .tooltip
+            .as_ref()
+            .is_some_and(|t| t.text.ends_with(".rs") && t.text.len() > 24),
+        "hover sobre a aba deve exibir o caminho completo em um tooltip"
+    );
+    let before_hover = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_hover = dhat::HeapStats::get();
+    assert_eq!(
+        after_hover.total_blocks - before_hover.total_blocks,
+        0,
+        "hover de aba + tooltip deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_hover.total_bytes - before_hover.total_bytes, 0);
+    core.dispatch(InputEvent::PointerMove { x: 640.0, y: 400.0 }, &measurer);
+    core.build_render_frame_with_syntax_into(
+        (1280.0, 800.0),
+        &measurer,
+        Some(&mut highlighter),
+        &mut frame,
+    );
+    assert!(frame.tooltip.is_none());
+
     // Multi-cursor + seleção atravessando o viewport também deve manter 0 alocações/frame.
     let total_len = core
         .workspace()

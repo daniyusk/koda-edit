@@ -32,7 +32,9 @@ pub struct SidebarRowGeometry {
     pub chevron_x: f32,
     /// Retângulo exato de hit-testing/renderização do chevron/ícone.
     pub chevron_rect: Rect,
-    /// Posição X de início do nome do arquivo/diretório (após o slot de chevron).
+    /// Retângulo do ícone de tipo de arquivo/pasta (largura `0.0` em modo célula).
+    pub icon_rect: Rect,
+    /// Posição X de início do nome do arquivo/diretório (`chevron → ícone → nome`).
     pub label_x: f32,
     /// Limite X direito disponível para o texto do rótulo (antes do badge Git, se houver).
     pub label_limit_x: f32,
@@ -121,7 +123,20 @@ pub fn compute_sidebar_row_geometry(
         .sidebar_chevron_w
         .min((clipped_hit.right() - chevron_x).max(0.0));
     let chevron_rect = Rect::new(chevron_x, clipped_hit.y, chevron_w, clipped_hit.height);
-    let label_x = chevron_x + metrics.sidebar_chevron_w;
+    let icon_x = chevron_x + metrics.sidebar_chevron_w;
+    let icon_rect = Rect::new(
+        icon_x,
+        row_rect.y + (row_rect.height - metrics.sidebar_icon_w).max(0.0) * 0.5,
+        metrics.sidebar_icon_w,
+        metrics.sidebar_icon_w.min(row_rect.height),
+    );
+    let label_x = icon_x
+        + metrics.sidebar_icon_w
+        + if metrics.sidebar_icon_w > 0.0 {
+            metrics.sidebar_icon_gap
+        } else {
+            0.0
+        };
     let right_reserve = if has_git_badge {
         metrics.sidebar_badge_w + metrics.sidebar_pad_x
     } else {
@@ -134,8 +149,109 @@ pub fn compute_sidebar_row_geometry(
         clipped_hit,
         chevron_x,
         chevron_rect,
+        icon_rect,
         label_x,
         label_limit_x,
         right_reserve,
+    }
+}
+
+/// Slots do cabeçalho da sidebar: marca `K` e abas alternadoras `Files` / `Search`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarHeaderSlots {
+    /// Retângulo da marca `K` (vazio em modo célula ou sem espaço).
+    pub brand_rect: Rect,
+    /// Abas `[Files, Search]` (vazias quando não cabem).
+    pub mode_tab_rects: [Rect; 2],
+    /// Área livre restante à direita das abas (ex.: nome do workspace).
+    pub trailing_rect: Rect,
+}
+
+/// Largura de uma aba do cabeçalho da sidebar com `label_chars` caracteres
+/// (`padding → ícone → rótulo → padding`).
+#[inline]
+#[must_use]
+pub fn sidebar_header_tab_width(metrics: &ChromeMetrics, label_chars: usize) -> f32 {
+    let icon = if metrics.icon_size > 0.0 {
+        metrics.icon_size + metrics.status_bar_icon_gap
+    } else {
+        0.0
+    };
+    ((label_chars as f32) * metrics.tab_cell_w + icon + metrics.sidebar_header_tab_pad_x * 2.0)
+        .round()
+}
+
+/// Largura de uma aba do cabeçalho exibida somente como ícone (`0` em modo célula).
+#[inline]
+#[must_use]
+pub fn sidebar_header_icon_tab_width(metrics: &ChromeMetrics) -> f32 {
+    if metrics.icon_size > 0.0 {
+        (metrics.icon_size + metrics.sidebar_header_tab_pad_x * 2.0).round()
+    } else {
+        0.0
+    }
+}
+
+/// Distribui marca e abas `Files` / `Search` da esquerda para a direita dentro de
+/// `header_rect`, sem ultrapassar `right_limit_x` (ex.: botões de ação à direita).
+#[must_use]
+pub fn compute_sidebar_header_slots(
+    metrics: &ChromeMetrics,
+    header_rect: Rect,
+    right_limit_x: f32,
+    label_chars: [usize; 2],
+) -> SidebarHeaderSlots {
+    let pad = if metrics.cell_mode {
+        metrics.sidebar_pad_x
+    } else {
+        (metrics.sidebar_pad_x * 0.5).round()
+    };
+    let right = right_limit_x.min(header_rect.right());
+    let mut x = header_rect.x + pad;
+    let brand_rect = if metrics.sidebar_brand_w > 0.0
+        && header_rect.height > 0.0
+        && x + metrics.sidebar_brand_w <= right
+    {
+        let r = Rect::new(
+            x,
+            header_rect.y,
+            metrics.sidebar_brand_w,
+            header_rect.height,
+        );
+        x = r.right() + (2.0 * metrics.effective_scale).round();
+        r
+    } else {
+        Rect::ZERO
+    };
+    // Larguras com rótulo; se não couberem, a primeira aba (inativa no modo
+    // Search) e depois ambas encolhem para somente ícone, mantendo as duas visíveis.
+    let labeled = label_chars.map(|chars| sidebar_header_tab_width(metrics, chars));
+    let icon_only = sidebar_header_icon_tab_width(metrics);
+    let avail = (right - x).max(0.0);
+    let widths = if metrics.cell_mode || icon_only <= 0.0 || labeled[0] + labeled[1] <= avail {
+        labeled
+    } else if icon_only + labeled[1] <= avail {
+        [icon_only, labeled[1]]
+    } else {
+        [icon_only, icon_only]
+    };
+    let mut mode_tab_rects = [Rect::ZERO; 2];
+    for (slot, w) in mode_tab_rects.iter_mut().zip(widths) {
+        if header_rect.height > 0.0 && x + w <= right {
+            *slot = Rect::new(x, header_rect.y, w, header_rect.height);
+            x += w;
+        }
+    }
+    let trailing_x = x + pad;
+    let trailing_rect = Rect::new(
+        trailing_x,
+        header_rect.y,
+        (right - pad - trailing_x).max(0.0),
+        header_rect.height,
+    );
+    SidebarHeaderSlots {
+        brand_rect,
+        mode_tab_rects,
+        trailing_rect,
     }
 }

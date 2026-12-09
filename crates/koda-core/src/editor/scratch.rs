@@ -14,7 +14,7 @@ use crate::render_frame::{
     BottomDockFrame, DirtyConfirmOverlayFrame, MiniInputVisual, OverlayButtonVisual, OverlayFrame,
     PaneRenderFrame, PathPickerOverlayFrame, PickerItemVisual, PickerOverlayFrame, Rect,
     RenderFrame, RenderRow, RenderSpan, SidebarFrame, SidebarRowVisual, TabBarFrame, TabItemVisual,
-    TermPaneRenderFrame, WorkspaceSearchPanelFrame,
+    TermPaneRenderFrame, TooltipFrame, WorkspaceSearchPanelFrame,
 };
 use crate::theme::Rgba8;
 use crate::workspace::{DividerLayout, PaneLayout};
@@ -41,6 +41,7 @@ pub(crate) struct FrameScratch {
     dirty_confirm_pool: Vec<DirtyConfirmOverlayFrame>,
     path_picker_pool: Vec<PathPickerOverlayFrame>,
     sidebar_pool: Option<SidebarFrame>,
+    tooltip_pool: Option<TooltipFrame>,
     sidebar_row_pool: Vec<SidebarRowVisual>,
     bottom_dock_pool: Option<BottomDockFrame>,
     search_panel_pool: Vec<WorkspaceSearchPanelFrame>,
@@ -50,6 +51,10 @@ impl FrameScratch {
     /// Recicla os vetores e spans de `frame` nos pools internos preservando capacidades.
     pub(crate) fn recycle_render_frame(&mut self, frame: &mut RenderFrame) {
         frame.dividers.clear();
+        if let Some(mut tip) = frame.tooltip.take() {
+            tip.text.clear();
+            self.tooltip_pool = Some(tip);
+        }
         while let Some(overlay) = frame.overlays.pop() {
             match overlay {
                 OverlayFrame::Picker(mut picker) => {
@@ -95,6 +100,7 @@ impl FrameScratch {
                 background: Rgba8::TRANSPARENT,
                 border_color: Rgba8::TRANSPARENT,
                 accent_color: Rgba8::TRANSPARENT,
+                hover_bg: Rgba8::TRANSPARENT,
                 tabs: Vec::new(),
             };
             self.tab_bar_pool
@@ -255,6 +261,7 @@ impl FrameScratch {
                 background: Rgba8::TRANSPARENT,
                 border_color: Rgba8::TRANSPARENT,
                 accent_color: Rgba8::TRANSPARENT,
+                hover_bg: Rgba8::TRANSPARENT,
                 tabs: Vec::new(),
             }
         }
@@ -478,6 +485,8 @@ impl FrameScratch {
                 bounds: Rect::ZERO,
                 header_rect: Rect::ZERO,
                 header_title: compact_str::CompactString::default(),
+                brand_rect: Rect::ZERO,
+                title_rect: Rect::ZERO,
                 filter_input: None,
                 list_rect: Rect::ZERO,
                 divider_rect: Rect::ZERO,
@@ -491,6 +500,19 @@ impl FrameScratch {
                 scrollbar_v: None,
             }
         }
+    }
+
+    /// Retira o [`TooltipFrame`] reciclado (texto vazio, capacidade preservada).
+    #[inline]
+    pub(crate) fn take_tooltip(&mut self) -> TooltipFrame {
+        self.tooltip_pool.take().unwrap_or_default()
+    }
+
+    /// Devolve ao pool um [`TooltipFrame`] não utilizado neste frame.
+    #[inline]
+    pub(crate) fn return_tooltip(&mut self, mut tip: TooltipFrame) {
+        tip.text.clear();
+        self.tooltip_pool = Some(tip);
     }
 
     #[inline]

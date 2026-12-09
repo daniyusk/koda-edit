@@ -647,6 +647,12 @@ impl KodaApp {
     }
 }
 
+/// Rasteriza a marca `K` do Koda como ícone nativo da janela (uma única vez, no startup).
+fn brand_window_icon(size: u32) -> Option<winit::window::Icon> {
+    let rgba = koda_render::brand_icon_rgba(size);
+    winit::window::Icon::from_rgba(rgba, size, size).ok()
+}
+
 impl ApplicationHandler<WakeUp> for KodaApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.session.host().window.is_some() {
@@ -655,10 +661,16 @@ impl ApplicationHandler<WakeUp> for KodaApp {
 
         let attrs = WindowAttributes::default()
             .with_title("koda-edit")
+            .with_window_icon(brand_window_icon(64))
             .with_inner_size(LogicalSize::new(
                 INITIAL_WINDOW_WIDTH,
                 INITIAL_WINDOW_HEIGHT,
             ));
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows as _;
+            attrs.with_taskbar_icon(brand_window_icon(256))
+        };
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -880,6 +892,11 @@ impl ApplicationHandler<WakeUp> for KodaApp {
 
                     let prev_hover = self.session.editor().file_tree().hovered_row();
                     let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
+                    let prev_tab_hover = self.session.editor().hovered_tab();
+                    let in_tabs = matches!(
+                        hit,
+                        Some(HitTarget::TabItem { .. } | HitTarget::TabClose { .. })
+                    );
                     let in_sidebar = self
                         .session
                         .editor()
@@ -895,8 +912,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     let in_terminal = matches!(hit, Some(HitTarget::TerminalArea { .. }));
                     if in_sidebar
                         || in_bottom_dock
+                        || in_tabs
                         || prev_hover.is_some()
                         || prev_ws_hover.is_some()
+                        || prev_tab_hover.is_some()
                         || (in_terminal && self.modifiers.contains(Modifiers::CTRL))
                     {
                         self.session.dispatch(
@@ -906,7 +925,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             },
                             HostDirtyHint::empty(),
                         );
-                        if self.session.editor().file_tree().hovered_row() != prev_hover {
+                        if self.session.editor().file_tree().hovered_row() != prev_hover
+                            || self.session.editor().hovered_tab() != prev_tab_hover
+                        {
                             self.session.host_mut().dirty |= DirtyFlags::CONTENT;
                         }
                     }

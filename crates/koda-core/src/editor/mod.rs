@@ -19,6 +19,7 @@ mod overlay_stack;
 mod path_dialog;
 mod recent_picker;
 mod render_build;
+mod render_build_chrome;
 mod render_build_dialogs;
 mod render_build_search;
 mod scratch;
@@ -58,6 +59,7 @@ use crate::trust::TrustState;
 use crate::workspace::Workspace;
 
 pub use actions::MAX_REGEX_REPLACE_SELECTION_BYTES;
+pub use input_ctrl::HoveredTab;
 pub use lsp_coord::AcceptedLspResponse;
 
 use self::actions::SessionMeta;
@@ -520,8 +522,13 @@ impl EditorCore {
         self.overlays.snippet()
     }
 
-    /// Cartão de hover LSP ativo, se houver.
+    /// Aba de painel BSP atualmente sob o ponteiro (atualizada em `InputEvent::PointerMove`).
     #[inline]
+    pub fn hovered_tab(&self) -> Option<HoveredTab> {
+        self.input.hovered_tab()
+    }
+
+    /// Cartão de hover LSP ativo, se houver.
     pub fn hover_card(&self) -> Option<&HoverCardState> {
         self.overlays.hover()
     }

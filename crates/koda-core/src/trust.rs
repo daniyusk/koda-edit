@@ -41,6 +41,17 @@ impl TrustState {
             Self::Trusted => None,
         }
     }
+
+    /// Rótulo curto sem colchetes nem emoji para backends que desenham o ícone
+    /// de aviso separadamente (`Restricted` / `Stale Config`).
+    #[must_use]
+    pub const fn status_label(self) -> Option<&'static str> {
+        match self {
+            Self::Restricted => Some("Restricted"),
+            Self::StaleConfig => Some("Stale Config"),
+            Self::Trusted => None,
+        }
+    }
 }
 
 /// Origem de invocação de um comando no [`crate::EditorCore`].

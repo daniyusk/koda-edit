@@ -15,10 +15,10 @@ use koda_core::{
     FoldIndicator, GitGutterMarkerKind, HoverCardFrame, MiniInputVisual, OverlayButtonVisual,
     OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame, PathPickerOverlayFrame,
     PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, Rgba8,
-    SidebarFrame, SignatureHelpCardFrame, StatusBarFrame, StyleAttrs, TabBarFrame, TrustState,
+    SignatureHelpCardFrame, StyleAttrs,
     chrome_layout::{
         CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX, OVERLAY_CORNER_RADIUS_PX,
-        compute_gutter_slots, compute_sidebar_row_geometry, format_status_bar_segments,
+        compute_gutter_slots,
     },
 };
 use koda_text::VisualSpanKind;
@@ -46,11 +46,12 @@ pub(crate) const BASE_UNDERCURL_STROKE_PX: f32 = 1.25;
 #[derive(Debug)]
 pub struct SceneBuilder {
     pub(crate) quads: Vec<QuadInstance>,
-    glyphs: Vec<GlyphInstance>,
-    overlay_occluders: Vec<Rect>,
-    scratch_left: String,
-    scratch_right: String,
+    pub(crate) glyphs: Vec<GlyphInstance>,
+    pub(crate) overlay_occluders: Vec<Rect>,
+    pub(crate) scratch_left: String,
+    pub(crate) scratch_right: String,
     pub(crate) shaped_scratch: Vec<ShapedGlyph>,
+    pub(crate) ellipsis_scratch: Vec<ShapedGlyph>,
     pub(crate) cursor_visible: bool,
     pub(crate) scale_factor: f32,
 }
@@ -71,6 +72,7 @@ impl SceneBuilder {
             scratch_left: String::with_capacity(128),
             scratch_right: String::with_capacity(64),
             shaped_scratch: Vec::with_capacity(256),
+            ellipsis_scratch: Vec::with_capacity(4),
             cursor_visible: true,
             scale_factor: 1.0,
         }
@@ -131,6 +133,11 @@ impl SceneBuilder {
             if !b.is_empty() {
                 self.overlay_occluders.push(b);
             }
+        }
+        if let Some(ref tip) = frame.tooltip
+            && !tip.bounds.is_empty()
+        {
+            self.overlay_occluders.push(tip.bounds);
         }
 
         // 0. Barra lateral ortogonal do Explorador de Arquivos (`SidebarDock` — mesmos 2 draw calls).
@@ -213,6 +220,11 @@ impl SceneBuilder {
             }
         }
 
+        // 6. Dica flutuante (*tooltip*) acima de tudo.
+        if let Some(ref tip) = frame.tooltip {
+            self.emit_tooltip(tip, text, subpixel_lcd);
+        }
+
         (&self.quads, &self.glyphs)
     }
 
@@ -228,123 +240,6 @@ impl SceneBuilder {
         let (quads, glyphs) = self.build(frame, text, subpixel_lcd);
         text.flush_atlas(backend)?;
         backend.render_frame(frame.clear_color, quads, glyphs)
-    }
-
-    pub(crate) fn emit_tab_bar(
-        &mut self,
-        bar: &TabBarFrame,
-        chrome: &ChromeMetrics,
-        text: &mut TextSystem,
-        subpixel_lcd: bool,
-    ) {
-        if bar.rect.is_empty() {
-            return;
-        }
-
-        self.quads.push(QuadInstance::solid(
-            bar.rect.x,
-            bar.rect.y,
-            bar.rect.width,
-            bar.rect.height,
-            bar.background,
-        ));
-        // Borda inferior separadora da barra de abas.
-        self.quads.push(QuadInstance::solid(
-            bar.rect.x,
-            (bar.rect.bottom() - 1.0).max(bar.rect.y),
-            bar.rect.width,
-            1.0,
-            bar.border_color,
-        ));
-
-        let metrics = text.metrics();
-        let baseline_y =
-            compute_baseline_y(bar.rect.y, bar.rect.height, metrics.ascent, metrics.descent);
-
-        for tab in &bar.tabs {
-            let Some(clipped_tab) = clip_rect(tab.rect, bar.rect) else {
-                continue;
-            };
-
-            // Fundo da aba ativa + filete superior de acento.
-            if tab.is_active {
-                self.quads.push(QuadInstance::solid(
-                    clipped_tab.x,
-                    clipped_tab.y,
-                    clipped_tab.width,
-                    clipped_tab.height,
-                    tab.bg,
-                ));
-                if bar.is_focused {
-                    self.quads.push(QuadInstance::solid(
-                        clipped_tab.x,
-                        clipped_tab.y,
-                        clipped_tab.width,
-                        2.0,
-                        bar.accent_color,
-                    ));
-                }
-            }
-
-            // Separador vertical direito entre abas.
-            if let Some(sep) = clip_rect(
-                Rect::new(tab.rect.right() - 1.0, tab.rect.y, 1.0, tab.rect.height),
-                bar.rect,
-            ) {
-                self.quads.push(QuadInstance::solid(
-                    sep.x,
-                    sep.y,
-                    sep.width,
-                    sep.height,
-                    bar.border_color,
-                ));
-            }
-
-            // Rótulo da aba (recortado antes do botão `×`).
-            let label_clip = Rect::new(
-                tab.rect.x + chrome.tab_label_inset_x,
-                tab.rect.y,
-                (tab.close_rect.x - tab.rect.x - chrome.tab_close_gap).max(0.0),
-                tab.rect.height,
-            );
-            if let Some(eff_clip) = clip_rect(label_clip, bar.rect) {
-                self.scratch_left.clear();
-                self.scratch_left.push_str(&tab.title);
-                if tab.is_modified {
-                    self.scratch_left.push_str(" •");
-                }
-                let style = FontStyleKey {
-                    bold: tab.is_active,
-                    italic: false,
-                };
-                text.shape_into(&self.scratch_left, style, &mut self.shaped_scratch);
-                self.emit_shaped_glyphs(
-                    tab.rect.x + chrome.tab_label_inset_x,
-                    baseline_y,
-                    tab.fg,
-                    eff_clip,
-                    text,
-                    subpixel_lcd,
-                    true,
-                );
-            }
-
-            // Botão `×` de fechamento.
-            if let Some(close_clip) = clip_rect(tab.close_rect, bar.rect) {
-                let close_w =
-                    text.shape_into("×", FontStyleKey::default(), &mut self.shaped_scratch);
-                let cx = tab.close_rect.x + (tab.close_rect.width - close_w) * 0.5;
-                self.emit_shaped_glyphs(
-                    cx,
-                    baseline_y,
-                    tab.fg,
-                    close_clip,
-                    text,
-                    subpixel_lcd,
-                    true,
-                );
-            }
-        }
     }
 
     fn emit_pane(
@@ -1319,295 +1214,6 @@ impl SceneBuilder {
         self.emit_mini_input(&rename.input, text, subpixel_lcd);
     }
 
-    fn emit_sidebar(
-        &mut self,
-        sidebar: &SidebarFrame,
-        chrome: &ChromeMetrics,
-        text: &mut TextSystem,
-        subpixel_lcd: bool,
-    ) {
-        if sidebar.bounds.is_empty() {
-            return;
-        }
-        if let Some(ref search_panel) = sidebar.search_panel {
-            self.emit_workspace_search_panel(search_panel, chrome, text, subpixel_lcd, true);
-            if !sidebar.divider_rect.is_empty() {
-                self.quads.push(QuadInstance::solid(
-                    sidebar.divider_rect.x,
-                    sidebar.divider_rect.y,
-                    sidebar.divider_rect.width,
-                    sidebar.divider_rect.height,
-                    sidebar.divider_color,
-                ));
-            }
-            return;
-        }
-
-        // 1. Pass 1: fundo da sidebar, separador do cabeçalho, acento de foco e divisor vertical de 1 px.
-        self.quads.push(QuadInstance::solid(
-            sidebar.bounds.x,
-            sidebar.bounds.y,
-            sidebar.bounds.width,
-            sidebar.bounds.height,
-            sidebar.background,
-        ));
-        if !sidebar.header_rect.is_empty() {
-            self.quads.push(QuadInstance::solid(
-                sidebar.header_rect.x,
-                (sidebar.header_rect.bottom() - 1.0).max(sidebar.header_rect.y),
-                sidebar.header_rect.width,
-                1.0,
-                sidebar.divider_color,
-            ));
-            if sidebar.is_focused {
-                self.quads.push(QuadInstance::solid(
-                    sidebar.header_rect.x,
-                    sidebar.header_rect.y,
-                    sidebar.header_rect.width,
-                    2.0,
-                    sidebar.accent_color,
-                ));
-            }
-        }
-        if !sidebar.divider_rect.is_empty() {
-            self.quads.push(QuadInstance::solid(
-                sidebar.divider_rect.x,
-                sidebar.divider_rect.y,
-                sidebar.divider_rect.width,
-                sidebar.divider_rect.height,
-                sidebar.divider_color,
-            ));
-        }
-
-        let metrics = text.metrics();
-        let sf = chrome.scale_factor.max(self.scale_factor).max(1.0);
-        let pad_x = chrome.sidebar_pad_x;
-        let indent_step = chrome.sidebar_indent_step;
-        let chevron_slot_w = chrome.sidebar_chevron_w;
-
-        // 2. Cabeçalho (título do workspace com `clip_rect` estrito e oclusão de overlays).
-        if !sidebar.header_rect.is_empty() && !sidebar.header_title.is_empty() {
-            let header_clip = Rect::new(
-                sidebar.header_rect.x + pad_x,
-                sidebar.header_rect.y,
-                (sidebar.header_rect.width - pad_x * 2.0).max(0.0),
-                sidebar.header_rect.height,
-            );
-            let baseline_y = compute_baseline_y(
-                sidebar.header_rect.y,
-                sidebar.header_rect.height,
-                metrics.ascent,
-                metrics.descent,
-            );
-            text.shape_into(
-                &sidebar.header_title,
-                FontStyleKey {
-                    bold: true,
-                    italic: false,
-                },
-                &mut self.shaped_scratch,
-            );
-            self.emit_shaped_glyphs(
-                header_clip.x,
-                baseline_y,
-                sidebar.header_fg,
-                header_clip,
-                text,
-                subpixel_lcd,
-                true,
-            );
-        }
-        if let Some(tab) = sidebar.mode_tabs[1]
-            && !tab.rect.is_empty()
-        {
-            self.quads.push(QuadInstance::bordered(
-                [tab.rect.x, tab.rect.y, tab.rect.width, tab.rect.height],
-                tab.bg,
-                tab.border_color,
-                1.0,
-                CONTROL_CORNER_RADIUS_PX,
-            ));
-            let bw = text.shape_into(tab.label, FontStyleKey::default(), &mut self.shaped_scratch);
-            let bx = tab.rect.x + (tab.rect.width - bw).max(0.0) * 0.5;
-            let by =
-                compute_baseline_y(tab.rect.y, tab.rect.height, metrics.ascent, metrics.descent);
-            self.emit_shaped_glyphs(bx, by, tab.fg, tab.rect, text, subpixel_lcd, true);
-        }
-
-        // 3. Filtro rápido inline (`/`), quando ativo.
-        if let Some(ref filter) = sidebar.filter_input {
-            self.emit_mini_input_occluded(filter, text, subpixel_lcd, true);
-        }
-
-        // 4. Linhas visíveis recortadas estritamente a `sidebar.list_rect`.
-        let guide_color = Rgba8::rgba(
-            sidebar.divider_color.r,
-            sidebar.divider_color.g,
-            sidebar.divider_color.b,
-            115,
-        );
-        for row in &sidebar.rows {
-            let Some(clipped_row) = clip_rect(row.rect, sidebar.list_rect) else {
-                continue;
-            };
-
-            if let Some(bg) = row.bg {
-                self.quads.push(QuadInstance::solid(
-                    clipped_row.x,
-                    clipped_row.y,
-                    clipped_row.width,
-                    clipped_row.height,
-                    bg,
-                ));
-                if row.is_selected && sidebar.is_focused {
-                    self.quads.push(QuadInstance::solid(
-                        clipped_row.x,
-                        clipped_row.y,
-                        (2.0 * sf).round().max(2.0),
-                        clipped_row.height,
-                        sidebar.accent_color,
-                    ));
-                }
-            }
-
-            // Guias verticais sutis de indentação por nível.
-            for lvl in 0..row.depth {
-                let gx = sidebar.list_rect.x + pad_x + f32::from(lvl) * indent_step + 4.0 * sf;
-                if gx + 1.0 < clipped_row.right() {
-                    self.quads.push(QuadInstance::solid(
-                        gx,
-                        clipped_row.y,
-                        1.0,
-                        clipped_row.height,
-                        guide_color,
-                    ));
-                }
-            }
-
-            let baseline_y =
-                compute_baseline_y(row.rect.y, row.rect.height, metrics.ascent, metrics.descent);
-            let row_geom = compute_sidebar_row_geometry(
-                chrome,
-                sidebar.list_rect,
-                row.rect,
-                row.depth,
-                row.git_badge.is_some(),
-            );
-            let item_x = row_geom.chevron_x;
-
-            // Chevron `▸`/`▾` (pastas) ou marcador de symlink `↪`/`⊗`.
-            if row.is_dir || row.is_symlink {
-                let marker = if row.is_cycle {
-                    "⊗"
-                } else if row.is_dir {
-                    if row.is_expanded { "▾" } else { "▸" }
-                } else {
-                    "↪"
-                };
-                let marker_w =
-                    text.shape_into(marker, FontStyleKey::default(), &mut self.shaped_scratch);
-                let mx = item_x + (chevron_slot_w - marker_w).max(0.0) * 0.5;
-                self.emit_shaped_glyphs(
-                    mx,
-                    baseline_y,
-                    row.chevron_fg,
-                    clipped_row,
-                    text,
-                    subpixel_lcd,
-                    true,
-                );
-            }
-
-            // Badge de status Git alinhado à direita (`M`, `A`, `D`, `U`, `!`).
-            if let Some((badge_ch, badge_color)) = row.git_badge {
-                let mut tmp = [0u8; 4];
-                let badge_str = badge_ch.encode_utf8(&mut tmp);
-                let bw = text.shape_into(
-                    badge_str,
-                    FontStyleKey {
-                        bold: true,
-                        italic: false,
-                    },
-                    &mut self.shaped_scratch,
-                );
-                let bx = (sidebar.list_rect.right() - pad_x - bw).max(row_geom.label_x);
-                self.emit_shaped_glyphs(
-                    bx,
-                    baseline_y,
-                    badge_color,
-                    clipped_row,
-                    text,
-                    subpixel_lcd,
-                    true,
-                );
-            }
-
-            // Nome do arquivo/pasta com `clip_rect` estrito antes do badge Git.
-            let label_x = row_geom.label_x;
-            let label_max_w = (row_geom.label_limit_x - label_x).max(0.0);
-            if label_max_w > 1.0
-                && let Some(label_clip) = clip_rect(
-                    Rect::new(label_x, row.rect.y, label_max_w, row.rect.height),
-                    sidebar.list_rect,
-                )
-            {
-                if !row.match_indices.is_empty() {
-                    self.emit_fuzzy_highlighted_label_occluded(
-                        &row.label,
-                        &row.match_indices,
-                        label_x,
-                        baseline_y,
-                        row.fg,
-                        sidebar.match_fg,
-                        label_clip,
-                        text,
-                        subpixel_lcd,
-                        true,
-                    );
-                } else {
-                    let style = FontStyleKey {
-                        bold: row.is_dir,
-                        italic: row.is_symlink,
-                    };
-                    text.shape_into(&row.label, style, &mut self.shaped_scratch);
-                    self.emit_shaped_glyphs(
-                        label_x,
-                        baseline_y,
-                        row.fg,
-                        label_clip,
-                        text,
-                        subpixel_lcd,
-                        true,
-                    );
-                }
-            }
-        }
-
-        // 5. Scrollbar vertical da sidebar (Pass 1).
-        if let Some(sb) = sidebar.scrollbar_v {
-            if !sb.track_rect.is_empty() {
-                self.quads.push(QuadInstance::solid(
-                    sb.track_rect.x,
-                    sb.track_rect.y,
-                    sb.track_rect.width,
-                    sb.track_rect.height,
-                    sb.track_color,
-                ));
-            }
-            if !sb.thumb_rect.is_empty() {
-                let radius = (sb.thumb_rect.width * 0.45).min(4.0);
-                self.quads.push(QuadInstance::rounded(
-                    sb.thumb_rect.x,
-                    sb.thumb_rect.y,
-                    sb.thumb_rect.width,
-                    sb.thumb_rect.height,
-                    sb.thumb_color,
-                    radius,
-                ));
-            }
-        }
-    }
-
     fn emit_file_op_prompt_overlay(
         &mut self,
         prompt: &FileOpPromptFrame,
@@ -1944,7 +1550,7 @@ impl SceneBuilder {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn emit_fuzzy_highlighted_label_occluded(
+    pub(crate) fn emit_fuzzy_highlighted_label_occluded(
         &mut self,
         label: &str,
         match_indices: &[u32],
@@ -2119,131 +1725,6 @@ impl SceneBuilder {
         self.emit_mini_input_occluded(input, text, subpixel_lcd, false);
     }
 
-    fn emit_status_bar(
-        &mut self,
-        status: &StatusBarFrame,
-        chrome: &ChromeMetrics,
-        divider_color: Rgba8,
-        text: &mut TextSystem,
-        subpixel_lcd: bool,
-    ) {
-        if status.rect.is_empty() {
-            return;
-        }
-        let bg = status.style.bg.unwrap_or(Rgba8::from_hex_rgb(0x101216));
-        self.quads.push(QuadInstance::solid(
-            status.rect.x,
-            status.rect.y,
-            status.rect.width,
-            status.rect.height,
-            bg,
-        ));
-        self.quads.push(QuadInstance::solid(
-            status.rect.x,
-            status.rect.y,
-            status.rect.width,
-            1.0,
-            divider_color,
-        ));
-
-        let metrics = text.metrics();
-        let baseline_y = compute_baseline_y(
-            status.rect.y,
-            status.rect.height,
-            metrics.ascent,
-            metrics.descent,
-        );
-        let style_key = FontStyleKey::from_style_attrs(status.style.attrs);
-
-        format_status_bar_segments(status, &mut self.scratch_left, &mut self.scratch_right);
-
-        let pad_x = chrome.status_bar_pad_x;
-        let right_width = text.shape_into(&self.scratch_right, style_key, &mut self.shaped_scratch);
-        let right_x = (status.rect.right() - pad_x - right_width).max(status.rect.x + pad_x);
-        self.emit_shaped_glyphs(
-            right_x,
-            baseline_y,
-            status.style.fg,
-            status.rect,
-            text,
-            subpixel_lcd,
-            true,
-        );
-
-        let left_clip_w = (right_x - pad_x - status.rect.x).max(0.0);
-        if left_clip_w > 0.0 {
-            let left_clip = Rect::new(
-                status.rect.x,
-                status.rect.y,
-                left_clip_w,
-                status.rect.height,
-            );
-            let mut cursor_x = status.rect.x + pad_x;
-
-            // Indicador visual de Workspace Trust (`[⚠ Restricted]` / `[⚠ Stale Config]`),
-            // destacado em `warning_fg` ou `error_fg` no mesmo Pass 2 (zero draw call extra).
-            if let Some(badge) = status.trust_state.status_badge() {
-                let badge_color = match status.trust_state {
-                    TrustState::StaleConfig => status.error_fg,
-                    TrustState::Restricted | TrustState::Trusted => status.warning_fg,
-                };
-                let badge_w = text.shape_into(badge, style_key, &mut self.shaped_scratch);
-                self.emit_shaped_glyphs(
-                    cursor_x,
-                    baseline_y,
-                    badge_color,
-                    left_clip,
-                    text,
-                    subpixel_lcd,
-                    true,
-                );
-                cursor_x += badge_w + chrome.status_bar_badge_gap;
-            }
-
-            let left_w = text.shape_into(&self.scratch_left, style_key, &mut self.shaped_scratch);
-            if cursor_x < left_clip.right() {
-                let doc_clip = Rect::new(
-                    cursor_x,
-                    status.rect.y,
-                    (left_clip.right() - cursor_x).max(0.0),
-                    status.rect.height,
-                );
-                self.emit_shaped_glyphs(
-                    cursor_x,
-                    baseline_y,
-                    status.style.fg,
-                    doc_clip,
-                    text,
-                    subpixel_lcd,
-                    true,
-                );
-            }
-
-            // Diagnóstico de erro em `config.toml` destacado em `status.error_fg`.
-            if let Some(ref cfg_err) = status.config_error {
-                let err_x = cursor_x + left_w + chrome.status_bar_err_gap;
-                if err_x < left_clip.right() {
-                    let err_clip = Rect::new(
-                        err_x,
-                        status.rect.y,
-                        (left_clip.right() - err_x).max(0.0),
-                        status.rect.height,
-                    );
-                    text.shape_into(cfg_err, style_key, &mut self.shaped_scratch);
-                    self.emit_shaped_glyphs(
-                        err_x,
-                        baseline_y,
-                        status.error_fg,
-                        err_clip,
-                        text,
-                        subpixel_lcd,
-                        true,
-                    );
-                }
-            }
-        }
-    }
-
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn emit_shaped_glyphs(
         &mut self,
@@ -2313,7 +1794,7 @@ impl SceneBuilder {
 }
 
 #[inline]
-fn rect_intersects_any(r: Rect, occluders: &[Rect]) -> bool {
+pub(crate) fn rect_intersects_any(r: Rect, occluders: &[Rect]) -> bool {
     for &o in occluders {
         if r.x < o.right() && r.right() > o.x && r.y < o.bottom() && r.bottom() > o.y {
             return true;
@@ -2358,7 +1839,7 @@ pub(crate) fn clip_rect(rect: Rect, clip: Rect) -> Option<Rect> {
 
 /// Recorta um glifo contra `clip`, ajustando proporcionalmente `atlas_uv_rect`
 /// (respeitando passos de 3 texels horizontais para máscaras `SubpixelLcd`).
-fn clip_glyph_rect(
+pub(crate) fn clip_glyph_rect(
     pos_size: [f32; 4],
     uv_rect: [u16; 4],
     kind: GlyphAtlasKind,

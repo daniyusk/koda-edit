@@ -13,6 +13,7 @@ use koda_text::{ByteOffset, VisualSpanKind};
 use crate::arena::{DocumentId, PaneId, TermId, ViewId};
 use crate::cell::ScreenCell;
 use crate::document::{LineEnding, Tier2IndexingState};
+use crate::file_icon::FileIconKind;
 use crate::folding::FoldIndicator;
 use crate::hit_test::{OverlayButtonId, WorkspaceSearchButtonId};
 use crate::layout::{BottomDockMode, SidebarMode};
@@ -247,6 +248,12 @@ pub struct TabItemVisual {
     pub is_modified: bool,
     /// Indica se esta é a aba ativa do painel.
     pub is_active: bool,
+    /// Indica se o ponteiro está sobre a aba (corpo ou botão `×`).
+    pub is_hovered: bool,
+    /// Indica se o ponteiro está exatamente sobre o botão `×` desta aba.
+    pub is_close_hovered: bool,
+    /// Tipo de ícone do arquivo/terminal exibido antes do título.
+    pub icon: FileIconKind,
     /// Cor de fundo da aba.
     pub bg: Rgba8,
     /// Cor do texto da aba.
@@ -268,6 +275,8 @@ pub struct TabBarFrame {
     pub border_color: Rgba8,
     /// Cor do filete superior de destaque da aba ativa.
     pub accent_color: Rgba8,
+    /// Cor de fundo da aba inativa sob o ponteiro.
+    pub hover_bg: Rgba8,
     /// Abas ordenadas do painel.
     pub tabs: Vec<TabItemVisual>,
 }
@@ -643,6 +652,10 @@ pub struct SidebarRowVisual {
     pub fg: Rgba8,
     /// Cor do chevron `▸`/`▾` ou indicador de symlink.
     pub chevron_fg: Rgba8,
+    /// Tipo de ícone (pasta aberta/fechada ou tipo de arquivo) exibido após o chevron.
+    pub icon: FileIconKind,
+    /// `true` quando o arquivo desta linha é o documento ativo no editor.
+    pub is_active_document: bool,
 }
 
 /// Botão interativo e `Copy` do painel de busca global no workspace (zero alocações por frame).
@@ -802,6 +815,10 @@ pub struct SidebarFrame {
     pub header_rect: Rect,
     /// Título do cabeçalho (ex.: `"KODA-EDIT"`).
     pub header_title: CompactString,
+    /// Slot da marca `K` do Koda no cabeçalho (vazio em modo célula ou sem espaço).
+    pub brand_rect: Rect,
+    /// Área do título do workspace à direita das abas do cabeçalho (modo pixel).
+    pub title_rect: Rect,
     /// Campo de filtro rápido inline (`/`), quando ativo.
     pub filter_input: Option<MiniInputVisual>,
     /// Retângulo da área rolável de linhas da árvore (clip rect estrito).
@@ -1023,6 +1040,26 @@ pub struct StatusBarFrame {
     pub git_branch: Option<CompactString>,
     /// Mensagem de preview opcional na barra de status (ex.: URI `OSC 8` ou `arquivo:linha` sob `Ctrl+Hover`).
     pub link_preview: Option<CompactString>,
+    /// Ícone do tipo do documento ativo (usado junto ao nome e ao rótulo de linguagem).
+    pub file_icon: FileIconKind,
+}
+
+/// Dica flutuante (*tooltip*) não interativa ancorada a um elemento do chrome sob o ponteiro.
+///
+/// Exibe o caminho completo de abas e o nome completo de itens truncados na árvore.
+/// Backends sem suporte (ex.: `koda-tui`) podem ignorá-la sem perda de função.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TooltipFrame {
+    /// Retângulo final do balão já ajustado ao viewport.
+    pub bounds: Rect,
+    /// Texto exibido em uma única linha.
+    pub text: CompactString,
+    /// Cor de fundo do balão.
+    pub bg: Rgba8,
+    /// Cor da borda de `1 px`.
+    pub border_color: Rgba8,
+    /// Cor do texto.
+    pub fg: Rgba8,
 }
 
 /// Quadro visual de um painel de terminal integrado (em `BottomDock` ou split BSP).
@@ -1122,4 +1159,6 @@ pub struct RenderFrame {
     pub status_bar: Option<StatusBarFrame>,
     /// Overlays flutuantes em ordem de Z-order (`Find/Replace`, `Command Palette`, `Quick Open`).
     pub overlays: Vec<OverlayFrame>,
+    /// Dica flutuante sob o ponteiro (abas e nomes truncados), sempre acima de tudo.
+    pub tooltip: Option<TooltipFrame>,
 }

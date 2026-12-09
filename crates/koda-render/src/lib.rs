@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod chrome_scene;
+pub mod icons;
 pub mod primitives;
 pub mod scene;
 pub mod search_scene;
@@ -23,12 +25,13 @@ pub use backend::{
     AtlasPatch, AtlasTarget, GpuAllocatorSummary, GpuBackendPreference, NullBackend,
     RecordedAtlasPatch, RenderError, SoftwareCanvas, SurfaceBackend, WgpuBackend,
 };
+pub use icons::{IconId, brand_icon_rgba, file_icon_tint};
 pub use primitives::{
     GlyphAtlasKind, GlyphInstance, QUAD_FLAG_GIT_DELETE_TRIANGLE, QUAD_FLAG_UNDERCURL, QuadInstance,
 };
 pub use scene::SceneBuilder;
 pub use text::{
     CachedGlyph, FontConfig, FontId, FontManager, FontMetrics, FontStyleKey, FontTextMeasurer,
-    GlyphAtlas, GlyphKey, GlyphRasterizer, RasterizedGlyph, ShapedGlyph, SharedFontManager,
-    TextShaper, TextSystem,
+    GlyphAtlas, GlyphKey, GlyphRasterizer, ICON_FONT_ID, RasterizedGlyph, ShapedGlyph,
+    SharedFontManager, TextShaper, TextSystem,
 };

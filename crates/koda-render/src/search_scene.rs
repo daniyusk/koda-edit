@@ -4,7 +4,7 @@
 use core::fmt::{self, Write as _};
 
 use koda_core::{
-    Rect, Rgba8, WorkspaceSearchPanelFrame,
+    Rect, Rgba8, WorkspaceSearchButtonId, WorkspaceSearchPanelFrame,
     chrome_layout::{CONTROL_CORNER_RADIUS_PX, ChromeMetrics, compute_search_row_geometry},
 };
 
@@ -26,7 +26,7 @@ impl SceneBuilder {
             return;
         }
 
-        // 1. Fundo, separador do cabeçalho e filete superior de acento quando focado.
+        // 1. Fundo, separador do cabeçalho e (modo célula) filete de acento quando focado.
         self.quads.push(QuadInstance::solid(
             panel.bounds.x,
             panel.bounds.y,
@@ -42,7 +42,9 @@ impl SceneBuilder {
                 1.0,
                 panel.divider_color,
             ));
-            if panel.is_focused {
+            // No modo pixel o sublinhado da aba de modo já indica o foco; o filete
+            // de largura total fica restrito ao modo célula.
+            if panel.is_focused && chrome.cell_mode {
                 self.quads.push(QuadInstance::solid(
                     panel.header_rect.x,
                     panel.header_rect.y,
@@ -58,6 +60,20 @@ impl SceneBuilder {
         // 2. Botões e abas alternadoras de modo.
         for btn in &panel.buttons {
             if btn.rect.is_empty() {
+                continue;
+            }
+            if !chrome.cell_mode
+                && matches!(
+                    btn.id,
+                    WorkspaceSearchButtonId::SwitchToExplorer
+                        | WorkspaceSearchButtonId::SwitchToSearch
+                        | WorkspaceSearchButtonId::SwitchToTerminal
+                )
+            {
+                self.emit_header_mode_tab(btn, chrome, panel.accent_color, text, subpixel_lcd);
+                continue;
+            }
+            if !chrome.cell_mode && self.emit_header_icon_button(btn, chrome, text) {
                 continue;
             }
             self.quads.push(QuadInstance::bordered(

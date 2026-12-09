@@ -41,6 +41,7 @@ pub mod path_picker;
 pub mod pending_close;
 pub mod render_frame;
 pub mod scm;
+pub mod scm_frame;
 pub mod scm_panel;
 pub mod search_panel;
 pub mod search_protocol;

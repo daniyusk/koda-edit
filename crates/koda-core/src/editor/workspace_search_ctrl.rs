@@ -604,6 +604,9 @@ impl EditorCore {
                 self.dock.sidebar_dock_mut().set_visible(true);
                 self.input.set_focus(FocusTarget::Sidebar);
             }
+            WorkspaceSearchButtonId::SwitchToGit => {
+                self.execute_scm_command(crate::scm_panel::ScmCommand::ShowPanel, effects);
+            }
             WorkspaceSearchButtonId::SwitchToSearch => {
                 self.open_workspace_search(self.dock.workspace_search().show_replace, effects);
             }

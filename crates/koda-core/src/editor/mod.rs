@@ -26,9 +26,11 @@ mod render_build_chrome;
 mod render_build_dialogs;
 mod render_build_explorer;
 mod render_build_menu;
+mod render_build_scm;
 mod render_build_search;
 mod scm_branch_picker;
 mod scm_ctrl;
+mod scm_pointer;
 mod scratch;
 mod session_restore;
 mod session_state;
@@ -761,6 +763,15 @@ impl EditorCore {
             let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
             let applied_dy = if self.dock.sidebar_dock().mode == SidebarMode::Search {
                 self.dock.workspace_search_mut().scroll_by_px(dy_px, rh)
+            } else if self.dock.sidebar_dock().mode == SidebarMode::Git {
+                let raw = dy_px / f64::from(rh.max(1.0));
+                let rows = if raw.abs() < 1.0 && raw != 0.0 {
+                    raw.signum() as isize
+                } else {
+                    raw.round() as isize
+                };
+                self.scroll_scm_rows(rows);
+                dy_px
             } else {
                 self.dock.file_tree_mut().scroll_by_px(dy_px, rh)
             };

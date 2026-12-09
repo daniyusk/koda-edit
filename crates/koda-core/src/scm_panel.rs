@@ -155,6 +155,8 @@ pub struct ScmPanelState {
     pub busy: bool,
     /// Linha sob o ponteiro.
     pub hovered_row: Option<usize>,
+    /// Botão sob o ponteiro.
+    pub hovered_button: Option<crate::scm_frame::ScmButtonId>,
     /// Itens completos do seletor de branches.
     pub branch_items: Vec<crate::overlay::PickerItem>,
     /// O seletor de branches escolhe filtro de histórico (e não troca de branch).
@@ -184,6 +186,7 @@ impl Default for ScmPanelState {
             last_visible_rows: 0,
             busy: false,
             hovered_row: None,
+            hovered_button: None,
             branch_items: Vec::new(),
             branch_picker_filters: false,
             pending_switch: None,

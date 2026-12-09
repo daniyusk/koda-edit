@@ -10,6 +10,7 @@
 pub mod menu;
 pub mod metrics;
 pub mod overlays;
+mod scm_panel;
 pub mod search_panel;
 pub mod sidebar;
 pub mod status_bar;
@@ -29,15 +30,19 @@ pub use overlays::{
     compute_dirty_confirm_overlay_geometry, compute_find_overlay_geometry,
     compute_path_picker_overlay_geometry, compute_picker_overlay_geometry, compute_rename_bounds,
 };
+pub use scm_panel::{
+    ScmPanelGeometry, ScmRowGeometry, compute_scm_panel_chrome, compute_scm_row_geometry,
+    scm_graph_lane_width,
+};
 pub use search_panel::{
     SearchRowGeometry, WorkspaceSearchChromeGeometry, compute_search_row_geometry,
     compute_workspace_search_chrome,
 };
 pub use sidebar::{
-    EXPLORER_HEADER_ACTION_COUNT, SidebarChromeGeometry, SidebarHeaderSlots, SidebarRowGeometry,
-    compute_explorer_header_actions, compute_sidebar_chrome, compute_sidebar_header_slots,
-    compute_sidebar_open_folder_button, compute_sidebar_row_geometry,
-    sidebar_header_icon_tab_width, sidebar_header_tab_width,
+    EXPLORER_HEADER_ACTION_COUNT, SIDEBAR_MODE_TAB_COUNT, SidebarChromeGeometry,
+    SidebarHeaderSlots, SidebarRowGeometry, compute_explorer_header_actions,
+    compute_sidebar_chrome, compute_sidebar_header_slots, compute_sidebar_open_folder_button,
+    compute_sidebar_row_geometry, sidebar_header_icon_tab_width, sidebar_header_tab_width,
 };
 pub use status_bar::{
     STATUS_SEGMENT_COUNT, StatusBarLayout, StatusSegment, compute_status_bar_layout,

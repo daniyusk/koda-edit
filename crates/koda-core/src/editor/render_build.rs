@@ -1337,6 +1337,15 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
     ) -> SidebarFrame {
         let mode = self.dock.sidebar_dock().mode;
+        if mode == SidebarMode::Git {
+            return self.build_scm_sidebar(
+                metrics,
+                sidebar_rect,
+                divider_rect,
+                workspace_bounds,
+                measurer,
+            );
+        }
         if mode == SidebarMode::Search {
             self.input
                 .hit_layout_mut()
@@ -1355,7 +1364,7 @@ impl EditorCore {
                 metrics,
                 search_panel.header_rect,
                 search_panel.header_rect.right(),
-                [0, 0],
+                [0, 0, 0],
             )
             .brand_rect;
             sb.title_rect = Rect::ZERO;
@@ -1394,6 +1403,7 @@ impl EditorCore {
             sb_geom.header_rect,
             explorer.tabs_right_limit,
             theme,
+            SidebarMode::Explorer,
         );
         for tab in header_tabs.tabs.iter().flatten() {
             hit_layout.push_sidebar(tab.rect, HitTarget::WorkspaceSearchButton(tab.id));

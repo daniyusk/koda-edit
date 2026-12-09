@@ -606,6 +606,10 @@ impl KeyResolver {
         );
         r.bind(KeyStroke::char('e', ctrl_shift), Action::ShowExplorer);
         r.bind(
+            KeyStroke::char('g', ctrl_shift),
+            Action::Scm(crate::scm_panel::ScmCommand::ShowPanel),
+        );
+        r.bind(
             KeyStroke::named(NamedKey::F(10), none),
             Action::OpenMenu(crate::menu::MenuId::File),
         );

@@ -935,6 +935,7 @@ impl EditorCore {
         };
         self.dock.file_tree_mut().set_hovered_row(hovered);
         self.dock.update_workspace_search_hover(hit);
+        self.update_scm_hover(hit);
         let hovered_tab = match hit {
             Some(HitTarget::TabItem {
                 pane_id, tab_index, ..

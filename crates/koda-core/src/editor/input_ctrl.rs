@@ -388,6 +388,9 @@ impl EditorCore {
         if self.handle_workspace_search_pointer_target(target, x, y, mods, measurer, effects) {
             return;
         }
+        if self.handle_scm_pointer_target(target, x, y, mods, measurer, effects) {
+            return;
+        }
 
         match target {
             HitTarget::Chrome(id) => {
@@ -919,7 +922,8 @@ impl EditorCore {
                 }));
                 self.validate_snippet_cursor_after_move();
             }
-            HitTarget::WorkspaceSearchArea
+            HitTarget::Scm(_)
+            | HitTarget::WorkspaceSearchArea
             | HitTarget::WorkspaceSearchInput { .. }
             | HitTarget::WorkspaceSearchButton(_)
             | HitTarget::WorkspaceSearchRow { .. }

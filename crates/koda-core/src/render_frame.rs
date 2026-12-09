@@ -805,10 +805,13 @@ impl WorkspaceSearchPanelFrame {
 pub struct SidebarFrame {
     /// Conteúdo atualmente projetado na barra lateral (`Explorer` ou `Search`).
     pub mode: SidebarMode,
-    /// Abas clicáveis do cabeçalho da barra lateral (`[Files, Search]`).
-    pub mode_tabs: [Option<WorkspaceSearchButtonVisual>; 2],
+    /// Abas clicáveis do cabeçalho da barra lateral (`[Files, Search, Git]`).
+    pub mode_tabs:
+        [Option<WorkspaceSearchButtonVisual>; crate::chrome_layout::SIDEBAR_MODE_TAB_COUNT],
     /// Conteúdo completo do painel de busca global quando `mode == SidebarMode::Search`.
     pub search_panel: Option<WorkspaceSearchPanelFrame>,
+    /// Painel Git quando `mode == SidebarMode::Git`.
+    pub scm_panel: Option<crate::scm_frame::ScmPanelFrame>,
     /// Retângulo total da barra lateral.
     pub bounds: Rect,
     /// Retângulo do cabeçalho superior (nome do workspace).

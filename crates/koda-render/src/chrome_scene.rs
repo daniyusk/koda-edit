@@ -442,6 +442,7 @@ impl SceneBuilder {
             WorkspaceSearchButtonId::SwitchToExplorer => Some(IconId::Files),
             WorkspaceSearchButtonId::SwitchToSearch => Some(IconId::Search),
             WorkspaceSearchButtonId::SwitchToTerminal => Some(IconId::Shell),
+            WorkspaceSearchButtonId::SwitchToGit => Some(IconId::Branch),
             _ => None,
         };
         let label_w = text.shape_into(tab.label, REGULAR, &mut self.shaped_scratch);
@@ -533,6 +534,10 @@ impl SceneBuilder {
         }
         self.emit_sidebar_divider(sidebar);
         self.emit_sidebar_header(sidebar, chrome, text, subpixel_lcd);
+        if let Some(ref scm) = sidebar.scm_panel {
+            self.emit_scm_panel(scm, chrome, text, subpixel_lcd);
+            return;
+        }
         self.emit_sidebar_controls(sidebar, chrome, text, subpixel_lcd);
 
         if let Some(ref filter) = sidebar.filter_input {

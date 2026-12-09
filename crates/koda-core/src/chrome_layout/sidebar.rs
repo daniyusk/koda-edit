@@ -156,13 +156,16 @@ pub fn compute_sidebar_row_geometry(
     }
 }
 
-/// Slots do cabeçalho da sidebar: marca `K` e abas alternadoras `Files` / `Search`.
+/// Quantidade de abas alternadoras do cabeçalho da sidebar (`Files`, `Search`, `Git`).
+pub const SIDEBAR_MODE_TAB_COUNT: usize = 3;
+
+/// Slots do cabeçalho da sidebar: marca `K` e abas alternadoras `Files` / `Search` / `Git`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SidebarHeaderSlots {
     /// Retângulo da marca `K` (vazio em modo célula ou sem espaço).
     pub brand_rect: Rect,
-    /// Abas `[Files, Search]` (vazias quando não cabem).
-    pub mode_tab_rects: [Rect; 2],
+    /// Abas `[Files, Search, Git]` (vazias quando não cabem).
+    pub mode_tab_rects: [Rect; SIDEBAR_MODE_TAB_COUNT],
     /// Área livre restante à direita das abas (ex.: nome do workspace).
     pub trailing_rect: Rect,
 }
@@ -199,7 +202,7 @@ pub fn compute_sidebar_header_slots(
     metrics: &ChromeMetrics,
     header_rect: Rect,
     right_limit_x: f32,
-    label_chars: [usize; 2],
+    label_chars: [usize; SIDEBAR_MODE_TAB_COUNT],
 ) -> SidebarHeaderSlots {
     let pad = if metrics.cell_mode {
         metrics.sidebar_pad_x
@@ -223,19 +226,21 @@ pub fn compute_sidebar_header_slots(
     } else {
         Rect::ZERO
     };
-    // Larguras com rótulo; se não couberem, a primeira aba (inativa no modo
-    // Search) e depois ambas encolhem para somente ícone, mantendo as duas visíveis.
+    // Larguras com rótulo; se não couberem, as abas encolhem para somente ícone
+    // (da esquerda para a direita), mantendo todas visíveis com nome acessível.
     let labeled = label_chars.map(|chars| sidebar_header_tab_width(metrics, chars));
     let icon_only = sidebar_header_icon_tab_width(metrics);
     let avail = (right - x).max(0.0);
-    let widths = if metrics.cell_mode || icon_only <= 0.0 || labeled[0] + labeled[1] <= avail {
-        labeled
-    } else if icon_only + labeled[1] <= avail {
-        [icon_only, labeled[1]]
-    } else {
-        [icon_only, icon_only]
-    };
-    let mut mode_tab_rects = [Rect::ZERO; 2];
+    let mut widths = labeled;
+    if !metrics.cell_mode && icon_only > 0.0 {
+        for i in 0..SIDEBAR_MODE_TAB_COUNT {
+            if widths.iter().sum::<f32>() <= avail {
+                break;
+            }
+            widths[i] = icon_only;
+        }
+    }
+    let mut mode_tab_rects = [Rect::ZERO; SIDEBAR_MODE_TAB_COUNT];
     for (slot, w) in mode_tab_rects.iter_mut().zip(widths) {
         if header_rect.height > 0.0 && x + w <= right {
             *slot = Rect::new(x, header_rect.y, w, header_rect.height);

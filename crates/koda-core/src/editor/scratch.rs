@@ -46,6 +46,7 @@ pub(crate) struct FrameScratch {
     sidebar_row_pool: Vec<SidebarRowVisual>,
     bottom_dock_pool: Option<BottomDockFrame>,
     search_panel_pool: Vec<WorkspaceSearchPanelFrame>,
+    scm_panel_pool: Option<crate::scm_frame::ScmPanelFrame>,
 }
 
 impl FrameScratch {
@@ -87,6 +88,9 @@ impl FrameScratch {
         if let Some(mut sb) = frame.sidebar.take() {
             if let Some(sp) = sb.search_panel.take() {
                 self.recycle_search_panel(sp);
+            }
+            if let Some(scm) = sb.scm_panel.take() {
+                self.scm_panel_pool = Some(scm);
             }
             while let Some(mut row) = sb.rows.pop() {
                 row.match_indices.clear();
@@ -432,6 +436,45 @@ impl FrameScratch {
         self.search_panel_pool.push(panel);
     }
 
+    /// Painel Git reciclado (capacidades preservadas entre frames).
+    pub(crate) fn take_scm_panel(&mut self) -> crate::scm_frame::ScmPanelFrame {
+        if let Some(mut p) = self.scm_panel_pool.take() {
+            p.text_arena.clear();
+            p.buttons.clear();
+            p.rows.clear();
+            p.input_visible = false;
+            p.scrollbar_v = None;
+            p.notice = (0, 0);
+            p.filter_label = (0, 0);
+            return p;
+        }
+        crate::scm_frame::ScmPanelFrame {
+            bounds: Rect::ZERO,
+            text_arena: String::with_capacity(2048),
+            buttons: Vec::with_capacity(12),
+            input: empty_mini_input(),
+            input_visible: false,
+            filter_label: (0, 0),
+            filter_rect: Rect::ZERO,
+            notice: (0, 0),
+            notice_rect: Rect::ZERO,
+            notice_is_error: false,
+            list_rect: Rect::ZERO,
+            rows: Vec::with_capacity(64),
+            scrollbar_v: None,
+            lane_w: 0.0,
+            lane_colors: [Rgba8::TRANSPARENT; 6],
+            background: Rgba8::TRANSPARENT,
+            fg: Rgba8::TRANSPARENT,
+            dim_fg: Rgba8::TRANSPARENT,
+            divider_color: Rgba8::TRANSPARENT,
+            accent: Rgba8::TRANSPARENT,
+            button_bg: Rgba8::TRANSPARENT,
+            error_fg: Rgba8::TRANSPARENT,
+            is_focused: false,
+        }
+    }
+
     #[inline]
     pub(crate) fn take_workspace_search_panel(&mut self) -> WorkspaceSearchPanelFrame {
         if let Some(mut panel) = self.search_panel_pool.pop() {
@@ -478,7 +521,8 @@ impl FrameScratch {
     pub(crate) fn take_sidebar_frame(&mut self) -> SidebarFrame {
         if let Some(mut sb) = self.sidebar_pool.take() {
             sb.search_panel = None;
-            sb.mode_tabs = [None, None];
+            sb.scm_panel = None;
+            sb.mode_tabs = [None; crate::chrome_layout::SIDEBAR_MODE_TAB_COUNT];
             sb.rows.clear();
             sb.scrollbar_v = None;
             sb.header_actions = [crate::ChromeControlFrame::EMPTY;
@@ -488,8 +532,9 @@ impl FrameScratch {
         } else {
             SidebarFrame {
                 mode: SidebarMode::Explorer,
-                mode_tabs: [None, None],
+                mode_tabs: [None; crate::chrome_layout::SIDEBAR_MODE_TAB_COUNT],
                 search_panel: None,
+                scm_panel: None,
                 bounds: Rect::ZERO,
                 header_rect: Rect::ZERO,
                 header_title: compact_str::CompactString::default(),

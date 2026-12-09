@@ -221,6 +221,32 @@ impl FrameProjector {
             );
         }
 
+        for tab in sidebar.mode_tabs.iter().flatten() {
+            let (tx0, ty0, tx1, ty1) = rect_bounds(tab.rect, cols, rows);
+            if tx0 < tx1 && ty0 < ty1 {
+                let tab_fg = PackedColor::from_rgba_on(tab.fg, sidebar.background);
+                let flags = if tab.is_active {
+                    CellFlags::BOLD | CellFlags::UNDERLINE
+                } else {
+                    CellFlags::empty()
+                };
+                grid.write_text_clipped(
+                    tx0,
+                    ty0,
+                    tx1,
+                    tab.label,
+                    tab_fg,
+                    Some(sb_bg),
+                    PackedColor::DEFAULT,
+                    flags,
+                );
+            }
+        }
+        if let Some(scm) = &sidebar.scm_panel {
+            self.project_scm_panel(scm, chrome, grid, out);
+            return;
+        }
+
         if let Some(filter) = &sidebar.filter_input {
             self.project_mini_input(filter, sidebar.background, grid, out);
         }

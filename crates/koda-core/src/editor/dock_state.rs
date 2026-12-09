@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use compact_str::CompactString;
 use koda_text::{ByteOffset, SelectionSet, TextMeasurer};
 
-use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
+use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey, PhysicalCode};
 use crate::arena::{Arena, PaneId, TermId};
 use crate::chrome_layout::ChromeMetrics;
 use crate::config::EditorConfig;
@@ -1048,7 +1048,7 @@ impl EditorCore {
         }
     }
 
-    /// Alterna a visibilidade/foco do painel inferior de terminal (`Ctrl+\``).
+    /// Alterna a visibilidade/foco do painel inferior de terminal (``Ctrl+` ``).
     pub(crate) fn toggle_terminal(
         &mut self,
         measurer: &dyn TextMeasurer,
@@ -1195,7 +1195,8 @@ impl EditorCore {
             .config()
             .terminal
             .intercept_strokes
-            .contains(&stroke)
+            .iter()
+            .any(|&b| stroke.matches_binding(b))
         {
             let ctx = self.key_context();
             let resolved = self.input.resolve_key(stroke, text, ctx);
@@ -1324,8 +1325,9 @@ impl EditorCore {
             .config()
             .terminal
             .intercept_strokes
-            .contains(&stroke)
-            && matches!(stroke.key, CoreKey::Character('`'))
+            .iter()
+            .any(|&b| stroke.matches_binding(b))
+            && is_toggle_terminal_stroke(stroke)
         {
             self.toggle_terminal(measurer, effects);
             return;
@@ -1837,7 +1839,20 @@ impl EditorCore {
         let term_id = snapshot.term_id;
         let sync_cwd = self.session.config().terminal.sync_explorer_cwd;
         let sidebar_visible = self.dock.sidebar_dock().visible;
-        let tree_root = self.dock.file_tree().root_path().map(Path::to_path_buf);
+        // Só materializa a raiz do File Tree quando o CWD reportado mudou (raro): evita
+        // alocar um `PathBuf` a cada snapshot do PTY.
+        let tree_root = if sync_cwd
+            && let Some(ref cwd) = snapshot.cwd
+            && self
+                .dock
+                .terminals()
+                .get(term_id)
+                .is_some_and(|s| s.last_synced_cwd.as_deref() != Some(cwd.as_str()))
+        {
+            self.dock.file_tree().root_path().map(Path::to_path_buf)
+        } else {
+            None
+        };
 
         let Some(sess) = self.dock.terminals_mut().get_mut(term_id) else {
             return;
@@ -1870,13 +1885,20 @@ impl EditorCore {
     }
 }
 
+/// ``Ctrl+` `` lógico (US) ou na tecla física `Backquote` (ABNT2, onde ela produz `'`).
+fn is_toggle_terminal_stroke(stroke: KeyStroke) -> bool {
+    stroke.matches_binding(
+        KeyStroke::char('`', Modifiers::CTRL).with_physical(PhysicalCode::Backquote),
+    )
+}
+
 fn fallback_terminal_intercept_action(
     terminals: &Arena<TermId, TerminalSessionState>,
     stroke: KeyStroke,
     term_id: TermId,
 ) -> Option<Action> {
     let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
-    if stroke.mods == Modifiers::CTRL && stroke.key == CoreKey::Character('`') {
+    if is_toggle_terminal_stroke(stroke) {
         return Some(Action::ToggleTerminal);
     }
     if stroke.mods == ctrl_shift {

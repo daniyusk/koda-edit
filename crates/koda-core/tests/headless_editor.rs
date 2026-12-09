@@ -3460,3 +3460,47 @@ fn snapshot_slice_clipboard_over_64mib_tier2_copy_cut_and_cow_paste() {
         "colagem interna no mesmo documento Tier 2 deve compartilhar FilePieces CoW (inline={inline_leaves}, file={file_piece_leaves})"
     );
 }
+
+#[test]
+fn desktop_terminal_intercepts_match_strokes_with_physical_codes() {
+    use koda_core::{FocusTarget, PhysicalCode};
+
+    let measurer = MonospaceMeasurer::new(8.0, 4);
+    let mut core = EditorCore::new();
+    core.config_mut().line_height_px = 18.0;
+
+    // ABNT2: a tecla física `Backquote` produz `'`; o host desktop sempre preenche `physical`.
+    let abnt2_toggle =
+        KeyStroke::char('\'', Modifiers::CTRL).with_physical(PhysicalCode::Backquote);
+    let effs = core.dispatch(
+        InputEvent::Key {
+            stroke: abnt2_toggle,
+            text: None,
+        },
+        &measurer,
+    );
+    let term_id = effs
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::Runtime(RuntimeEffect::TermSpawn { term_id, .. }) => Some(*term_id),
+            _ => None,
+        })
+        .expect("Ctrl+Backquote físico deve abrir o terminal no ABNT2");
+    assert_eq!(core.focus(), FocusTarget::Terminal(term_id));
+
+    // Com foco no terminal, o mesmo atalho é interceptado (não vira bytes no PTY).
+    let effs = core.dispatch(
+        InputEvent::Key {
+            stroke: abnt2_toggle,
+            text: None,
+        },
+        &measurer,
+    );
+    assert!(
+        !effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::TermInput { .. }))),
+        "Ctrl+` não pode vazar para o PTY: {effs:?}"
+    );
+    assert!(!matches!(core.focus(), FocusTarget::Terminal(_)));
+}

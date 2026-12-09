@@ -157,6 +157,17 @@ impl PtySession {
 pub fn resolve_default_shell() -> PathBuf {
     #[cfg(windows)]
     {
+        // Mesmo padrão do Windows Terminal/VS Code: PowerShell 7 → Windows PowerShell → COMSPEC.
+        if let Some(pwsh) = find_in_path("pwsh.exe") {
+            return pwsh;
+        }
+        if let Ok(root) = std::env::var("SystemRoot") {
+            let legacy =
+                PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            if legacy.is_file() {
+                return legacy;
+            }
+        }
         if let Ok(comspec) = std::env::var("COMSPEC")
             && !comspec.trim().is_empty()
         {
@@ -173,4 +184,13 @@ pub fn resolve_default_shell() -> PathBuf {
         }
         PathBuf::from("/bin/sh")
     }
+}
+
+/// Procura `exe` nos diretórios de `PATH` (sem executar nada; apenas `is_file`).
+#[cfg(windows)]
+fn find_in_path(exe: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(exe))
+        .find(|candidate| candidate.is_file())
 }

@@ -264,6 +264,7 @@ pub struct FontManager {
     fallback_order: VecDeque<FallbackCacheKey>,
     registered_families: Vec<fontique::FamilyId>,
     metrics: FontMetrics,
+    generation: u64,
 }
 
 impl core::fmt::Debug for FontManager {
@@ -304,6 +305,7 @@ impl FontManager {
             fallback_order: VecDeque::new(),
             registered_families: Vec::new(),
             metrics: fallback_metrics,
+            generation: 0,
         };
         manager.refresh_primary_metrics();
         manager
@@ -383,6 +385,13 @@ impl FontManager {
     #[inline]
     pub const fn metrics(&self) -> FontMetrics {
         self.metrics
+    }
+
+    /// Geração tipográfica: muda a cada alteração de famílias, tamanho, locale ou fontes
+    /// registradas, invalidando caches derivados de shaping.
+    #[inline]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Quantidade de faces efetivamente carregadas sob demanda até o momento.
@@ -651,6 +660,7 @@ impl FontManager {
     }
 
     fn refresh_primary_metrics(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         let size_px = self.config.font_size_px.max(4.0);
         let fallback = FontMetrics::fallback(size_px);
         let Some(font_id) = self.primary_font(FontStyleKey::default()) else {

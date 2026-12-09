@@ -44,6 +44,50 @@ pub type SharedFontManager = Rc<RefCell<FontManager>>;
 /// (nunca atribuído pelo [`FontManager`], que indexa faces a partir de `0`).
 pub const ICON_FONT_ID: FontId = FontId(u16::MAX);
 
+/// Combinações de estilo (`bold` × `italic`) cobertas pelo cache de células ASCII.
+const ASCII_CELL_STYLES: usize = 4;
+
+/// Resultado memoizado do shaping de uma célula ASCII isolada.
+#[derive(Debug, Clone, Copy)]
+enum AsciiCellShape {
+    /// Ainda não moldada nesta geração tipográfica.
+    Unknown,
+    /// Moldada em exatamente um glifo (caso comum em fontes monoespaçadas).
+    Single(ShapedGlyph),
+    /// Sem fonte ou múltiplos glifos: sempre delega ao shaping completo.
+    Complex,
+}
+
+/// Cache `O(1)` de shaping para células ASCII do terminal integrado (4 estilos × 128 bytes),
+/// evitando invocar `harfrust` por célula a cada snapshot.
+#[derive(Debug)]
+struct AsciiCellCache {
+    generation: u64,
+    slots: Box<[AsciiCellShape; ASCII_CELL_STYLES * 128]>,
+}
+
+impl AsciiCellCache {
+    fn new() -> Self {
+        Self {
+            generation: u64::MAX,
+            slots: Box::new([AsciiCellShape::Unknown; ASCII_CELL_STYLES * 128]),
+        }
+    }
+
+    #[inline]
+    const fn slot_index(byte: u8, style: FontStyleKey) -> usize {
+        let style_idx = (style.bold as usize) | ((style.italic as usize) << 1);
+        style_idx * 128 + (byte & 0x7F) as usize
+    }
+
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.slots.fill(AsciiCellShape::Unknown);
+            self.generation = generation;
+        }
+    }
+}
+
 /// Fachada tipográfica coesa que coordena descoberta, shaping, rasterização e atlas.
 #[derive(Debug)]
 pub struct TextSystem {
@@ -51,6 +95,7 @@ pub struct TextSystem {
     shaper: TextShaper,
     rasterizer: GlyphRasterizer,
     atlas: GlyphAtlas,
+    ascii_cells: AsciiCellCache,
 }
 
 impl TextSystem {
@@ -66,6 +111,7 @@ impl TextSystem {
             shaper: TextShaper::new(),
             rasterizer: GlyphRasterizer::new(),
             atlas: GlyphAtlas::new(),
+            ascii_cells: AsciiCellCache::new(),
         }
     }
 
@@ -136,6 +182,39 @@ impl TextSystem {
         let mut fonts = self.fonts.borrow_mut();
         let size = fonts.font_size_px();
         self.shaper.shape_into(text, style, size, &mut fonts, out)
+    }
+
+    /// Molda o conteúdo de uma única célula de grade (terminal): células ASCII de 1 byte
+    /// são atendidas em `O(1)` por um cache por geração tipográfica; demais casos
+    /// delegam a [`Self::shape_into`]. Nunca aloca após o aquecimento de `out`.
+    pub fn shape_cell_into(&mut self, text: &str, style: FontStyleKey, out: &mut Vec<ShapedGlyph>) {
+        let &[byte] = text.as_bytes() else {
+            self.shape_into(text, style, out);
+            return;
+        };
+        if !byte.is_ascii() {
+            self.shape_into(text, style, out);
+            return;
+        }
+        let generation = self.fonts.borrow().generation();
+        self.ascii_cells.sync_generation(generation);
+        let idx = AsciiCellCache::slot_index(byte, style);
+        match self.ascii_cells.slots[idx] {
+            AsciiCellShape::Single(glyph) => {
+                out.clear();
+                out.push(glyph);
+            }
+            AsciiCellShape::Complex => {
+                self.shape_into(text, style, out);
+            }
+            AsciiCellShape::Unknown => {
+                self.shape_into(text, style, out);
+                self.ascii_cells.slots[idx] = match out.as_slice() {
+                    [glyph] => AsciiCellShape::Single(*glyph),
+                    _ => AsciiCellShape::Complex,
+                };
+            }
+        }
     }
 
     /// Obtém (ou rasteriza e insere sob demanda no [`GlyphAtlas`]) o glifo solicitado.
@@ -231,5 +310,42 @@ impl TextSystem {
     /// Envia todos os patches de atlas pendentes para o [`SurfaceBackend`].
     pub fn flush_atlas(&mut self, backend: &mut dyn SurfaceBackend) -> Result<usize, RenderError> {
         self.atlas.flush_to_backend(backend)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FontConfig, FontStyleKey, ShapedGlyph, TextSystem};
+
+    #[test]
+    fn shape_cell_cache_matches_full_shaping_and_invalidates_on_font_change() {
+        let mut text = TextSystem::new(FontConfig::default());
+        let mut full: Vec<ShapedGlyph> = Vec::new();
+        let mut cell: Vec<ShapedGlyph> = Vec::new();
+        for style in [
+            FontStyleKey::default(),
+            FontStyleKey {
+                bold: true,
+                italic: false,
+            },
+        ] {
+            for s in ["a", "W", "~", "é"] {
+                text.shape_into(s, style, &mut full);
+                // 1ª chamada popula o cache; 2ª é servida por ele.
+                text.shape_cell_into(s, style, &mut cell);
+                text.shape_cell_into(s, style, &mut cell);
+                assert_eq!(full, cell, "célula {s:?} divergiu do shaping completo");
+            }
+        }
+
+        let before = text.fonts().generation();
+        text.set_font_size_px(text.font_size_px() * 2.0);
+        assert_ne!(before, text.fonts().generation());
+        text.shape_into("a", FontStyleKey::default(), &mut full);
+        text.shape_cell_into("a", FontStyleKey::default(), &mut cell);
+        assert_eq!(
+            full, cell,
+            "cache deve ser invalidado ao mudar o tamanho da fonte"
+        );
     }
 }

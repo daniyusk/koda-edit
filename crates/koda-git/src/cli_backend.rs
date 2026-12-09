@@ -113,7 +113,7 @@ struct PersistentCatFile {
     stderr_thread: Option<JoinHandle<()>>,
 }
 
-fn spawn_isolated_git(
+pub(crate) fn spawn_isolated_git(
     program: &Path,
     args: &[String],
     cwd: &Path,
@@ -288,6 +288,16 @@ impl Default for HardenedGitCliBackend {
 }
 
 impl HardenedGitCliBackend {
+    /// Executável `git` usado nas invocações.
+    pub(crate) fn git_bin(&self) -> &Path {
+        &self.git_bin
+    }
+
+    /// Timeout por invocação.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Cria um [`HardenedGitCliBackend`] usando o executável `git` do `PATH`.
     #[must_use]
     pub fn new() -> Self {
@@ -763,7 +773,7 @@ impl VcsBackend for HardenedGitCliBackend {
 // Helpers de protocolo, parsing e sanitização de caminhos
 // ============================================================================
 
-fn normalize_git_rel_path(rel_path: &Path) -> Result<String, GitError> {
+pub(crate) fn normalize_git_rel_path(rel_path: &Path) -> Result<String, GitError> {
     if rel_path.is_absolute() {
         return Err(GitError::InvalidGitDir(
             "expected repository-relative path, got absolute path".to_owned(),
@@ -882,7 +892,7 @@ fn is_unsupported_batch_command_stderr(stderr: &str) -> bool {
         || lower.contains("unknown switch")
 }
 
-fn spawn_stderr_drainer(stderr: ChildStderr) -> Option<JoinHandle<Vec<u8>>> {
+pub(crate) fn spawn_stderr_drainer(stderr: ChildStderr) -> Option<JoinHandle<Vec<u8>>> {
     proc_spawn_stderr_drainer("koda-git-stderr", stderr, MAX_STDERR_BYTES, None).ok()
 }
 

@@ -24,6 +24,7 @@ pub mod blame_cache;
 pub mod cli_backend;
 pub mod diff_gutter;
 pub mod passive;
+pub mod scm;
 pub mod types;
 
 pub use backend::VcsBackend;

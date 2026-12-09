@@ -471,6 +471,8 @@ pub enum PickerKind {
     CodeActions,
     /// Lista ordenada de workspaces abertos recentemente (`recent_workspaces.toml`).
     RecentWorkspaces,
+    /// Branches Git locais e remotas (trocar, criar ou filtrar histórico).
+    GitBranches,
 }
 
 /// Item exibível em um [`PickerState`] com índices de destaque *fuzzy*.
@@ -568,6 +570,71 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         id: "view.explorer",
         label: "View: Show Explorer",
         shortcut: "Ctrl+Shift+E",
+    },
+    CommandSpec {
+        id: "git.show_panel",
+        label: "Git: Show Source Control",
+        shortcut: "Ctrl+Shift+G",
+    },
+    CommandSpec {
+        id: "git.refresh",
+        label: "Git: Refresh",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.stage_all",
+        label: "Git: Stage All Changes",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.unstage_all",
+        label: "Git: Unstage All Changes",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.stage_selected",
+        label: "Git: Stage Selected File",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.unstage_selected",
+        label: "Git: Unstage Selected File",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.commit",
+        label: "Git: Commit Staged",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.switch_branch",
+        label: "Git: Switch or Create Branch…",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.history",
+        label: "Git: Show History (Graph)",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.file_history",
+        label: "Git: Show File History",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.branch_history",
+        label: "Git: Show Branch History…",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.clear_history_filter",
+        label: "Git: Clear History Filter",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.open_diff",
+        label: "Git: Open Selected Diff",
+        shortcut: "",
     },
     CommandSpec {
         id: "explorer.refresh",
@@ -954,13 +1021,15 @@ impl PickerState {
             PickerKind::LspLocations => "Filter locations...",
             PickerKind::CodeActions => "Filter code actions...",
             PickerKind::RecentWorkspaces => "Open recent workspace...",
+            PickerKind::GitBranches => "Switch to branch, or type a new branch name...",
         };
         let items = match kind {
             PickerKind::CommandPalette => Self::all_builtin_command_items(),
             PickerKind::QuickOpen
             | PickerKind::LspLocations
             | PickerKind::CodeActions
-            | PickerKind::RecentWorkspaces => Vec::new(),
+            | PickerKind::RecentWorkspaces
+            | PickerKind::GitBranches => Vec::new(),
         };
         let total_candidates = items.len();
         Self {
@@ -970,7 +1039,10 @@ impl PickerState {
             selected_index: 0,
             scroll_offset: 0,
             total_candidates,
-            indexing: matches!(kind, PickerKind::QuickOpen | PickerKind::RecentWorkspaces),
+            indexing: matches!(
+                kind,
+                PickerKind::QuickOpen | PickerKind::RecentWorkspaces | PickerKind::GitBranches
+            ),
             generation,
         }
     }

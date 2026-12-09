@@ -1489,6 +1489,7 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
             line_0based,
         },
         RuntimeEffect::GitRefreshWorkspaceStatus => WorkerJob::GitRefreshStatus,
+        RuntimeEffect::Scm(req) => WorkerJob::Scm(req),
         RuntimeEffect::FileTreeReadDir {
             node_id,
             path,
@@ -1862,6 +1863,7 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
             edit,
         ),
         WorkerEvent::GitHeadUpdated { head } => (InputEvent::GitHeadUpdated { head }, content),
+        WorkerEvent::Scm(resp) => (InputEvent::Scm(resp), content),
         WorkerEvent::GitStatusUpdated {
             head,
             file_masks,

@@ -445,6 +445,8 @@ pub enum InputEvent {
         /// Branch ativa ou SHA curto *detached* (`None` fora de repositório Git).
         head: Option<GitHeadInfo>,
     },
+    /// Resposta do worker Git a um [`crate::ScmRequest`].
+    Scm(crate::scm::ScmResponse),
     /// Resultado de `git status --porcelain=v2 -z` com máscaras propagadas para diretórios ancestrais.
     GitStatusUpdated {
         /// Branch/HEAD reportado nos cabeçalhos do status.

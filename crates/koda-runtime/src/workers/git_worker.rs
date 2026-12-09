@@ -57,6 +57,8 @@ pub(crate) enum GitJob {
     /// Consulta `git status --porcelain=v2 -z --branch -unormal` (apenas em `Trusted`)
     /// e re-lê `.git/HEAD` passivamente.
     RefreshStatus,
+    /// Operação do painel Git (status, stage, commit, branches, diff, histórico).
+    Scm(koda_core::ScmRequest),
     /// Encerra a thread e coleta todos os subprocessos `git` persistentes.
     Shutdown,
 }
@@ -79,6 +81,7 @@ pub(crate) fn run_git_worker(
     let mut repo: Option<RepoLocation> = None;
     let mut head_key = String::new();
     let mut docs: HashMap<DocumentId, CachedDocGit> = HashMap::new();
+    let mut graph = koda_git::scm::GraphState::new();
 
     while let Ok(job) = rx.recv() {
         match job {
@@ -139,38 +142,45 @@ pub(crate) fn run_git_worker(
                 docs.remove(&doc_id);
             }
             GitJob::RefreshStatus => {
-                let head = repo
-                    .as_ref()
-                    .and_then(|r| backend.read_head_passive(r).ok());
-                if !trust.is_trusted() {
-                    let _ = event_tx.send(WorkerEvent::GitHeadUpdated {
-                        head: head.as_ref().map(convert_head),
-                    });
-                    wake.wake();
-                    continue;
+                refresh_status(
+                    &backend,
+                    repo.as_ref(),
+                    trust,
+                    &mut head_key,
+                    &mut docs,
+                    &event_tx,
+                );
+                wake.wake();
+            }
+            GitJob::Scm(req) => {
+                let ctx = super::scm_job::ScmContext {
+                    backend: &backend,
+                    repo: repo.as_ref(),
+                    trust,
+                    graph: &mut graph,
+                };
+                let (resp, wrote) = super::scm_job::run_scm_request(ctx, req);
+                let _ = event_tx.send(WorkerEvent::Scm(resp));
+                if wrote {
+                    let status_req = koda_core::ScmRequest::Refresh;
+                    let ctx = super::scm_job::ScmContext {
+                        backend: &backend,
+                        repo: repo.as_ref(),
+                        trust,
+                        graph: &mut graph,
+                    };
+                    let (status, _) = super::scm_job::run_scm_request(ctx, status_req);
+                    let _ = event_tx.send(WorkerEvent::Scm(status));
+                    refresh_status(
+                        &backend,
+                        repo.as_ref(),
+                        trust,
+                        &mut head_key,
+                        &mut docs,
+                        &event_tx,
+                    );
                 }
-                if let Some(ref r) = repo
-                    && let Ok(status) = backend.query_status(r, trust)
-                {
-                    let next_key = status.head_oid.clone().unwrap_or_else(|| {
-                        head.as_ref()
-                            .map_or_else(String::new, |h| h.display_label().to_owned())
-                    });
-                    if next_key != head_key {
-                        head_key = next_key;
-                        for entry in docs.values_mut() {
-                            entry.base_blob = None;
-                            entry.core_base_blob = None;
-                            entry.blame_cache.clear();
-                        }
-                    }
-                    let _ = event_tx.send(WorkerEvent::GitStatusUpdated {
-                        head: status.head.as_ref().or(head.as_ref()).map(convert_head),
-                        file_masks: status.file_masks,
-                        dir_masks: status.dir_masks,
-                    });
-                    wake.wake();
-                }
+                wake.wake();
             }
             GitJob::RefreshDocument {
                 doc_id,
@@ -386,6 +396,47 @@ fn relative_to_worktree(worktree_root: &Path, file_path: &Path) -> Option<PathBu
         .strip_prefix(&canon_root)
         .ok()
         .map(Path::to_path_buf)
+}
+
+/// Relê `HEAD` e o status do workspace, invalidando blobs base quando `HEAD` muda.
+fn refresh_status(
+    backend: &HardenedGitCliBackend,
+    repo: Option<&RepoLocation>,
+    trust: GitTrust,
+    head_key: &mut String,
+    docs: &mut HashMap<DocumentId, CachedDocGit>,
+    event_tx: &Sender<WorkerEvent>,
+) {
+    let head = repo.and_then(|r| backend.read_head_passive(r).ok());
+    if !trust.is_trusted() {
+        let _ = event_tx.send(WorkerEvent::GitHeadUpdated {
+            head: head.as_ref().map(convert_head),
+        });
+        return;
+    }
+    let Some(r) = repo else {
+        return;
+    };
+    let Ok(status) = backend.query_status(r, trust) else {
+        return;
+    };
+    let next_key = status.head_oid.clone().unwrap_or_else(|| {
+        head.as_ref()
+            .map_or_else(String::new, |h| h.display_label().to_owned())
+    });
+    if next_key != *head_key {
+        *head_key = next_key;
+        for entry in docs.values_mut() {
+            entry.base_blob = None;
+            entry.core_base_blob = None;
+            entry.blame_cache.clear();
+        }
+    }
+    let _ = event_tx.send(WorkerEvent::GitStatusUpdated {
+        head: status.head.as_ref().or(head.as_ref()).map(convert_head),
+        file_masks: status.file_masks,
+        dir_masks: status.dir_masks,
+    });
 }
 
 fn convert_head(head: &GitHeadInfo) -> CoreGitHeadInfo {

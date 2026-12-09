@@ -100,7 +100,7 @@ impl EditorCore {
         self.start_pending_close_queue(queue, effects);
     }
 
-    fn close_clean_tab_immediately(
+    pub(crate) fn close_clean_tab_immediately(
         &mut self,
         pane_id: PaneId,
         tab_index: usize,
@@ -459,6 +459,12 @@ impl EditorCore {
             }
             CloseScope::SwitchWorkspace => {
                 self.finish_switch_workspace(done.switch_target, effects);
+            }
+            CloseScope::SwitchBranch => {
+                if let Some(req) = done.branch_switch {
+                    self.send_scm_request(req, effects);
+                }
+                self.sync_focus_to_active_pane_item();
             }
         }
     }

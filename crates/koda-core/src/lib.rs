@@ -40,6 +40,8 @@ pub mod overlay;
 pub mod path_picker;
 pub mod pending_close;
 pub mod render_frame;
+pub mod scm;
+pub mod scm_panel;
 pub mod search_panel;
 pub mod search_protocol;
 pub mod session_types;
@@ -159,6 +161,11 @@ pub use render_frame::{
     SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame,
     TabItemVisual, TermPaneRenderFrame, TooltipFrame, WorkspaceSearchButtonVisual,
     WorkspaceSearchPanelFrame, WorkspaceSearchRowVisual,
+};
+pub use scm::{
+    SCM_GRAPH_DOWN, SCM_GRAPH_LANES, SCM_GRAPH_LEFT, SCM_GRAPH_RIGHT, SCM_GRAPH_UP, ScmBranchEntry,
+    ScmCommitFileEntry, ScmCommitRow, ScmDiffKind, ScmEntryKind, ScmFailure, ScmFileEntry,
+    ScmGraphCells, ScmLogFilter, ScmRequest, ScmResponse, ScmStatusSnapshot, ScmWriteOp,
 };
 pub use search_panel::{
     MAX_WORKSPACE_SEARCH_MATCH_CAP, MAX_WORKSPACE_SEARCH_PREVIEW_BYTES, SearchFileGroup,

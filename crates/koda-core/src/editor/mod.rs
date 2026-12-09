@@ -27,6 +27,8 @@ mod render_build_dialogs;
 mod render_build_explorer;
 mod render_build_menu;
 mod render_build_search;
+mod scm_branch_picker;
+mod scm_ctrl;
 mod scratch;
 mod session_restore;
 mod session_state;
@@ -667,6 +669,7 @@ impl EditorCore {
             self.handle_sidebar_filter_key(stroke, text, effects);
         } else if focus == FocusTarget::WorkspaceSearch {
             self.handle_workspace_search_key(stroke, text, measurer, effects);
+        } else if self.scm_has_focus() && self.handle_scm_key(stroke, text, effects) {
         } else if let FocusTarget::Terminal(term_id) = focus {
             self.handle_key_in_terminal(term_id, stroke, text, measurer, effects);
         } else if let FocusTarget::TerminalCopyMode(term_id) = focus {
@@ -692,6 +695,8 @@ impl EditorCore {
             self.handle_sidebar_filter_ime(ime_event);
         } else if focus == FocusTarget::WorkspaceSearch {
             self.handle_workspace_search_ime(ime_event, effects);
+        } else if self.scm_has_focus() && self.dock.scm().input_focused {
+            self.handle_scm_ime(ime_event);
         } else {
             self.handle_ime(ime_event, measurer, effects);
         }
@@ -1230,6 +1235,7 @@ impl EditorCore {
                 effects,
             ),
             InputEvent::GitHeadUpdated { head } => self.session.set_git_head(head),
+            InputEvent::Scm(resp) => self.handle_scm_response(resp, effects),
             InputEvent::GitStatusUpdated {
                 head,
                 file_masks,

@@ -217,7 +217,8 @@ pub fn run_picker_worker(
                     }
                     PickerKind::LspLocations
                     | PickerKind::CodeActions
-                    | PickerKind::RecentWorkspaces => {
+                    | PickerKind::RecentWorkspaces
+                    | PickerKind::GitBranches => {
                         // Filtrados localmente em `koda-core` via `frizbee`.
                     }
                 }

@@ -393,6 +393,8 @@ pub enum WorkerJob {
     },
     /// Atualiza o status Git do workspace (`git status --porcelain=v2 -z -unormal`).
     GitRefreshStatus,
+    /// Operação do painel Git.
+    Scm(koda_core::ScmRequest),
     /// Inicializa a raiz do Explorador de Arquivos (lendo apenas filhos imediatos via `IncrementalIgnore`).
     FileTreeSetRoot {
         /// Diretório raiz do workspace.
@@ -919,6 +921,8 @@ pub enum WorkerEvent {
         /// Branch ou SHA curto resolvido em Rust puro.
         head: Option<GitHeadInfo>,
     },
+    /// Resposta do painel Git.
+    Scm(koda_core::ScmResponse),
     /// Resultado de `git status --porcelain=v2 -z --branch -unormal` com propagação de diretórios.
     GitStatusUpdated {
         /// Branch/HEAD reportado no cabeçalho de status.

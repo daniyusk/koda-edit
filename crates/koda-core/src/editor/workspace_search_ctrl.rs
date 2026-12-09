@@ -124,7 +124,7 @@ impl EditorCore {
     pub(crate) fn toggle_sidebar_mode(&mut self) {
         let next_mode = match self.dock.sidebar_dock().mode {
             SidebarMode::Explorer => SidebarMode::Search,
-            SidebarMode::Search => SidebarMode::Explorer,
+            SidebarMode::Search | SidebarMode::Git => SidebarMode::Explorer,
         };
         if next_mode == SidebarMode::Search {
             self.dock

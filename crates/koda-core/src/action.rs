@@ -394,6 +394,8 @@ pub enum Action {
     CloseFolder,
     /// Abre um menu da barra superior com teclado (`Alt+F`, `F10`, ...).
     OpenMenu(crate::menu::MenuId),
+    /// Comando do painel Git (*source control*).
+    Scm(crate::scm_panel::ScmCommand),
     /// Mostra o Explorador na barra lateral e foca a árvore.
     ShowExplorer,
     /// Recarrega do disco todas as pastas expandidas do Explorador.

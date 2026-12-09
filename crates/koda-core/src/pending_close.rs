@@ -36,6 +36,9 @@ pub enum CloseScope {
     /// Closing the current workspace folder (`Close Folder`) or switching to
     /// [`PendingCloseQueue::switch_target`] (`Open Folder` / `Open Recent`).
     SwitchWorkspace,
+    /// Saving (or explicitly discarding) dirty buffers before a Git branch switch
+    /// ([`PendingCloseQueue::branch_switch`]); closes nothing.
+    SwitchBranch,
 }
 
 /// Single dirty document awaiting user resolution before its close scope completes.
@@ -120,6 +123,8 @@ pub struct PendingCloseQueue {
     /// Workspace opened once a [`CloseScope::SwitchWorkspace`] flow completes
     /// (`None` closes the folder).
     pub switch_target: Option<std::path::PathBuf>,
+    /// Git switch request sent once a [`CloseScope::SwitchBranch`] flow completes.
+    pub branch_switch: Option<crate::scm::ScmRequest>,
 }
 
 impl PendingCloseQueue {
@@ -143,6 +148,7 @@ impl PendingCloseQueue {
             awaiting_save_doc: None,
             deferred_quit_after_step: false,
             switch_target: None,
+            branch_switch: None,
         }
     }
 

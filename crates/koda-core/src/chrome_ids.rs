@@ -131,8 +131,8 @@ impl ChromeButtonId {
     #[must_use]
     pub const fn command_id(self) -> Option<&'static str> {
         Some(match self {
-            // `StatusBranch` ganha o seletor de branches na etapa Git (P1).
-            Self::Menu(_) | Self::WelcomeRecent(_) | Self::StatusBranch => return None,
+            Self::Menu(_) | Self::WelcomeRecent(_) => return None,
+            Self::StatusBranch => "git.switch_branch",
             Self::QuickOpen => "file.quick_open",
             Self::WorkspaceSearch => "search.workspace_find",
             Self::ToggleSidebar => "view.toggle_sidebar",

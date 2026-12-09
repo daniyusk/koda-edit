@@ -129,6 +129,7 @@ pub const VIEW_MENU: &[MenuEntrySpec] = &[
     SEP,
     item("Explorer", "view.explorer"),
     item("Search", "search.workspace_find"),
+    item("Source Control", "git.show_panel"),
     SEP,
     item("Split Editor Right", "view.split_vertical"),
     item("Split Editor Down", "view.split_horizontal"),
@@ -140,6 +141,16 @@ pub const VIEW_MENU: &[MenuEntrySpec] = &[
 
 /// Menu `Git`.
 pub const GIT_MENU: &[MenuEntrySpec] = &[
+    item("Source Control", "git.show_panel"),
+    item("Switch Branch…", "git.switch_branch"),
+    item("History (Graph)", "git.history"),
+    item("File History", "git.file_history"),
+    SEP,
+    item("Stage All Changes", "git.stage_all"),
+    item("Unstage All Changes", "git.unstage_all"),
+    item("Commit Staged", "git.commit"),
+    item("Refresh", "git.refresh"),
+    SEP,
     item("Next Change", "git.next_hunk"),
     item("Previous Change", "git.prev_hunk"),
     item("Revert Change", "git.revert_hunk"),

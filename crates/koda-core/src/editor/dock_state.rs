@@ -43,6 +43,7 @@ pub(crate) struct DockState {
     pending_open_at: Vec<(PathBuf, u32, Option<u32>)>,
     file_tree: FileTreeState,
     workspace_search: WorkspaceSearchState,
+    scm: crate::scm_panel::ScmPanelState,
 }
 
 impl Default for DockState {
@@ -63,6 +64,7 @@ impl DockState {
             pending_open_at: Vec::new(),
             file_tree: FileTreeState::new(),
             workspace_search: WorkspaceSearchState::new(),
+            scm: crate::scm_panel::ScmPanelState::default(),
         }
     }
 
@@ -99,6 +101,16 @@ impl DockState {
     #[inline]
     pub(crate) const fn hovered_term_link(&self) -> Option<&TerminalHoverLink> {
         self.hovered_term_link.as_ref()
+    }
+
+    /// Estado do painel Git.
+    pub(crate) const fn scm(&self) -> &crate::scm_panel::ScmPanelState {
+        &self.scm
+    }
+
+    /// Estado mutável do painel Git.
+    pub(crate) fn scm_mut(&mut self) -> &mut crate::scm_panel::ScmPanelState {
+        &mut self.scm
     }
 
     #[inline]

@@ -19,6 +19,8 @@ mod picker;
 mod plugin_worker;
 mod pool;
 mod protocol;
+#[cfg(feature = "git")]
+mod scm_job;
 mod search_worker;
 mod spill_worker;
 mod stdin_worker;
@@ -398,7 +400,8 @@ impl WorkerHub {
             | WorkerJob::GitRefreshDocument { .. }
             | WorkerJob::GitCloseDocument { .. }
             | WorkerJob::GitRequestBlame { .. }
-            | WorkerJob::GitRefreshStatus => self.submit_git(job),
+            | WorkerJob::GitRefreshStatus
+            | WorkerJob::Scm(_) => self.submit_git(job),
             WorkerJob::FileTreeSetRoot { .. }
             | WorkerJob::FileTreeReadDir { .. }
             | WorkerJob::FileTreeWatchDir { .. }
@@ -628,10 +631,16 @@ impl WorkerHub {
                 true,
             ),
             WorkerJob::GitRefreshStatus => self.send_git(GitJob::RefreshStatus, true),
+            WorkerJob::Scm(req) => self.send_git(GitJob::Scm(req), true),
             _ => {}
         }
         #[cfg(not(feature = "git"))]
-        let _ = job;
+        if let WorkerJob::Scm(req) = job {
+            let _ = self
+                .event_tx
+                .send(WorkerEvent::Scm(unavailable_scm_response(req)));
+            self.wake.wake();
+        }
     }
 
     fn submit_file_tree(&self, job: WorkerJob) {
@@ -979,5 +988,46 @@ mod tests {
 
         pool.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Resposta imediata quando o binário foi compilado sem o subsistema Git.
+#[cfg(not(feature = "git"))]
+fn unavailable_scm_response(req: koda_core::ScmRequest) -> koda_core::ScmResponse {
+    use koda_core::{ScmFailure, ScmRequest, ScmResponse, ScmWriteOp};
+    let fail = || ScmFailure::Failed("Git support is not included in this build".into());
+    match req {
+        ScmRequest::Refresh => ScmResponse::Status(Err(fail())),
+        ScmRequest::Branches => ScmResponse::Branches(Err(fail())),
+        ScmRequest::Stage(_) => ScmResponse::Write {
+            op: ScmWriteOp::Stage,
+            result: Err(fail()),
+        },
+        ScmRequest::Unstage(_) => ScmResponse::Write {
+            op: ScmWriteOp::Unstage,
+            result: Err(fail()),
+        },
+        ScmRequest::Commit { .. } => ScmResponse::Write {
+            op: ScmWriteOp::Commit,
+            result: Err(fail()),
+        },
+        ScmRequest::Switch { .. } => ScmResponse::Write {
+            op: ScmWriteOp::Switch,
+            result: Err(fail()),
+        },
+        ScmRequest::Diff { kind, path } => ScmResponse::Diff {
+            kind,
+            path,
+            result: Err(fail()),
+        },
+        ScmRequest::Log { skip, .. } => ScmResponse::Log {
+            skip,
+            result: Err(fail()),
+            exhausted: true,
+        },
+        ScmRequest::CommitFiles { oid } => ScmResponse::CommitFiles {
+            oid,
+            result: Err(fail()),
+        },
     }
 }

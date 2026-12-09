@@ -700,6 +700,10 @@ impl EditorCore {
                 self.refilter_recent_workspaces_picker();
                 return;
             }
+            if kind == PickerKind::GitBranches {
+                self.refilter_branch_picker();
+                return;
+            }
             if kind == PickerKind::CommandPalette
                 && query.is_empty()
                 && let Some(picker) = self.overlays.picker_mut()
@@ -769,6 +773,8 @@ impl EditorCore {
                         self.refilter_local_lsp_picker();
                     } else if kind == PickerKind::RecentWorkspaces {
                         self.refilter_recent_workspaces_picker();
+                    } else if kind == PickerKind::GitBranches {
+                        self.refilter_branch_picker();
                     } else {
                         effects.push(
                             RuntimeEffect::FilterPicker {
@@ -849,6 +855,10 @@ impl EditorCore {
             PickerKind::RecentWorkspaces => {
                 let path = PathBuf::from(item.id.as_str());
                 self.handle_open_workspace_folder(path, effects);
+            }
+            PickerKind::GitBranches => {
+                let id = item.id.clone();
+                self.confirm_branch_picker_item(&id, effects);
             }
         }
     }

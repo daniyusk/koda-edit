@@ -137,6 +137,10 @@ pub struct ScmPanelState {
     pub history_exhausted: bool,
     /// Página em carregamento.
     pub history_loading: bool,
+    /// Geração da consulta de histórico (descarta páginas obsoletas).
+    pub history_generation: u64,
+    /// Documento somente leitura reutilizado para exibir diffs.
+    pub diff_doc: Option<crate::DocumentId>,
     /// Commit expandido e seus arquivos.
     pub expanded_commit: Option<(CompactString, Vec<ScmCommitFileEntry>)>,
     /// Linhas lógicas da aba ativa.
@@ -171,6 +175,8 @@ impl Default for ScmPanelState {
             history_filter: ScmLogFilter::default(),
             history_exhausted: false,
             history_loading: false,
+            history_generation: 0,
+            diff_doc: None,
             expanded_commit: None,
             rows: Vec::new(),
             selected: 0,
@@ -295,6 +301,8 @@ impl ScmPanelState {
 
     /// Reinicia o histórico (novo filtro ou refresh).
     pub fn reset_history(&mut self) {
+        self.history_generation = self.history_generation.wrapping_add(1);
+        self.history_loading = false;
         self.history.clear();
         self.history_error = None;
         self.history_exhausted = false;

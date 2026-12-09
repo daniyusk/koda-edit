@@ -81,7 +81,7 @@ pub(crate) fn run_git_worker(
     let mut repo: Option<RepoLocation> = None;
     let mut head_key = String::new();
     let mut docs: HashMap<DocumentId, CachedDocGit> = HashMap::new();
-    let mut graph = koda_git::scm::GraphState::new();
+    let mut graph = (0_u64, koda_git::scm::GraphState::new());
 
     while let Ok(job) = rx.recv() {
         match job {
@@ -162,15 +162,6 @@ pub(crate) fn run_git_worker(
                 let (resp, wrote) = super::scm_job::run_scm_request(ctx, req);
                 let _ = event_tx.send(WorkerEvent::Scm(resp));
                 if wrote {
-                    let status_req = koda_core::ScmRequest::Refresh;
-                    let ctx = super::scm_job::ScmContext {
-                        backend: &backend,
-                        repo: repo.as_ref(),
-                        trust,
-                        graph: &mut graph,
-                    };
-                    let (status, _) = super::scm_job::run_scm_request(ctx, status_req);
-                    let _ = event_tx.send(WorkerEvent::Scm(status));
                     refresh_status(
                         &backend,
                         repo.as_ref(),

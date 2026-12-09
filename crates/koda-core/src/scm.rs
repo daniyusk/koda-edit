@@ -93,6 +93,8 @@ pub enum ScmRequest {
     },
     /// Página de histórico (`skip == 0` reinicia o grafo).
     Log {
+        /// Geração da consulta (muda a cada novo filtro/refresh).
+        generation: u64,
         /// Filtros por branch/arquivo.
         filter: ScmLogFilter,
         /// Commits já carregados.
@@ -211,6 +213,8 @@ pub struct ScmCommitRow {
     pub author: CompactString,
     /// Timestamp UNIX do autor.
     pub time: i64,
+    /// Data do autor já formatada (`YYYY-MM-DD`, UTC).
+    pub date: CompactString,
     /// Assunto.
     pub subject: CompactString,
     /// Linha do grafo.
@@ -300,6 +304,8 @@ pub enum ScmResponse {
     },
     /// Página de histórico.
     Log {
+        /// Geração da consulta respondida.
+        generation: u64,
         /// Posição inicial da página.
         skip: usize,
         /// Commits da página (com grafo contínuo entre páginas).

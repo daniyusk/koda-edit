@@ -1248,6 +1248,7 @@ impl EditorCore {
                 self.dock
                     .file_tree_mut()
                     .apply_git_status(self.session.git_status());
+                self.refresh_scm_panel_if_visible(effects);
             }
             InputEvent::GitHunksUpdated { doc_id, rev, index } => {
                 if let Some(doc) = self.workspace.document_mut(doc_id)

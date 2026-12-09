@@ -71,7 +71,18 @@ impl EditorCore {
         let dock = self.dock.sidebar_dock_mut();
         dock.set_visible(true);
         dock.mode = SidebarMode::Git;
+        if self.dock.file_tree().is_filter_active() {
+            self.dock.file_tree_mut().clear_filter();
+        }
         self.input.set_focus(FocusTarget::Sidebar);
+    }
+
+    /// O status do workspace mudou (save, watcher, escrita Git): atualiza o painel visível.
+    pub(crate) fn refresh_scm_panel_if_visible(&mut self, effects: &mut Vec<CoreEffect>) {
+        let dock = self.dock.sidebar_dock();
+        if dock.visible && dock.mode == SidebarMode::Git {
+            self.send_scm_request(ScmRequest::Refresh, effects);
+        }
     }
 
     fn refresh_scm(&mut self, effects: &mut Vec<CoreEffect>) {
@@ -99,10 +110,11 @@ impl EditorCore {
 
     fn request_history_page(&mut self, effects: &mut Vec<CoreEffect>) {
         let scm = self.dock.scm();
-        if scm.history_loading && !scm.history.is_empty() {
+        if scm.history_loading {
             return;
         }
         let req = ScmRequest::Log {
+            generation: scm.history_generation,
             filter: scm.history_filter.clone(),
             skip: scm.history.len(),
             limit: SCM_HISTORY_PAGE,
@@ -293,6 +305,14 @@ impl EditorCore {
         let shift = stroke.mods.contains(Modifiers::SHIFT);
         let key = stroke.normalized_key();
         if self.dock.scm().input_focused {
+            let alt = stroke.mods.contains(Modifiers::ALT);
+            let altgr_text = ctrl && alt && text.is_some_and(|t| !t.chars().all(char::is_control));
+            let input_chord =
+                ctrl && !alt && matches!(key, CoreKey::Character('a' | 'c' | 'x' | 'v'));
+            let is_enter = matches!(key, CoreKey::Named(NamedKey::Enter));
+            if (ctrl || alt) && !altgr_text && !input_chord && !is_enter {
+                return false;
+            }
             match key {
                 CoreKey::Named(NamedKey::Enter) if ctrl => self.commit_from_panel(effects),
                 CoreKey::Named(NamedKey::Escape | NamedKey::Tab) => {
@@ -374,17 +394,20 @@ impl EditorCore {
                     } else {
                         text
                     };
-                    self.handle_external_diff_ready(title, text);
-                    self.input.set_focus(FocusTarget::Editor);
+                    self.show_scm_diff(title, text);
                 }
                 Err(e) => self.report_scm_failure(&e),
             },
             ScmResponse::Log {
+                generation,
                 skip,
                 result,
                 exhausted,
             } => {
                 let scm = self.dock.scm_mut();
+                if generation != scm.history_generation {
+                    return;
+                }
                 scm.history_loading = false;
                 match result {
                     Ok(rows) if skip == scm.history.len() => {
@@ -452,7 +475,31 @@ impl EditorCore {
         for id in ids {
             self.emit_git_refresh_document(id, true, effects);
         }
-        effects.push(RuntimeEffect::GitRefreshWorkspaceStatus.into());
+    }
+
+    /// Mostra o diff numa única aba somente leitura reutilizada, mantendo o foco no painel.
+    fn show_scm_diff(&mut self, title: CompactString, text: String) {
+        let focus = self.input.focus();
+        let reuse = self
+            .dock
+            .scm()
+            .diff_doc
+            .and_then(|id| Some((id, self.workspace.find_pane_tab_for_doc(id)?)));
+        if let Some((doc_id, (pane_id, tab_idx, _))) = reuse {
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.reload_from_buffer(koda_text::TextBuffer::from_str(&text));
+                doc.set_display_title(Some(title));
+            }
+            self.workspace.reset_views_for_document(doc_id);
+            self.workspace.set_active_pane(pane_id);
+            if let Some(pane) = self.workspace.pane_mut(pane_id) {
+                pane.active_tab = tab_idx;
+            }
+        } else {
+            self.handle_external_diff_ready(title, text);
+            self.dock.scm_mut().diff_doc = self.workspace.active_document_id();
+        }
+        self.input.set_focus(focus);
     }
 
     pub(crate) fn report_scm_failure(&mut self, failure: &ScmFailure) {

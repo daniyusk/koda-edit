@@ -19,7 +19,7 @@ pub(crate) struct ScmContext<'a> {
     pub backend: &'a HardenedGitCliBackend,
     pub repo: Option<&'a RepoLocation>,
     pub trust: GitTrust,
-    pub graph: &'a mut GraphState,
+    pub graph: &'a mut (u64, GraphState),
 }
 
 /// Executa `req` e devolve a resposta e se houve escrita bem-sucedida (exige refresh).
@@ -123,13 +123,15 @@ pub(crate) fn run_scm_request(ctx: ScmContext<'_>, req: ScmRequest) -> (ScmRespo
             (ScmResponse::Diff { kind, path, result }, false)
         }
         ScmRequest::Log {
+            generation,
             filter,
             skip,
             limit,
         } => {
-            if skip == 0 {
-                *graph = GraphState::new();
+            if skip == 0 || graph.0 != generation {
+                *graph = (generation, GraphState::new());
             }
+            let graph = &mut graph.1;
             let mut exhausted = true;
             let result = gate.and_then(|r| {
                 let query = ScmLogQuery {
@@ -150,6 +152,7 @@ pub(crate) fn run_scm_request(ctx: ScmContext<'_>, req: ScmRequest) -> (ScmRespo
                             refs: CompactString::new(&c.refs),
                             author: CompactString::new(&c.author),
                             time: c.time,
+                            date: utc_date(c.time),
                             subject: CompactString::new(&c.subject),
                             graph: ScmGraphCells {
                                 node: g.node,
@@ -163,6 +166,7 @@ pub(crate) fn run_scm_request(ctx: ScmContext<'_>, req: ScmRequest) -> (ScmRespo
             });
             (
                 ScmResponse::Log {
+                    generation,
                     skip,
                     result,
                     exhausted,
@@ -300,5 +304,97 @@ fn failure(err: GitError) -> ScmFailure {
             ))
         }
         other => ScmFailure::Failed(CompactString::new(other.to_string())),
+    }
+}
+
+/// Data UTC `YYYY-MM-DD` de um timestamp UNIX (algoritmo *civil from days*).
+fn utc_date(secs: i64) -> CompactString {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    compact_str::format_compact!("{year:04}-{month:02}-{day:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx<'a>(
+        backend: &'a HardenedGitCliBackend,
+        repo: Option<&'a RepoLocation>,
+        trust: GitTrust,
+        graph: &'a mut (u64, GraphState),
+    ) -> ScmContext<'a> {
+        ScmContext {
+            backend,
+            repo,
+            trust,
+            graph,
+        }
+    }
+
+    #[test]
+    fn restricted_and_missing_repo_fail_closed() {
+        let backend = HardenedGitCliBackend::new();
+        let mut graph = (0, GraphState::new());
+        let (resp, wrote) = run_scm_request(
+            ctx(&backend, None, GitTrust::Restricted, &mut graph),
+            ScmRequest::Stage(vec!["a".into()]),
+        );
+        assert!(!wrote);
+        assert!(matches!(
+            resp,
+            ScmResponse::Write {
+                result: Err(ScmFailure::Restricted),
+                ..
+            }
+        ));
+        let (resp, _) = run_scm_request(
+            ctx(&backend, None, GitTrust::Trusted, &mut graph),
+            ScmRequest::Refresh,
+        );
+        assert_eq!(resp, ScmResponse::Status(Err(ScmFailure::NoRepository)));
+    }
+
+    #[test]
+    fn repo_relative_handles_verbatim_and_plain_paths() {
+        let dir = std::env::temp_dir().join(format!("koda-scm-rel-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("a.rs"), "x").unwrap();
+        let repo = RepoLocation {
+            worktree_root: dir.clone(),
+            git_dir: dir.join(".git"),
+            common_dir: dir.join(".git"),
+        };
+        let plain = dir.join("src").join("a.rs");
+        assert_eq!(repo_relative(&repo, &plain.to_string_lossy()), "src/a.rs");
+        let canon = std::fs::canonicalize(&plain).unwrap();
+        assert_eq!(repo_relative(&repo, &canon.to_string_lossy()), "src/a.rs");
+        assert_eq!(repo_relative(&repo, r"src\b.rs"), "src/b.rs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_not_found_maps_to_git_missing() {
+        let err = GitError::ProcessSpawn(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(failure(err), ScmFailure::GitMissing);
+        let err = GitError::ProcessFailed {
+            code: Some(1),
+            stderr: "hint: x\nerror: bad thing\n".into(),
+        };
+        assert_eq!(failure(err), ScmFailure::Failed("error: bad thing".into()));
+    }
+
+    #[test]
+    fn utc_date_formats_known_timestamps() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(951_782_400), "2000-02-29");
+        assert_eq!(utc_date(1_798_761_600), "2027-01-01");
     }
 }

@@ -162,6 +162,13 @@ impl EditorCore {
         self.overlays.picker()
     }
 
+    /// Estado somente-leitura do painel Git.
+    #[inline]
+    #[must_use]
+    pub fn scm_panel(&self) -> &crate::scm_panel::ScmPanelState {
+        self.dock.scm()
+    }
+
     /// Serializa o estado atual de layout BSP, docks, abas, scroll, seleções e dobras manuais.
     ///
     /// Nunca armazena texto de buffers; inclui `FIND_HIST` apenas se `session.persist_search_history == true`.

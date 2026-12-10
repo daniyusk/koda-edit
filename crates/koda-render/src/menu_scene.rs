@@ -7,7 +7,7 @@ use koda_core::{ChromeControlFrame, ChromeMetrics, MenuOverlayFrame, Rgba8, TopB
 
 use crate::icons::IconId;
 use crate::primitives::QuadInstance;
-use crate::scene::{SceneBuilder, compute_baseline_y};
+use crate::scene::{SceneBuilder, clip_rect, compute_baseline_y};
 use crate::text::{FontStyleKey, TextSystem};
 
 pub(crate) const REGULAR: FontStyleKey = FontStyleKey {
@@ -276,58 +276,93 @@ impl SceneBuilder {
             1.0,
             OVERLAY_CORNER_RADIUS_PX,
         ));
+        let inner = Rect::new(
+            b.x + 1.0,
+            b.y + 1.0,
+            (b.width - 2.0).max(0.0),
+            (b.height - 2.0).max(0.0),
+        );
         let inset = (4.0 * sf).round();
         let m = text.metrics();
         for it in &menu.items {
             let r = it.rect;
+            let Some(ir) = clip_rect(r, inner) else {
+                continue;
+            };
             if it.is_separator {
-                self.quads.push(QuadInstance::solid(
+                let sep = Rect::new(
                     r.x + inset * 2.0,
                     (r.y + r.height * 0.5).round(),
                     (r.width - inset * 4.0).max(0.0),
                     1.0,
-                    menu.separator_color,
-                ));
+                );
+                if let Some(sr) = clip_rect(sep, inner) {
+                    self.quads.push(QuadInstance::solid(
+                        sr.x,
+                        sr.y,
+                        sr.width,
+                        sr.height,
+                        menu.separator_color,
+                    ));
+                }
                 continue;
             }
             if it.selected {
-                self.quads.push(QuadInstance::rounded(
-                    r.x + inset,
-                    r.y,
-                    (r.width - inset * 2.0).max(0.0),
-                    r.height,
-                    menu.selected_bg,
-                    (4.0 * sf).round(),
-                ));
+                let sel = Rect::new(r.x + inset, r.y, (r.width - inset * 2.0).max(0.0), r.height);
+                if let Some(sr) = clip_rect(sel, inner) {
+                    self.quads.push(QuadInstance::rounded(
+                        sr.x,
+                        sr.y,
+                        sr.width,
+                        sr.height,
+                        menu.selected_bg,
+                        (4.0 * sf).round(),
+                    ));
+                }
                 // Indicador de foco por forma (barra lateral), além da cor.
                 let bar_w = (2.0 * sf).round().max(2.0);
-                self.quads.push(QuadInstance::rounded(
+                let bar = Rect::new(
                     r.x + inset,
                     r.y + inset,
                     bar_w,
                     (r.height - inset * 2.0).max(1.0),
-                    menu.accent,
-                    bar_w * 0.5,
-                ));
+                );
+                if let Some(br) = clip_rect(bar, inner) {
+                    self.quads.push(QuadInstance::rounded(
+                        br.x,
+                        br.y,
+                        br.width,
+                        br.height,
+                        menu.accent,
+                        bar_w * 0.5,
+                    ));
+                }
             }
             let fg = if it.enabled {
                 menu.fg
             } else {
                 menu.disabled_fg
             };
-            let sc_w = self.emit_label_right(
-                text,
-                &it.shortcut,
-                menu.shortcut_right,
-                r,
-                if it.enabled {
-                    menu.dim_fg
-                } else {
-                    menu.disabled_fg
-                },
-                subpixel_lcd,
-                false,
-            );
+            let sc_w = if it.shortcut.is_empty() {
+                0.0
+            } else {
+                let w = text.shape_into(&it.shortcut, REGULAR, &mut self.shaped_scratch);
+                let by = compute_baseline_y(r.y, r.height, m.ascent, m.descent);
+                self.emit_shaped_glyphs(
+                    (menu.shortcut_right - w).round(),
+                    by,
+                    if it.enabled {
+                        menu.dim_fg
+                    } else {
+                        menu.disabled_fg
+                    },
+                    ir,
+                    text,
+                    subpixel_lcd,
+                    false,
+                );
+                w
+            };
             if let Some(icon) = it.icon
                 && chrome.icon_size > 0.0
             {
@@ -342,7 +377,7 @@ impl SceneBuilder {
                     } else {
                         menu.disabled_fg
                     },
-                    r,
+                    ir,
                     false,
                 );
             }
@@ -356,7 +391,7 @@ impl SceneBuilder {
                 (menu.shortcut_right - sc_w - chrome.menu_shortcut_gap * 0.5 - menu.label_x)
                     .max(0.0),
                 fg,
-                r,
+                ir,
                 subpixel_lcd,
                 false,
             );

@@ -494,8 +494,93 @@ mod tests {
             IconId::Minus,
             IconId::Check,
             IconId::History,
+            IconId::Save,
+            IconId::SaveAll,
+            IconId::Undo,
+            IconId::Redo,
+            IconId::Cut,
+            IconId::Copy,
+            IconId::Paste,
+            IconId::Replace,
+            IconId::SelectAll,
+            IconId::Format,
+            IconId::CommandPalette,
+            IconId::SplitDown,
+            IconId::WordWrap,
+            IconId::Exit,
+            IconId::CloseEditor,
+            IconId::ArrowDown,
+            IconId::ArrowUp,
+            IconId::Revert,
+            IconId::Blame,
+            IconId::FolderClose,
         ];
+        // Garante em tempo de compilação que novas variantes em `IconId` entrem no teste.
+        let assert_covered = |id: IconId| match id {
+            IconId::ChevronRight
+            | IconId::ChevronDown
+            | IconId::Folder
+            | IconId::FolderOpen
+            | IconId::File
+            | IconId::Text
+            | IconId::Rust
+            | IconId::Toml
+            | IconId::Markdown
+            | IconId::Json
+            | IconId::TypeScript
+            | IconId::JavaScript
+            | IconId::Python
+            | IconId::CFamily
+            | IconId::Html
+            | IconId::Css
+            | IconId::Config
+            | IconId::Shell
+            | IconId::Lock
+            | IconId::Branch
+            | IconId::License
+            | IconId::Image
+            | IconId::Files
+            | IconId::Search
+            | IconId::Warning
+            | IconId::Close
+            | IconId::PanelBottom
+            | IconId::PanelLeft
+            | IconId::DirtyDot
+            | IconId::Brand
+            | IconId::SplitRight
+            | IconId::Terminal
+            | IconId::NewFile
+            | IconId::NewFolder
+            | IconId::Refresh
+            | IconId::CollapseAll
+            | IconId::Plus
+            | IconId::Minus
+            | IconId::Check
+            | IconId::History
+            | IconId::Save
+            | IconId::SaveAll
+            | IconId::Undo
+            | IconId::Redo
+            | IconId::Cut
+            | IconId::Copy
+            | IconId::Paste
+            | IconId::Replace
+            | IconId::SelectAll
+            | IconId::Format
+            | IconId::CommandPalette
+            | IconId::SplitDown
+            | IconId::WordWrap
+            | IconId::Exit
+            | IconId::CloseEditor
+            | IconId::ArrowDown
+            | IconId::ArrowUp
+            | IconId::Revert
+            | IconId::Blame
+            | IconId::FolderClose => {}
+        };
+        assert_eq!(all.len(), usize::from(IconId::FolderClose as u8) + 1);
         for id in all {
+            assert_covered(id);
             for size in [14_u16, 16, 32] {
                 let r = rasterize_icon(id, size).expect("raster");
                 assert_eq!(r.pixel_width, size);

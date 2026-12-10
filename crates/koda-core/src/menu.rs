@@ -251,8 +251,10 @@ pub struct MenuState {
     /// Menu exibido.
     pub menu: MenuId,
     /// Ponto de ancoragem de menus de contexto (canto superior esquerdo desejado).
-    /// Menus da barra superior ignoram este campo e abrem sob o seu título.
+    /// Menus da barra superior (`is_context == false`) ignoram este campo e abrem sob o título.
     pub anchor: (f32, f32),
+    /// `true` quando aberto como menu de contexto ancorado em `anchor` (ex.: clique direito).
+    pub is_context: bool,
     /// Foco restaurado ao fechar o menu sem executar comando.
     pub return_focus: FocusTarget,
     /// Entradas resolvidas.
@@ -308,6 +310,7 @@ mod tests {
         MenuState {
             menu,
             anchor: (0.0, 0.0),
+            is_context: false,
             return_focus: FocusTarget::Editor,
             items: menu
                 .entries()

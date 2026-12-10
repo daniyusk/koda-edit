@@ -376,6 +376,26 @@ fn right_click_on_text_opens_edit_context_menu() {
     let (x, y) = center(frame.panes[0].text_rect);
     core.dispatch(InputEvent::ContextMenu { x, y }, &m);
     assert_eq!(core.active_overlay_kind(), Some(OverlayKind::Menu));
+    let frame = core.build_render_frame((1200.0, 800.0), &m);
+    let menu = frame
+        .overlays
+        .iter()
+        .find_map(|o| match o {
+            koda_core::OverlayFrame::Menu(menu) => Some(menu.clone()),
+            _ => None,
+        })
+        .expect("edit context menu overlay");
+    assert_eq!(menu.menu, MenuId::Edit);
+    assert!(
+        (menu.bounds.x - x).abs() < 2.0 && (menu.bounds.y - y).abs() < 2.0,
+        "context menu must anchor at pointer ({x}, {y}), got {:?}",
+        menu.bounds
+    );
+    let top_bar = frame.top_bar.expect("top bar");
+    assert!(
+        !top_bar.menus[1].active,
+        "top-bar Edit button must not light up for a pointer context menu"
+    );
     core.dispatch(named_key(NamedKey::Escape), &m);
     assert_eq!(core.active_overlay_kind(), None);
 }
@@ -476,4 +496,115 @@ fn explorer_header_actions_share_palette_commands() {
         (menu.bounds.x - x).abs() < 2.0,
         "menu anchored at the pointer"
     );
+}
+
+#[test]
+fn switching_folder_saves_previous_session_once_with_open_tabs() {
+    let mut core = native_core();
+    let m = MonospaceMeasurer::terminal(4);
+    open_folder(&mut core, &m, "/ws_a");
+    core.dispatch(
+        InputEvent::SessionLoaded {
+            workspace_root: PathBuf::from("/ws_a"),
+            snapshot: None,
+            session_writer: true,
+        },
+        &m,
+    );
+    assert!(core.is_session_writer());
+    load(&mut core, &m, "/ws_a/main.rs", "fn main() {}\n");
+
+    let effects = open_folder(&mut core, &m, "/ws_b");
+    let saves: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            CoreEffect::Runtime(RuntimeEffect::SaveSession {
+                workspace_root,
+                snapshot,
+                ..
+            }) => Some((workspace_root.clone(), snapshot.tabs.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        saves.len(),
+        1,
+        "must emit SaveSession exactly once (never overwrite with 0 tabs)"
+    );
+    assert_eq!(saves[0].0, PathBuf::from("/ws_a"));
+    assert!(
+        saves[0]
+            .1
+            .iter()
+            .any(|t| t.path.as_deref() == Some(std::path::Path::new("/ws_a/main.rs"))),
+        "saved session must still contain open tabs of workspace A"
+    );
+}
+
+#[test]
+fn close_folder_and_switch_reset_trust_scm_git_and_emit_close_workspace() {
+    let mut core = native_core();
+    let m = MonospaceMeasurer::terminal(4);
+    open_folder(&mut core, &m, "/ws_trusted");
+    core.set_trust_state(koda_core::TrustState::Trusted);
+    core.dispatch(
+        InputEvent::GitHeadUpdated {
+            head: Some(koda_core::GitHeadInfo::Branch("main".into())),
+        },
+        &m,
+    );
+    core.dispatch(
+        InputEvent::Scm(koda_core::ScmResponse::Status(Ok(
+            koda_core::ScmStatusSnapshot {
+                repo_root: PathBuf::from("/ws_trusted"),
+                has_commits: true,
+                files: vec![koda_core::ScmFileEntry {
+                    path: "a.rs".into(),
+                    orig_path: None,
+                    index: b'M',
+                    worktree: b'.',
+                    kind: koda_core::ScmEntryKind::Tracked,
+                }],
+                ..koda_core::ScmStatusSnapshot::default()
+            },
+        ))),
+        &m,
+    );
+    assert_eq!(core.trust_state(), koda_core::TrustState::Trusted);
+    assert!(!core.scm_panel().rows.is_empty());
+
+    let effects = core.dispatch(InputEvent::Action(Action::CloseFolder), &m);
+    assert_eq!(core.workspace_root(), None);
+    assert_eq!(core.trust_state(), koda_core::TrustState::Restricted);
+    assert!(core.git_head().is_none());
+    assert!(core.scm_panel().status.is_none());
+    assert!(core.scm_panel().rows.is_empty());
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::CloseWorkspace))),
+        "CloseFolder must emit RuntimeEffect::CloseWorkspace"
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        CoreEffect::Runtime(RuntimeEffect::CancelWorkspaceSearch { .. })
+    )));
+
+    // Switching folders must also drop TrustState::Trusted and stale SCM data.
+    open_folder(&mut core, &m, "/ws_one");
+    core.set_trust_state(koda_core::TrustState::Trusted);
+    core.dispatch(
+        InputEvent::GitHeadUpdated {
+            head: Some(koda_core::GitHeadInfo::Branch("dev".into())),
+        },
+        &m,
+    );
+    open_folder(&mut core, &m, "/ws_two");
+    assert_eq!(
+        core.workspace_root(),
+        Some(PathBuf::from("/ws_two").as_path())
+    );
+    assert_eq!(core.trust_state(), koda_core::TrustState::Restricted);
+    assert!(core.git_head().is_none());
+    assert!(core.scm_panel().status.is_none());
 }

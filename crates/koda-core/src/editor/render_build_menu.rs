@@ -5,8 +5,7 @@ use compact_str::CompactString;
 use koda_text::TextMeasurer;
 
 use crate::chrome_frame::{
-    ChromeControlFrame, MenuItemFrame, MenuOverlayFrame, TopBarFrame, WelcomeActionFrame,
-    WelcomeRecentFrame,
+    ChromeControlFrame, MenuItemFrame, TopBarFrame, WelcomeActionFrame, WelcomeRecentFrame,
 };
 use crate::chrome_ids::{ChromeButtonId, ChromeIcon, WelcomeAction};
 use crate::chrome_layout::{
@@ -58,7 +57,11 @@ impl EditorCore {
         }
         let layout = compute_top_bar_layout(metrics, rect, widths);
         let hovered = self.input.hovered_chrome();
-        let open_menu = self.overlays.menu().map(|m| m.menu);
+        let open_menu = self
+            .overlays
+            .menu()
+            .filter(|m| !m.is_context)
+            .map(|m| m.menu);
 
         let mut menus = [ChromeControlFrame::EMPTY; MenuId::BAR.len()];
         for ((slot, menu), r) in menus.iter_mut().zip(MenuId::BAR).zip(layout.menus) {
@@ -222,16 +225,14 @@ impl EditorCore {
                     slot.name.clear();
                     slot.name.push_str(name);
                 }
-                let shown = crate::workspace::display_path(path);
-                if slot.path != shown.as_ref() {
-                    slot.path.clear();
-                    slot.path.push_str(&shown);
-                }
+                crate::workspace::write_display_path_if_changed(path, &mut slot.path);
             } else {
+                let mut shown = CompactString::default();
+                crate::workspace::write_display_path_if_changed(path, &mut shown);
                 w.recents.push(WelcomeRecentFrame {
                     control,
                     name: CompactString::new(name),
-                    path: CompactString::new(crate::workspace::display_path(path)),
+                    path: shown,
                 });
             }
             self.input
@@ -269,10 +270,14 @@ impl EditorCore {
         let Some(menu) = self.overlays.menu() else {
             return;
         };
-        let anchor = match (menu.menu.bar_index(), out.top_bar.as_ref()) {
-            (Some(i), Some(bar)) => (bar.menus[i].rect.x, bar.rect.bottom()),
-            (Some(_), None) => (viewport.x, viewport.y),
-            (None, _) => menu.anchor,
+        let anchor = if menu.is_context {
+            menu.anchor
+        } else {
+            match (menu.menu.bar_index(), out.top_bar.as_ref()) {
+                (Some(i), Some(bar)) => (bar.menus[i].rect.x, bar.rect.bottom()),
+                (Some(_), None) => (viewport.x, viewport.y),
+                (None, _) => menu.anchor,
+            }
         };
         let icon_slot = if metrics.icon_size > 0.0 {
             metrics.icon_size + metrics.sidebar_icon_gap
@@ -299,7 +304,8 @@ impl EditorCore {
             max_label,
             max_shortcut,
         );
-        let mut items = Vec::with_capacity(menu.items.len());
+        let mut overlay = self.scratch.take_menu_overlay();
+        overlay.items.truncate(menu.items.len());
         let mut y = geom.first_y;
         for (i, it) in menu.items.iter().enumerate() {
             let h = if it.is_separator() {
@@ -307,15 +313,32 @@ impl EditorCore {
             } else {
                 metrics.menu_item_h
             };
-            items.push(MenuItemFrame {
-                rect: Rect::new(geom.bounds.x, y, geom.bounds.width, h),
-                label: it.label,
-                shortcut: it.shortcut.clone(),
-                enabled: it.enabled,
-                selected: menu.selected == Some(i),
-                is_separator: it.is_separator(),
-                icon: crate::menu::menu_icon(it.command),
-            });
+            let rect = Rect::new(geom.bounds.x, y, geom.bounds.width, h);
+            let selected = menu.selected == Some(i);
+            let is_separator = it.is_separator();
+            let icon = crate::menu::menu_icon(it.command);
+            if let Some(slot) = overlay.items.get_mut(i) {
+                slot.rect = rect;
+                slot.label = it.label;
+                if slot.shortcut != it.shortcut {
+                    slot.shortcut.clear();
+                    slot.shortcut.push_str(&it.shortcut);
+                }
+                slot.enabled = it.enabled;
+                slot.selected = selected;
+                slot.is_separator = is_separator;
+                slot.icon = icon;
+            } else {
+                overlay.items.push(MenuItemFrame {
+                    rect,
+                    label: it.label,
+                    shortcut: it.shortcut.clone(),
+                    enabled: it.enabled,
+                    selected,
+                    is_separator,
+                    icon,
+                });
+            }
             y += h;
         }
         let menu_id = menu.menu;
@@ -328,34 +351,32 @@ impl EditorCore {
             }
         }
         hit.push_overlay(geom.bounds, HitTarget::OverlayPanel);
-        for (i, it) in items.iter().enumerate() {
+        for (i, it) in overlay.items.iter().enumerate() {
             if !it.is_separator && it.enabled {
                 hit.push_overlay(it.rect, HitTarget::MenuItem(i));
             }
         }
 
         let theme = self.session.theme();
-        out.overlays.push(OverlayFrame::Menu(MenuOverlayFrame {
-            bounds: geom.bounds,
-            menu: menu_id,
-            items,
-            label_x: geom.label_x + icon_slot,
-            icon_cx: geom.label_x + metrics.icon_size * 0.5,
-            shortcut_right: geom.shortcut_right,
-            bg: theme.bg_or_fg(ThemeRole::OverlayBg),
-            border_color: theme.style(ThemeRole::OverlayBorder).fg,
-            fg: theme.style(ThemeRole::EditorFg).fg,
-            dim_fg: theme.style(ThemeRole::GutterFg).fg,
-            disabled_fg: theme.style(ThemeRole::SidebarIgnoredFg).fg,
-            selected_bg: theme.bg_or_fg(ThemeRole::OverlayItemSelectedBg),
-            accent: theme.style(ThemeRole::TabAccent).fg,
-            separator_color: theme.bg_or_fg(ThemeRole::PaneDivider),
-        }));
+        overlay.bounds = geom.bounds;
+        overlay.menu = menu_id;
+        overlay.label_x = geom.label_x + icon_slot;
+        overlay.icon_cx = geom.label_x + metrics.icon_size * 0.5;
+        overlay.shortcut_right = geom.shortcut_right;
+        overlay.bg = theme.bg_or_fg(ThemeRole::OverlayBg);
+        overlay.border_color = theme.style(ThemeRole::OverlayBorder).fg;
+        overlay.fg = theme.style(ThemeRole::EditorFg).fg;
+        overlay.dim_fg = theme.style(ThemeRole::GutterFg).fg;
+        overlay.disabled_fg = theme.style(ThemeRole::SidebarIgnoredFg).fg;
+        overlay.selected_bg = theme.bg_or_fg(ThemeRole::OverlayItemSelectedBg);
+        overlay.accent = theme.style(ThemeRole::TabAccent).fg;
+        overlay.separator_color = theme.bg_or_fg(ThemeRole::PaneDivider);
+        out.overlays.push(OverlayFrame::Menu(overlay));
     }
 
-    /// Escreve em `out` o nome acessível + atalho do botão do chrome sob o ponteiro.
+    /// Escreve em `out` o nome acessível + atalho (em cache) do botão do chrome sob o ponteiro.
     pub(super) fn chrome_tooltip_text(
-        &self,
+        &mut self,
         frame: &RenderFrame,
         out: &mut CompactString,
     ) -> Option<Rect> {
@@ -375,17 +396,12 @@ impl EditorCore {
             .chain(side)
             .find(|c| c.id == id && !c.rect.is_empty())?
             .rect;
-        out.clear();
-        out.push_str(id.accessible_name());
-        if let Some(sc) = id
-            .command_id()
-            .and_then(command_id_to_action)
-            .and_then(|a| shortcut_label(self.input.key_resolver(), &a, ShortcutStyle::native()))
-        {
-            out.push_str(" (");
-            out.push_str(&sc);
-            out.push(')');
+        let cached = self.input.hovered_chrome_tooltip();
+        if cached.is_empty() {
+            return None;
         }
+        out.clear();
+        out.push_str(cached);
         Some(rect)
     }
 }

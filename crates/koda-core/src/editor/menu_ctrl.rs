@@ -19,11 +19,17 @@ use super::actions::command_id_to_action;
 impl EditorCore {
     /// Abre um menu da barra superior com a primeira entrada destacada (teclado).
     pub(crate) fn open_bar_menu(&mut self, menu: MenuId, _measurer: &dyn TextMeasurer) {
-        self.open_menu_at(menu, (0.0, 0.0), true);
+        self.open_menu_at(menu, (0.0, 0.0), true, false);
     }
 
     /// Abre um menu (barra ou contexto) ancorado em `anchor`.
-    pub(crate) fn open_menu_at(&mut self, menu: MenuId, anchor: (f32, f32), select_first: bool) {
+    pub(crate) fn open_menu_at(
+        &mut self,
+        menu: MenuId,
+        anchor: (f32, f32),
+        select_first: bool,
+        is_context: bool,
+    ) {
         let return_focus = match self.overlays.menu() {
             Some(open) => open.return_focus,
             None if self.input.focus() == FocusTarget::Overlay => FocusTarget::Editor,
@@ -37,6 +43,7 @@ impl EditorCore {
         let mut state = MenuState {
             menu,
             anchor,
+            is_context,
             return_focus,
             items,
             selected: None,
@@ -131,7 +138,12 @@ impl EditorCore {
     }
 
     fn cycle_bar_menu(&mut self, delta: i32) {
-        let Some(idx) = self.overlays.menu().and_then(|m| m.menu.bar_index()) else {
+        let Some(idx) = self
+            .overlays
+            .menu()
+            .filter(|m| !m.is_context)
+            .and_then(|m| m.menu.bar_index())
+        else {
             return;
         };
         let n = MenuId::BAR.len();
@@ -140,7 +152,7 @@ impl EditorCore {
         } else {
             (idx + n - 1) % n
         };
-        self.open_menu_at(MenuId::BAR[next], (0.0, 0.0), true);
+        self.open_menu_at(MenuId::BAR[next], (0.0, 0.0), true, false);
     }
 
     /// Destaca a entrada `idx` sob o ponteiro.
@@ -190,7 +202,10 @@ impl EditorCore {
     /// `true` se o menu `menu` da barra superior está aberto.
     pub(crate) fn is_bar_menu_open(&self, menu: MenuId) -> bool {
         self.overlays.active_kind() == Some(OverlayKind::Menu)
-            && self.overlays.menu().is_some_and(|m| m.menu == menu)
+            && self
+                .overlays
+                .menu()
+                .is_some_and(|m| !m.is_context && m.menu == menu)
     }
 
     /// Clique secundário: seleciona a linha do Explorador sob o ponteiro e abre o menu
@@ -211,14 +226,14 @@ impl EditorCore {
                 let rh = self.sidebar_row_height_px();
                 self.dock.file_tree_mut().select_node(NodeId(node_id), rh);
                 self.input.set_focus(FocusTarget::Sidebar);
-                self.open_menu_at(MenuId::ExplorerContext, (x, y), false);
+                self.open_menu_at(MenuId::ExplorerContext, (x, y), false, true);
             }
             HitTarget::SidebarArea if explorer_mode => {
                 self.input.set_focus(FocusTarget::Sidebar);
-                self.open_menu_at(MenuId::ExplorerContext, (x, y), false);
+                self.open_menu_at(MenuId::ExplorerContext, (x, y), false, true);
             }
             HitTarget::TextArea { .. } | HitTarget::Gutter { .. } => {
-                self.open_menu_at(MenuId::Edit, (x, y), false);
+                self.open_menu_at(MenuId::Edit, (x, y), false, true);
             }
             _ => {}
         }

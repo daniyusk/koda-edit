@@ -40,6 +40,7 @@ pub(crate) struct FrameScratch {
     picker_item_pool: Vec<PickerItemVisual>,
     dirty_confirm_pool: Vec<DirtyConfirmOverlayFrame>,
     path_picker_pool: Vec<PathPickerOverlayFrame>,
+    menu_overlay_pool: Option<crate::chrome_frame::MenuOverlayFrame>,
     sidebar_pool: Option<SidebarFrame>,
     tooltip_pool: Option<TooltipFrame>,
     welcome_pool: Option<crate::chrome_frame::WelcomeFrame>,
@@ -81,6 +82,9 @@ impl FrameScratch {
                         self.picker_item_pool.push(item);
                     }
                     self.path_picker_pool.push(pp);
+                }
+                OverlayFrame::Menu(menu) => {
+                    self.menu_overlay_pool = Some(menu);
                 }
                 _ => {}
             }
@@ -472,6 +476,30 @@ impl FrameScratch {
             button_bg: Rgba8::TRANSPARENT,
             error_fg: Rgba8::TRANSPARENT,
             is_focused: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_menu_overlay(&mut self) -> crate::chrome_frame::MenuOverlayFrame {
+        if let Some(menu) = self.menu_overlay_pool.take() {
+            menu
+        } else {
+            crate::chrome_frame::MenuOverlayFrame {
+                bounds: Rect::ZERO,
+                menu: crate::menu::MenuId::File,
+                items: Vec::with_capacity(16),
+                label_x: 0.0,
+                icon_cx: 0.0,
+                shortcut_right: 0.0,
+                bg: Rgba8::TRANSPARENT,
+                border_color: Rgba8::TRANSPARENT,
+                fg: Rgba8::TRANSPARENT,
+                dim_fg: Rgba8::TRANSPARENT,
+                disabled_fg: Rgba8::TRANSPARENT,
+                selected_bg: Rgba8::TRANSPARENT,
+                accent: Rgba8::TRANSPARENT,
+                separator_color: Rgba8::TRANSPARENT,
+            }
         }
     }
 

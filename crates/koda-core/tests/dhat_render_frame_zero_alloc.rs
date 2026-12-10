@@ -608,4 +608,129 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
         "WorkspaceSearch no BottomDock deve executar com 0 alocações por frame"
     );
     assert_eq!(after_ws_bd.total_bytes - before_ws_bd.total_bytes, 0);
+
+    // 3) Hover em botão da barra superior (tooltip com atalho em cache) -> 0 alocações/frame.
+    let top_btn = frame.top_bar.as_ref().expect("top bar").buttons[0].rect;
+    core.dispatch(
+        InputEvent::PointerMove {
+            x: top_btn.x + top_btn.width * 0.5,
+            y: top_btn.y + top_btn.height * 0.5,
+        },
+        &measurer,
+    );
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(
+        frame
+            .tooltip
+            .as_ref()
+            .is_some_and(|t| t.text.contains("Sidebar")),
+        "hover em botão do chrome deve exibir tooltip com atalho"
+    );
+    let before_chrome_tip = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_chrome_tip = dhat::HeapStats::get();
+    assert_eq!(
+        after_chrome_tip.total_blocks - before_chrome_tip.total_blocks,
+        0,
+        "hover em botão do chrome + tooltip deve executar com 0 alocações por frame"
+    );
+    assert_eq!(
+        after_chrome_tip.total_bytes - before_chrome_tip.total_bytes,
+        0
+    );
+
+    // 4) Menu dropdown aberto (`MenuId::File`) -> 0 alocações/frame (pool reciclado).
+    core.dispatch(
+        InputEvent::Action(Action::OpenMenu(koda_core::menu::MenuId::File)),
+        &measurer,
+    );
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(
+        frame
+            .overlays
+            .iter()
+            .any(|o| matches!(o, koda_core::OverlayFrame::Menu(_))),
+        "menu aberto deve constar nos overlays do frame"
+    );
+    let before_menu = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_menu = dhat::HeapStats::get();
+    assert_eq!(
+        after_menu.total_blocks - before_menu.total_blocks,
+        0,
+        "menu dropdown aberto deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_menu.total_bytes - before_menu.total_bytes, 0);
+
+    // 5) Welcome Screen com workspaces recentes (incluindo caminho UNC > 24 B) -> 0 alocações/frame.
+    let mut welcome_core = EditorCore::new();
+    welcome_core.config_mut().top_bar_height_px = 34.0;
+    welcome_core.dispatch(
+        InputEvent::RecentWorkspacesLoaded {
+            generation: 0,
+            entries: vec![
+                koda_core::RecentWorkspaceItem {
+                    path: PathBuf::from(
+                        r"\\?\UNC\fileserver\share\very_long_workspace_name_exceeding_inline",
+                    ),
+                    last_opened_unix_secs: 200,
+                },
+                koda_core::RecentWorkspaceItem {
+                    path: PathBuf::from("/projects/another_long_workspace_directory_name"),
+                    last_opened_unix_secs: 100,
+                },
+            ],
+        },
+        &measurer,
+    );
+    let mut wframe = RenderFrame::default();
+    for _ in 0..3 {
+        welcome_core.build_render_frame_into((1280.0, 800.0), &measurer, &mut wframe);
+    }
+    assert!(
+        wframe
+            .welcome
+            .as_ref()
+            .is_some_and(|w| w.recents.len() == 2),
+        "welcome screen deve projetar os workspaces recentes"
+    );
+    let before_welcome = dhat::HeapStats::get();
+    for _ in 0..50 {
+        welcome_core.build_render_frame_into((1280.0, 800.0), &measurer, &mut wframe);
+    }
+    let after_welcome = dhat::HeapStats::get();
+    assert_eq!(
+        after_welcome.total_blocks - before_welcome.total_blocks,
+        0,
+        "welcome screen com recentes (incluindo UNC) deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_welcome.total_bytes - before_welcome.total_bytes, 0);
 }

@@ -25,7 +25,7 @@ impl EditorCore {
                 if self.is_bar_menu_open(menu) {
                     self.close_menu();
                 } else {
-                    self.open_menu_at(menu, (0.0, 0.0), false);
+                    self.open_menu_at(menu, (0.0, 0.0), false, false);
                 }
             }
             ChromeButtonId::WelcomeRecent(n) => {
@@ -57,12 +57,11 @@ impl EditorCore {
             }
             // Com um menu da barra aberto, passar sobre outro título troca de menu.
             Some(HitTarget::Chrome(ChromeButtonId::Menu(menu)))
-                if self
-                    .overlays
-                    .menu()
-                    .is_some_and(|m| m.menu != menu && m.menu.bar_index().is_some()) =>
+                if self.overlays.menu().is_some_and(|m| {
+                    !m.is_context && m.menu != menu && m.menu.bar_index().is_some()
+                }) =>
             {
-                self.open_menu_at(menu, (0.0, 0.0), false);
+                self.open_menu_at(menu, (0.0, 0.0), false, false);
             }
             _ => {}
         }

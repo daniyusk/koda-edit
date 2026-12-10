@@ -65,7 +65,8 @@ pub fn compute_top_bar_layout(
     let qo_h = (h - 10.0 * metrics.effective_scale).max(h * 0.55).round();
     let quick_open = if qo_w >= 120.0 * metrics.effective_scale {
         let centered = rect.x + (rect.width - qo_w) * 0.5;
-        let qx = centered.clamp(avail_l, avail_r - qo_w);
+        let max_x = (avail_r - qo_w).max(avail_l);
+        let qx = centered.clamp(avail_l, max_x);
         Rect::new(
             qx.round(),
             rect.y + ((h - qo_h) * 0.5).round(),
@@ -115,5 +116,18 @@ mod tests {
         let l = compute_top_bar_layout(&m, Rect::new(0.0, 0.0, 420.0, 34.0), [30.0; 4]);
         assert_eq!(l.quick_open.width, 0.0);
         assert!(l.menus[3].right() <= l.buttons[0].x);
+    }
+
+    #[test]
+    fn boundary_and_fractional_widths_never_panic_on_clamp() {
+        let m = metrics();
+        for step in 0..=800 {
+            let w = step as f32 * 0.75 + 0.125;
+            let l = compute_top_bar_layout(&m, Rect::new(0.0, 0.0, w, 34.0), [31.3; 4]);
+            if !l.quick_open.is_empty() {
+                assert!(l.quick_open.x >= l.menus[3].right() - 0.5);
+                assert!(l.quick_open.right() <= l.buttons[0].x + 0.5);
+            }
+        }
     }
 }

@@ -50,8 +50,13 @@ pub fn compute_welcome_layout(
 
     let base_h = row_h * 2.0 + gap + row_h + row_h * WELCOME_ACTION_COUNT as f32;
     let show_logo = area.height > base_h + logo_side + gap * 4.0;
-    let mut y = area.y + ((area.height - base_h) * 0.28).max(gap).round();
-    let logo = if show_logo {
+    let mut y = if area.height >= base_h + gap * 2.0 {
+        area.y + ((area.height - base_h) * 0.28).max(gap).round()
+    } else {
+        area.y
+    };
+    let fits_row = |top: f32| col_w > 0.0 && top + row_h <= area.bottom() + 0.5;
+    let logo = if show_logo && col_w > 0.0 {
         let r = Rect::new(
             (area.x + (area.width - logo_side) * 0.5).round(),
             y,
@@ -63,14 +68,32 @@ pub fn compute_welcome_layout(
     } else {
         Rect::default()
     };
-    let title = Rect::new(x, y, col_w, row_h);
-    y += row_h;
-    let subtitle = Rect::new(x, y, col_w, row_h);
-    y += row_h + gap;
-    let start_header = Rect::new(x, y, col_w, row_h);
-    y += row_h;
+    let title = if fits_row(y) {
+        let r = Rect::new(x, y, col_w, row_h);
+        y += row_h;
+        r
+    } else {
+        Rect::default()
+    };
+    let subtitle = if fits_row(y) {
+        let r = Rect::new(x, y, col_w, row_h);
+        y += row_h + gap;
+        r
+    } else {
+        Rect::default()
+    };
+    let start_header = if fits_row(y) {
+        let r = Rect::new(x, y, col_w, row_h);
+        y += row_h;
+        r
+    } else {
+        Rect::default()
+    };
     let mut actions = [Rect::default(); WELCOME_ACTION_COUNT];
     for slot in &mut actions {
+        if !fits_row(y) {
+            break;
+        }
         *slot = Rect::new(x, y, col_w, row_h);
         y += row_h;
     }

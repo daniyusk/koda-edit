@@ -427,7 +427,7 @@ impl ChromeMetrics {
                 (config.line_height_px + 8.0 * sf).round()
             },
             menu_sep_h: if cell_mode { 1.0 } else { (9.0 * sf).round() },
-            menu_pad_x: if cell_mode { 1.0 } else { (12.0 * sf).round() },
+            menu_pad_x: if cell_mode { 2.0 } else { (12.0 * sf).round() },
             menu_pad_y: if cell_mode { 1.0 } else { (5.0 * sf).round() },
             menu_shortcut_gap: if cell_mode { 3.0 } else { (32.0 * sf).round() },
             menu_min_w: if cell_mode {

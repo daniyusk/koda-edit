@@ -102,24 +102,42 @@ pub fn compute_scm_panel_chrome(
     let fits =
         |r: Rect| r.x >= left - 0.5 && r.right() <= right + 0.5 && r.bottom() <= bounds.bottom();
 
-    // Toolbar: abas à esquerda, Refresh e branch à direita.
+    // Toolbar: abas à esquerda, Refresh e branch à direita (sem sobreposição em sidebars estreitas).
     let tab_cw = btn_w(metrics, 7);
     let tab_hw = btn_w(metrics, 7);
     g.changes_tab = Rect::new(left, y, tab_cw, ctrl_h);
     g.history_tab = Rect::new(left + tab_cw + gap, y, tab_hw, ctrl_h);
-    let refresh_w = if metrics.cell_mode { 3.0 } else { ctrl_h };
-    g.refresh_btn = Rect::new(right - refresh_w, y, refresh_w, ctrl_h);
-    let branch_x0 = g.history_tab.right() + gap;
-    let branch_w = btn_w(metrics, branch_chars.clamp(4, 28) + 2)
-        .min((g.refresh_btn.x - gap - branch_x0).max(0.0));
-    g.branch_btn = Rect::new(g.refresh_btn.x - gap - branch_w, y, branch_w, ctrl_h);
-    for r in [&mut g.changes_tab, &mut g.history_tab, &mut g.refresh_btn] {
+    for r in [&mut g.changes_tab, &mut g.history_tab] {
         if !fits(*r) {
             *r = Rect::ZERO;
         }
     }
-    if branch_w < btn_w(metrics, 3) {
-        g.branch_btn = Rect::ZERO;
+    let tabs_right = if !g.history_tab.is_empty() {
+        g.history_tab.right()
+    } else if !g.changes_tab.is_empty() {
+        g.changes_tab.right()
+    } else {
+        left
+    };
+    let refresh_w = if metrics.cell_mode { 3.0 } else { ctrl_h };
+    let refresh_cand = Rect::new(right - refresh_w, y, refresh_w, ctrl_h);
+    if fits(refresh_cand) && (tabs_right == left || refresh_cand.x >= tabs_right + gap) {
+        g.refresh_btn = refresh_cand;
+    }
+    let branch_x0 = if tabs_right == left {
+        left
+    } else {
+        tabs_right + gap
+    };
+    let branch_limit = if g.refresh_btn.is_empty() {
+        right
+    } else {
+        g.refresh_btn.x - gap
+    };
+    let branch_w =
+        btn_w(metrics, branch_chars.clamp(4, 28) + 2).min((branch_limit - branch_x0).max(0.0));
+    if branch_w >= btn_w(metrics, 3) && y + ctrl_h <= bounds.bottom() {
+        g.branch_btn = Rect::new(branch_limit - branch_w, y, branch_w, ctrl_h);
     }
     y += ctrl_h + gap;
 
@@ -145,6 +163,7 @@ pub fn compute_scm_panel_chrome(
             &mut g.filter_clear_btn,
             &mut g.filter_file_btn,
             &mut g.filter_branch_btn,
+            &mut g.filter_label,
         ] {
             if !fits(*r) {
                 *r = Rect::ZERO;
@@ -157,7 +176,10 @@ pub fn compute_scm_panel_chrome(
         } else {
             metrics.sidebar_filter_h.max(row_h)
         };
-        g.input_rect = Rect::new(left, y, (right - left).max(0.0), input_h);
+        let input_cand = Rect::new(left, y, (right - left).max(0.0), input_h);
+        if fits(input_cand) {
+            g.input_rect = input_cand;
+        }
         y += input_h + gap;
         let stage_w = btn_w(metrics, 9);
         g.stage_all_btn = Rect::new(right - stage_w, y, stage_w, ctrl_h);
@@ -169,14 +191,22 @@ pub fn compute_scm_panel_chrome(
         } else {
             g.stage_all_btn.x - gap
         };
-        g.commit_btn = Rect::new(left, y, (commit_right - left).max(0.0), ctrl_h);
+        let commit_cand = Rect::new(left, y, (commit_right - left).max(0.0), ctrl_h);
+        if fits(commit_cand) {
+            g.commit_btn = commit_cand;
+        }
         y += ctrl_h + gap;
     }
 
     if has_notice {
-        let h = if metrics.cell_mode { 2.0 } else { row_h * 2.0 };
-        g.notice_rect = Rect::new(left, y, (right - left).max(0.0), h);
-        y += h + gap;
+        let min_h = if metrics.cell_mode { 1.0 } else { row_h };
+        let desired_h = min_h * 2.0;
+        let avail_h = (bounds.bottom() - y).max(0.0);
+        let h = desired_h.min(avail_h);
+        if h >= min_h {
+            g.notice_rect = Rect::new(left, y, (right - left).max(0.0), h);
+            y += h + gap;
+        }
     }
 
     let top = y.min(bounds.bottom());
@@ -276,5 +306,49 @@ pub fn scm_graph_lane_width(metrics: &ChromeMetrics) -> f32 {
         2.0
     } else {
         (metrics.tab_cell_w.max(1.0) * 1.4).round()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EditorConfig;
+
+    #[test]
+    fn narrow_scm_toolbar_never_overlaps_refresh_and_tabs_and_short_panel_clips_vertically() {
+        let m = ChromeMetrics::from_config(&EditorConfig::default(), 8.0);
+        for width in [100.0_f32, 130.0, 160.0, 190.0, 240.0] {
+            let bounds = Rect::new(0.0, 0.0, width, 240.0);
+            let g = compute_scm_panel_chrome(&m, bounds, false, true, 12, 5);
+            if !g.refresh_btn.is_empty() && !g.history_tab.is_empty() {
+                assert!(
+                    g.refresh_btn.x >= g.history_tab.right(),
+                    "refresh {:?} sobrepôs history {:?} em {width}px",
+                    g.refresh_btn,
+                    g.history_tab
+                );
+            }
+            if !g.branch_btn.is_empty() && !g.refresh_btn.is_empty() {
+                assert!(g.branch_btn.right() <= g.refresh_btn.x);
+            }
+        }
+        // Painel muito baixo não pode vazar controles abaixo de `bounds.bottom()`.
+        let short = Rect::new(0.0, 0.0, 240.0, 52.0);
+        let g = compute_scm_panel_chrome(&m, short, false, true, 8, 10);
+        for r in [
+            g.changes_tab,
+            g.history_tab,
+            g.refresh_btn,
+            g.branch_btn,
+            g.input_rect,
+            g.commit_btn,
+            g.stage_all_btn,
+            g.notice_rect,
+            g.list_rect,
+        ] {
+            if !r.is_empty() {
+                assert!(r.bottom() <= short.bottom() + 0.5, "vazou: {r:?}");
+            }
+        }
     }
 }

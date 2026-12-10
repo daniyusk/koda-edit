@@ -283,7 +283,9 @@ pub fn compute_explorer_header_actions(
         .min(header_rect.height);
     let pad = (metrics.sidebar_pad_x * 0.5).round();
     let total = side * EXPLORER_HEADER_ACTION_COUNT as f32 + pad;
-    let tabs_min = sidebar_header_icon_tab_width(metrics) * 2.0 + metrics.sidebar_brand_w + pad;
+    let tabs_min = sidebar_header_icon_tab_width(metrics) * SIDEBAR_MODE_TAB_COUNT as f32
+        + metrics.sidebar_brand_w
+        + pad;
     if header_rect.width < total + tabs_min {
         return out;
     }
@@ -310,4 +312,33 @@ pub fn compute_sidebar_open_folder_button(metrics: &ChromeMetrics, list_rect: Re
         return Rect::ZERO;
     }
     Rect::new(list_rect.x + pad, list_rect.y + pad, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EditorConfig;
+
+    #[test]
+    fn explorer_header_actions_reserve_space_for_all_three_mode_tabs() {
+        let m = ChromeMetrics::from_config(&EditorConfig::default(), 8.0);
+        for width in [168.0_f32, 180.0, 196.0, 200.0, 240.0, 320.0] {
+            let header = Rect::new(0.0, 0.0, width, m.sidebar_header_h);
+            let actions = compute_explorer_header_actions(&m, header);
+            let right_limit = if actions[0].is_empty() {
+                header.right()
+            } else {
+                actions[0].x
+            };
+            let slots = compute_sidebar_header_slots(&m, header, right_limit, [5, 6, 3]);
+            for (idx, tab) in slots.mode_tab_rects.iter().enumerate() {
+                assert!(
+                    !tab.is_empty(),
+                    "aba {idx} sumiu na largura {width}px (actions[0]={:?})",
+                    actions[0]
+                );
+                assert!(tab.right() <= right_limit + 0.5);
+            }
+        }
+    }
 }

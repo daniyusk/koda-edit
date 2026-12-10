@@ -289,7 +289,7 @@ impl EditorCore {
     pub(crate) fn toggle_sidebar(&mut self) {
         let now_visible = self.dock.sidebar_dock_mut().toggle();
         if !now_visible
-            && (self.input.focus() == FocusTarget::Sidebar
+            && (matches!(self.input.focus(), FocusTarget::Sidebar | FocusTarget::Scm)
                 || (self.input.focus() == FocusTarget::WorkspaceSearch
                     && self.dock.workspace_search().location() == WorkspaceSearchLocation::Sidebar))
         {
@@ -298,15 +298,15 @@ impl EditorCore {
         }
     }
 
-    /// Revela (se oculta) e transfere o foco de teclado para o Explorador (`Ctrl+0`).
+    /// Revela (se oculta) e transfere o foco de teclado para o painel ativo da sidebar (`Ctrl+0`).
     pub(crate) fn focus_sidebar(&mut self) {
         self.dock.sidebar_dock_mut().set_visible(true);
         self.overlays.close_modal();
         self.input.set_mode(EditorMode::Normal);
-        let focus = if self.dock.sidebar_dock().mode == SidebarMode::Search {
-            FocusTarget::WorkspaceSearch
-        } else {
-            FocusTarget::Sidebar
+        let focus = match self.dock.sidebar_dock().mode {
+            SidebarMode::Explorer => FocusTarget::Sidebar,
+            SidebarMode::Search => FocusTarget::WorkspaceSearch,
+            SidebarMode::Git => FocusTarget::Scm,
         };
         self.input.set_focus(focus);
     }

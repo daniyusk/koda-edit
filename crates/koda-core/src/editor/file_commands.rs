@@ -7,10 +7,12 @@ use std::path::PathBuf;
 use compact_str::CompactString;
 use koda_text::TextMeasurer;
 
-use crate::effect::{CoreEffect, RuntimeEffect};
-use crate::keymap::FocusTarget;
+use crate::effect::{CoreEffect, HostEffect, RuntimeEffect};
+use crate::keymap::{EditorMode, FocusTarget};
 use crate::layout::SidebarMode;
+use crate::overlay::PickerKind;
 use crate::pending_close::{CloseScope, PendingCloseQueue};
+use crate::trust::TrustState;
 use crate::workspace::PaneItem;
 
 use super::EditorCore;
@@ -87,14 +89,67 @@ impl EditorCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         self.emit_save_session_if_writable(effects);
+        // Desarma `session_writer` imediatamente antes de fechar as abas para impedir
+        // que `apply_open_workspace_folder` emita um segundo `SaveSession` vazio.
+        self.session.session_state_mut().session_writer = false;
         self.close_all_panes_discarding(effects);
         match target {
             Some(path) => self.apply_open_workspace_folder(path, effects),
-            None => self.apply_close_folder(),
+            None => self.apply_close_folder(effects),
         }
     }
 
-    fn apply_close_folder(&mut self) {
+    /// Limpa o estado vinculado ao workspace anterior (*fail-closed* para `Restricted`,
+    /// Git/SCM, busca global e picker de branches) ao fechar ou trocar de pasta.
+    pub(crate) fn reset_workspace_context(&mut self, effects: &mut Vec<CoreEffect>) {
+        self.session.set_trust_state(TrustState::Restricted);
+        self.session.set_git_head(None);
+        self.session.git_status_mut().clear();
+        self.session.clear_git_dirty_and_debounce(effects);
+        self.dock
+            .file_tree_mut()
+            .apply_git_status(self.session.git_status());
+        let doc_ids: Vec<_> = self
+            .workspace
+            .documents()
+            .iter()
+            .map(|(id, _)| id)
+            .collect();
+        for doc_id in doc_ids {
+            if let Some(doc) = self.workspace.document_mut(doc_id) {
+                doc.set_git_hunks(None);
+                doc.clear_inline_blame();
+            }
+        }
+        self.clear_scm_panel_state();
+        let search_gen = self.dock.workspace_search_mut().reset_for_workspace();
+        effects.push(RuntimeEffect::CancelWorkspaceSearch { search_gen }.into());
+        effects.push(
+            HostEffect::ScheduleWorkspaceSearchDebounce {
+                active: false,
+                delay_ms: 0,
+            }
+            .into(),
+        );
+    }
+
+    /// Limpa o estado do painel SCM e fecha eventual seletor de branches aberto.
+    pub(crate) fn clear_scm_panel_state(&mut self) {
+        self.dock.scm_mut().reset_for_workspace();
+        if self
+            .overlays
+            .picker()
+            .is_some_and(|p| p.kind == PickerKind::GitBranches)
+        {
+            self.overlays.close_modal();
+            self.input.set_mode(EditorMode::Normal);
+            if self.input.focus() == FocusTarget::Overlay {
+                self.input.set_focus(FocusTarget::Editor);
+            }
+        }
+    }
+
+    fn apply_close_folder(&mut self, effects: &mut Vec<CoreEffect>) {
         self.session.set_workspace_root(None);
         self.session
             .session_state_mut()
@@ -103,6 +158,8 @@ impl EditorCore {
         self.session.session_state_mut().session_writer = false;
         self.session.session_state_mut().session_layout_restored = false;
         *self.dock.file_tree_mut() = crate::file_tree::FileTreeState::new();
+        self.reset_workspace_context(effects);
+        effects.push(RuntimeEffect::CloseWorkspace.into());
         self.session
             .set_status_notice(CompactString::const_new("Folder closed"));
     }

@@ -47,6 +47,10 @@ fn branch_detail(b: &ScmBranchEntry) -> CompactString {
 impl EditorCore {
     /// Abre o seletor de branches (`filters`: escolher filtro de histórico).
     pub(crate) fn open_branch_picker(&mut self, filters: bool, effects: &mut Vec<CoreEffect>) {
+        if !self.session.trust_state().is_trusted() {
+            self.report_scm_failure(&ScmFailure::Restricted);
+            return;
+        }
         self.overlays.open_picker(PickerKind::GitBranches);
         self.input.set_focus(FocusTarget::Overlay);
         self.input.set_mode(EditorMode::CommandPalette);
@@ -64,7 +68,17 @@ impl EditorCore {
             Err(e) => {
                 self.report_scm_failure(&e);
                 self.dock.scm_mut().branch_items.clear();
-                self.refilter_branch_picker();
+                if self
+                    .overlays
+                    .picker()
+                    .is_some_and(|p| p.kind == PickerKind::GitBranches)
+                {
+                    self.overlays.close_modal();
+                    self.input.set_mode(EditorMode::Normal);
+                    if self.input.focus() == FocusTarget::Overlay {
+                        self.input.set_focus(FocusTarget::Editor);
+                    }
+                }
                 return;
             }
         };
@@ -168,7 +182,7 @@ impl EditorCore {
         remote: bool,
         effects: &mut Vec<CoreEffect>,
     ) {
-        if name.is_empty() {
+        if name.is_empty() || self.session.pending_close().is_some() || self.dock.scm().busy {
             return;
         }
         self.dock.scm_mut().pending_switch = Some((name.clone(), create, remote));
@@ -179,7 +193,7 @@ impl EditorCore {
             stash: false,
         };
         let targets = self.workspace.dirty_doc_close_targets_for_quit();
-        if targets.is_empty() || self.session.pending_close().is_some() {
+        if targets.is_empty() {
             self.send_scm_request(req, effects);
             return;
         }

@@ -233,6 +233,13 @@ impl EditorCore {
 
     /// Aborta toda a fila de fechamento pendente sem fechar nenhuma aba nem sair do app.
     pub(crate) fn cancel_pending_close(&mut self) {
+        if self
+            .session
+            .pending_close()
+            .is_some_and(|q| q.scope == CloseScope::SwitchBranch)
+        {
+            self.dock.scm_mut().pending_switch = None;
+        }
         self.session.set_pending_close(None);
         if self.overlays.active_kind() == Some(crate::overlay::OverlayKind::DirtyConfirm) {
             self.overlays.close_modal();

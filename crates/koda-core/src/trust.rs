@@ -111,13 +111,14 @@ pub fn is_privileged_command_id(command_id: &str) -> bool {
         || norm.starts_with("workspace.untrust.")
         || norm.starts_with("extensions.install.")
         || norm.starts_with("plugin.install.")
+        || norm.starts_with("git.")
 }
 
 /// Verifica se uma [`Action`] altera [`TrustState`] ou invoca comando privilegiado.
 #[must_use]
 pub fn is_privileged_action(action: &Action) -> bool {
     match action {
-        Action::TrustWorkspace | Action::UntrustWorkspace => true,
+        Action::TrustWorkspace | Action::UntrustWorkspace | Action::Scm(_) => true,
         Action::Dynamic(name) => is_privileged_command_id(name),
         _ => false,
     }

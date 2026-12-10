@@ -1255,22 +1255,23 @@ impl EditorCore {
         }
         if self.input.focus() == FocusTarget::Overlay && self.overlays.has_modal() {
             self.paste_into_active_overlay(text, effects);
-        } else if self.input.focus() == FocusTarget::Sidebar
-            && self.dock.file_tree().is_filter_active()
-        {
-            if self
-                .dock
-                .file_tree_mut()
-                .filter_input_mut()
-                .insert_str(text)
+        } else if self.input.focus() == FocusTarget::Sidebar {
+            if self.dock.file_tree().is_filter_active()
+                && self
+                    .dock
+                    .file_tree_mut()
+                    .filter_input_mut()
+                    .insert_str(text)
             {
                 self.dock.file_tree_mut().rebuild_filtered_rows();
             }
-        } else if self.scm_has_focus() && self.dock.scm().input_focused {
-            self.dock.scm_mut().commit_input.insert_str(text);
+        } else if self.input.focus() == FocusTarget::Scm {
+            if self.scm_has_focus() && self.dock.scm().input_focused {
+                self.dock.scm_mut().commit_input.insert_str(text);
+            }
         } else if let FocusTarget::Terminal(term_id) = self.input.focus() {
             self.handle_paste_in_terminal(term_id, text, effects);
-        } else {
+        } else if self.input.focus() == FocusTarget::Editor {
             self.apply_edit_tx(
                 |buf, sel| {
                     Transaction::replace_selection(buf, sel, text)

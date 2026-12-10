@@ -28,7 +28,7 @@ impl EditorCore {
         };
         self.input.reset_clicks();
         self.overlays.close_modal();
-        self.input.set_focus(FocusTarget::Sidebar);
+        self.input.set_focus(FocusTarget::Scm);
         match hit {
             ScmHit::Area => self.dock.scm_mut().input_focused = false,
             ScmHit::Button(id) => {

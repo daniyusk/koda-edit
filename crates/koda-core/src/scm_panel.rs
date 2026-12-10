@@ -14,6 +14,8 @@ use crate::scm::{
 
 /// Página padrão do histórico.
 pub const SCM_HISTORY_PAGE: usize = 100;
+/// Teto máximo de commits retidos em memória no histórico paginado do painel Git.
+pub const MAX_SCM_HISTORY_COMMITS: usize = 5_000;
 
 /// Comandos do painel Git compartilhados por menus, paleta, botões e atalhos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -268,7 +270,10 @@ impl ScmPanelState {
                     .extend((0..files.len() as u32).map(ScmRow::CommitFile));
             }
         }
-        if !self.history_exhausted && !self.history.is_empty() {
+        if !self.history_exhausted
+            && !self.history.is_empty()
+            && self.history.len() < MAX_SCM_HISTORY_COMMITS
+        {
             self.rows.push(ScmRow::LoadMore);
         }
     }
@@ -310,6 +315,14 @@ impl ScmPanelState {
         self.history_error = None;
         self.history_exhausted = false;
         self.expanded_commit = None;
+    }
+
+    /// Limpa todo o estado do painel ao fechar/trocar workspace ou revogar confiança,
+    /// incrementando `history_generation` para descartar páginas em voo do workspace anterior.
+    pub fn reset_for_workspace(&mut self) {
+        let next_gen = self.history_generation.wrapping_add(1);
+        *self = Self::default();
+        self.history_generation = next_gen;
     }
 }
 

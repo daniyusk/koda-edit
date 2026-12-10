@@ -454,6 +454,13 @@ impl EditorCore {
     pub(crate) fn close_active_overlay(&mut self, effects: &mut Vec<CoreEffect>) {
         match self.overlays.active_kind() {
             Some(OverlayKind::Picker) => {
+                if self
+                    .overlays
+                    .picker()
+                    .is_some_and(|p| p.kind == PickerKind::GitBranches)
+                {
+                    self.dock.scm_mut().pending_switch = None;
+                }
                 self.overlays.close_modal();
                 self.input.set_mode(EditorMode::Normal);
                 self.input.set_focus(FocusTarget::Editor);

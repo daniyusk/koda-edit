@@ -404,6 +404,14 @@ impl WorkspaceSearchState {
         self.search_gen
     }
 
+    /// Cancela eventual busca em curso, limpa resultados e desvincula a raiz do workspace.
+    pub fn reset_for_workspace(&mut self) -> u64 {
+        let search_gen = self.cancel_search();
+        self.clear_results();
+        self.workspace_root = None;
+        search_gen
+    }
+
     /// Ingere um lote emitido pelo worker paralelo se `batch_gen == self.search_gen`.
     pub fn append_batch(
         &mut self,

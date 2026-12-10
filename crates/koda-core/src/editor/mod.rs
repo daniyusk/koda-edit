@@ -27,9 +27,11 @@ mod render_build_dialogs;
 mod render_build_explorer;
 mod render_build_menu;
 mod render_build_scm;
+mod render_build_scm_rows;
 mod render_build_search;
 mod scm_branch_picker;
 mod scm_ctrl;
+mod scm_input;
 mod scm_pointer;
 mod scratch;
 mod session_restore;
@@ -697,8 +699,10 @@ impl EditorCore {
             self.handle_sidebar_filter_ime(ime_event);
         } else if focus == FocusTarget::WorkspaceSearch {
             self.handle_workspace_search_ime(ime_event, effects);
-        } else if self.scm_has_focus() && self.dock.scm().input_focused {
-            self.handle_scm_ime(ime_event);
+        } else if focus == FocusTarget::Scm {
+            if self.scm_has_focus() && self.dock.scm().input_focused {
+                self.handle_scm_ime(ime_event);
+            }
         } else {
             self.handle_ime(ime_event, measurer, effects);
         }
@@ -1259,7 +1263,6 @@ impl EditorCore {
                 self.dock
                     .file_tree_mut()
                     .apply_git_status(self.session.git_status());
-                self.refresh_scm_panel_if_visible(effects);
             }
             InputEvent::GitHunksUpdated { doc_id, rev, index } => {
                 if let Some(doc) = self.workspace.document_mut(doc_id)
@@ -1713,6 +1716,8 @@ impl EditorCore {
                 .file_tree_mut()
                 .apply_git_status(self.session.git_status());
             self.session.clear_git_dirty_and_debounce(effects);
+            self.clear_scm_panel_state();
+            self.dock.scm_mut().status = Some(Err(crate::scm::ScmFailure::Restricted));
             let doc_ids: Vec<DocumentId> = self
                 .workspace
                 .documents()

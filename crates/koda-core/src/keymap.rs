@@ -62,6 +62,8 @@ pub enum FocusTarget {
     Editor,
     /// Barra lateral do Explorador de Arquivos virtualizado (`SidebarDock`).
     Sidebar,
+    /// Painel de controle de versão Git (*Source Control*) na barra lateral.
+    Scm,
     /// Painel de busca e substituição global no workspace (`Ctrl+Shift+F` / `Ctrl+Shift+H`).
     WorkspaceSearch,
     /// Barra de status.
@@ -109,6 +111,7 @@ impl FocusTarget {
             Self::Overlay => 4,
             Self::Terminal(_) => 5,
             Self::TerminalCopyMode(_) => 6,
+            Self::Scm => 7,
         }
     }
 }

@@ -879,7 +879,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             | Some(HitTarget::TabItem { .. })
                             | Some(HitTarget::TabClose { .. })
                             | Some(HitTarget::BottomDockTabItem { .. })
-                            | Some(HitTarget::BottomDockTabClose { .. }) => CursorIcon::Pointer,
+                            | Some(HitTarget::BottomDockTabClose { .. })
+                            | Some(HitTarget::Chrome(_))
+                            | Some(HitTarget::MenuItem(_))
+                            | Some(HitTarget::Scm(
+                                koda_core::scm_frame::ScmHit::Button(_)
+                                | koda_core::scm_frame::ScmHit::Row(_)
+                                | koda_core::scm_frame::ScmHit::RowAction(_),
+                            )) => CursorIcon::Pointer,
                             Some(HitTarget::TextArea { .. })
                             | Some(HitTarget::TerminalArea { .. })
                             | Some(HitTarget::FindInput { .. })
@@ -887,7 +894,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             | Some(HitTarget::RenameInput { .. })
                             | Some(HitTarget::FileOpPromptInput { .. })
                             | Some(HitTarget::SidebarFilterInput { .. })
-                            | Some(HitTarget::WorkspaceSearchInput { .. }) => CursorIcon::Text,
+                            | Some(HitTarget::WorkspaceSearchInput { .. })
+                            | Some(HitTarget::Scm(koda_core::scm_frame::ScmHit::Input {
+                                ..
+                            })) => CursorIcon::Text,
                             _ => CursorIcon::Default,
                         };
                         window.set_cursor(icon);
@@ -896,9 +906,19 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     let prev_hover = self.session.editor().file_tree().hovered_row();
                     let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
                     let prev_tab_hover = self.session.editor().hovered_tab();
+                    let prev_chrome_hover = self.session.editor().hovered_chrome();
+                    let prev_scm_hover = (
+                        self.session.editor().scm_panel().hovered_row,
+                        self.session.editor().scm_panel().hovered_button,
+                    );
+                    let prev_menu_sel = self.session.editor().active_menu_selected();
                     let in_tabs = matches!(
                         hit,
                         Some(HitTarget::TabItem { .. } | HitTarget::TabClose { .. })
+                    );
+                    let in_chrome_or_menu = matches!(
+                        hit,
+                        Some(HitTarget::Chrome(_) | HitTarget::MenuItem(_) | HitTarget::Scm(_))
                     );
                     let in_sidebar = self
                         .session
@@ -916,9 +936,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     if in_sidebar
                         || in_bottom_dock
                         || in_tabs
+                        || in_chrome_or_menu
                         || prev_hover.is_some()
                         || prev_ws_hover.is_some()
                         || prev_tab_hover.is_some()
+                        || prev_chrome_hover.is_some()
+                        || prev_scm_hover.0.is_some()
+                        || prev_scm_hover.1.is_some()
+                        || prev_menu_sel.is_some()
                         || (in_terminal && self.modifiers.contains(Modifiers::CTRL))
                     {
                         self.session.dispatch(
@@ -928,8 +953,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             },
                             HostDirtyHint::empty(),
                         );
-                        if self.session.editor().file_tree().hovered_row() != prev_hover
-                            || self.session.editor().hovered_tab() != prev_tab_hover
+                        let ed = self.session.editor();
+                        let scm_hover_now =
+                            (ed.scm_panel().hovered_row, ed.scm_panel().hovered_button);
+                        if ed.file_tree().hovered_row() != prev_hover
+                            || ed.workspace_search().hovered_row() != prev_ws_hover
+                            || ed.hovered_tab() != prev_tab_hover
+                            || ed.hovered_chrome() != prev_chrome_hover
+                            || scm_hover_now != prev_scm_hover
+                            || ed.active_menu_selected() != prev_menu_sel
                         {
                             self.session.host_mut().dirty |= DirtyFlags::CONTENT;
                         }

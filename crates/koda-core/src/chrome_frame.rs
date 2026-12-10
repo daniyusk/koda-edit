@@ -93,6 +93,8 @@ pub struct MenuItemFrame {
     pub selected: bool,
     /// Linha separadora.
     pub is_separator: bool,
+    /// Ícone à esquerda do rótulo.
+    pub icon: Option<crate::chrome_ids::ChromeIcon>,
 }
 
 /// Menu suspenso ou de contexto.
@@ -106,6 +108,8 @@ pub struct MenuOverlayFrame {
     pub items: Vec<MenuItemFrame>,
     /// `x` inicial dos rótulos.
     pub label_x: f32,
+    /// Centro horizontal da coluna de ícones (`label_x` já a contorna).
+    pub icon_cx: f32,
     /// Borda direita dos atalhos.
     pub shortcut_right: f32,
     /// Fundo do painel.

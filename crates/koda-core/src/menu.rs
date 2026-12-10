@@ -170,7 +170,55 @@ pub const EXPLORER_CONTEXT_MENU: &[MenuEntrySpec] = &[
     item("Collapse Folders", "explorer.collapse_all"),
 ];
 
-/// Entrada de menu resolvida no momento da abertura (rótulo do atalho e habilitação).
+/// Ícone exibido à esquerda de uma entrada de menu, conforme o comando.
+#[must_use]
+pub fn menu_icon(command: &str) -> Option<crate::chrome_ids::ChromeIcon> {
+    use crate::chrome_ids::ChromeIcon as I;
+    Some(match command {
+        "file.new_tab" | "file.open" => I::File,
+        "file.new_file" | "explorer.new_file" => I::NewFile,
+        "explorer.new_folder" => I::NewFolder,
+        "file.open_folder" => I::FolderOpen,
+        "workspace.open_recent" => I::Recent,
+        "file.save" | "file.save_as" => I::Save,
+        "file.save_all" => I::SaveAll,
+        "file.close_tab" => I::CloseEditor,
+        "file.close_folder" => I::FolderClose,
+        "app.quit" => I::Exit,
+        "edit.undo" => I::Undo,
+        "edit.redo" => I::Redo,
+        "edit.cut" => I::Cut,
+        "edit.copy" => I::Copy,
+        "edit.paste" => I::Paste,
+        "edit.find" | "search.workspace_find" | "file.quick_open" => I::Search,
+        "edit.replace" | "search.workspace_replace" => I::Replace,
+        "edit.select_all" => I::SelectAll,
+        "editor.format" | "explorer.rename" => I::Format,
+        "view.command_palette" => I::CommandPalette,
+        "view.explorer" => I::Files,
+        "git.show_panel" => I::SourceControl,
+        "git.switch_branch" => I::Branch,
+        "git.history" | "git.file_history" => I::History,
+        "git.stage_all" => I::Plus,
+        "git.unstage_all" => I::Minus,
+        "git.commit" => I::Check,
+        "git.refresh" | "explorer.refresh" => I::Refresh,
+        "git.next_hunk" => I::ArrowDown,
+        "git.prev_hunk" => I::ArrowUp,
+        "git.revert_hunk" => I::Revert,
+        "git.toggle_inline_blame" => I::Blame,
+        "view.split_vertical" => I::SplitRight,
+        "view.split_horizontal" => I::SplitDown,
+        "terminal.toggle" => I::Terminal,
+        "view.toggle_sidebar" => I::PanelLeft,
+        "view.toggle_word_wrap" => I::WordWrap,
+        "explorer.delete_trash" => I::Close,
+        "explorer.collapse_all" => I::CollapseAll,
+        _ => return None,
+    })
+}
+
+/// Entrada resolvida no momento da abertura (rótulo do atalho e habilitação).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItemState {
     /// Rótulo exibido.

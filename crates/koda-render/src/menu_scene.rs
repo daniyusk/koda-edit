@@ -328,6 +328,24 @@ impl SceneBuilder {
                 subpixel_lcd,
                 false,
             );
+            if let Some(icon) = it.icon
+                && chrome.icon_size > 0.0
+            {
+                self.emit_icon(
+                    text,
+                    IconId::for_chrome(icon),
+                    menu.icon_cx,
+                    r.y + r.height * 0.5,
+                    chrome.icon_size,
+                    if it.enabled {
+                        menu.dim_fg
+                    } else {
+                        menu.disabled_fg
+                    },
+                    r,
+                    false,
+                );
+            }
             let by = compute_baseline_y(r.y, r.height, m.ascent, m.descent);
             self.emit_text_fit(
                 text,

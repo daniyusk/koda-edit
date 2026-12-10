@@ -49,6 +49,46 @@ pub enum ChromeIcon {
     Close,
     /// Recentes (relógio).
     Recent,
+    /// Salvar (disquete).
+    Save,
+    /// Salvar todos.
+    SaveAll,
+    /// Desfazer.
+    Undo,
+    /// Refazer.
+    Redo,
+    /// Recortar (tesoura).
+    Cut,
+    /// Copiar.
+    Copy,
+    /// Colar (prancheta).
+    Paste,
+    /// Substituir.
+    Replace,
+    /// Selecionar tudo.
+    SelectAll,
+    /// Formatar documento.
+    Format,
+    /// Paleta de comandos.
+    CommandPalette,
+    /// Dividir editor abaixo.
+    SplitDown,
+    /// Quebra de linha.
+    WordWrap,
+    /// Sair do aplicativo.
+    Exit,
+    /// Fechar editor.
+    CloseEditor,
+    /// Próxima alteração.
+    ArrowDown,
+    /// Alteração anterior.
+    ArrowUp,
+    /// Reverter alteração.
+    Revert,
+    /// Blame em linha (autor).
+    Blame,
+    /// Fechar pasta.
+    FolderClose,
 }
 
 /// Ações oferecidas pela tela inicial (sessão vazia).

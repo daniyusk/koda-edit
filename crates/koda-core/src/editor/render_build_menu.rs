@@ -274,6 +274,11 @@ impl EditorCore {
             (Some(_), None) => (viewport.x, viewport.y),
             (None, _) => menu.anchor,
         };
+        let icon_slot = if metrics.icon_size > 0.0 {
+            metrics.icon_size + metrics.sidebar_icon_gap
+        } else {
+            0.0
+        };
         let mut max_label = 0.0f32;
         let mut max_shortcut = 0.0f32;
         let mut seps = 0usize;
@@ -282,7 +287,7 @@ impl EditorCore {
                 seps += 1;
                 continue;
             }
-            max_label = max_label.max(measurer.fit_prefix(it.label, 0.0, f32::MAX).1);
+            max_label = max_label.max(measurer.fit_prefix(it.label, 0.0, f32::MAX).1 + icon_slot);
             max_shortcut = max_shortcut.max(measurer.fit_prefix(&it.shortcut, 0.0, f32::MAX).1);
         }
         let geom = compute_menu_geometry(
@@ -309,6 +314,7 @@ impl EditorCore {
                 enabled: it.enabled,
                 selected: menu.selected == Some(i),
                 is_separator: it.is_separator(),
+                icon: crate::menu::menu_icon(it.command),
             });
             y += h;
         }
@@ -333,7 +339,8 @@ impl EditorCore {
             bounds: geom.bounds,
             menu: menu_id,
             items,
-            label_x: geom.label_x,
+            label_x: geom.label_x + icon_slot,
+            icon_cx: geom.label_x + metrics.icon_size * 0.5,
             shortcut_right: geom.shortcut_right,
             bg: theme.bg_or_fg(ThemeRole::OverlayBg),
             border_color: theme.style(ThemeRole::OverlayBorder).fg,

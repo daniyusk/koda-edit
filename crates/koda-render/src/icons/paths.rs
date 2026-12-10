@@ -249,3 +249,111 @@ pub(crate) const BRAND: &[Layer] = &[
         0x6DB53C,
     ),
 ];
+
+// --- Ícones de menu (mesma grade 16×16, traço único) ---
+
+/// Disquete.
+pub(crate) const SAVE: &[Layer] = &[
+    s(
+        "M3.25 2.25 H10.75 L13.75 5.25 V12.75 A1 1 0 0 1 12.75 13.75 H3.25 A1 1 0 0 1 2.25 12.75 V3.25 A1 1 0 0 1 3.25 2.25 Z",
+    ),
+    s("M5.25 2.5 V5.75 H10 V2.5"),
+    s("M4.75 13.5 V9.25 H11.25 V13.5"),
+];
+/// Dois disquetes empilhados.
+pub(crate) const SAVE_ALL: &[Layer] = &[
+    s(
+        "M5.25 1.75 H11 L14.25 5 V10.25 A1 1 0 0 1 13.25 11.25 H5.25 A1 1 0 0 1 4.25 10.25 V2.75 A1 1 0 0 1 5.25 1.75 Z",
+    ),
+    s("M6.75 2 V4.5 H10.5 V2"),
+    s("M1.75 5 V13.25 A1 1 0 0 0 2.75 14.25 H10.5"),
+];
+/// Seta curva para a esquerda.
+pub(crate) const UNDO: &[Layer] = &[
+    s("M3.25 6.5 H10 A3.5 3.5 0 0 1 10 13.5 H6"),
+    s("M6 3.5 L3 6.5 L6 9.5"),
+];
+/// Seta curva para a direita.
+pub(crate) const REDO: &[Layer] = &[
+    s("M12.75 6.5 H6 A3.5 3.5 0 0 0 6 13.5 H10"),
+    s("M10 3.5 L13 6.5 L10 9.5"),
+];
+/// Tesoura.
+pub(crate) const CUT: &[Layer] = &[
+    s("M2.5 11.75 A2 2 0 1 0 6.5 11.75 A2 2 0 1 0 2.5 11.75 Z"),
+    s("M9.5 11.75 A2 2 0 1 0 13.5 11.75 A2 2 0 1 0 9.5 11.75 Z"),
+    s("M5.9 10.3 L11.5 2.25 M10.1 10.3 L4.5 2.25"),
+];
+/// Duas folhas sobrepostas.
+pub(crate) const COPY: &[Layer] = &[
+    s(
+        "M6.25 5.25 H12.75 A1 1 0 0 1 13.75 6.25 V12.75 A1 1 0 0 1 12.75 13.75 H6.25 A1 1 0 0 1 5.25 12.75 V6.25 A1 1 0 0 1 6.25 5.25 Z",
+    ),
+    s(
+        "M10.75 2.75 V3.25 M10.75 2.75 A0.5 0.5 0 0 0 10.25 2.25 H3.25 A1 1 0 0 0 2.25 3.25 V10.25 A0.5 0.5 0 0 0 2.75 10.75",
+    ),
+];
+/// Prancheta.
+pub(crate) const PASTE: &[Layer] = &[
+    s(
+        "M5.25 3.25 H3.75 A1 1 0 0 0 2.75 4.25 V13.25 A1 1 0 0 0 3.75 14.25 H12.25 A1 1 0 0 0 13.25 13.25 V4.25 A1 1 0 0 0 12.25 3.25 H10.75",
+    ),
+    s(
+        "M6 1.75 H10 A0.75 0.75 0 0 1 10.75 2.5 V4 A0.75 0.75 0 0 1 10 4.75 H6 A0.75 0.75 0 0 1 5.25 4 V2.5 A0.75 0.75 0 0 1 6 1.75 Z",
+    ),
+];
+/// Duas setas opostas (substituir).
+pub(crate) const REPLACE: &[Layer] = &[
+    s("M2.75 5.25 H12.5 M10 2.75 L12.5 5.25 L10 7.75"),
+    s("M13.25 10.75 H3.5 M6 8.25 L3.5 10.75 L6 13.25"),
+];
+/// Moldura tracejada (selecionar tudo).
+pub(crate) const SELECT_ALL: &[Layer] = &[
+    s(
+        "M2.25 4.5 V2.25 H4.5 M7 2.25 H9 M11.5 2.25 H13.75 V4.5 M13.75 7 V9 M13.75 11.5 V13.75 H11.5 M9 13.75 H7 M4.5 13.75 H2.25 V11.5 M2.25 9 V7",
+    ),
+    s("M5.5 6 H10.5 M5.5 8 H10.5 M5.5 10 H8.5"),
+];
+/// Linhas alinhadas (formatar).
+pub(crate) const FORMAT: &[Layer] = &[s(
+    "M2.5 3.5 H13.5 M5 6.5 H13.5 M5 9.5 H13.5 M2.5 12.5 H13.5",
+)];
+/// Paleta de comandos (moldura com `>`).
+pub(crate) const COMMAND_PALETTE: &[Layer] = &[
+    s(FRAME),
+    s("M4.75 5.25 H11.25"),
+    s("M5.25 8.25 L7 9.75 L5.25 11.25"),
+];
+/// Editor dividido abaixo.
+pub(crate) const SPLIT_DOWN: &[Layer] = &[s(FRAME), s("M2.25 8 H13.75")];
+/// Quebra de linha.
+pub(crate) const WORD_WRAP: &[Layer] = &[
+    s("M2.5 3.5 H13.5 M2.5 12.5 H6"),
+    s("M2.5 8 H11.25 A2.25 2.25 0 0 1 11.25 12.5 H8.75"),
+    s("M10.25 11 L8.75 12.5 L10.25 14"),
+];
+/// Sair (porta com seta).
+pub(crate) const EXIT: &[Layer] = &[
+    s("M9.25 2.25 H3.25 A1 1 0 0 0 2.25 3.25 V12.75 A1 1 0 0 0 3.25 13.75 H9.25"),
+    s("M6.25 8 H14 M11.25 5.25 L14 8 L11.25 10.75"),
+];
+/// Folha com `×`.
+pub(crate) const CLOSE_EDITOR: &[Layer] = &[s(FRAME), s("M6 6 L10 10 M10 6 L6 10")];
+/// Pasta com `×`.
+pub(crate) const FOLDER_CLOSE: &[Layer] = &[
+    s(
+        "M8 13 H2.75 A1 1 0 0 1 1.75 12 V3.75 A1 1 0 0 1 2.75 2.75 H6 L7.5 4.25 H13.25 A1 1 0 0 1 14.25 5.25 V8",
+    ),
+    s("M10.5 10 L14 13.5 M14 10 L10.5 13.5"),
+];
+/// Seta para baixo.
+pub(crate) const ARROW_DOWN: &[Layer] = &[s("M8 2.75 V13 M3.75 8.75 L8 13 L12.25 8.75")];
+/// Seta para cima.
+pub(crate) const ARROW_UP: &[Layer] = &[s("M8 13.25 V3 M3.75 7.25 L8 3 L12.25 7.25")];
+/// Reverter (seta circular anti-horária).
+pub(crate) const REVERT: &[Layer] = &[s("M3.1 6 A5.25 5.25 0 1 1 2.75 8.5"), s("M2.75 2.75 V6 H6")];
+/// Pessoa (autor / blame).
+pub(crate) const BLAME: &[Layer] = &[
+    s("M5.5 5 A2.5 2.5 0 1 0 10.5 5 A2.5 2.5 0 1 0 5.5 5 Z"),
+    s("M2.75 14 A5.25 4.5 0 0 1 13.25 14"),
+];

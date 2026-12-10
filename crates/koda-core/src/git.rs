@@ -462,12 +462,12 @@ pub enum GitHeadInfo {
 }
 
 impl GitHeadInfo {
-    /// Rótulo compacto para a barra de status (ex.: `"git:main"` ou `"git:a1b2c3d"`).
+    /// Rótulo compacto para a barra de status (ex.: `"git:main"` ou `"git:detached@a1b2c3d"`).
     #[must_use]
     pub fn status_label(&self) -> CompactString {
         match self {
             Self::Branch(b) => compact_str::format_compact!("git:{b}"),
-            Self::Detached(sha) => compact_str::format_compact!("git:{sha}"),
+            Self::Detached(sha) => compact_str::format_compact!("git:detached@{sha}"),
         }
     }
 }

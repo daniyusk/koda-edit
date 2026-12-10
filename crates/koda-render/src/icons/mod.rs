@@ -104,6 +104,46 @@ pub enum IconId {
     Check,
     /// Histórico / recentes.
     History,
+    /// Salvar (disquete).
+    Save,
+    /// Salvar todos.
+    SaveAll,
+    /// Desfazer.
+    Undo,
+    /// Refazer.
+    Redo,
+    /// Recortar (tesoura).
+    Cut,
+    /// Copiar.
+    Copy,
+    /// Colar (prancheta).
+    Paste,
+    /// Substituir.
+    Replace,
+    /// Selecionar tudo.
+    SelectAll,
+    /// Formatar documento.
+    Format,
+    /// Paleta de comandos.
+    CommandPalette,
+    /// Dividir editor abaixo.
+    SplitDown,
+    /// Quebra de linha.
+    WordWrap,
+    /// Sair do aplicativo.
+    Exit,
+    /// Fechar editor.
+    CloseEditor,
+    /// Próxima alteração.
+    ArrowDown,
+    /// Alteração anterior.
+    ArrowUp,
+    /// Reverter alteração.
+    Revert,
+    /// Blame em linha (autor).
+    Blame,
+    /// Fechar pasta.
+    FolderClose,
 }
 
 impl IconId {
@@ -130,6 +170,26 @@ impl IconId {
             C::Minus => Self::Minus,
             C::Check => Self::Check,
             C::Close => Self::Close,
+            C::Save => Self::Save,
+            C::SaveAll => Self::SaveAll,
+            C::Undo => Self::Undo,
+            C::Redo => Self::Redo,
+            C::Cut => Self::Cut,
+            C::Copy => Self::Copy,
+            C::Paste => Self::Paste,
+            C::Replace => Self::Replace,
+            C::SelectAll => Self::SelectAll,
+            C::Format => Self::Format,
+            C::CommandPalette => Self::CommandPalette,
+            C::SplitDown => Self::SplitDown,
+            C::WordWrap => Self::WordWrap,
+            C::Exit => Self::Exit,
+            C::CloseEditor => Self::CloseEditor,
+            C::ArrowDown => Self::ArrowDown,
+            C::ArrowUp => Self::ArrowUp,
+            C::Revert => Self::Revert,
+            C::Blame => Self::Blame,
+            C::FolderClose => Self::FolderClose,
         }
     }
 
@@ -208,6 +268,26 @@ impl IconId {
             Self::Minus => paths::MINUS,
             Self::Check => paths::CHECK,
             Self::History => paths::HISTORY,
+            Self::Save => paths::SAVE,
+            Self::SaveAll => paths::SAVE_ALL,
+            Self::Undo => paths::UNDO,
+            Self::Redo => paths::REDO,
+            Self::Cut => paths::CUT,
+            Self::Copy => paths::COPY,
+            Self::Paste => paths::PASTE,
+            Self::Replace => paths::REPLACE,
+            Self::SelectAll => paths::SELECT_ALL,
+            Self::Format => paths::FORMAT,
+            Self::CommandPalette => paths::COMMAND_PALETTE,
+            Self::SplitDown => paths::SPLIT_DOWN,
+            Self::WordWrap => paths::WORD_WRAP,
+            Self::Exit => paths::EXIT,
+            Self::CloseEditor => paths::CLOSE_EDITOR,
+            Self::ArrowDown => paths::ARROW_DOWN,
+            Self::ArrowUp => paths::ARROW_UP,
+            Self::Revert => paths::REVERT,
+            Self::Blame => paths::BLAME,
+            Self::FolderClose => paths::FOLDER_CLOSE,
         }
     }
 }

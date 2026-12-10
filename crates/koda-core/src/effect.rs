@@ -791,6 +791,9 @@ pub enum RuntimeEffect {
         /// Indica se o `SidebarDock` deve permanecer/ficar visível.
         open_sidebar: bool,
     },
+    /// Encerra watchers, estado Git/SCM, índice de arquivos, servidores LSP e confiança
+    /// associados ao workspace fechado (`File > Close Folder`).
+    CloseWorkspace,
     /// Solicita ao worker de spill transbordar payloads frios de uma revisão do
     /// `History` para o `BackingStore` AEAD em frames de 64 KiB.
     SpillHistoryRevision {

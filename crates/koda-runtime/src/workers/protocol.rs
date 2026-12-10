@@ -125,6 +125,8 @@ pub enum WorkerJob {
         /// Diretório raiz do workspace.
         root: PathBuf,
     },
+    /// Limpa o workspace fechado nos workers (watchers, Git/SCM, File Tree, Picker e LSP).
+    ClearWorkspaceRoot,
     /// Solicita filtragem fuzzy em 2 estágios (`frizbee`) para Command Palette / Quick Open.
     FilterPicker {
         /// Geração da consulta.

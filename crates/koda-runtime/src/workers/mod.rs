@@ -191,6 +191,34 @@ impl WorkerHub {
                     }
                 }
             }
+            WorkerJob::ClearWorkspaceRoot => {
+                if let Some(ref tx) = self.watch_tx {
+                    let _ = tx.send(WatcherCmd::ClearWorkspace);
+                }
+                #[cfg(feature = "lsp")]
+                if let Ok(mut lsp) = self.lsp_slot.lock() {
+                    lsp.pending_root = None;
+                    lsp.pending_trust = None;
+                    if let Some(ref tx) = lsp.slot.tx {
+                        let _ = tx.send(LspJob::ClearWorkspace);
+                    }
+                }
+                #[cfg(feature = "git")]
+                if let Ok(mut git) = self.git_slot.lock() {
+                    git.pending_root = None;
+                    git.pending_trust = GitTrust::Restricted;
+                    if let Some(ref tx) = git.slot.tx {
+                        let _ = tx.send(GitJob::ClearWorkspace);
+                    }
+                }
+                if let Ok(mut picker) = self.picker_slot.lock() {
+                    picker.pending_root = None;
+                    if let Some(ref tx) = picker.slot.tx {
+                        let _ = tx.send(PickerJob::ClearWorkspaceRoot);
+                    }
+                }
+                self.send_file_tree_if_spawned(FileTreeJob::ClearRoot);
+            }
             WorkerJob::FilterPicker {
                 generation,
                 kind,
@@ -1020,7 +1048,10 @@ fn unavailable_scm_response(req: koda_core::ScmRequest) -> koda_core::ScmRespons
             path,
             result: Err(fail()),
         },
-        ScmRequest::Log { skip, .. } => ScmResponse::Log {
+        ScmRequest::Log {
+            generation, skip, ..
+        } => ScmResponse::Log {
+            generation,
             skip,
             result: Err(fail()),
             exhausted: true,

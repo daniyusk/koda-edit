@@ -34,6 +34,8 @@ const MAX_INDEXED_FILES: usize = 250_000;
 pub enum PickerJob {
     /// Define/atualiza a raiz do workspace para indexação sob demanda.
     SetWorkspaceRoot(PathBuf),
+    /// Limpa a raiz e o índice de arquivos quando a pasta do workspace é fechada.
+    ClearWorkspaceRoot,
     /// Atualiza comandos adicionais registrados declarativamente por extensões na Command Palette.
     SetExtraCommands(Vec<PickerItem>),
     /// Executa filtragem fuzzy em 2 estágios para `CommandPalette` ou `QuickOpen`.
@@ -151,6 +153,17 @@ pub fn run_picker_worker(
                 cancel_walk.store(true, Ordering::Relaxed);
                 if let Ok(mut idx) = index.lock() {
                     idx.root = Some(root);
+                    idx.files.clear();
+                    idx.folded_haystacks.clear();
+                    idx.indexing = false;
+                    idx.started = false;
+                }
+            }
+            PickerJob::ClearWorkspaceRoot => {
+                cancel_walk.store(true, Ordering::Relaxed);
+                last_quick_open = None;
+                if let Ok(mut idx) = index.lock() {
+                    idx.root = None;
                     idx.files.clear();
                     idx.folded_haystacks.clear();
                     idx.indexing = false;

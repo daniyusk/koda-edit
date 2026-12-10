@@ -54,6 +54,7 @@ use crate::workers::WorkerEvent;
 #[derive(Debug)]
 pub(super) enum LspJob {
     SetWorkspaceRoot(PathBuf),
+    ClearWorkspace,
     SetWorkspaceTrust {
         workspace_root: PathBuf,
         trusted: bool,
@@ -278,6 +279,25 @@ impl LspBridge {
         match job {
             LspJob::SetWorkspaceRoot(root) => {
                 self.fallback_workspace_root = root;
+            }
+            LspJob::ClearWorkspace => {
+                if !self.fallback_workspace_root.as_os_str().is_empty() {
+                    let canonical = canonicalize_best_effort(&self.fallback_workspace_root);
+                    let _ = self.supervisor.set_workspace_trust(
+                        WorkspaceRoot::new(canonical),
+                        WorkspaceTrust::Untrusted,
+                    );
+                    self.fallback_workspace_root.clear();
+                }
+                let keys: Vec<ServerKey> = self.servers.keys().cloned().collect();
+                for key in keys {
+                    let _ = self.supervisor.shutdown_server(key);
+                }
+                self.servers.clear();
+                self.docs.clear();
+                self.uri_to_doc.clear();
+                self.in_flight.clear();
+                self.req_by_gen.clear();
             }
             LspJob::SetWorkspaceTrust {
                 workspace_root,

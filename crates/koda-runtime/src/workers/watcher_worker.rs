@@ -54,6 +54,7 @@ pub(super) enum WatcherCmd {
     WatchWorkspaceTrust {
         workspace_root: PathBuf,
     },
+    ClearWorkspace,
     SetTreeRoot {
         root: PathBuf,
     },
@@ -220,6 +221,9 @@ fn handle_watcher_cmd(state: &mut WatcherState<'_>, cmd: WatcherCmd) {
         }
         WatcherCmd::WatchWorkspaceTrust { workspace_root } => {
             let norm_ws = normalize_dir(&workspace_root);
+            if state.trust_ws_root.as_ref() != Some(&norm_ws) {
+                clear_trust_watch(state);
+            }
             state.non_tree_watched_dirs.insert(norm_ws.clone());
             register_watch_dir(
                 &mut state.watcher,
@@ -235,6 +239,22 @@ fn handle_watcher_cmd(state: &mut WatcherState<'_>, cmd: WatcherCmd) {
                 let _ = w.watch(&koda_dir, RecursiveMode::Recursive);
             }
             state.trust_ws_root = Some(norm_ws);
+        }
+        WatcherCmd::ClearWorkspace => {
+            clear_tree_watches(
+                &mut state.watcher,
+                &mut state.tree_only_watched,
+                &mut state.watched_dirs,
+                &state.non_tree_watched_dirs,
+            );
+            clear_trust_watch(state);
+            state.tree_root = None;
+            state.expanded_tree_dirs.clear();
+            state.pending_tree_dirs.clear();
+            state.pending_tree_rescan = None;
+            state.pending_gitignore_rebuild = false;
+            state.pending_git_status_refresh = None;
+            state.pending_trust_recheck = None;
         }
         WatcherCmd::SetTreeRoot { root } => {
             let norm_root = normalize_dir(&root);
@@ -447,6 +467,30 @@ fn flush_pending_debounces(state: &mut WatcherState<'_>, now: Instant) {
             let head = read_passive_git_head(root);
             let _ = state.event_tx.send(WorkerEvent::GitHeadUpdated { head });
             state.wake.wake();
+        }
+    }
+}
+
+fn clear_trust_watch(state: &mut WatcherState<'_>) {
+    let Some(old_ws) = state.trust_ws_root.take() else {
+        return;
+    };
+    let old_koda = old_ws.join(".koda");
+    if let Some(w) = state.watcher.as_mut() {
+        let _ = w.unwatch(&old_koda);
+    }
+    let used_by_doc = state.doc_targets.keys().any(|(dir, _)| *dir == old_ws);
+    let used_by_cfg = state
+        .config_target
+        .as_ref()
+        .is_some_and(|((dir, _), _)| *dir == old_ws);
+    if !used_by_doc && !used_by_cfg {
+        state.non_tree_watched_dirs.remove(&old_ws);
+        if !state.tree_only_watched.contains(&old_ws) {
+            state.watched_dirs.remove(&old_ws);
+            if let Some(w) = state.watcher.as_mut() {
+                let _ = w.unwatch(&old_ws);
+            }
         }
     }
 }

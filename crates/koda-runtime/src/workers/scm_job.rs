@@ -201,8 +201,16 @@ fn status(
     repo: &RepoLocation,
     trust: GitTrust,
 ) -> Result<ScmStatusSnapshot, ScmFailure> {
-    let s = backend.scm_status(repo, trust).map_err(failure)?;
-    Ok(ScmStatusSnapshot {
+    let s = backend.scm_status(repo, trust).map_err(scm_failure)?;
+    Ok(scm_status_to_snapshot(repo, s))
+}
+
+/// Converte [`koda_git::scm::ScmStatus`] para o snapshot entregue a `koda-core`.
+pub(crate) fn scm_status_to_snapshot(
+    repo: &RepoLocation,
+    s: koda_git::scm::ScmStatus,
+) -> ScmStatusSnapshot {
+    ScmStatusSnapshot {
         repo_root: repo.worktree_root.clone(),
         head: s.head.as_ref().map(convert_head),
         has_commits: s.head_oid.is_some(),
@@ -224,7 +232,7 @@ fn status(
                 },
             })
             .collect(),
-    })
+    }
 }
 
 fn convert_head(head: &GitHeadInfo) -> CoreGitHeadInfo {
@@ -277,6 +285,11 @@ fn repo_relative(repo: &RepoLocation, path: &str) -> String {
         || path.replace('\\', "/"),
         |r| r.to_string_lossy().replace('\\', "/"),
     )
+}
+
+/// Resume um [`GitError`] em falha exibível.
+pub(crate) fn scm_failure(err: GitError) -> ScmFailure {
+    failure(err)
 }
 
 /// Resume um [`GitError`] em falha exibível.

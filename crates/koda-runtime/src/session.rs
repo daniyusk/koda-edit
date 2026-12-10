@@ -693,12 +693,20 @@ impl<H: UiHost> SessionDriver<H> {
             RuntimeEffect::CloseSyntax { doc_id } => {
                 self.workers.submit(WorkerJob::CloseSyntax { doc_id });
             }
-            RuntimeEffect::TrustWorkspace => self.workers.submit(WorkerJob::TrustWorkspace {
-                workspace_root: self.workspace_root.clone(),
-            }),
-            RuntimeEffect::UntrustWorkspace => self.workers.submit(WorkerJob::UntrustWorkspace {
-                workspace_root: self.workspace_root.clone(),
-            }),
+            RuntimeEffect::TrustWorkspace => {
+                if !self.workspace_root.as_os_str().is_empty() {
+                    self.workers.submit(WorkerJob::TrustWorkspace {
+                        workspace_root: self.workspace_root.clone(),
+                    });
+                }
+            }
+            RuntimeEffect::UntrustWorkspace => {
+                if !self.workspace_root.as_os_str().is_empty() {
+                    self.workers.submit(WorkerJob::UntrustWorkspace {
+                        workspace_root: self.workspace_root.clone(),
+                    });
+                }
+            }
             RuntimeEffect::FormatBuffer {
                 doc_id,
                 expected_rev,
@@ -795,14 +803,33 @@ impl<H: UiHost> SessionDriver<H> {
             }
             RuntimeEffect::SyncExplorerCwd { path, open_sidebar } => {
                 let norm_path = std::fs::canonicalize(&path).unwrap_or(path);
+                let changed = self.workspace_root.as_os_str().is_empty()
+                    || crate::session_store::normalize_workspace_key(&norm_path)
+                        != crate::session_store::normalize_workspace_key(&self.workspace_root);
                 self.workspace_root = norm_path.clone();
+                if changed {
+                    self.workspace_trust = WorkspaceTrustState::Restricted;
+                    self.workers
+                        .submit(WorkerJob::GitSetTrust { trusted: false });
+                }
                 self.workers.submit(WorkerJob::SetWorkspaceRoot {
                     root: norm_path.clone(),
                 });
+                if changed {
+                    self.workers.submit(WorkerJob::EvaluateWorkspaceTrust {
+                        workspace_root: norm_path.clone(),
+                    });
+                }
                 self.workers.submit(WorkerJob::FileTreeSetRoot {
                     root: norm_path,
                     open_sidebar,
                 });
+            }
+            RuntimeEffect::CloseWorkspace => {
+                self.session_lock_guard = None;
+                self.workspace_trust = WorkspaceTrustState::Restricted;
+                self.workspace_root.clear();
+                self.workers.submit(WorkerJob::ClearWorkspaceRoot);
             }
             RuntimeEffect::LoadSession { workspace_root } => {
                 self.session_lock_guard = None;
@@ -820,7 +847,9 @@ impl<H: UiHost> SessionDriver<H> {
                 persist_search_history,
             } => {
                 let store = self.active_session_store();
-                if store.is_enabled() && self.editor.is_session_writer() {
+                if store.is_enabled()
+                    && (self.session_lock_guard.is_some() || self.editor.is_session_writer())
+                {
                     self.workers.submit(WorkerJob::SaveSession {
                         store,
                         workspace_root,
@@ -874,7 +903,7 @@ impl<H: UiHost> SessionDriver<H> {
                 }
             }
             RuntimeEffect::StartWorkspaceSearch(mut req) => {
-                if req.workspace_root.is_none() {
+                if req.workspace_root.is_none() && !self.workspace_root.as_os_str().is_empty() {
                     req.workspace_root = Some(self.workspace_root.clone());
                 }
                 self.workers.submit(WorkerJob::StartWorkspaceSearch(req));
@@ -888,7 +917,10 @@ impl<H: UiHost> SessionDriver<H> {
                 max_scrollback_bytes,
             } => {
                 // Sem File Tree carregado, o shell abre na raiz do workspace (nunca no CWD do processo).
-                let cwd = cwd.or_else(|| Some(self.workspace_root.clone()));
+                let cwd = cwd.or_else(|| {
+                    (!self.workspace_root.as_os_str().is_empty())
+                        .then(|| self.workspace_root.clone())
+                });
                 self.workers.submit(WorkerJob::TermSpawn {
                     term_id,
                     cols,
@@ -1221,6 +1253,12 @@ impl<H: UiHost> SessionDriver<H> {
         trust_state: TrustState,
         catalog: DeclarativeCatalog,
     ) {
+        if self.workspace_root.as_os_str().is_empty()
+            || crate::session_store::normalize_workspace_key(&workspace_root)
+                != crate::session_store::normalize_workspace_key(&self.workspace_root)
+        {
+            return;
+        }
         let (next_trust, effects) = apply_trust_and_catalog(
             &mut self.editor,
             self.host.measurer(),
@@ -1636,6 +1674,7 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         | RuntimeEffect::OpenExternalUrl { .. }
         | RuntimeEffect::OpenFileAt { .. }
         | RuntimeEffect::SyncExplorerCwd { .. }
+        | RuntimeEffect::CloseWorkspace
         | RuntimeEffect::LoadSession { .. }
         | RuntimeEffect::SaveSession { .. }
         | RuntimeEffect::RecordRecentWorkspace { .. }

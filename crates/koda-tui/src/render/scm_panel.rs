@@ -9,6 +9,31 @@ use super::cell_grid::{CellFlags, CellGrid, PackedColor};
 use super::color::blend_over;
 use super::projector::{FrameProjector, ProjectionOutput, coord_round, rect_bounds};
 
+/// Quebra `text` em até duas linhas respeitando a largura em colunas de exibição
+/// (clusters de grafema, nunca índices de bytes UTF-8), preferindo quebrar em espaço.
+pub(crate) fn split_notice_two_lines(text: &str, max_cols: usize) -> (&str, &str) {
+    if max_cols == 0 || text.is_empty() {
+        return ("", "");
+    }
+    let mut cols = 0usize;
+    let mut byte_pos = 0usize;
+    let mut last_space_byte: Option<usize> = None;
+    for g in koda_text::grapheme_clusters(text) {
+        let w = usize::from(koda_text::terminal_grapheme_width(g));
+        if cols + w > max_cols {
+            let split = last_space_byte.unwrap_or(byte_pos);
+            let (first, rest) = text.split_at(split);
+            return (first, rest.trim_start());
+        }
+        if g == " " && cols > 0 {
+            last_space_byte = Some(byte_pos);
+        }
+        cols += w;
+        byte_pos += g.len();
+    }
+    (text, "")
+}
+
 /// Caractere de caixa para as conexões `bits` de uma célula do grafo.
 fn graph_glyph(bits: u8) -> &'static str {
     let (u, d, l, r) = (
@@ -126,16 +151,7 @@ impl FrameProjector {
             };
             let text = p.text(p.notice);
             let width = usize::from(nx1 - nx0);
-            let split = if text.chars().count() > width {
-                text.char_indices()
-                    .take_while(|(i, _)| *i <= width)
-                    .filter(|(_, c)| *c == ' ')
-                    .last()
-                    .map_or(text.len(), |(i, _)| i)
-            } else {
-                text.len()
-            };
-            let (a, b) = text.split_at(split);
+            let (a, b) = split_notice_two_lines(text, width);
             grid.write_text_clipped(
                 nx0,
                 ny0,
@@ -146,12 +162,12 @@ impl FrameProjector {
                 PackedColor::DEFAULT,
                 CellFlags::empty(),
             );
-            if ny0 + 1 < ny1 {
+            if ny0 + 1 < ny1 && !b.is_empty() {
                 grid.write_text_clipped(
                     nx0,
                     ny0 + 1,
                     nx1,
-                    b.trim_start(),
+                    b,
                     n_fg,
                     Some(bg),
                     PackedColor::DEFAULT,
@@ -162,6 +178,9 @@ impl FrameProjector {
 
         for row in &p.rows {
             self.project_scm_row(p, row, chrome, grid);
+        }
+        if let Some(sb) = &p.scrollbar_v {
+            self.project_scrollbar(sb, p.background, grid);
         }
     }
 

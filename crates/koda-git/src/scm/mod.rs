@@ -72,6 +72,52 @@ pub struct ScmStatus {
     pub files: Vec<ScmFileStatus>,
 }
 
+impl ScmStatus {
+    /// Projeta o status detalhado do painel SCM no formato compacto de máscaras
+    /// (`file_masks` / `dir_masks`) consumido pelo File Explorer e pela barra de status,
+    /// permitindo reutilizar uma única execução de `git status --porcelain=v2`.
+    #[must_use]
+    pub fn to_git_status_result(&self) -> crate::GitStatusResult {
+        use std::path::Path;
+
+        use crate::cli_backend::{record_status_with_ancestors, xy_bytes_to_git_mask};
+        use crate::{GIT_STATUS_CONFLICT, GIT_STATUS_RENAMED, GIT_STATUS_UNTRACKED};
+
+        let mut result = crate::GitStatusResult {
+            head: self.head.clone(),
+            head_oid: self.head_oid.clone(),
+            ..crate::GitStatusResult::default()
+        };
+        for f in &self.files {
+            match f.kind {
+                ScmFileKind::Tracked => {
+                    let mut mask = xy_bytes_to_git_mask(f.index, f.worktree);
+                    if f.orig_path.is_some() {
+                        mask |= GIT_STATUS_RENAMED;
+                    }
+                    record_status_with_ancestors(&mut result, Path::new(&f.path), mask);
+                }
+                ScmFileKind::Conflict => {
+                    record_status_with_ancestors(
+                        &mut result,
+                        Path::new(&f.path),
+                        GIT_STATUS_CONFLICT,
+                    );
+                }
+                ScmFileKind::Untracked => {
+                    let trimmed = f.path.trim_end_matches('/');
+                    record_status_with_ancestors(
+                        &mut result,
+                        Path::new(trimmed),
+                        GIT_STATUS_UNTRACKED,
+                    );
+                }
+            }
+        }
+        result
+    }
+}
+
 /// Referência de branch local ou remota.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScmBranch {

@@ -186,7 +186,7 @@ impl HardenedGitCliBackend {
         Ok(())
     }
 
-    /// Remove `paths` do índice; em repositório sem commits usa `rm --cached`.
+    /// Remove `paths` do índice; em repositório sem commits (`HEAD` unborn) usa `rm --cached`.
     pub fn scm_unstage(
         &self,
         repo: &RepoLocation,
@@ -196,16 +196,34 @@ impl HardenedGitCliBackend {
         let rel = rel_paths(paths)?;
         let mut args = vec!["restore", "--staged", "--"];
         args.extend(rel.iter().map(String::as_str));
-        if self
-            .run_ok(repo, trust, &args, None, MAX_LIST_OUTPUT_BYTES, &[0])
-            .is_ok()
-        {
-            return Ok(());
+        match self.run_ok(repo, trust, &args, None, MAX_LIST_OUTPUT_BYTES, &[0]) {
+            Ok(_) => Ok(()),
+            Err(err) if matches!(err, GitError::ProcessFailed { .. }) => {
+                // Só usa `git rm --cached` quando o repositório ainda não tem `HEAD` (unborn).
+                // Se `HEAD` existir, `rm --cached` removeria arquivos versionados do índice
+                // (estagiando deleção no próximo commit) em vez de apenas desfazer o stage.
+                if !self.has_head_commit(repo, trust)? {
+                    let mut args = vec!["rm", "--cached", "-r", "-q", "--"];
+                    args.extend(rel.iter().map(String::as_str));
+                    self.run_ok(repo, trust, &args, None, MAX_LIST_OUTPUT_BYTES, &[0])?;
+                    return Ok(());
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
         }
-        let mut args = vec!["rm", "--cached", "-r", "-q", "--"];
-        args.extend(rel.iter().map(String::as_str));
-        self.run_ok(repo, trust, &args, None, MAX_LIST_OUTPUT_BYTES, &[0])?;
-        Ok(())
+    }
+
+    /// Retorna `true` quando `HEAD` aponta para um commit existente (não *unborn*).
+    fn has_head_commit(&self, repo: &RepoLocation, trust: GitTrust) -> Result<bool, GitError> {
+        let cap = self.run_scm(
+            repo,
+            trust,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            None,
+            MAX_LIST_OUTPUT_BYTES,
+        )?;
+        Ok(cap.code == Some(0))
     }
 
     /// Cria um commit com `message` (via `stdin`, sem shell); retorna a linha de resumo.

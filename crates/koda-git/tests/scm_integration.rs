@@ -309,3 +309,57 @@ fn empty_repo_restricted_mode_and_detached_head() {
     ));
     assert!(be.scm_stage(&r, t, &["../escape".into()]).is_err());
 }
+
+#[test]
+fn unstage_error_with_existing_head_does_not_rm_cached_tracked_files() {
+    if !git_available() {
+        return;
+    }
+    let tmp = TempRepo::new("unstage_safe");
+    let dir = &tmp.0;
+    acceptance_repo(dir);
+    let be = HardenedGitCliBackend::new();
+    let r = repo(&be, dir);
+    let t = GitTrust::Trusted;
+
+    // Modifica e estagia `a.txt`, mas inclui um path inexistente no lote para forçar
+    // falha de `git restore --staged`. Como `HEAD` existe, `scm_unstage` jamais pode
+    // cair em `git rm --cached` e estagiar deleção de `a.txt`.
+    fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    be.scm_stage(&r, t, &["a.txt".into()]).unwrap();
+    let res = be.scm_unstage(&r, t, &["a.txt".into(), "does_not_exist.txt".into()]);
+    assert!(res.is_err(), "invalid path in batch must return error");
+
+    let st = be.scm_status(&r, t).unwrap();
+    let a = st.files.iter().find(|f| f.path == "a.txt").unwrap();
+    assert_ne!(
+        a.index, b'D',
+        "tracked file must never be staged for deletion on unstage failure"
+    );
+    assert_eq!(a.index, b'M');
+}
+
+#[test]
+fn scm_status_projects_same_masks_as_query_status() {
+    if !git_available() {
+        return;
+    }
+    let tmp = TempRepo::new("status_proj");
+    let dir = &tmp.0;
+    acceptance_repo(dir);
+    let be = HardenedGitCliBackend::new();
+    let r = repo(&be, dir);
+    let t = GitTrust::Trusted;
+
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("a.txt"), "modified\n").unwrap();
+    fs::write(dir.join("sub").join("new.txt"), "fresh\n").unwrap();
+
+    let scm = be.scm_status(&r, t).unwrap();
+    let projected = scm.to_git_status_result();
+    let direct = be.query_status(&r, t).unwrap();
+    assert_eq!(projected.head, direct.head);
+    assert_eq!(projected.head_oid, direct.head_oid);
+    assert_eq!(projected.file_masks, direct.file_masks);
+    assert_eq!(projected.dir_masks, direct.dir_masks);
+}

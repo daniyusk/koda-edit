@@ -976,8 +976,16 @@ pub fn parse_porcelain_v2_z(raw: &[u8]) -> GitStatusResult {
 }
 
 fn xy_to_git_mask(xy: &str) -> u8 {
+    let b = xy.as_bytes();
+    xy_bytes_to_git_mask(
+        b.first().copied().unwrap_or(b'.'),
+        b.get(1).copied().unwrap_or(b'.'),
+    )
+}
+
+pub(crate) fn xy_bytes_to_git_mask(index: u8, worktree: u8) -> u8 {
     let mut mask = 0u8;
-    for b in xy.bytes().take(2) {
+    for b in [index, worktree] {
         match b {
             b'M' | b'T' => mask |= GIT_STATUS_MODIFIED,
             b'A' => mask |= GIT_STATUS_ADDED,
@@ -991,7 +999,11 @@ fn xy_to_git_mask(xy: &str) -> u8 {
     if mask == 0 { GIT_STATUS_MODIFIED } else { mask }
 }
 
-fn record_status_with_ancestors(result: &mut GitStatusResult, rel_path: &Path, mask: u8) {
+pub(crate) fn record_status_with_ancestors(
+    result: &mut GitStatusResult,
+    rel_path: &Path,
+    mask: u8,
+) {
     if mask == 0 {
         return;
     }

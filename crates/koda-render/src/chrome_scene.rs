@@ -419,7 +419,7 @@ impl SceneBuilder {
             size,
             btn.fg,
             r,
-            false,
+            true,
         );
         true
     }

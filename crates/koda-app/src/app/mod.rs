@@ -940,6 +940,27 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     }
                 }
             }
+            WindowEvent::CursorLeft { .. } => {
+                self.session.cancel_hover_dwell();
+                if !self.left_button_down {
+                    let prev_hover = self.session.editor().file_tree().hovered_row();
+                    let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
+                    let prev_tab_hover = self.session.editor().hovered_tab();
+                    if prev_hover.is_some() || prev_ws_hover.is_some() || prev_tab_hover.is_some() {
+                        self.session.dispatch(
+                            InputEvent::PointerMove { x: -1.0, y: -1.0 },
+                            HostDirtyHint::empty(),
+                        );
+                        if self.session.editor().file_tree().hovered_row() != prev_hover
+                            || self.session.editor().workspace_search().hovered_row()
+                                != prev_ws_hover
+                            || self.session.editor().hovered_tab() != prev_tab_hover
+                        {
+                            self.session.host_mut().dirty |= DirtyFlags::CONTENT;
+                        }
+                    }
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
                     self.session.cancel_hover_dwell();

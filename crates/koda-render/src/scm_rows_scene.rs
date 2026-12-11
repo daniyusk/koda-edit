@@ -47,13 +47,14 @@ impl SceneBuilder {
         } else {
             0
         };
+        let show_action = row.action.is_some() && (row.bg.is_some() || row.is_selected);
         let g = compute_scm_row_geometry(
             chrome,
             row.rect,
             row.indent,
             lanes,
             row.badge != 0,
-            row.action.is_some(),
+            show_action,
         );
         if lanes > 0 {
             self.emit_scm_graph(p, row, clip);

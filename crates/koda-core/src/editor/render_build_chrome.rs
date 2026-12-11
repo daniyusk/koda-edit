@@ -68,6 +68,11 @@ fn resolve_tab_label<'a>(
             icon: FileIconKind::Terminal,
             is_modified: false,
         },
+        PaneItem::Settings => TabLabel {
+            title: Cow::Borrowed("Settings"),
+            icon: FileIconKind::Settings,
+            is_modified: false,
+        },
     }
 }
 
@@ -350,6 +355,20 @@ pub(super) fn build_sidebar_header_tabs(
     active: crate::layout::SidebarMode,
 ) -> SidebarHeaderTabs {
     use crate::layout::SidebarMode;
+
+    if !metrics.cell_mode && header_rect.x > 0.0 {
+        let pad = metrics.sidebar_pad_x;
+        return SidebarHeaderTabs {
+            tabs: [None; 3],
+            brand_rect: Rect::ZERO,
+            title_rect: Rect::new(
+                header_rect.x + pad,
+                header_rect.y,
+                (right_limit_x - header_rect.x - 2.0 * pad).max(0.0),
+                header_rect.height,
+            ),
+        };
+    }
     const FILES: &str = "Files";
     const SEARCH: &str = "Search";
     const GIT: &str = "Git";

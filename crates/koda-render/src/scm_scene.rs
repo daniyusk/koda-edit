@@ -57,13 +57,16 @@ impl SceneBuilder {
             && !sb.thumb_rect.is_empty()
         {
             let r = sb.thumb_rect;
+            let sf = chrome.effective_scale.max(1.0);
+            let w = r.width.min((6.0 * sf).round()).max(3.0);
+            let x = (r.x + (r.width - w) * 0.5).round();
             self.quads.push(QuadInstance::rounded(
-                r.x,
+                x,
                 r.y,
-                r.width,
+                w,
                 r.height,
                 sb.thumb_color,
-                (r.width * 0.45).min(4.0),
+                (w * 0.5).min(4.0),
             ));
         }
     }
@@ -130,19 +133,21 @@ impl SceneBuilder {
         let icon = match b.id {
             ScmButtonId::Branch => Some(IconId::Branch),
             ScmButtonId::Refresh => Some(IconId::Refresh),
+            ScmButtonId::MoreActions => Some(IconId::More),
             _ => None,
         };
         if let Some(icon) = icon
             && chrome.icon_size > 0.0
         {
             let size = chrome.icon_size;
-            let cx = if b.id == ScmButtonId::Refresh {
+            let is_icon_only = matches!(b.id, ScmButtonId::Refresh | ScmButtonId::MoreActions);
+            let cx = if is_icon_only {
                 r.x + r.width * 0.5
             } else {
                 x + size * 0.5
             };
             self.emit_icon(text, icon, cx, r.y + r.height * 0.5, size, fg, r, true);
-            if b.id == ScmButtonId::Refresh {
+            if is_icon_only {
                 return;
             }
             x += size + chrome.status_bar_icon_gap;

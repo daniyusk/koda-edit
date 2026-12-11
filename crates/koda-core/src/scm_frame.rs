@@ -16,6 +16,8 @@ pub enum ScmButtonId {
     Branch,
     /// Recarregar status.
     Refresh,
+    /// Menu completo de ações Git (`⋯`).
+    MoreActions,
     /// Commit das alterações staged.
     Commit,
     /// Stage de todas as alterações.
@@ -39,6 +41,7 @@ impl ScmButtonId {
             Self::ViewHistory => "Show History Graph",
             Self::Branch => "Switch or Create Branch",
             Self::Refresh => "Refresh Git Status",
+            Self::MoreActions => "More Git Actions…",
             Self::Commit => "Commit Staged Changes (Ctrl+Enter)",
             Self::StageAll => "Stage All Changes",
             Self::FilterBranch => "Filter History by Branch",

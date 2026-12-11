@@ -145,7 +145,17 @@ impl EditorCore {
         ];
 
         for (id, rect, label, active) in header_buttons {
-            if rect.is_empty() {
+            if rect.is_empty()
+                || (!metrics.cell_mode
+                    && !is_bottom_dock
+                    && bounds.x > 0.0
+                    && matches!(
+                        id,
+                        WorkspaceSearchButtonId::SwitchToExplorer
+                            | WorkspaceSearchButtonId::SwitchToSearch
+                            | WorkspaceSearchButtonId::SwitchToGit
+                    ))
+            {
                 continue;
             }
             push_hit(hit_layout, rect, HitTarget::WorkspaceSearchButton(id));

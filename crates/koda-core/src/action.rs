@@ -452,12 +452,52 @@ pub enum Action {
     CloseOverlay,
     /// Alterna quebra visual de linha (*soft-wrap*, `Alt+Z`).
     ToggleWordWrap,
-    /// Alterna tema visual (`Dark` / `Light`).
+    /// Alterna tema visual (`Dark`, `Light`, `System` ou preset).
     SetTheme(ThemePreset),
-    /// Seleciona um tema visual por nome (embutido `"dark"`/`"light"` ou registrado por extensão).
+    /// Alterna imediatamente entre `System`, `Light` e `Dark`.
+    ToggleTheme,
+    /// Abre o seletor interativo de temas (`System`, `Light`, `Dark` + presets).
+    OpenThemePicker,
+    /// Abre o painel interativo de configurações do editor.
+    OpenSettingsPicker,
+    /// Aumenta o tamanho da fonte em 1 px lógico.
+    FontSizeIncrease,
+    /// Diminui o tamanho da fonte em 1 px lógico.
+    FontSizeDecrease,
+    /// Restaura o tamanho padrão da fonte (`14 px`).
+    FontSizeReset,
+    /// Alterna tamanho de tabulação (`2` -> `4` -> `8`).
+    CycleTabSize,
+    /// Alterna formatação automática ao salvar (`format_on_save`).
+    ToggleFormatOnSave,
+    /// Alterna piscar automático do cursor.
+    ToggleCursorBlink,
+    /// Alterna rolagem suave (*smooth scroll*).
+    ToggleSmoothScroll,
+    /// Exibe ou oculta a barra de status inferior.
+    ToggleStatusBar,
+    /// Seleciona um tema visual por nome (embutido ou registrado por extensão).
     SetNamedTheme(CompactString),
     /// Abre (ou cria) `config.toml` em uma aba do editor para edição ao vivo.
     OpenConfig,
+    /// Abre o seletor modal `Go to Line…` (`Ctrl+G`).
+    OpenGoToLine,
+    /// Recua uma posição no histórico de navegação (`←`).
+    NavigateBack,
+    /// Avança uma posição no histórico de navegação (`→`).
+    NavigateForward,
+    /// Abre o menu de gerenciamento de confiança do workspace.
+    ManageWorkspaceTrust,
+    /// Exibe uma aba específica do painel inferior (`Problems`, `Output` ou `Terminal`).
+    ShowBottomPanel(crate::layout::BottomDockMode),
+    /// Alterna a visibilidade do painel inferior (`Ctrl+J`).
+    ToggleBottomPanel,
+    /// Fecha o painel inferior.
+    CloseBottomPanel,
+    /// Maximiza ou restaura a altura do painel inferior.
+    ToggleBottomMaximize,
+    /// Limpa o log da aba `Output` no painel inferior.
+    ClearOutput,
 
     // --- Workspace Trust e Formatação (Fase 5) ---
     /// Aprova explicitamente o workspace atual (`:workspace-trust`), pinando o hash SHA-256 de `.koda/`.
@@ -569,6 +609,8 @@ pub enum Action {
     // --- Terminal Integrado e Copy Mode (Etapa 6C.2) ---
     /// Abre, fecha ou foca o painel inferior do terminal integrado (``Ctrl+` ``).
     ToggleTerminal,
+    /// Cria outra aba no terminal inferior.
+    NewTerminalTab,
     /// Abre uma nova sessão de terminal integrado dentro de um split BSP.
     TerminalInSplit,
     /// Entra no modo congelado de leitura/seleção/busca sobre o terminal (`Ctrl+Shift+Space`).

@@ -39,6 +39,8 @@ bitflags! {
         const LAYOUT    = 1 << 3;
         /// Superfície da swapchain redimensionada ou perdida.
         const RESIZE    = 1 << 4;
+        /// Apenas a visibilidade do cursor mudou. O layout e o conteúdo podem ser reutilizados.
+        const BLINK     = 1 << 5;
     }
 }
 

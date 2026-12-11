@@ -9,6 +9,7 @@
 //!   e [`HitLayout`] em `O(log N + W_viewport)` com 0 alocações em regime estacionário.
 
 mod actions;
+mod bottom_panel_ctrl;
 mod chrome_ctrl;
 mod close_queue;
 mod dock_state;
@@ -36,6 +37,7 @@ mod scm_pointer;
 mod scratch;
 mod session_restore;
 mod session_state;
+mod settings_ctrl;
 mod workspace_search_ctrl;
 
 use std::collections::HashMap;
@@ -67,6 +69,7 @@ use crate::syntax::SyntaxMode;
 use crate::terminal::TerminalSessionState;
 use crate::theme::Theme;
 use crate::trust::TrustState;
+use crate::workspace::PaneItem;
 use crate::workspace::Workspace;
 
 pub use actions::MAX_REGEX_REPLACE_SELECTION_BYTES;
@@ -213,6 +216,13 @@ impl EditorCore {
         self.session.set_host_capabilities(caps);
     }
 
+    /// Registra a raiz inicial antes dos resultados assíncronos de Explorer e Workspace Trust.
+    pub fn set_initial_workspace_root(&mut self, root: PathBuf) {
+        if !root.as_os_str().is_empty() {
+            self.session.set_workspace_root(Some(root));
+        }
+    }
+
     /// Retorna as capacidades declaradas do frontend ativo.
     #[inline]
     #[must_use]
@@ -224,6 +234,21 @@ impl EditorCore {
     #[inline]
     pub fn set_home_dir(&mut self, home: Option<PathBuf>) {
         self.session.set_home_dir(home);
+    }
+
+    /// Indica arrastes que podem consumir apenas a posição de ponteiro mais recente por frame.
+    #[must_use]
+    pub fn is_layout_dragging(&self) -> bool {
+        use crate::hit_test::DragState;
+        matches!(
+            self.input.drag_state(),
+            Some(
+                DragState::SidebarDivider { .. }
+                    | DragState::PaneDivider { .. }
+                    | DragState::BottomDockDivider { .. }
+                    | DragState::TabReorder { .. }
+            )
+        )
     }
 
     /// Retorna o tipo do overlay modal atualmente ativo, se houver.
@@ -254,6 +279,18 @@ impl EditorCore {
         self.session.apply_config_meta(config);
         self.dock.file_tree_mut().set_auto_fold_dirs(auto_fold_dirs);
         self.workspace.apply_view_preferences(tab_size, word_wrap);
+    }
+
+    pub(crate) fn mutate_config_and_notify(
+        &mut self,
+        f: impl FnOnce(&mut EditorConfig),
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let mut next = (*self.session.config()).clone();
+        f(&mut next);
+        let arc = Arc::new(next);
+        self.apply_config(Arc::clone(&arc));
+        effects.push(HostEffect::ConfigApplied(arc).into());
     }
 
     /// Estado atual da barra lateral ortogonal ([`SidebarDock`]).
@@ -674,6 +711,10 @@ impl EditorCore {
         } else if focus == FocusTarget::WorkspaceSearch {
             self.handle_workspace_search_key(stroke, text, measurer, effects);
         } else if self.scm_has_focus() && self.handle_scm_key(stroke, text, effects) {
+        } else if focus == FocusTarget::BottomPanel {
+            self.handle_bottom_panel_key(stroke, text, measurer, effects);
+        } else if focus == FocusTarget::Settings {
+            self.handle_settings_key(stroke, text, measurer, effects);
         } else if let FocusTarget::Terminal(term_id) = focus {
             self.handle_key_in_terminal(term_id, stroke, text, measurer, effects);
         } else if let FocusTarget::TerminalCopyMode(term_id) = focus {
@@ -703,6 +744,10 @@ impl EditorCore {
             if self.scm_has_focus() && self.dock.scm().input_focused {
                 self.handle_scm_ime(ime_event);
             }
+        } else if focus == FocusTarget::BottomPanel {
+            self.handle_bottom_panel_ime(ime_event);
+        } else if focus == FocusTarget::Settings {
+            self.handle_settings_ime(ime_event);
         } else {
             self.handle_ime(ime_event, measurer, effects);
         }
@@ -789,9 +834,41 @@ impl EditorCore {
             let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
             let applied_dy = self.dock.workspace_search_mut().scroll_by_px(dy_px, rh);
             self.input.set_last_scroll_applied((0.0, applied_dy));
+        } else if (pointer_in_bottom_dock
+            && self.dock.bottom_dock().visible
+            && matches!(
+                self.dock.bottom_dock().mode,
+                BottomDockMode::Problems | BottomDockMode::Output
+            ))
+            || self.input.focus() == FocusTarget::BottomPanel
+        {
+            let rh = self.sidebar_row_height_px();
+            let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
+            let raw = dy_px / f64::from(rh.max(1.0));
+            let rows = if raw.abs() < 1.0 && raw != 0.0 {
+                raw.signum() as isize
+            } else {
+                raw.round() as isize
+            };
+            self.scroll_bottom_panel_rows(rows);
+            self.input.set_last_scroll_applied((0.0, dy_px));
         } else if let Some(tid) = pointer_in_terminal.or(self.active_focused_term_id()) {
             self.handle_terminal_scroll(tid, dy, in_pixels, effects);
             self.input.set_last_scroll_applied((0.0, dy));
+        } else if matches!(
+            self.input.hit_layout().hit_test(px, py),
+            Some(HitTarget::Settings(_))
+        ) || (self.input.focus() == FocusTarget::Settings
+            && self.workspace.active_pane_item() == Some(PaneItem::Settings))
+        {
+            let rh = self.sidebar_row_height_px();
+            let dy_px = if in_pixels {
+                dy as f32
+            } else {
+                (dy * f64::from(rh) * 2.0) as f32
+            };
+            self.dock.settings_page_mut().scroll_by(dy_px);
+            self.input.set_last_scroll_applied((0.0, f64::from(dy_px)));
         } else {
             let action = if in_pixels {
                 Action::ScrollPixels { dx, dy }
@@ -841,6 +918,9 @@ impl EditorCore {
                 self.handle_open_workspace_folder(path, effects);
             }
             InputEvent::CloseRequested => self.request_close_app(effects),
+            InputEvent::SystemThemeChanged { is_dark } => {
+                let _ = self.session.set_system_dark(is_dark);
+            }
             InputEvent::FileLoaded { path, buffer } => {
                 self.handle_file_loaded(path, buffer, None, measurer, effects);
             }
@@ -1691,6 +1771,14 @@ impl EditorCore {
 
     fn handle_workspace_trust_changed(&mut self, state: TrustState, effects: &mut Vec<CoreEffect>) {
         self.session.set_trust_state(state);
+        let offer = self.session.take_workspace_trust_offer();
+        if offer
+            && !state.is_trusted()
+            && self.has_desktop_trust_prompt()
+            && !self.overlays.has_modal()
+        {
+            self.open_workspace_trust_prompt();
+        }
         match state {
             TrustState::Trusted => self.session.set_status_notice("Workspace trusted"),
             TrustState::Restricted => self.session.clear_status_notice(),
@@ -1700,6 +1788,11 @@ impl EditorCore {
         }
         if state.is_trusted() {
             effects.push(RuntimeEffect::GitRefreshWorkspaceStatus.into());
+            if self.dock.sidebar_dock().visible
+                && self.dock.sidebar_dock().mode == crate::layout::SidebarMode::Git
+            {
+                self.refresh_scm(effects);
+            }
             let doc_ids: Vec<DocumentId> = self
                 .workspace
                 .documents()

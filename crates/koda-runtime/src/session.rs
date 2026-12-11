@@ -190,6 +190,7 @@ impl<H: UiHost> SessionDriver<H> {
     ) -> Self {
         let workspace_root =
             std::fs::canonicalize(&cfg.workspace_root).unwrap_or(cfg.workspace_root);
+        editor.set_initial_workspace_root(workspace_root.clone());
         workers.submit(WorkerJob::SetWorkspaceRoot {
             root: workspace_root.clone(),
         });
@@ -459,6 +460,11 @@ impl<H: UiHost> SessionDriver<H> {
         viewport_px: (f32, f32),
     ) -> (&RenderFrame, &mut H) {
         let _ = self.build_render_frame_into(viewport_px);
+        self.cached_render_frame_and_host_mut()
+    }
+
+    /// Acessa o frame já construído quando apenas a visibilidade do cursor mudou.
+    pub fn cached_render_frame_and_host_mut(&mut self) -> (&RenderFrame, &mut H) {
         (&self.render_frame, &mut self.host)
     }
 

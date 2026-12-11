@@ -1558,7 +1558,10 @@ impl EditorCore {
             PickerKind::CommandPalette
             | PickerKind::QuickOpen
             | PickerKind::RecentWorkspaces
-            | PickerKind::GitBranches => {}
+            | PickerKind::GitBranches
+            | PickerKind::GoToLine
+            | PickerKind::Theme
+            | PickerKind::Settings => {}
         }
     }
 

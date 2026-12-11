@@ -420,7 +420,7 @@ impl ChromeMetrics {
             top_bar_pad_x: if cell_mode { 0.0 } else { (8.0 * sf).round() },
             top_bar_item_pad_x: if cell_mode { 1.0 } else { (9.0 * sf).round() },
             top_bar_button_w: if cell_mode { 3.0 } else { (30.0 * sf).round() },
-            top_bar_quick_open_max_w: if cell_mode { 0.0 } else { (440.0 * sf).round() },
+            top_bar_quick_open_max_w: if cell_mode { 0.0 } else { (360.0 * sf).round() },
             menu_item_h: if cell_mode {
                 1.0
             } else {

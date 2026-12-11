@@ -56,6 +56,7 @@ impl EditorCore {
             icon: Some(icon),
             hovered: hovered == Some(id),
             active: false,
+            enabled: true,
         };
         let mut out = ExplorerControls {
             header: [ChromeControlFrame::EMPTY; EXPLORER_HEADER_ACTION_COUNT],

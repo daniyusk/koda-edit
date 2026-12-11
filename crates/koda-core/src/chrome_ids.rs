@@ -83,12 +83,36 @@ pub enum ChromeIcon {
     ArrowDown,
     /// Alteração anterior.
     ArrowUp,
+    /// Navegar para trás (`←`).
+    ArrowLeft,
+    /// Navegar para a frente (`→`).
+    ArrowRight,
     /// Reverter alteração.
     Revert,
     /// Blame em linha (autor).
     Blame,
     /// Fechar pasta.
     FolderClose,
+    /// Mostrar/ocultar o painel inferior.
+    PanelBottom,
+    /// Alternar tema claro/escuro.
+    Theme,
+    /// Engrenagem de configurações (`⚙`).
+    Settings,
+    /// Escudo de confiança do workspace.
+    Shield,
+    /// Diagnósticos / aba `Problems`.
+    Problems,
+    /// Saída de logs / aba `Output`.
+    Output,
+    /// Menu de mais ações (`⋯`).
+    More,
+    /// Maximizar altura do painel inferior.
+    Maximize,
+    /// Restaurar altura do painel inferior.
+    Restore,
+    /// Limpar saída.
+    ClearAll,
 }
 
 /// Ações oferecidas pela tela inicial (sessão vazia).
@@ -120,16 +144,42 @@ pub enum ExplorerHeaderAction {
 pub enum ChromeButtonId {
     /// Título de menu da barra superior (`File`, `Edit`, ...).
     Menu(MenuId),
+    /// Navegar para a posição anterior (`←`).
+    NavigateBack,
+    /// Navegar para a posição seguinte (`→`).
+    NavigateForward,
     /// Caixa de Quick Open no centro da barra superior.
     QuickOpen,
+    /// Alternar para o explorador de arquivos.
+    ShowExplorer,
+    /// Alternar para o painel de Git.
+    ShowSourceControl,
     /// Busca global no workspace.
     WorkspaceSearch,
+    /// Abrir/alternar a aba `Problems` no painel inferior.
+    ShowProblems,
+    /// Gerenciar confiança do workspace (rodapé da Activity Bar).
+    ManageTrust,
+    /// Abrir menu de configurações (engrenagem no rodapé da Activity Bar).
+    OpenSettingsMenu,
     /// Mostrar/ocultar a barra lateral.
     ToggleSidebar,
+    /// Mostrar/ocultar o painel inferior.
+    ToggleBottomPanel,
     /// Dividir o editor à direita.
     SplitRight,
+    /// Alternar tema visual (Dark / Light).
+    ToggleTheme,
     /// Mostrar/ocultar o terminal integrado.
     ToggleTerminal,
+    /// Cria uma aba no terminal inferior.
+    NewTerminalTab,
+    /// Limpa as mensagens da aba `Output` do painel inferior.
+    ClearOutput,
+    /// Maximiza ou restaura a altura do painel inferior.
+    ToggleBottomMaximize,
+    /// Fecha o painel inferior.
+    CloseBottomPanel,
     /// Branch atual na barra de status (abre o seletor de branches).
     StatusBranch,
     /// Ação primária da tela inicial.
@@ -148,11 +198,24 @@ impl ChromeButtonId {
     pub const fn accessible_name(self) -> &'static str {
         match self {
             Self::Menu(menu) => menu.label(),
+            Self::NavigateBack => "Go Back",
+            Self::NavigateForward => "Go Forward",
             Self::QuickOpen => "Go to File",
-            Self::WorkspaceSearch => "Search in Files",
-            Self::ToggleSidebar => "Toggle Sidebar",
+            Self::ShowExplorer => "Explorer",
+            Self::ShowSourceControl => "Source Control",
+            Self::WorkspaceSearch => "Search",
+            Self::ShowProblems => "Problems",
+            Self::ManageTrust => "Manage Workspace Trust",
+            Self::OpenSettingsMenu => "Manage / Settings",
+            Self::ToggleSidebar => "Toggle Primary Side Bar",
+            Self::ToggleBottomPanel => "Toggle Panel",
             Self::SplitRight => "Split Editor Right",
+            Self::ToggleTheme => "Switch Color Theme",
             Self::ToggleTerminal => "Toggle Terminal",
+            Self::NewTerminalTab => "New Terminal",
+            Self::ClearOutput => "Clear Output",
+            Self::ToggleBottomMaximize => "Maximize Panel Size",
+            Self::CloseBottomPanel => "Close Panel",
             Self::StatusBranch => "Switch Branch",
             Self::Welcome(WelcomeAction::OpenFolder) | Self::SidebarOpenFolder => "Open Folder",
             Self::Welcome(WelcomeAction::OpenFile) => "Open File",
@@ -171,13 +234,25 @@ impl ChromeButtonId {
     #[must_use]
     pub const fn command_id(self) -> Option<&'static str> {
         Some(match self {
-            Self::Menu(_) | Self::WelcomeRecent(_) => return None,
+            Self::Menu(_) | Self::WelcomeRecent(_) | Self::OpenSettingsMenu => return None,
+            Self::NavigateBack => "nav.back",
+            Self::NavigateForward => "nav.forward",
             Self::StatusBranch => "git.switch_branch",
             Self::QuickOpen => "file.quick_open",
+            Self::ShowExplorer => "view.explorer",
+            Self::ShowSourceControl => "git.show_panel",
             Self::WorkspaceSearch => "search.workspace_find",
+            Self::ShowProblems => "panel.problems",
+            Self::ManageTrust => "workspace.manage_trust",
             Self::ToggleSidebar => "view.toggle_sidebar",
+            Self::ToggleBottomPanel => "panel.toggle",
             Self::SplitRight => "view.split_vertical",
+            Self::ToggleTheme => "theme.toggle",
             Self::ToggleTerminal => "terminal.toggle",
+            Self::NewTerminalTab => "terminal.new_tab",
+            Self::ClearOutput => "panel.clear_output",
+            Self::ToggleBottomMaximize => "panel.toggle_maximize",
+            Self::CloseBottomPanel => "panel.close",
             Self::Welcome(WelcomeAction::OpenFolder) | Self::SidebarOpenFolder => {
                 "file.open_folder"
             }

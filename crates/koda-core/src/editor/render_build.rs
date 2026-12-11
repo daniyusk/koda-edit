@@ -17,8 +17,7 @@ use crate::chrome_layout::{
     compute_conflict_banner_geometry, compute_find_overlay_geometry, compute_pane_sub_rects,
     compute_picker_overlay_geometry, compute_rename_bounds, compute_sidebar_chrome,
     compute_sidebar_header_slots, compute_sidebar_row_geometry, compute_tab_slot,
-    split_bottom_dock_rects, split_pane_conflict_banner_rect, split_pane_tab_bar_rect,
-    split_workspace_and_status_rects,
+    split_pane_conflict_banner_rect, split_pane_tab_bar_rect, split_workspace_and_status_rects,
 };
 use crate::completion::MAX_COMPLETION_VISIBLE_ROWS;
 use crate::file_icon::FileIconKind;
@@ -28,17 +27,17 @@ use crate::git::{
 };
 use crate::hit_test::{DragState, HitSpan, HitTarget, OverlayButtonId};
 use crate::keymap::FocusTarget;
-use crate::layout::{BottomDockMode, SidebarMode, resolve_layout_parts_into};
+use crate::layout::{SidebarMode, resolve_layout_parts_into};
 use crate::lsp::{DiagnosticCounts, DiagnosticSeverity, LspSyncStatus};
 use crate::overlay::{ActiveOverlay, FileOpKind, FindField, MiniInput, PickerState};
 use crate::render_frame::{
-    BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, CursorVisual,
-    DiagnosticUndercurlRect, FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind,
-    GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame,
-    PickerItemVisual, Rect, RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual,
-    SearchHighlightRect, SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame,
-    StatusBarFrame, TabBarFrame, TabItemVisual, TermPaneRenderFrame,
+    CompletionItemVisual, CompletionOverlayFrame, CursorVisual, DiagnosticUndercurlRect,
+    FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind, GitGutterMarkerVisual,
+    HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual,
+    OverlayButtonVisual, OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame, PickerItemVisual,
+    Rect, RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual, SearchHighlightRect,
+    SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame,
+    TabBarFrame, TabItemVisual, TermPaneRenderFrame,
 };
 use crate::syntax::{HighlightSpan, SyntaxHighlighter};
 use crate::terminal::{TerminalCursorShape, TerminalHoverLink};
@@ -102,8 +101,12 @@ impl EditorCore {
         let width = viewport_px.0.max(0.0);
         let height = viewport_px.1.max(0.0);
         let metrics = self.chrome_metrics(measurer);
+        let rail_width = crate::chrome_layout::desktop_rail_width(&metrics, width, height);
         self.input.set_viewport_px((width, height));
         self.input.hit_layout_mut().clear();
+        self.input
+            .hit_layout_mut()
+            .set_desktop_divider_slop((!metrics.cell_mode).then_some(metrics.effective_scale));
         let recycled_status = out.status_bar.take();
         self.scratch.recycle_render_frame(out);
         out.chrome = metrics;
@@ -162,6 +165,9 @@ impl EditorCore {
         let mut active_cursor_point: Option<Point> = None;
         let pane_count = self.scratch.pane_layouts_len();
 
+        let show_welcome = crate::chrome_layout::top_bar_rect(&metrics, width, height).is_some()
+            && self.welcome_visible();
+
         for idx in 0..pane_count {
             let layout = self.scratch.pane_layout_at(idx);
             let is_focused = active_pane == Some(layout.pane_id)
@@ -169,7 +175,11 @@ impl EditorCore {
                     focus,
                     FocusTarget::Sidebar | FocusTarget::WorkspaceSearch | FocusTarget::Overlay
                 );
-            let (tab_bar_opt, content_rect) = split_pane_tab_bar_rect(&metrics, layout.rect);
+            let (tab_bar_opt, content_rect) = if show_welcome {
+                (None, layout.rect)
+            } else {
+                split_pane_tab_bar_rect(&metrics, layout.rect)
+            };
             if let Some(tb_rect) = tab_bar_opt
                 && let Some(tab_bar) = self.build_tab_bar_frame(
                     &metrics,
@@ -184,7 +194,7 @@ impl EditorCore {
 
             match layout.item {
                 PaneItem::Editor(view_id) => {
-                    if let Some((pane_frame, primary_pt)) = self.build_pane_frame(
+                    if let Some((mut pane_frame, primary_pt)) = self.build_pane_frame(
                         &metrics,
                         layout,
                         content_rect,
@@ -194,6 +204,19 @@ impl EditorCore {
                     ) {
                         if active_view_id == Some(view_id) {
                             active_cursor_point = Some(primary_pt);
+                        }
+                        if show_welcome {
+                            pane_frame.bounds = layout.rect;
+                            pane_frame.gutter_rect = Rect::ZERO;
+                            pane_frame.text_rect = layout.rect;
+                            pane_frame.rows.clear();
+                            pane_frame.cursors.clear();
+                            pane_frame.selections.clear();
+                            pane_frame.search_matches.clear();
+                            pane_frame.diagnostic_undercurls.clear();
+                            pane_frame.git_gutter_markers.clear();
+                            pane_frame.inline_blame = None;
+                            pane_frame.scrollbar_v = None;
                         }
                         out.panes.push(pane_frame);
                     }
@@ -211,6 +234,16 @@ impl EditorCore {
                         term_focus,
                     ));
                 }
+                PaneItem::Settings => {
+                    let page = self.build_settings_page_frame(
+                        &metrics,
+                        layout.pane_id,
+                        content_rect,
+                        is_focused,
+                        measurer,
+                    );
+                    out.settings_pages.push(page);
+                }
             }
         }
 
@@ -227,7 +260,13 @@ impl EditorCore {
                 (workspace_rect.right() - right_x).max(0.0),
                 workspace_rect.height,
             );
-            self.build_bottom_dock_frame(&metrics, bd_rect, bd_div_rect, area_bounds, measurer)
+            self.build_bottom_dock_unified_frame(
+                &metrics,
+                bd_rect,
+                bd_div_rect,
+                area_bounds,
+                measurer,
+            )
         } else {
             self.input.hit_layout_mut().set_bottom_dock_bounds(None);
             None
@@ -235,8 +274,14 @@ impl EditorCore {
 
         out.status_bar = status_rect
             .map(|rect| self.build_status_bar(rect, active_cursor_point, recycled_status));
-        out.top_bar = crate::chrome_layout::top_bar_rect(&metrics, width, height)
-            .map(|rect| self.build_top_bar_frame(&metrics, rect, measurer));
+        out.top_bar = crate::chrome_layout::top_bar_rect(&metrics, width, height).map(|rect| {
+            self.build_top_bar_frame(
+                &metrics,
+                rect,
+                Rect::new(0.0, workspace_rect.y, rail_width, workspace_rect.height),
+                measurer,
+            )
+        });
         if out.top_bar.is_some()
             && self.welcome_visible()
             && let Some(area) = out.panes.first().map(|p| p.bounds)
@@ -759,7 +804,11 @@ impl EditorCore {
             .diagnostic_undercurls
             .sort_unstable_by_key(|c| c.severity.draw_order());
 
-        let scrollbar_v = scrollbar_track.map(|track| {
+        let visible_h = f64::from(text_rect.height);
+        let content_overflows = !snapshot_buf.is_fully_indexed()
+            || f64::from(total_display_lines) * f64::from(lh) > visible_h + 1.0
+            || is_dragging_scrollbar;
+        let scrollbar_v = scrollbar_track.filter(|_| content_overflows).map(|track| {
             let byte_proportional = !snapshot_buf.is_fully_indexed();
             let (ratio, thumb_frac) = if byte_proportional {
                 let top_byte = hit_pane.rows.first().map_or(0, |r| r.byte_range.start.0);
@@ -1369,6 +1418,23 @@ impl EditorCore {
             .brand_rect;
             sb.title_rect = Rect::ZERO;
             sb.header_title.clear();
+            if !metrics.cell_mode && sidebar_rect.x > 0.0 {
+                let header = search_panel.header_rect;
+                let x = header.x + metrics.sidebar_pad_x;
+                let right = search_panel
+                    .buttons
+                    .iter()
+                    .filter(|b| b.rect.y < header.bottom())
+                    .fold(header.right(), |edge, b| edge.min(b.rect.x));
+                sb.title_rect = Rect::new(
+                    x,
+                    header.y,
+                    (right - x - metrics.sidebar_pad_x).max(0.0),
+                    header.height,
+                );
+                sb.brand_rect = Rect::ZERO;
+                sb.header_title.push_str("SEARCH");
+            }
             sb.filter_input = None;
             sb.list_rect = search_panel.list_rect;
             sb.divider_rect = divider_rect;
@@ -1990,53 +2056,7 @@ impl EditorCore {
         frame
     }
 
-    pub(crate) fn build_bottom_dock_frame(
-        &mut self,
-        metrics: &ChromeMetrics,
-        dock_rect: Rect,
-        divider_rect: Rect,
-        area_bounds: Rect,
-        measurer: &dyn TextMeasurer,
-    ) -> Option<BottomDockFrame> {
-        let mode = self.dock.bottom_dock().mode;
-        self.input
-            .hit_layout_mut()
-            .push_bottom_dock_divider(divider_rect, area_bounds);
-
-        if mode == BottomDockMode::Search {
-            let search_panel =
-                self.build_workspace_search_panel_frame(metrics, dock_rect, true, measurer);
-            let empty_tb = self
-                .scratch
-                .take_tab_bar(PaneId::from_parts(0, core::num::NonZeroU32::MIN));
-            let mut frame = self.scratch.take_bottom_dock_frame(empty_tb);
-            frame.mode = BottomDockMode::Search;
-            frame.bounds = dock_rect;
-            frame.divider_rect = divider_rect;
-            frame.search_panel = Some(search_panel);
-            return Some(frame);
-        }
-
-        let active_tid = self.dock.bottom_dock().active_term_id()?;
-        let (tab_rect, term_rect) = split_bottom_dock_rects(metrics, dock_rect);
-
-        let is_focused = matches!(
-            self.input.focus(),
-            FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t) if t == active_tid
-        );
-
-        let tab_bar = self.build_bottom_dock_tab_bar(metrics, tab_rect, is_focused, measurer);
-        let terminal = self.build_term_pane_frame(metrics, active_tid, None, term_rect, is_focused);
-
-        let mut frame = self.scratch.take_bottom_dock_frame(tab_bar);
-        frame.mode = BottomDockMode::Terminal;
-        frame.bounds = dock_rect;
-        frame.divider_rect = divider_rect;
-        frame.terminal = Some(terminal);
-        Some(frame)
-    }
-
-    fn build_bottom_dock_tab_bar(
+    pub(super) fn build_bottom_dock_tab_bar(
         &mut self,
         metrics: &ChromeMetrics,
         rect: Rect,

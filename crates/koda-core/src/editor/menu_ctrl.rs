@@ -17,6 +17,15 @@ use super::EditorCore;
 use super::actions::command_id_to_action;
 
 impl EditorCore {
+    pub(crate) fn has_desktop_trust_prompt(&self) -> bool {
+        let config = self.session.config();
+        config.top_bar_height_px > 0.0 && config.line_height_px > 2.0
+    }
+
+    pub(crate) fn open_workspace_trust_prompt(&mut self) {
+        self.open_menu_at(MenuId::WorkspaceTrust, (0.0, 0.0), true, false);
+    }
+
     /// Abre um menu da barra superior com a primeira entrada destacada (teclado).
     pub(crate) fn open_bar_menu(&mut self, menu: MenuId, _measurer: &dyn TextMeasurer) {
         self.open_menu_at(menu, (0.0, 0.0), true, false);
@@ -79,11 +88,29 @@ impl EditorCore {
     fn menu_command_enabled(&self, command: &str) -> bool {
         let has_editor = self.workspace.active_document_id().is_some();
         let has_root = self.dock.file_tree().root_path().is_some();
+        let has_git_repo = self.dock.scm().snapshot().is_some();
         match command {
-            "file.save" | "file.save_as" | "file.close_tab" | "editor.format" => has_editor,
-            c if c.starts_with("edit.") => has_editor,
+            "nav.back" => self.session.nav_history().can_go_back(),
+            "nav.forward" => self.session.nav_history().can_go_forward(),
+            "file.save"
+            | "file.save_as"
+            | "file.close_tab"
+            | "editor.format"
+            | "editor.format_selection"
+            | "editor.goto_line" => has_editor,
+            c if c.starts_with("edit.") || c.starts_with("selection.") || c.starts_with("lsp.") => {
+                has_editor
+            }
             "file.save_all" => self.workspace.documents().iter().any(|(_, d)| d.is_dirty()),
             "file.close_folder" => self.session.workspace_root().is_some(),
+            "git.commit" => has_git_repo && self.dock.scm().staged_count() > 0,
+            "git.stage_all"
+            | "git.unstage_all"
+            | "git.stage_selected"
+            | "git.unstage_selected"
+            | "git.switch_branch"
+            | "git.branch_history"
+            | "git.open_diff" => self.session.trust_state().is_trusted() && has_git_repo,
             "explorer.rename" | "explorer.delete_trash" => self
                 .dock
                 .file_tree()
@@ -101,11 +128,17 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
+        if stroke.mods == crate::action::Modifiers::SHIFT
+            && stroke.normalized_key() == CoreKey::Named(NamedKey::Tab)
+        {
+            self.move_menu_selection(-1);
+            return;
+        }
         if !stroke.mods.is_empty() {
             return;
         }
         match stroke.normalized_key() {
-            CoreKey::Named(NamedKey::ArrowDown) => self.move_menu_selection(1),
+            CoreKey::Named(NamedKey::ArrowDown | NamedKey::Tab) => self.move_menu_selection(1),
             CoreKey::Named(NamedKey::ArrowUp) => self.move_menu_selection(-1),
             CoreKey::Named(NamedKey::Home) => {
                 if let Some(m) = self.overlays.menu_mut() {
@@ -160,6 +193,9 @@ impl EditorCore {
         let Some(m) = self.overlays.menu_mut() else {
             return false;
         };
+        if m.menu == MenuId::WorkspaceTrust {
+            return false;
+        }
         let before = m.selected;
         m.hover(idx);
         before != m.selected
@@ -182,6 +218,12 @@ impl EditorCore {
             return;
         };
         self.close_menu();
+        if command == "workspace.keep_restricted" {
+            if self.session.trust_state().is_trusted() {
+                self.execute_action(crate::action::Action::UntrustWorkspace, measurer, effects);
+            }
+            return;
+        }
         if let Some(action) = command_id_to_action(command) {
             self.execute_action(action, measurer, effects);
         }
@@ -231,6 +273,10 @@ impl EditorCore {
             HitTarget::SidebarArea if explorer_mode => {
                 self.input.set_focus(FocusTarget::Sidebar);
                 self.open_menu_at(MenuId::ExplorerContext, (x, y), false, true);
+            }
+            HitTarget::Scm(_) => {
+                self.input.set_focus(FocusTarget::Scm);
+                self.open_menu_at(MenuId::ScmActions, (x, y), false, true);
             }
             HitTarget::TextArea { .. } | HitTarget::Gutter { .. } => {
                 self.open_menu_at(MenuId::Edit, (x, y), false, true);

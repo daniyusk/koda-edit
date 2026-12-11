@@ -357,3 +357,51 @@ pub(crate) const BLAME: &[Layer] = &[
     s("M5.5 5 A2.5 2.5 0 1 0 10.5 5 A2.5 2.5 0 1 0 5.5 5 Z"),
     s("M2.75 14 A5.25 4.5 0 0 1 13.25 14"),
 ];
+/// Seta para a esquerda (`←`).
+pub(crate) const ARROW_LEFT: &[Layer] = &[s("M13.25 8 H3 M7.25 3.75 L3 8 L7.25 12.25")];
+/// Seta para a direita (`→`).
+pub(crate) const ARROW_RIGHT: &[Layer] = &[s("M2.75 8 H13 M8.75 3.75 L13 8 L8.75 12.25")];
+/// Tema claro/escuro (sol/lua minimalista).
+pub(crate) const THEME: &[Layer] = &[
+    s("M8 5.25 A2.75 2.75 0 1 0 8 10.75 A2.75 2.75 0 1 0 8 5.25 Z"),
+    s(
+        "M8 1.75 V3 M8 13 V14.25 M1.75 8 H3 M13 8 H14.25 M3.6 3.6 L4.5 4.5 M11.5 11.5 L12.4 12.4 M12.4 3.6 L11.5 4.5 M4.5 11.5 L3.6 12.4",
+    ),
+];
+/// Engrenagem de configurações (`⚙`).
+pub(crate) const SETTINGS: &[Layer] = &[
+    s(
+        "M6.5 3.45 L7 1.75 H9 L9.5 3.45 L10.55 3.85 L11.8 2.65 L13.35 4.2 L12.15 5.45 L12.55 6.5 L14.25 7 V9 L12.55 9.5 L12.15 10.55 L13.35 11.8 L11.8 13.35 L10.55 12.15 L9.5 12.55 L9 14.25 H7 L6.5 12.55 L5.45 12.15 L4.2 13.35 L2.65 11.8 L3.85 10.55 L3.45 9.5 L1.75 9 V7 L3.45 6.5 L3.85 5.45 L2.65 4.2 L4.2 2.65 L5.45 3.85 Z",
+    ),
+    s("M8 5.65 A2.35 2.35 0 1 0 8 10.35 A2.35 2.35 0 1 0 8 5.65 Z"),
+];
+/// Escudo de Workspace Trust.
+pub(crate) const SHIELD: &[Layer] = &[
+    s(
+        "M8 1.75 L13.25 3.75 V7.75 C13.25 11 10.9 13.25 8 14.25 C5.1 13.25 2.75 11 2.75 7.75 V3.75 Z",
+    ),
+    s("M5.75 8 L7.25 9.5 L10.5 6.25"),
+];
+/// Aba `PROBLEMS` (círculo com exclamação).
+pub(crate) const PROBLEMS: &[Layer] = &[
+    s("M8 2 A6 6 0 1 0 8 14 A6 6 0 1 0 8 2 Z"),
+    s("M8 4.75 V8.5"),
+    f("M7.2 10.85 A0.8 0.8 0 1 0 8.8 10.85 A0.8 0.8 0 1 0 7.2 10.85 Z"),
+];
+/// Aba `OUTPUT` (linhas de log).
+pub(crate) const OUTPUT: &[Layer] = &[
+    s(FRAME),
+    s("M4.75 5.75 H11.25 M4.75 8.25 H11.25 M4.75 10.75 H8.75"),
+];
+/// Mais ações (`⋯`).
+pub(crate) const MORE: &[Layer] = &[
+    f("M3 8 A1.1 1.1 0 1 0 5.2 8 A1.1 1.1 0 1 0 3 8 Z"),
+    f("M6.9 8 A1.1 1.1 0 1 0 9.1 8 A1.1 1.1 0 1 0 6.9 8 Z"),
+    f("M10.8 8 A1.1 1.1 0 1 0 13 8 A1.1 1.1 0 1 0 10.8 8 Z"),
+];
+/// Maximizar painel inferior (`^`).
+pub(crate) const MAXIMIZE: &[Layer] = &[s("M4 10 L8 6 L12 10")];
+/// Restaurar painel inferior (`v`).
+pub(crate) const RESTORE: &[Layer] = &[s("M4 6 L8 10 L12 6")];
+/// Limpar saída (`OUTPUT`).
+pub(crate) const CLEAR_ALL: &[Layer] = &[s("M2.5 4.25 H13.5 M4.5 8 H12.5 M6.5 11.75 H11.5")];

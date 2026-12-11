@@ -122,6 +122,7 @@ impl EditorCore {
                     }
                 }
                 PaneItem::Terminal(tid) => self.close_terminal(tid, effects),
+                PaneItem::Settings => {}
             }
         }
         self.sync_focus_to_active_pane_item();

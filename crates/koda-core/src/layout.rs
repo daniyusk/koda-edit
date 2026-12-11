@@ -54,10 +54,14 @@ pub enum SidebarMode {
 /// Modo de conteúdo ativo exibido no painel inferior (`BottomDock`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BottomDockMode {
-    /// Abas de terminal integrado.
+    /// Lista de diagnósticos LSP e de configuração (`PROBLEMS`).
+    Problems,
+    /// Log de mensagens e eventos da sessão (`OUTPUT`).
+    Output,
+    /// Abas de terminal integrado (`TERMINAL`).
     #[default]
     Terminal,
-    /// Painel de busca e substituição global no workspace.
+    /// Painel de busca e substituição global no workspace (`SEARCH`).
     Search,
 }
 
@@ -202,6 +206,7 @@ pub struct BottomDock {
     pub mode: BottomDockMode,
     /// Altura atual em pixels lógicos (ou linhas em modo célula TUI).
     pub height_logical_px: f32,
+    pub(crate) height_initialized: bool,
     /// Altura mínima permitida.
     pub min_height_px: f32,
     /// Altura máxima permitida.
@@ -222,6 +227,20 @@ impl Default for BottomDock {
 }
 
 impl BottomDock {
+    /// Reordena uma aba sem recriar a sessão de terminal.
+    pub(crate) fn reorder_tab(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return false;
+        }
+        let active = self.active_term_id();
+        let terminal = self.tabs.remove(from);
+        self.tabs.insert(to, terminal);
+        if let Some(index) = self.tabs.iter().position(|&id| Some(id) == active) {
+            self.active_tab = index;
+        }
+        true
+    }
+
     /// Cria um [`BottomDock`] com limites canônicos e altura padrão `240.0 px` lógicos.
     #[must_use]
     pub const fn new(visible: bool) -> Self {
@@ -229,6 +248,7 @@ impl BottomDock {
             visible,
             mode: BottomDockMode::Terminal,
             height_logical_px: BOTTOM_DOCK_DEFAULT_HEIGHT_PX,
+            height_initialized: false,
             min_height_px: BOTTOM_DOCK_MIN_HEIGHT_PX,
             max_height_px: BOTTOM_DOCK_MAX_HEIGHT_PX,
             tabs: Vec::new(),
@@ -267,6 +287,7 @@ impl BottomDock {
     #[inline]
     pub fn set_height_logical(&mut self, height_logical_px: f32) -> f32 {
         if height_logical_px.is_finite() {
+            self.height_initialized = true;
             self.height_logical_px =
                 height_logical_px.clamp(self.min_height_px, self.max_height_px);
         }
@@ -294,7 +315,7 @@ impl BottomDock {
     ) -> (Option<Rect>, Option<Rect>, Rect) {
         let has_content = match self.mode {
             BottomDockMode::Terminal => !self.tabs.is_empty(),
-            BottomDockMode::Search => true,
+            BottomDockMode::Problems | BottomDockMode::Output | BottomDockMode::Search => true,
         };
         if !self.visible || !has_content || bounds.is_empty() {
             return (None, None, bounds);

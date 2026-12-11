@@ -66,6 +66,10 @@ pub enum FocusTarget {
     Scm,
     /// Painel de busca e substituição global no workspace (`Ctrl+Shift+F` / `Ctrl+Shift+H`).
     WorkspaceSearch,
+    /// Abas `PROBLEMS` / `OUTPUT` do painel inferior (`BottomDock`).
+    BottomPanel,
+    /// Página de configurações em aba do editor (`PaneItem::Settings`).
+    Settings,
     /// Barra de status.
     StatusBar,
     /// Sobreposição / diálogo / paleta.
@@ -112,6 +116,8 @@ impl FocusTarget {
             Self::Terminal(_) => 5,
             Self::TerminalCopyMode(_) => 6,
             Self::Scm => 7,
+            Self::BottomPanel => 8,
+            Self::Settings => 9,
         }
     }
 }
@@ -616,18 +622,31 @@ impl KeyResolver {
             KeyStroke::named(NamedKey::F(10), none),
             Action::OpenMenu(crate::menu::MenuId::File),
         );
-        // Mnemônicos de menu (`Alt+F/E/V/G`). No macOS `Option+letra` produz texto
+        // Mnemônicos de menu (`Alt+F/E/S/V/G/T/H`). No macOS `Option+letra` produz texto
         // (ex.: `ƒ`), então os menus ficam acessíveis por `F10` e pelo clique.
         if !cfg!(target_os = "macos") {
             for (ch, menu) in [
                 ('f', crate::menu::MenuId::File),
                 ('e', crate::menu::MenuId::Edit),
+                ('s', crate::menu::MenuId::Selection),
                 ('v', crate::menu::MenuId::View),
-                ('g', crate::menu::MenuId::Git),
+                ('g', crate::menu::MenuId::Go),
+                ('t', crate::menu::MenuId::Terminal),
+                ('h', crate::menu::MenuId::Help),
             ] {
                 r.bind(KeyStroke::char(ch, Modifiers::ALT), Action::OpenMenu(menu));
             }
         }
+        r.bind(KeyStroke::char('g', ctrl), Action::OpenGoToLine);
+        r.bind(KeyStroke::char('j', ctrl_shift), Action::ToggleBottomPanel);
+        r.bind(
+            KeyStroke::char('m', ctrl_shift),
+            Action::ShowBottomPanel(crate::layout::BottomDockMode::Problems),
+        );
+        r.bind(
+            KeyStroke::char('u', ctrl_shift),
+            Action::ShowBottomPanel(crate::layout::BottomDockMode::Output),
+        );
         r.bind(KeyStroke::char('w', ctrl), Action::CloseTab);
         r.bind(KeyStroke::named(NamedKey::Tab, ctrl), Action::NextTab);
         r.bind(KeyStroke::named(NamedKey::Tab, ctrl_shift), Action::PrevTab);

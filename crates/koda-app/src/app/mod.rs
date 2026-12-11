@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use koda_core::ThemePreset;
 use koda_core::{
     ClipboardPayload, CoreEffect, EditorConfig, EditorCore, FileDialogRequest, HitTarget,
     HostCapabilities, InputEvent, Modifiers, Rect, SplitAxis, SyntaxMode, Tier2IndexingState,
@@ -50,7 +52,7 @@ const INITIAL_WINDOW_HEIGHT: f64 = 800.0;
 /// Altura base da barra de status em pixels lógicos.
 const BASE_STATUS_BAR_HEIGHT_PX: f32 = 24.0;
 /// Altura base da barra superior (menus, Quick Open e ações frequentes).
-const BASE_TOP_BAR_HEIGHT_PX: f32 = 34.0;
+const BASE_TOP_BAR_HEIGHT_PX: f32 = 46.0;
 
 /// Altura base da barra de abas em pixels lógicos.
 const BASE_TAB_BAR_HEIGHT_PX: f32 = 30.0;
@@ -240,7 +242,7 @@ impl DesktopHost {
     }
 
     fn apply_scaled_config(&mut self, editor: &mut EditorCore, base: Arc<EditorConfig>) {
-        self.base_config = Arc::clone(&base);
+        self.update_base_config(Arc::clone(&base));
         let sf = self.scale_factor;
         let font_config = build_font_config(&base, sf);
         // Reconfigura o `FontManager` compartilhado uma única vez e sincroniza o measurer.
@@ -261,6 +263,29 @@ impl DesktopHost {
 
         editor.apply_config(Arc::new(scaled));
         self.dirty |= DirtyFlags::all();
+    }
+
+    fn update_base_config(&mut self, config: Arc<EditorConfig>) {
+        #[cfg(windows)]
+        let theme_changed = self.base_config.theme != config.theme;
+        self.base_config = config;
+        #[cfg(windows)]
+        if theme_changed {
+            self.sync_window_theme();
+        }
+    }
+
+    #[cfg(windows)]
+    fn sync_window_theme(&self) {
+        if let Some(window) = &self.window {
+            let preset = self.base_config.theme;
+            let theme = match preset {
+                ThemePreset::System => None,
+                preset if preset.is_light_with_system(false) => Some(winit::window::Theme::Light),
+                _ => Some(winit::window::Theme::Dark),
+            };
+            window.set_theme(theme);
+        }
     }
 
     fn apply_ime_cursor_area(&mut self, rect: Rect) {
@@ -333,9 +358,15 @@ impl UiHost for DesktopHost {
         Vec::new()
     }
 
-    fn on_config_applied(&mut self, _editor: &mut EditorCore, config: Arc<EditorConfig>) {
-        self.base_config = config;
-        self.dirty |= DirtyFlags::all();
+    fn on_config_applied(&mut self, editor: &mut EditorCore, config: Arc<EditorConfig>) {
+        let font_changed = (self.base_config.font_size_px - config.font_size_px).abs() > 0.01
+            || self.base_config.tab_size != config.tab_size;
+        if font_changed {
+            self.apply_scaled_config(editor, config);
+        } else {
+            self.update_base_config(config);
+            self.dirty |= DirtyFlags::all();
+        }
     }
 
     fn capabilities(&self) -> HostCapabilities {
@@ -385,6 +416,8 @@ pub struct KodaApp {
     modifiers: Modifiers,
     cursor_pos_px: (f32, f32),
     left_button_down: bool,
+    pending_layout_drag: Option<(f32, f32)>,
+    cursor_icon: Option<CursorIcon>,
     viewport_px: (u32, u32),
     last_window_title: String,
 }
@@ -413,7 +446,9 @@ impl KodaApp {
         let text_system = TextSystem::new(font_config);
         let measurer = FontTextMeasurer::from_shared_fonts(text_system.shared_fonts());
         let mut editor = EditorCore::new();
-        editor.config_mut().line_height_px = text_system.metrics().line_height.max(12.0);
+        let config = editor.config_mut();
+        config.line_height_px = text_system.metrics().line_height.max(12.0);
+        config.top_bar_height_px = BASE_TOP_BAR_HEIGHT_PX;
 
         let workers =
             WorkerHub::start_with_ports(wake.clone(), crate::ports::desktop_runtime_ports());
@@ -499,6 +534,8 @@ impl KodaApp {
             modifiers: Modifiers::empty(),
             cursor_pos_px: (0.0, 0.0),
             left_button_down: false,
+            pending_layout_drag: None,
+            cursor_icon: None,
             viewport_px: (0, 0),
             last_window_title: String::new(),
         }
@@ -570,8 +607,17 @@ impl KodaApp {
         }
     }
 
+    fn flush_layout_drag(&mut self) {
+        if let Some((x, y)) = self.pending_layout_drag.take() {
+            self.dispatch_core_event(InputEvent::PointerDrag { x, y }, DirtyFlags::LAYOUT);
+        }
+    }
+
     fn render_now(&mut self) {
-        {
+        if !self.session.host().occluded {
+            self.flush_layout_drag();
+        }
+        let dirty = {
             let host = self.session.host_mut();
             host.redraw_in_flight = false;
             if host.occluded
@@ -581,8 +627,8 @@ impl KodaApp {
             {
                 return;
             }
-            host.dirty = DirtyFlags::empty();
-        }
+            core::mem::take(&mut host.dirty)
+        };
 
         let cursor_vis = !self.session.host().base_config.cursor_blink || self.blink.is_visible();
         self.scene.set_cursor_visible(cursor_vis);
@@ -592,10 +638,14 @@ impl KodaApp {
         };
 
         let render_result = {
-            let (frame, host) = self.session.build_render_frame_and_host_mut((
-                self.viewport_px.0 as f32,
-                self.viewport_px.1 as f32,
-            ));
+            let viewport = (self.viewport_px.0 as f32, self.viewport_px.1 as f32);
+            let (frame, host) = if dirty == DirtyFlags::BLINK
+                && self.session.render_frame().viewport_px == viewport
+            {
+                self.session.cached_render_frame_and_host_mut()
+            } else {
+                self.session.build_render_frame_and_host_mut(viewport)
+            };
             self.scene
                 .render_to_backend(frame, &mut host.text_system, backend)
         };
@@ -723,8 +773,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
         }
 
+        let is_dark = !matches!(window.theme(), Some(winit::window::Theme::Light));
         self.session.host_mut().window = Some(window);
+        #[cfg(windows)]
+        self.session.host().sync_window_theme();
         self.handle_resize(size.width, size.height);
+        self.dispatch_core_event(
+            InputEvent::SystemThemeChanged { is_dark },
+            DirtyFlags::all(),
+        );
         self.session.host_mut().dirty |= DirtyFlags::all();
         self.sync_window_title();
     }
@@ -775,6 +832,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 host.focused = focused;
                 host.dialogs.on_win32_focus_or_resize();
                 if !focused && self.left_button_down {
+                    self.flush_layout_drag();
                     self.left_button_down = false;
                     self.session.cancel_auto_scroll();
                     self.dispatch_core_event(
@@ -801,6 +859,17 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 }
                 if let Some(size) = self.session.host().window.as_ref().map(|w| w.inner_size()) {
                     self.handle_resize(size.width, size.height);
+                }
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                let is_dark = !matches!(theme, winit::window::Theme::Light);
+                self.dispatch_core_event(
+                    InputEvent::SystemThemeChanged { is_dark },
+                    DirtyFlags::all(),
+                );
+                #[cfg(windows)]
+                if self.session.host().base_config.theme != ThemePreset::System {
+                    self.session.host().sync_window_theme();
                 }
             }
             WindowEvent::ModifiersChanged(new_mods) => {
@@ -847,13 +916,18 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 if self.left_button_down {
                     self.session.cancel_hover_dwell();
                     self.blink.on_activity(now);
-                    self.dispatch_core_event(
-                        InputEvent::PointerDrag {
-                            x: self.cursor_pos_px.0,
-                            y: self.cursor_pos_px.1,
-                        },
-                        DirtyFlags::SELECTION | DirtyFlags::CURSOR | DirtyFlags::LAYOUT,
-                    );
+                    if self.session.editor().is_layout_dragging() {
+                        self.pending_layout_drag = Some(self.cursor_pos_px);
+                        self.session.host_mut().dirty |= DirtyFlags::LAYOUT;
+                    } else {
+                        self.dispatch_core_event(
+                            InputEvent::PointerDrag {
+                                x: self.cursor_pos_px.0,
+                                y: self.cursor_pos_px.1,
+                            },
+                            DirtyFlags::SELECTION | DirtyFlags::CURSOR | DirtyFlags::LAYOUT,
+                        );
+                    }
                 } else if self.session.host().focused && !self.session.host().occluded {
                     let hit = self
                         .session
@@ -886,7 +960,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                                 koda_core::scm_frame::ScmHit::Button(_)
                                 | koda_core::scm_frame::ScmHit::Row(_)
                                 | koda_core::scm_frame::ScmHit::RowAction(_),
-                            )) => CursorIcon::Pointer,
+                            ))
+                            | Some(HitTarget::BottomPanel(
+                                koda_core::BottomPanelHit::ModeTab(_)
+                                | koda_core::BottomPanelHit::Row(_),
+                            ))
+                            | Some(HitTarget::Settings(koda_core::SettingsHit::Control(_))) => {
+                                CursorIcon::Pointer
+                            }
                             Some(HitTarget::TextArea { .. })
                             | Some(HitTarget::TerminalArea { .. })
                             | Some(HitTarget::FindInput { .. })
@@ -897,10 +978,19 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             | Some(HitTarget::WorkspaceSearchInput { .. })
                             | Some(HitTarget::Scm(koda_core::scm_frame::ScmHit::Input {
                                 ..
+                            }))
+                            | Some(HitTarget::BottomPanel(
+                                koda_core::BottomPanelHit::FilterInput { .. },
+                            ))
+                            | Some(HitTarget::Settings(koda_core::SettingsHit::FilterInput {
+                                ..
                             })) => CursorIcon::Text,
                             _ => CursorIcon::Default,
                         };
-                        window.set_cursor(icon);
+                        if self.cursor_icon != Some(icon) {
+                            window.set_cursor(icon);
+                            self.cursor_icon = Some(icon);
+                        }
                     }
 
                     let prev_hover = self.session.editor().file_tree().hovered_row();
@@ -976,6 +1066,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                self.cursor_icon = None;
                 self.session.cancel_hover_dwell();
                 if !self.left_button_down {
                     let prev_hover = self.session.editor().file_tree().hovered_row();
@@ -1043,6 +1134,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             );
                         }
                         ElementState::Released => {
+                            self.flush_layout_drag();
                             self.left_button_down = false;
                             self.session.cancel_auto_scroll();
                             self.dispatch_core_event(
@@ -1141,7 +1233,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         {
             let host = self.session.host_mut();
             if host.base_config.cursor_blink && self.blink.advance(now) {
-                host.dirty |= DirtyFlags::CURSOR;
+                host.dirty |= DirtyFlags::BLINK;
             }
         }
 
@@ -1153,7 +1245,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         if dirty.contains(DirtyFlags::CONTENT) {
             self.sync_window_title();
         }
-        if dirty.contains(DirtyFlags::LAYOUT) {
+        if dirty.contains(DirtyFlags::LAYOUT) && !self.session.editor().is_layout_dragging() {
             self.session.request_visible_inlay_hints();
         }
 

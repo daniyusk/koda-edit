@@ -630,7 +630,7 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
         frame
             .tooltip
             .as_ref()
-            .is_some_and(|t| t.text.contains("Sidebar")),
+            .is_some_and(|t| t.text.contains("Side Bar")),
         "hover em botão do chrome deve exibir tooltip com atalho"
     );
     let before_chrome_tip = dhat::HeapStats::get();

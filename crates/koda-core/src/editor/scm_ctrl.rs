@@ -207,17 +207,38 @@ impl EditorCore {
         self.send_scm_request(req, effects);
     }
 
-    /// Stage/unstage da linha `row` (botões `+`/`−`).
+    /// Stage/unstage da linha `row` (botões `+`/`−` em arquivos ou cabeçalhos de seção).
     pub(crate) fn toggle_scm_row_stage(&mut self, row: usize, effects: &mut Vec<CoreEffect>) {
         self.dock.scm_mut().selected = row;
-        let staged = matches!(
-            self.dock.scm().rows.get(row),
-            Some(ScmRow::File {
+        match self.dock.scm().rows.get(row).copied() {
+            Some(ScmRow::Section {
                 section: ScmSection::Staged,
                 ..
-            })
-        );
-        self.stage_selected(!staged, effects);
+            }) => self.stage_all(false, effects),
+            Some(ScmRow::Section {
+                section: section @ (ScmSection::Changes | ScmSection::Untracked),
+                ..
+            }) => self.stage_section(section, effects),
+            Some(ScmRow::File { section, .. }) => {
+                self.stage_selected(section != ScmSection::Staged, effects);
+            }
+            _ => {}
+        }
+    }
+
+    fn stage_section(&mut self, section: ScmSection, effects: &mut Vec<CoreEffect>) {
+        let Some(snap) = self.dock.scm().snapshot() else {
+            return;
+        };
+        let paths: Vec<CompactString> = snap
+            .files
+            .iter()
+            .filter(|f| crate::scm_panel::file_in_section(f, section))
+            .map(|f| f.path.clone())
+            .collect();
+        if !paths.is_empty() {
+            self.send_scm_request(ScmRequest::Stage(paths), effects);
+        }
     }
 
     fn stage_all(&mut self, stage: bool, effects: &mut Vec<CoreEffect>) {

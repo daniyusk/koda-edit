@@ -33,7 +33,7 @@ impl EditorCore {
             ScmHit::Area => self.dock.scm_mut().input_focused = false,
             ScmHit::Button(id) => {
                 self.dock.scm_mut().input_focused = false;
-                self.click_scm_button(id, effects);
+                self.click_scm_button(id, (x, y), effects);
             }
             ScmHit::Row(row) => {
                 let scm = self.dock.scm_mut();
@@ -62,19 +62,32 @@ impl EditorCore {
         true
     }
 
-    fn click_scm_button(&mut self, id: ScmButtonId, effects: &mut Vec<CoreEffect>) {
+    fn click_scm_button(
+        &mut self,
+        id: ScmButtonId,
+        anchor: (f32, f32),
+        effects: &mut Vec<CoreEffect>,
+    ) {
         let cmd = match id {
             ScmButtonId::ViewChanges => ScmCommand::ShowChanges,
             ScmButtonId::ViewHistory => ScmCommand::ShowHistory,
             ScmButtonId::Branch => ScmCommand::PickBranch,
             ScmButtonId::Refresh => ScmCommand::Refresh,
+            ScmButtonId::MoreActions => {
+                self.open_menu_at(crate::menu::MenuId::ScmActions, anchor, false, true);
+                return;
+            }
             ScmButtonId::Commit => ScmCommand::Commit,
             ScmButtonId::StageAll => ScmCommand::StageAll,
             ScmButtonId::FilterBranch => ScmCommand::BranchHistory,
             ScmButtonId::FilterFile => ScmCommand::FileHistory,
             ScmButtonId::FilterClear => ScmCommand::ClearHistoryFilter,
             ScmButtonId::TrustWorkspace => {
-                effects.push(RuntimeEffect::TrustWorkspace.into());
+                if self.has_desktop_trust_prompt() {
+                    self.open_workspace_trust_prompt();
+                } else {
+                    effects.push(RuntimeEffect::TrustWorkspace.into());
+                }
                 return;
             }
         };

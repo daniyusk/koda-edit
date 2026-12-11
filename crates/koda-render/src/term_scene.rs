@@ -2,10 +2,12 @@
 //! (`QuadInstance` 32 B com coalescência horizontal RLE + `GlyphInstance` 32 B).
 
 use koda_core::{
-    BottomDockFrame, CellFlags, Rect, Rgba8, ScreenCell, TermPaneRenderFrame, TerminalCursorShape,
-    chrome_layout::ChromeMetrics,
+    BottomDockFrame, BottomPanelListFrame, CellFlags, DiagnosticSeverity, Rect, Rgba8, ScreenCell,
+    TermPaneRenderFrame, TerminalCursorShape, chrome_layout::ChromeMetrics,
 };
 
+use crate::icons::IconId;
+use crate::menu_scene::IconButtonColors;
 use crate::primitives::QuadInstance;
 use crate::scene::{
     BASE_UNDERCURL_HEIGHT_PX, BASE_UNDERCURL_STROKE_PX, BASE_UNDERCURL_WAVELENGTH_PX,
@@ -14,8 +16,13 @@ use crate::scene::{
 };
 use crate::text::{FontStyleKey, TextSystem};
 
+const REGULAR: FontStyleKey = FontStyleKey {
+    bold: false,
+    italic: false,
+};
+
 impl SceneBuilder {
-    /// Emite o [`BottomDockFrame`] (divisor, barra de abas e grade de células do terminal).
+    /// Emite o [`BottomDockFrame`] (divisor, cabeçalho unificado e conteúdo do painel inferior).
     pub(crate) fn emit_bottom_dock(
         &mut self,
         dock: &BottomDockFrame,
@@ -32,13 +39,277 @@ impl SceneBuilder {
                 dock.divider_rect.height,
                 divider_color,
             ));
+            self.emit_resize_grip(dock.divider_rect, dock.tab_bar.accent_color, chrome);
         }
         if let Some(ref search_panel) = dock.search_panel {
-            self.emit_workspace_search_panel(search_panel, chrome, text, subpixel_lcd, false);
+            self.emit_workspace_search_panel(search_panel, chrome, text, subpixel_lcd, true);
+            return;
+        }
+
+        let sf = self.ui_sf(chrome);
+        let (active_fg, inactive_fg) = dock_header_fg_colors(dock);
+        if !dock.header_rect.is_empty() {
+            self.quads.push(QuadInstance::solid(
+                dock.header_rect.x,
+                dock.header_rect.y,
+                dock.header_rect.width,
+                dock.header_rect.height,
+                dock.tab_bar.background,
+            ));
+            let border_h = sf.max(1.0);
+            self.quads.push(QuadInstance::solid(
+                dock.header_rect.x,
+                dock.header_rect.bottom() - border_h,
+                dock.header_rect.width,
+                border_h,
+                dock.tab_bar.border_color,
+            ));
+
+            let clip = dock.header_rect;
+            let metrics = text.metrics();
+            for tab in &dock.panel_tabs {
+                if tab.rect.is_empty() {
+                    continue;
+                }
+                if tab.is_hovered && !tab.is_active {
+                    self.quads.push(QuadInstance::solid(
+                        tab.rect.x,
+                        tab.rect.y,
+                        tab.rect.width,
+                        tab.rect.height,
+                        dock.tab_bar.hover_bg,
+                    ));
+                }
+                let style = FontStyleKey {
+                    bold: tab.is_active,
+                    italic: false,
+                };
+                let fg = if tab.is_active {
+                    active_fg
+                } else {
+                    inactive_fg
+                };
+                let baseline_y = compute_baseline_y(
+                    tab.rect.y,
+                    tab.rect.height,
+                    metrics.ascent,
+                    metrics.descent,
+                );
+                let pad_x = 10.0 * sf;
+                let drawn_w = self.emit_text_fit(
+                    text,
+                    tab.label,
+                    style,
+                    tab.rect.x + pad_x,
+                    baseline_y,
+                    (tab.rect.width - pad_x * 2.0).max(0.0),
+                    fg,
+                    clip,
+                    subpixel_lcd,
+                    true,
+                );
+                if tab.badge_count > 0 {
+                    let mut buf = [0u8; 16];
+                    let badge = format_u32_stack(tab.badge_count, &mut buf);
+                    let badge_x = tab.rect.x + pad_x + drawn_w + 6.0 * sf;
+                    let badge_max = (tab.rect.right() - 6.0 * sf - badge_x).max(0.0);
+                    if badge_max > 6.0 * sf {
+                        self.emit_text_fit(
+                            text,
+                            badge,
+                            REGULAR,
+                            badge_x,
+                            baseline_y,
+                            badge_max,
+                            dock.tab_bar.accent_color,
+                            clip,
+                            subpixel_lcd,
+                            true,
+                        );
+                    }
+                }
+                if tab.is_active {
+                    let ind_h = (2.0 * sf).max(2.0);
+                    self.quads.push(QuadInstance::solid(
+                        tab.rect.x + 6.0 * sf,
+                        tab.rect.bottom() - ind_h,
+                        (tab.rect.width - 12.0 * sf).max(2.0),
+                        ind_h,
+                        dock.tab_bar.accent_color,
+                    ));
+                }
+            }
+
+            let btn_colors = IconButtonColors {
+                fg: inactive_fg,
+                dim_fg: inactive_fg,
+                hover_bg: dock.tab_bar.hover_bg,
+                active_bg: dock.tab_bar.hover_bg,
+            };
+            for button in &dock.header_actions {
+                if !button.rect.is_empty() {
+                    self.emit_icon_button(button, btn_colors, 5.0 * sf, chrome, text);
+                }
+            }
+        }
+
+        if let Some(ref list_panel) = dock.list_panel {
+            self.emit_bottom_list_panel(list_panel, chrome, text, subpixel_lcd);
         } else {
-            self.emit_tab_bar(&dock.tab_bar, chrome, text, subpixel_lcd);
+            if !dock.tab_bar.rect.is_empty() {
+                self.emit_tab_bar(&dock.tab_bar, chrome, text, subpixel_lcd);
+            }
             if let Some(ref terminal) = dock.terminal {
                 self.emit_term_pane(terminal, text, subpixel_lcd);
+            }
+        }
+    }
+
+    fn emit_bottom_list_panel(
+        &mut self,
+        panel: &BottomPanelListFrame,
+        chrome: &ChromeMetrics,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+    ) {
+        if !panel.bounds.is_empty() {
+            self.quads.push(QuadInstance::solid(
+                panel.bounds.x,
+                panel.bounds.y,
+                panel.bounds.width,
+                panel.bounds.height,
+                panel.background,
+            ));
+        }
+        if !panel.filter.box_rect.is_empty() {
+            self.emit_mini_input_occluded(&panel.filter, text, subpixel_lcd, true);
+        }
+
+        let sf = self.ui_sf(chrome);
+        let metrics = text.metrics();
+        if panel.rows.is_empty() && panel.empty_notice.1 > 0 && !panel.list_rect.is_empty() {
+            let notice = panel.text(panel.empty_notice);
+            let baseline_y = compute_baseline_y(
+                panel.list_rect.y + 8.0 * sf,
+                22.0 * sf,
+                metrics.ascent,
+                metrics.descent,
+            );
+            self.emit_text_fit(
+                text,
+                notice,
+                REGULAR,
+                panel.list_rect.x + 14.0 * sf,
+                baseline_y,
+                (panel.list_rect.width - 28.0 * sf).max(0.0),
+                panel.dim_fg,
+                panel.list_rect,
+                subpixel_lcd,
+                true,
+            );
+        }
+
+        let pad_x = 12.0 * sf;
+        for row in &panel.rows {
+            if row.rect.is_empty() {
+                continue;
+            }
+            if let Some(bg) = row.bg {
+                self.quads.push(QuadInstance::solid(
+                    row.rect.x,
+                    row.rect.y,
+                    row.rect.width,
+                    row.rect.height,
+                    bg,
+                ));
+            }
+            if row.is_selected && panel.is_focused {
+                self.quads.push(QuadInstance::solid(
+                    row.rect.x,
+                    row.rect.y,
+                    (2.0 * sf).max(2.0),
+                    row.rect.height,
+                    panel.accent,
+                ));
+            }
+            let clip = row.rect;
+            let mut x = row.rect.x + pad_x;
+            if let Some(severity) = row.severity {
+                let icon = match severity {
+                    DiagnosticSeverity::Error | DiagnosticSeverity::Warning => IconId::Problems,
+                    DiagnosticSeverity::Information | DiagnosticSeverity::Hint => IconId::Output,
+                };
+                self.emit_icon(
+                    text,
+                    icon,
+                    x + 7.0 * sf,
+                    row.rect.y + row.rect.height * 0.5,
+                    13.0 * sf,
+                    row.severity_fg,
+                    clip,
+                    true,
+                );
+                x += 20.0 * sf;
+            }
+            let baseline_y =
+                compute_baseline_y(row.rect.y, row.rect.height, metrics.ascent, metrics.descent);
+            let sec = panel.text(row.secondary);
+            let sec_w = if sec.is_empty() {
+                0.0
+            } else {
+                text.shape_into(sec, REGULAR, &mut self.shaped_scratch)
+                    .min(row.rect.width * 0.42)
+            };
+            let gap = if sec_w > 0.0 { 12.0 * sf } else { 0.0 };
+            let prim_max = (row.rect.right() - pad_x - sec_w - gap - x).max(0.0);
+            self.emit_text_fit(
+                text,
+                panel.text(row.primary),
+                REGULAR,
+                x,
+                baseline_y,
+                prim_max,
+                row.fg,
+                clip,
+                subpixel_lcd,
+                true,
+            );
+            if !sec.is_empty() && sec_w > 0.0 {
+                self.emit_text_fit(
+                    text,
+                    sec,
+                    REGULAR,
+                    row.rect.right() - pad_x - sec_w,
+                    baseline_y,
+                    sec_w,
+                    panel.dim_fg,
+                    clip,
+                    subpixel_lcd,
+                    true,
+                );
+            }
+        }
+
+        if let Some(sb) = panel.scrollbar_v {
+            if !sb.track_rect.is_empty() {
+                self.quads.push(QuadInstance::solid(
+                    sb.track_rect.x,
+                    sb.track_rect.y,
+                    sb.track_rect.width,
+                    sb.track_rect.height,
+                    sb.track_color,
+                ));
+            }
+            if !sb.thumb_rect.is_empty() {
+                let radius = (sb.thumb_rect.width * 0.45).min(4.0);
+                self.quads.push(QuadInstance::rounded(
+                    sb.thumb_rect.x,
+                    sb.thumb_rect.y,
+                    sb.thumb_rect.width,
+                    sb.thumb_rect.height,
+                    sb.thumb_color,
+                    radius,
+                ));
             }
         }
     }
@@ -457,4 +728,37 @@ fn cell_utf8_slice<'a>(cell: &'a ScreenCell, overflow_arena: &'a [u8]) -> &'a st
         &cell.inline_utf8[..len]
     };
     std::str::from_utf8(bytes).unwrap_or("")
+}
+
+fn dock_header_fg_colors(dock: &BottomDockFrame) -> (Rgba8, Rgba8) {
+    if let Some(ref panel) = dock.list_panel {
+        return (panel.fg, panel.dim_fg);
+    }
+    if let Some(ref term) = dock.terminal {
+        return (
+            term.default_fg,
+            Rgba8::rgba(term.default_fg.r, term.default_fg.g, term.default_fg.b, 165),
+        );
+    }
+    let bg = dock.tab_bar.background;
+    let is_dark = u16::from(bg.r) + u16::from(bg.g) + u16::from(bg.b) < 384;
+    if is_dark {
+        (Rgba8::rgb(235, 238, 245), Rgba8::rgb(148, 156, 172))
+    } else {
+        (Rgba8::rgb(30, 34, 42), Rgba8::rgb(96, 104, 118))
+    }
+}
+
+fn format_u32_stack(mut n: u32, buf: &mut [u8; 16]) -> &str {
+    if n == 0 {
+        buf[0] = b'0';
+        return std::str::from_utf8(&buf[..1]).unwrap_or("0");
+    }
+    let mut i = buf.len();
+    while n > 0 && i > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("")
 }

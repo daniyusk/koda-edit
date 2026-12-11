@@ -24,6 +24,8 @@ pub enum PaneItem {
     Editor(ViewId),
     /// Aba de terminal integrado referenciando uma sessão [`TermId`].
     Terminal(TermId),
+    /// Página nativa de configurações estilo VS Code.
+    Settings,
 }
 
 impl PaneItem {
@@ -33,7 +35,7 @@ impl PaneItem {
     pub const fn view_id(self) -> Option<ViewId> {
         match self {
             Self::Editor(v) => Some(v),
-            Self::Terminal(_) => None,
+            Self::Terminal(_) | Self::Settings => None,
         }
     }
 
@@ -43,7 +45,7 @@ impl PaneItem {
     pub const fn term_id(self) -> Option<TermId> {
         match self {
             Self::Terminal(t) => Some(t),
-            Self::Editor(_) => None,
+            Self::Editor(_) | Self::Settings => None,
         }
     }
 }
@@ -451,6 +453,52 @@ impl Workspace {
 
         let pane_id = self.append_tab_or_create_root(view_id);
         (doc_id, view_id, pane_id)
+    }
+
+    /// Abre ou foca a página nativa de Configurações (`PaneItem::Settings`) como aba do painel ativo.
+    pub fn open_or_focus_settings(&mut self) -> PaneId {
+        let existing: Option<(PaneId, usize)> = self.panes.iter().find_map(|(pid, pane)| {
+            pane.tabs
+                .iter()
+                .position(|&item| item == PaneItem::Settings)
+                .map(|idx| (pid, idx))
+        });
+        if let Some((pid, idx)) = existing {
+            if let Some(pane) = self.panes.get_mut(pid) {
+                pane.active_tab = idx;
+            }
+            self.active_pane = Some(pid);
+            return pid;
+        }
+        if let Some(active_pane_id) = self.active_pane
+            && let Some(old_view_id) = self.single_clean_untitled_view(active_pane_id)
+        {
+            let old_doc_id = self.views.get(old_view_id).map(View::doc_id);
+            if let Some(pane) = self.panes.get_mut(active_pane_id) {
+                pane.clear_pinned_item(PaneItem::Editor(old_view_id));
+                pane.tabs[0] = PaneItem::Settings;
+                pane.active_tab = 0;
+                pane.tab_scroll_x = 0.0;
+            }
+            self.views.remove(old_view_id);
+            self.gc_unreferenced_doc(old_doc_id);
+            return active_pane_id;
+        }
+        if let Some(active_pane_id) = self.active_pane
+            && let Some(pane) = self.panes.get_mut(active_pane_id)
+        {
+            let insert_at = pane.active_tab.saturating_add(1).min(pane.tabs.len());
+            pane.tabs.insert(insert_at, PaneItem::Settings);
+            pane.active_tab = insert_at;
+            return active_pane_id;
+        }
+        let pid = self
+            .panes
+            .insert_with(|id| Pane::with_item(id, PaneItem::Settings));
+        let root_node = self.bsp_nodes.insert(PaneNode::Leaf(pid));
+        self.root_node = Some(root_node);
+        self.active_pane = Some(pid);
+        pid
     }
 
     /// Seleciona a aba `tab_index` dentro de `pane_id` e foca o painel.
@@ -1027,7 +1075,7 @@ impl Workspace {
                             .unwrap_or(usize::MAX)
                             > slot_order
                     }
-                    PaneItem::Terminal(_) => false,
+                    PaneItem::Terminal(_) | PaneItem::Settings => false,
                 })
                 .unwrap_or(pane.tabs.len());
             pane.tabs.insert(insert_idx, PaneItem::Editor(view_id));

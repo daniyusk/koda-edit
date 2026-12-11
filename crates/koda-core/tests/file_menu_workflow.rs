@@ -297,7 +297,7 @@ fn click(core: &mut EditorCore, m: &MonospaceMeasurer, (x, y): (f32, f32)) -> Ve
 }
 
 #[test]
-fn top_bar_menu_opens_by_mouse_and_item_click_runs_command() {
+fn icon_menu_opens_from_the_top_and_runs_the_selected_command() {
     let (mut core, m) = desktop_core();
     let frame = core.build_render_frame((1200.0, 800.0), &m);
     let bar = frame.top_bar.expect("top bar");
@@ -307,6 +307,18 @@ fn top_bar_menu_opens_by_mouse_and_item_click_runs_command() {
     );
     // O workspace começa abaixo da barra superior.
     assert!(frame.panes[0].bounds.y >= bar.rect.bottom());
+    assert!(!bar.rail.is_empty());
+    assert!(
+        bar.menus
+            .iter()
+            .all(|item| item.rect.bottom() <= bar.rect.bottom())
+    );
+    assert!(bar.menus.iter().all(|item| item.icon.is_some()));
+    assert!(bar.menus[0].rect.x < bar.menus[1].rect.x);
+    assert!(!bar.quick_open.rect.is_empty());
+    assert!(bar.quick_open.rect.x >= bar.nav_buttons[1].rect.right() - 0.5);
+    assert!(bar.quick_open.rect.right() <= bar.buttons[0].rect.x + 0.5);
+    assert!(frame.panes[0].bounds.x >= bar.rail.right());
 
     click(&mut core, &m, center(bar.menus[0].rect));
     assert_eq!(core.active_overlay_kind(), Some(OverlayKind::Menu));
@@ -321,6 +333,7 @@ fn top_bar_menu_opens_by_mouse_and_item_click_runs_command() {
         .expect("menu frame");
     assert_eq!(menu.menu, MenuId::File);
     assert!(menu.bounds.y >= bar.rect.bottom() - 1.0);
+    assert!((menu.bounds.x - bar.menus[0].rect.x).abs() <= 0.5);
     let save = menu.items.iter().find(|i| i.label == "Save").unwrap();
     assert!(!save.shortcut.is_empty(), "shortcut shown next to Save");
     let save_all = menu.items.iter().find(|i| i.label == "Save All").unwrap();
@@ -607,4 +620,372 @@ fn close_folder_and_switch_reset_trust_scm_git_and_emit_close_workspace() {
     assert_eq!(core.trust_state(), koda_core::TrustState::Restricted);
     assert!(core.git_head().is_none());
     assert!(core.scm_panel().status.is_none());
+}
+
+#[test]
+fn desktop_offers_workspace_trust_once_and_keeps_restricted_as_the_default() {
+    use koda_core::trust::TrustState;
+
+    let (mut core, m) = desktop_core();
+    core.dispatch(
+        InputEvent::OpenWorkspaceFolder {
+            path: "/demo/first".into(),
+        },
+        &m,
+    );
+    assert!(core.active_overlay_kind().is_none());
+    core.dispatch(
+        InputEvent::WorkspaceTrustChanged {
+            state: TrustState::Restricted,
+        },
+        &m,
+    );
+
+    let frame = core.build_render_frame((1200.0, 800.0), &m);
+    let Some(koda_core::OverlayFrame::Menu(menu)) = frame.overlays.last() else {
+        panic!("expected the workspace trust prompt");
+    };
+    assert_eq!(menu.menu, MenuId::WorkspaceTrust);
+    assert!((center(menu.bounds).0 - 600.0).abs() <= 0.5);
+    assert_eq!(menu.items[0].label, "Continue in Restricted Mode");
+    assert!(menu.items[0].selected);
+    let (x, y) = center(menu.items[1].rect);
+    core.dispatch(InputEvent::PointerMove { x, y }, &m);
+    let effects = core.dispatch(named_key(NamedKey::Enter), &m);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, CoreEffect::Runtime(RuntimeEffect::TrustWorkspace)))
+    );
+    core.dispatch(
+        InputEvent::WorkspaceTrustChanged {
+            state: TrustState::Restricted,
+        },
+        &m,
+    );
+    assert!(core.active_overlay_kind().is_none());
+
+    core.dispatch(
+        InputEvent::OpenWorkspaceFolder {
+            path: "/demo/second".into(),
+        },
+        &m,
+    );
+    core.dispatch(
+        InputEvent::WorkspaceTrustChanged {
+            state: TrustState::Trusted,
+        },
+        &m,
+    );
+    assert!(
+        core.active_overlay_kind().is_none(),
+        "known workspace opens without a prompt"
+    );
+}
+
+#[test]
+fn lateral_git_panel_can_load_the_selected_history_after_trust() {
+    use koda_core::{SidebarMode, scm::ScmRequest, scm_panel::ScmCommand, trust::TrustState};
+
+    let (mut core, m) = desktop_core();
+    core.dispatch(
+        InputEvent::OpenWorkspaceFolder {
+            path: "/demo/repo".into(),
+        },
+        &m,
+    );
+    core.dispatch(
+        InputEvent::WorkspaceTrustChanged {
+            state: TrustState::Restricted,
+        },
+        &m,
+    );
+    core.dispatch(named_key(NamedKey::Escape), &m);
+    let frame = core.build_render_frame((1200.0, 800.0), &m);
+    click(
+        &mut core,
+        &m,
+        center(frame.top_bar.unwrap().panel_buttons[2].rect),
+    );
+    let frame = core.build_render_frame((1200.0, 800.0), &m);
+    let sidebar = frame.sidebar.unwrap();
+    assert_eq!(sidebar.mode, SidebarMode::Git);
+    assert!(sidebar.mode_tabs.iter().all(Option::is_none));
+    let effects = core.dispatch(InputEvent::Action(Action::Scm(ScmCommand::ShowHistory)), &m);
+    assert!(!effects.iter().any(|effect| matches!(
+        effect,
+        CoreEffect::Runtime(RuntimeEffect::Scm(ScmRequest::Log { .. }))
+    )));
+
+    let trust = core
+        .build_render_frame((1200.0, 800.0), &m)
+        .sidebar
+        .unwrap()
+        .scm_panel
+        .unwrap()
+        .buttons
+        .into_iter()
+        .find(|button| button.id == koda_core::scm_frame::ScmButtonId::TrustWorkspace)
+        .unwrap();
+    click(&mut core, &m, center(trust.rect));
+    assert_eq!(core.active_overlay_kind(), Some(OverlayKind::Menu));
+    core.dispatch(named_key(NamedKey::Tab), &m);
+    let effects = core.dispatch(named_key(NamedKey::Enter), &m);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, CoreEffect::Runtime(RuntimeEffect::TrustWorkspace)))
+    );
+
+    let effects = core.dispatch(
+        InputEvent::WorkspaceTrustChanged {
+            state: TrustState::Trusted,
+        },
+        &m,
+    );
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        CoreEffect::Runtime(RuntimeEffect::Scm(ScmRequest::Log { .. }))
+    )));
+}
+
+fn drag(core: &mut EditorCore, m: &MonospaceMeasurer, from: (f32, f32), to: (f32, f32)) {
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: from.0,
+            y: from.1,
+            mods: Modifiers::empty(),
+            timestamp_ms: 0,
+        },
+        m,
+    );
+    core.dispatch(InputEvent::PointerDrag { x: to.0, y: to.1 }, m);
+    core.dispatch(InputEvent::PointerUp { x: to.0, y: to.1 }, m);
+}
+
+#[test]
+fn sidebar_modes_share_a_resizable_panel_and_the_split_remains_independent() {
+    use koda_core::{SidebarMode, SplitAxis, scm_panel::ScmCommand};
+
+    let (mut core, m) = desktop_core();
+    let viewport = (1200.0, 800.0);
+    for (action, mode) in [
+        (Action::ShowExplorer, SidebarMode::Explorer),
+        (Action::OpenWorkspaceSearch, SidebarMode::Search),
+        (Action::Scm(ScmCommand::ShowPanel), SidebarMode::Git),
+    ] {
+        core.dispatch(InputEvent::Action(action), &m);
+        let before = core.build_render_frame(viewport, &m).sidebar.unwrap();
+        assert_eq!(before.mode, mode);
+        let (x, y) = center(before.divider_rect);
+        drag(&mut core, &m, (x + 4.0, y), (x + 35.0, y));
+        let after = core.build_render_frame(viewport, &m).sidebar.unwrap();
+        assert!(after.bounds.width > before.bounds.width + 20.0);
+    }
+
+    core.dispatch(
+        InputEvent::Action(Action::SplitPane(SplitAxis::Horizontal)),
+        &m,
+    );
+    let frame = core.build_render_frame(viewport, &m);
+    let sidebar_width = frame.sidebar.unwrap().bounds.width;
+    let (x, y) = center(frame.dividers[0]);
+    drag(&mut core, &m, (x, y), (x - 68.0, y));
+    let frame = core.build_render_frame(viewport, &m);
+    assert_eq!(frame.sidebar.unwrap().bounds.width, sidebar_width);
+    assert!(center(frame.dividers[0]).0 < x - 45.0);
+}
+
+#[test]
+fn editor_and_terminal_tabs_reorder_and_the_terminal_can_be_resized() {
+    let (mut core, m) = desktop_core();
+    let viewport = (1200.0, 800.0);
+    core.dispatch(InputEvent::Action(Action::NewTab), &m);
+    let frame = core.build_render_frame(viewport, &m);
+    let editor = &frame.tab_bars[0].tabs;
+    let a = editor[0].item;
+    drag(
+        &mut core,
+        &m,
+        center(editor[0].rect),
+        center(editor[1].rect),
+    );
+    let frame = core.build_render_frame(viewport, &m);
+    assert_eq!(frame.tab_bars[0].tabs[1].item, a);
+
+    core.dispatch(InputEvent::Action(Action::ToggleTerminal), &m);
+    let frame = core.build_render_frame(viewport, &m);
+    let button = frame.bottom_dock.unwrap().new_terminal.unwrap();
+    let first = core.bottom_dock().tabs[0];
+    let effects = click(&mut core, &m, center(button.rect));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, CoreEffect::Runtime(RuntimeEffect::TermSpawn { .. })))
+    );
+    let dock = core.build_render_frame(viewport, &m).bottom_dock.unwrap();
+    assert_eq!(dock.tab_bar.tabs.len(), 2);
+    drag(
+        &mut core,
+        &m,
+        center(dock.tab_bar.tabs[0].rect),
+        center(dock.tab_bar.tabs[1].rect),
+    );
+    assert_eq!(core.bottom_dock().tabs[1], first);
+    assert_eq!(core.bottom_dock().active_term_id(), Some(first));
+
+    let dock = core.build_render_frame(viewport, &m).bottom_dock.unwrap();
+    let (x, y) = center(dock.divider_rect);
+    drag(&mut core, &m, (x, y - 4.0), (x, y - 65.0));
+    let resized = core.build_render_frame(viewport, &m).bottom_dock.unwrap();
+    assert!(resized.bounds.height > dock.bounds.height + 45.0);
+    core.dispatch(InputEvent::Action(Action::NewTerminalTab), &m);
+    let with_more_tabs = core.build_render_frame(viewport, &m).bottom_dock.unwrap();
+    assert_eq!(with_more_tabs.bounds.height, resized.bounds.height);
+}
+
+#[test]
+fn bottom_panel_switches_problems_output_terminal_and_scm_more_menu_opens() {
+    let (mut core, m) = desktop_core();
+    let viewport = (1280.0, 800.0);
+
+    // 1. BottomDock opens via ShowBottomPanel(Problems) and switches across Problems / Output / Terminal.
+    core.dispatch(
+        InputEvent::Action(Action::ShowBottomPanel(
+            koda_core::layout::BottomDockMode::Problems,
+        )),
+        &m,
+    );
+    let frame = core.build_render_frame(viewport, &m);
+    let dock = frame.bottom_dock.expect("bottom dock should be open");
+    assert_eq!(dock.mode, koda_core::layout::BottomDockMode::Problems);
+    assert!(dock.list_panel.is_some());
+
+    // Click OUTPUT tab.
+    click(&mut core, &m, center(dock.panel_tabs[1].rect));
+    let frame = core.build_render_frame(viewport, &m);
+    let dock = frame.bottom_dock.expect("bottom dock still open");
+    assert_eq!(dock.mode, koda_core::layout::BottomDockMode::Output);
+    assert!(dock.list_panel.is_some());
+
+    // Click TERMINAL tab.
+    click(&mut core, &m, center(dock.panel_tabs[2].rect));
+    let frame = core.build_render_frame(viewport, &m);
+    let dock = frame.bottom_dock.expect("bottom dock still open");
+    assert_eq!(dock.mode, koda_core::layout::BottomDockMode::Terminal);
+
+    // 2. Open Source Control sidebar and click MoreActions (⋯) to open ScmActions menu.
+    let bar = frame.top_bar.expect("top bar");
+    click(&mut core, &m, center(bar.panel_buttons[2].rect));
+    let frame = core.build_render_frame(viewport, &m);
+    let scm = frame
+        .sidebar
+        .as_ref()
+        .and_then(|s| s.scm_panel.as_ref())
+        .expect("scm panel should be visible");
+    let more_btn = scm
+        .buttons
+        .iter()
+        .find(|b| b.id == koda_core::scm_frame::ScmButtonId::MoreActions)
+        .expect("MoreActions button present in SCM panel");
+    click(&mut core, &m, center(more_btn.rect));
+    assert_eq!(core.active_overlay_kind(), Some(OverlayKind::Menu));
+}
+
+#[test]
+fn bottom_panel_header_follows_live_theme_changes() {
+    use koda_core::{ThemePreset, ThemeRole, layout::BottomDockMode};
+
+    let (mut core, m) = desktop_core();
+    let viewport = (1280.0, 800.0);
+    core.dispatch(InputEvent::Action(Action::OpenSettingsPicker), &m);
+
+    for mode in [
+        BottomDockMode::Problems,
+        BottomDockMode::Output,
+        BottomDockMode::Terminal,
+    ] {
+        core.dispatch(InputEvent::Action(Action::ShowBottomPanel(mode)), &m);
+        for preset in [ThemePreset::Dark, ThemePreset::Light, ThemePreset::Dark] {
+            core.dispatch(InputEvent::Action(Action::SetTheme(preset)), &m);
+            let frame = core.build_render_frame(viewport, &m);
+            let dock = frame.bottom_dock.expect("bottom panel remains open");
+            let theme = core.theme();
+            assert_eq!(dock.mode, mode);
+            assert_eq!(dock.tab_bar.background, theme.bg_or_fg(ThemeRole::TabBarBg));
+            assert_eq!(
+                dock.tab_bar.border_color,
+                theme.bg_or_fg(ThemeRole::PaneDivider)
+            );
+            assert_eq!(
+                dock.tab_bar.accent_color,
+                theme.style(ThemeRole::TabAccent).fg
+            );
+            assert_eq!(
+                dock.tab_bar.hover_bg,
+                theme.bg_or_fg(ThemeRole::SidebarHoverBg)
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_menu_theme_picker_system_theme_and_short_pane_scrollbar_hide() {
+    let (mut core, m) = desktop_core();
+    let viewport = (1280.0, 800.0);
+
+    // 1. Welcome screen omits [untitled] tab bar, line gutter and redundant scrollbar.
+    let frame = core.build_render_frame(viewport, &m);
+    assert!(frame.welcome.is_some());
+    assert!(frame.tab_bars.is_empty());
+    assert!(frame.panes[0].gutter_rect.is_empty());
+    assert!(frame.panes[0].rows.is_empty());
+    assert!(
+        frame.panes[0].scrollbar_v.is_none(),
+        "short document should not emit a redundant full-height scrollbar"
+    );
+
+    // 2. Top-right Settings gear opens the Settings page as an editor tab (never a popup over terminal).
+    let bar = frame.top_bar.expect("top bar");
+    assert_eq!(
+        bar.buttons[3].id,
+        koda_core::ChromeButtonId::OpenSettingsMenu
+    );
+    click(&mut core, &m, center(bar.buttons[3].rect));
+    assert_eq!(core.active_overlay_kind(), None);
+    let frame = core.build_render_frame(viewport, &m);
+    assert_eq!(frame.settings_pages.len(), 1);
+    assert_eq!(
+        frame.tab_bars[0].tabs[0].item,
+        koda_core::PaneItem::Settings
+    );
+
+    // 3. System theme follows OS dark/light notifications.
+    core.dispatch(
+        InputEvent::Action(Action::SetTheme(koda_core::ThemePreset::System)),
+        &m,
+    );
+    core.dispatch(InputEvent::SystemThemeChanged { is_dark: false }, &m);
+    assert_eq!(*core.theme(), koda_core::Theme::light());
+    core.dispatch(InputEvent::SystemThemeChanged { is_dark: true }, &m);
+    assert_eq!(*core.theme(), koda_core::Theme::dark());
+
+    // 4. Color Theme picker exposes >= 15 presets and applies selected preset live.
+    core.dispatch(InputEvent::Action(Action::OpenThemePicker), &m);
+    let frame = core.build_render_frame(viewport, &m);
+    let picker = frame
+        .overlays
+        .iter()
+        .find_map(|o| match o {
+            koda_core::OverlayFrame::Picker(p) => Some(p),
+            _ => None,
+        })
+        .expect("theme picker overlay");
+    assert!(picker.items.len() >= 10);
+    assert!(picker.status_text.contains("22"));
+    core.dispatch(
+        InputEvent::Action(Action::SetNamedTheme("catppuccin-mocha".into())),
+        &m,
+    );
+    assert_eq!(core.config().theme, koda_core::ThemePreset::CatppuccinMocha);
 }

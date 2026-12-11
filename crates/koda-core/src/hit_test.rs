@@ -93,6 +93,10 @@ pub enum WorkspaceSearchButtonId {
 pub enum HitTarget {
     /// Alvo dentro do painel Git.
     Scm(crate::scm_frame::ScmHit),
+    /// Alvo dentro das abas `PROBLEMS` / `OUTPUT` ou cabeçalho de modos do painel inferior.
+    BottomPanel(crate::bottom_panel::BottomPanelHit),
+    /// Alvo dentro da página nativa de Configurações (`PaneItem::Settings`).
+    Settings(crate::settings_page::SettingsHit),
     /// Controle do chrome (barra superior, tela inicial, cabeçalho do Explorador).
     Chrome(crate::chrome_ids::ChromeButtonId),
     /// Entrada `n` do menu aberto.
@@ -541,6 +545,7 @@ pub struct HitLayout {
     pane_rows: Vec<HitPaneRows>,
     pane_rows_pool: Vec<HitPaneRows>,
     row_pool: Vec<HitRow>,
+    desktop_divider_slop: Option<f32>,
 }
 
 impl HitLayout {
@@ -636,6 +641,18 @@ impl HitLayout {
         self.bottom_dock_bounds = rect.filter(|r| !r.is_empty());
     }
 
+    /// Ajusta a folga de hit de divisores em modo desktop conforme o fator de escala.
+    #[inline]
+    pub fn set_desktop_divider_slop(&mut self, scale: Option<f32>) {
+        self.desktop_divider_slop = scale;
+    }
+
+    #[inline]
+    fn divider_slop(&self) -> f32 {
+        self.desktop_divider_slop
+            .map_or(DIVIDER_HIT_SLOP_PX, |s| (6.0 * s).max(DIVIDER_HIT_SLOP_PX))
+    }
+
     /// Retorna o retângulo externo atual do `BottomDock`, se visível.
     #[inline]
     #[must_use]
@@ -678,10 +695,11 @@ impl HitLayout {
 
     /// Registra o divisor vertical de `1 px` da barra lateral com margem de hit [`DIVIDER_HIT_SLOP_PX`].
     pub fn push_sidebar_divider(&mut self, visual_rect: Rect, workspace_bounds: Rect) {
+        let slop = self.divider_slop();
         let hit_rect = Rect::new(
-            visual_rect.x - DIVIDER_HIT_SLOP_PX,
+            visual_rect.x - slop,
             visual_rect.y,
-            visual_rect.width + DIVIDER_HIT_SLOP_PX * 2.0,
+            visual_rect.width + slop * 2.0,
             visual_rect.height,
         );
         if !hit_rect.is_empty() {
@@ -741,13 +759,21 @@ impl HitLayout {
         }
     }
 
+    /// Registra uma região clicável da página nativa de Configurações (`PaneItem::Settings`).
+    pub fn push_settings(&mut self, rect: Rect, target: HitTarget) {
+        if !rect.is_empty() {
+            self.terminal_regions.push(HitRegion { rect, target });
+        }
+    }
+
     /// Registra o divisor horizontal do `BottomDock` com margem de hit [`DIVIDER_HIT_SLOP_PX`].
     pub fn push_bottom_dock_divider(&mut self, visual_rect: Rect, area_bounds: Rect) {
+        let slop = self.divider_slop();
         let hit_rect = Rect::new(
             visual_rect.x,
-            visual_rect.y - DIVIDER_HIT_SLOP_PX,
+            visual_rect.y - slop,
             visual_rect.width,
-            visual_rect.height + DIVIDER_HIT_SLOP_PX * 2.0,
+            visual_rect.height + slop * 2.0,
         );
         if !hit_rect.is_empty() {
             self.divider_regions.push(HitRegion {
@@ -772,18 +798,19 @@ impl HitLayout {
         axis: SplitAxis,
         split_bounds: Rect,
     ) {
+        let slop = self.divider_slop();
         let hit_rect = match axis {
             SplitAxis::Horizontal => Rect::new(
-                visual_rect.x - DIVIDER_HIT_SLOP_PX,
+                visual_rect.x - slop,
                 visual_rect.y,
-                visual_rect.width + DIVIDER_HIT_SLOP_PX * 2.0,
+                visual_rect.width + slop * 2.0,
                 visual_rect.height,
             ),
             SplitAxis::Vertical => Rect::new(
                 visual_rect.x,
-                visual_rect.y - DIVIDER_HIT_SLOP_PX,
+                visual_rect.y - slop,
                 visual_rect.width,
-                visual_rect.height + DIVIDER_HIT_SLOP_PX * 2.0,
+                visual_rect.height + slop * 2.0,
             ),
         };
         if !hit_rect.is_empty() {
@@ -852,6 +879,24 @@ impl HitLayout {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Retorna o índice da aba sob `(x, y)` para `pane_id` (`None` = abas do `BottomDock`).
+    #[must_use]
+    pub fn tab_index_at(&self, pane_id: Option<PaneId>, x: f32, y: f32) -> Option<usize> {
+        self.tab_regions.iter().rev().find_map(|r| match r.target {
+            HitTarget::TabItem {
+                pane_id: pid,
+                tab_index,
+                ..
+            } if pane_id == Some(pid) && r.rect.contains(x, y) => Some(tab_index),
+            HitTarget::BottomDockTabItem { tab_index, .. }
+                if pane_id.is_none() && r.rect.contains(x, y) =>
+            {
+                Some(tab_index)
+            }
+            _ => None,
+        })
     }
 
     /// Executa hit-testing determinístico em ordem reversa de Z-order:
@@ -1079,14 +1124,19 @@ pub enum DragState {
         /// Altura nominal de linha.
         cell_h: f32,
     },
-    /// Reordenação horizontal de uma aba dentro do seu painel folha.
+    /// Reordenação horizontal de uma aba no editor ou no terminal inferior.
     TabReorder {
-        /// Painel folha dono das abas.
-        pane_id: PaneId,
-        /// Índice atual da aba sendo arrastada.
-        tab_index: usize,
-        /// Posição X onde o drag começou.
+        /// Painel folha dono das abas, ou terminal inferior quando ausente.
+        pane_id: Option<PaneId>,
+        /// Identidade da aba, estável mesmo quando outra aba é fechada durante o arraste.
+        item: crate::workspace::PaneItem,
+        /// Posição X onde o drag começou ou efetuou a última troca.
         start_x: f32,
+    },
+    /// Arraste no trilho da barra de rolagem vertical da página de Configurações.
+    SettingsScrollbar {
+        /// Retângulo da trilha vertical.
+        track_rect: Rect,
     },
 }
 

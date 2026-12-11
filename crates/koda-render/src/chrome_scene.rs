@@ -511,8 +511,12 @@ impl SceneBuilder {
         }
         if let Some(ref search_panel) = sidebar.search_panel {
             self.emit_workspace_search_panel(search_panel, chrome, text, subpixel_lcd, true);
-            self.emit_brand(sidebar.brand_rect, chrome, text);
-            self.emit_sidebar_divider(sidebar);
+            if sidebar.title_rect.is_empty() {
+                self.emit_brand(sidebar.brand_rect, chrome, text);
+            } else {
+                self.emit_sidebar_header(sidebar, chrome, text, subpixel_lcd);
+            }
+            self.emit_sidebar_divider(sidebar, chrome);
             return;
         }
 
@@ -532,7 +536,7 @@ impl SceneBuilder {
                 sidebar.divider_color,
             ));
         }
-        self.emit_sidebar_divider(sidebar);
+        self.emit_sidebar_divider(sidebar, chrome);
         self.emit_sidebar_header(sidebar, chrome, text, subpixel_lcd);
         if let Some(ref scm) = sidebar.scm_panel {
             self.emit_scm_panel(scm, chrome, text, subpixel_lcd);
@@ -559,11 +563,14 @@ impl SceneBuilder {
                 ));
             }
             if !sb.thumb_rect.is_empty() {
-                let radius = (sb.thumb_rect.width * 0.45).min(4.0);
+                let sf = chrome.effective_scale.max(1.0);
+                let w = sb.thumb_rect.width.min((6.0 * sf).round()).max(3.0);
+                let x = (sb.thumb_rect.x + (sb.thumb_rect.width - w) * 0.5).round();
+                let radius = (w * 0.5).min(4.0);
                 self.quads.push(QuadInstance::rounded(
-                    sb.thumb_rect.x,
+                    x,
                     sb.thumb_rect.y,
-                    sb.thumb_rect.width,
+                    w,
                     sb.thumb_rect.height,
                     sb.thumb_color,
                     radius,
@@ -572,7 +579,7 @@ impl SceneBuilder {
         }
     }
 
-    fn emit_sidebar_divider(&mut self, sidebar: &SidebarFrame) {
+    fn emit_sidebar_divider(&mut self, sidebar: &SidebarFrame, chrome: &ChromeMetrics) {
         if !sidebar.divider_rect.is_empty() {
             // Divisória fina de 1 px centrada na faixa de arraste.
             let d = sidebar.divider_rect;
@@ -584,6 +591,7 @@ impl SceneBuilder {
                 d.height,
                 sidebar.divider_color,
             ));
+            self.emit_resize_grip(d, sidebar.header_fg, chrome);
         }
     }
 
@@ -602,12 +610,16 @@ impl SceneBuilder {
         if chrome.cell_mode || sidebar.mode_tabs[0].is_none() {
             // Cabeçalho legado: título do workspace + botão `Search` à direita.
             let pad_x = chrome.sidebar_pad_x;
-            let header_clip = Rect::new(
-                header.x + pad_x,
-                header.y,
-                (header.width - pad_x * 2.0).max(0.0),
-                header.height,
-            );
+            let header_clip = if !sidebar.title_rect.is_empty() {
+                sidebar.title_rect
+            } else {
+                Rect::new(
+                    header.x + pad_x,
+                    header.y,
+                    (header.width - pad_x * 2.0).max(0.0),
+                    header.height,
+                )
+            };
             let by = compute_baseline_y(header.y, header.height, metrics.ascent, metrics.descent);
             self.emit_text_fit(
                 text,

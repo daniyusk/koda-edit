@@ -44,6 +44,8 @@ pub(crate) struct DockState {
     file_tree: FileTreeState,
     workspace_search: WorkspaceSearchState,
     scm: crate::scm_panel::ScmPanelState,
+    bottom_panel: crate::bottom_panel::BottomPanelState,
+    settings_page: crate::settings_page::SettingsPageState,
 }
 
 impl Default for DockState {
@@ -65,6 +67,8 @@ impl DockState {
             file_tree: FileTreeState::new(),
             workspace_search: WorkspaceSearchState::new(),
             scm: crate::scm_panel::ScmPanelState::default(),
+            bottom_panel: crate::bottom_panel::BottomPanelState::default(),
+            settings_page: crate::settings_page::SettingsPageState::default(),
         }
     }
 
@@ -111,6 +115,32 @@ impl DockState {
     /// Estado mutável do painel Git.
     pub(crate) fn scm_mut(&mut self) -> &mut crate::scm_panel::ScmPanelState {
         &mut self.scm
+    }
+
+    /// Estado das abas `PROBLEMS` e `OUTPUT` do painel inferior.
+    #[inline]
+    pub(crate) const fn bottom_panel(&self) -> &crate::bottom_panel::BottomPanelState {
+        &self.bottom_panel
+    }
+
+    #[inline]
+    pub(crate) fn settings_page(&self) -> &crate::settings_page::SettingsPageState {
+        &self.settings_page
+    }
+
+    #[inline]
+    pub(crate) fn settings_page_mut(&mut self) -> &mut crate::settings_page::SettingsPageState {
+        &mut self.settings_page
+    }
+
+    /// Estado mutável das abas `PROBLEMS` e `OUTPUT` do painel inferior.
+    #[inline]
+    pub(crate) fn bottom_panel_mut(&mut self) -> &mut crate::bottom_panel::BottomPanelState {
+        &mut self.bottom_panel
+    }
+
+    pub(crate) fn apply_panel_height_default(&mut self, metrics: &ChromeMetrics) {
+        self.apply_terminal_dock_height_default(metrics);
     }
 
     #[inline]
@@ -224,7 +254,7 @@ impl DockState {
                 self.bottom_dock
                     .set_cell_unit_bounds(metrics.term_default_dock_h);
             }
-        } else {
+        } else if !self.bottom_dock.height_initialized {
             self.bottom_dock
                 .set_height_logical(metrics.term_default_dock_h);
         }
@@ -332,7 +362,12 @@ impl EditorCore {
         let auto_fold = self.session.config().auto_fold_dirs;
         let sb_width = self.session.config().sidebar_width_px;
         self.dock.file_tree_mut().set_auto_fold_dirs(auto_fold);
-        if !self.session.session_state().session_layout_restored {
+        let new_root = self
+            .dock
+            .file_tree()
+            .root_path()
+            .is_none_or(|current| !crate::workspace::paths_match(current, &root));
+        if new_root && !self.session.session_state().session_layout_restored {
             if metrics.cell_mode {
                 self.dock.sidebar_dock_mut().set_cell_unit_bounds(sb_width);
             } else {
@@ -936,6 +971,11 @@ impl EditorCore {
         self.dock.file_tree_mut().set_hovered_row(hovered);
         self.dock.update_workspace_search_hover(hit);
         self.update_scm_hover(hit);
+        self.update_bottom_panel_hover(hit);
+        self.dock.settings_page_mut().hovered = match hit {
+            Some(HitTarget::Settings(crate::settings_page::SettingsHit::Control(id))) => Some(id),
+            _ => None,
+        };
         let hovered_tab = match hit {
             Some(HitTarget::TabItem {
                 pane_id, tab_index, ..
@@ -1082,18 +1122,33 @@ impl EditorCore {
             return;
         }
 
-        let metrics = self.chrome_metrics(measurer);
-        let viewport_px = self.input.viewport_px();
-        let config = self.session.config_arc();
         if self.dock.bottom_dock().tabs.is_empty() {
-            let (cols, rows) = self.dock.estimate_dock_term_size(&metrics, viewport_px);
-            let term_id = self
-                .dock
-                .spawn_terminal_session(cols, rows, &config, effects);
-            self.dock.bottom_dock_mut().tabs.push(term_id);
-            self.dock.bottom_dock_mut().active_tab = 0;
+            self.new_terminal_tab(measurer, effects);
+            return;
         }
+        self.reveal_terminal_dock(measurer);
+    }
 
+    pub(crate) fn new_terminal_tab(
+        &mut self,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let metrics = self.chrome_metrics(measurer);
+        let (cols, rows) = self
+            .dock
+            .estimate_dock_term_size(&metrics, self.input.viewport_px());
+        let term_id = self
+            .dock
+            .spawn_terminal_session(cols, rows, self.session.config(), effects);
+        let dock = self.dock.bottom_dock_mut();
+        dock.tabs.push(term_id);
+        dock.active_tab = dock.tabs.len() - 1;
+        self.reveal_terminal_dock(measurer);
+    }
+
+    fn reveal_terminal_dock(&mut self, measurer: &dyn TextMeasurer) {
+        let metrics = self.chrome_metrics(measurer);
         self.dock.apply_terminal_dock_height_default(&metrics);
         self.dock.bottom_dock_mut().mode = BottomDockMode::Terminal;
         self.dock.bottom_dock_mut().visible = true;

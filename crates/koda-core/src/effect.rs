@@ -676,6 +676,8 @@ pub enum RuntimeEffect {
     },
     /// Solicita atualização *single-flight* do status Git do workspace (`git status --porcelain=v2 -z`).
     GitRefreshWorkspaceStatus,
+    /// Operação do painel Git (status, stage, commit, branches, diff, histórico).
+    Scm(crate::scm::ScmRequest),
     /// Solicita ao worker OS (`koda-filetree-worker`) ler apenas os filhos imediatos de `path`
     /// classificando ignorados via `IncrementalIgnore` e verificando ciclos `(dev, ino)`.
     FileTreeReadDir {
@@ -789,6 +791,9 @@ pub enum RuntimeEffect {
         /// Indica se o `SidebarDock` deve permanecer/ficar visível.
         open_sidebar: bool,
     },
+    /// Encerra watchers, estado Git/SCM, índice de arquivos, servidores LSP e confiança
+    /// associados ao workspace fechado (`File > Close Folder`).
+    CloseWorkspace,
     /// Solicita ao worker de spill transbordar payloads frios de uma revisão do
     /// `History` para o `BackingStore` AEAD em frames de 64 KiB.
     SpillHistoryRevision {

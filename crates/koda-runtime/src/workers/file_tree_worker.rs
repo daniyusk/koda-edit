@@ -28,6 +28,8 @@ use crate::workers::WorkerEvent;
 pub(crate) enum FileTreeJob {
     /// Define a raiz do workspace, constrói `IncrementalIgnore` e lê filhos imediatos da raiz.
     SetRoot { root: PathBuf, open_sidebar: bool },
+    /// Limpa a raiz do workspace e o matcher de `.gitignore` ao fechar a pasta.
+    ClearRoot,
     /// Lê apenas os filhos imediatos de `path`, verificando ciclos `(dev, ino)`.
     ReadDir {
         node_id: u32,
@@ -63,6 +65,11 @@ pub(crate) fn run_file_tree_worker(
     while let Ok(job) = rx.recv() {
         match job {
             FileTreeJob::Shutdown => break,
+            FileTreeJob::ClearRoot => {
+                workspace_root = None;
+                canon_root = None;
+                ignore_matcher = None;
+            }
             FileTreeJob::SetRoot { root, open_sidebar } => {
                 let norm_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
                 ignore_matcher = build_incremental_ignore(&norm_root);

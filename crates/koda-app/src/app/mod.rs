@@ -49,6 +49,8 @@ const INITIAL_WINDOW_HEIGHT: f64 = 800.0;
 
 /// Altura base da barra de status em pixels lógicos.
 const BASE_STATUS_BAR_HEIGHT_PX: f32 = 24.0;
+/// Altura base da barra superior (menus, Quick Open e ações frequentes).
+const BASE_TOP_BAR_HEIGHT_PX: f32 = 34.0;
 
 /// Altura base da barra de abas em pixels lógicos.
 const BASE_TAB_BAR_HEIGHT_PX: f32 = 30.0;
@@ -249,6 +251,7 @@ impl DesktopHost {
         let mut scaled = (*base).clone();
         scaled.line_height_px = line_height;
         scaled.status_bar_height_px = (BASE_STATUS_BAR_HEIGHT_PX * sf).round();
+        scaled.top_bar_height_px = (BASE_TOP_BAR_HEIGHT_PX * sf).round();
         scaled.tab_bar_height_px = (BASE_TAB_BAR_HEIGHT_PX * sf).round();
         scaled.scrollbar_width_px = (BASE_SCROLLBAR_WIDTH_PX * sf).round().max(6.0);
         scaled.gutter_padding_px = (BASE_GUTTER_PADDING_PX * sf).round();
@@ -876,7 +879,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             | Some(HitTarget::TabItem { .. })
                             | Some(HitTarget::TabClose { .. })
                             | Some(HitTarget::BottomDockTabItem { .. })
-                            | Some(HitTarget::BottomDockTabClose { .. }) => CursorIcon::Pointer,
+                            | Some(HitTarget::BottomDockTabClose { .. })
+                            | Some(HitTarget::Chrome(_))
+                            | Some(HitTarget::MenuItem(_))
+                            | Some(HitTarget::Scm(
+                                koda_core::scm_frame::ScmHit::Button(_)
+                                | koda_core::scm_frame::ScmHit::Row(_)
+                                | koda_core::scm_frame::ScmHit::RowAction(_),
+                            )) => CursorIcon::Pointer,
                             Some(HitTarget::TextArea { .. })
                             | Some(HitTarget::TerminalArea { .. })
                             | Some(HitTarget::FindInput { .. })
@@ -884,7 +894,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             | Some(HitTarget::RenameInput { .. })
                             | Some(HitTarget::FileOpPromptInput { .. })
                             | Some(HitTarget::SidebarFilterInput { .. })
-                            | Some(HitTarget::WorkspaceSearchInput { .. }) => CursorIcon::Text,
+                            | Some(HitTarget::WorkspaceSearchInput { .. })
+                            | Some(HitTarget::Scm(koda_core::scm_frame::ScmHit::Input {
+                                ..
+                            })) => CursorIcon::Text,
                             _ => CursorIcon::Default,
                         };
                         window.set_cursor(icon);
@@ -893,9 +906,19 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     let prev_hover = self.session.editor().file_tree().hovered_row();
                     let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
                     let prev_tab_hover = self.session.editor().hovered_tab();
+                    let prev_chrome_hover = self.session.editor().hovered_chrome();
+                    let prev_scm_hover = (
+                        self.session.editor().scm_panel().hovered_row,
+                        self.session.editor().scm_panel().hovered_button,
+                    );
+                    let prev_menu_sel = self.session.editor().active_menu_selected();
                     let in_tabs = matches!(
                         hit,
                         Some(HitTarget::TabItem { .. } | HitTarget::TabClose { .. })
+                    );
+                    let in_chrome_or_menu = matches!(
+                        hit,
+                        Some(HitTarget::Chrome(_) | HitTarget::MenuItem(_) | HitTarget::Scm(_))
                     );
                     let in_sidebar = self
                         .session
@@ -913,9 +936,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     if in_sidebar
                         || in_bottom_dock
                         || in_tabs
+                        || in_chrome_or_menu
                         || prev_hover.is_some()
                         || prev_ws_hover.is_some()
                         || prev_tab_hover.is_some()
+                        || prev_chrome_hover.is_some()
+                        || prev_scm_hover.0.is_some()
+                        || prev_scm_hover.1.is_some()
+                        || prev_menu_sel.is_some()
                         || (in_terminal && self.modifiers.contains(Modifiers::CTRL))
                     {
                         self.session.dispatch(
@@ -925,8 +953,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             },
                             HostDirtyHint::empty(),
                         );
-                        if self.session.editor().file_tree().hovered_row() != prev_hover
-                            || self.session.editor().hovered_tab() != prev_tab_hover
+                        let ed = self.session.editor();
+                        let scm_hover_now =
+                            (ed.scm_panel().hovered_row, ed.scm_panel().hovered_button);
+                        if ed.file_tree().hovered_row() != prev_hover
+                            || ed.workspace_search().hovered_row() != prev_ws_hover
+                            || ed.hovered_tab() != prev_tab_hover
+                            || ed.hovered_chrome() != prev_chrome_hover
+                            || scm_hover_now != prev_scm_hover
+                            || ed.active_menu_selected() != prev_menu_sel
                         {
                             self.session.host_mut().dirty |= DirtyFlags::CONTENT;
                         }
@@ -946,15 +981,30 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     let prev_hover = self.session.editor().file_tree().hovered_row();
                     let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
                     let prev_tab_hover = self.session.editor().hovered_tab();
-                    if prev_hover.is_some() || prev_ws_hover.is_some() || prev_tab_hover.is_some() {
+                    let prev_chrome_hover = self.session.editor().hovered_chrome();
+                    let prev_scm_hover = (
+                        self.session.editor().scm_panel().hovered_row,
+                        self.session.editor().scm_panel().hovered_button,
+                    );
+                    if prev_hover.is_some()
+                        || prev_ws_hover.is_some()
+                        || prev_tab_hover.is_some()
+                        || prev_chrome_hover.is_some()
+                        || prev_scm_hover.0.is_some()
+                        || prev_scm_hover.1.is_some()
+                    {
                         self.session.dispatch(
                             InputEvent::PointerMove { x: -1.0, y: -1.0 },
                             HostDirtyHint::empty(),
                         );
-                        if self.session.editor().file_tree().hovered_row() != prev_hover
-                            || self.session.editor().workspace_search().hovered_row()
-                                != prev_ws_hover
-                            || self.session.editor().hovered_tab() != prev_tab_hover
+                        let ed = self.session.editor();
+                        let scm_hover_now =
+                            (ed.scm_panel().hovered_row, ed.scm_panel().hovered_button);
+                        if ed.file_tree().hovered_row() != prev_hover
+                            || ed.workspace_search().hovered_row() != prev_ws_hover
+                            || ed.hovered_tab() != prev_tab_hover
+                            || ed.hovered_chrome() != prev_chrome_hover
+                            || scm_hover_now != prev_scm_hover
                         {
                             self.session.host_mut().dirty |= DirtyFlags::CONTENT;
                         }
@@ -962,6 +1012,16 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Right && state == ElementState::Pressed {
+                    self.session.cancel_hover_dwell();
+                    self.dispatch_core_event(
+                        InputEvent::ContextMenu {
+                            x: self.cursor_pos_px.0,
+                            y: self.cursor_pos_px.1,
+                        },
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+                    );
+                }
                 if button == MouseButton::Left {
                     self.session.cancel_hover_dwell();
                     match state {

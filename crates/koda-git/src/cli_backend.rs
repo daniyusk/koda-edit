@@ -113,7 +113,7 @@ struct PersistentCatFile {
     stderr_thread: Option<JoinHandle<()>>,
 }
 
-fn spawn_isolated_git(
+pub(crate) fn spawn_isolated_git(
     program: &Path,
     args: &[String],
     cwd: &Path,
@@ -288,6 +288,16 @@ impl Default for HardenedGitCliBackend {
 }
 
 impl HardenedGitCliBackend {
+    /// Executável `git` usado nas invocações.
+    pub(crate) fn git_bin(&self) -> &Path {
+        &self.git_bin
+    }
+
+    /// Timeout por invocação.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Cria um [`HardenedGitCliBackend`] usando o executável `git` do `PATH`.
     #[must_use]
     pub fn new() -> Self {
@@ -763,7 +773,7 @@ impl VcsBackend for HardenedGitCliBackend {
 // Helpers de protocolo, parsing e sanitização de caminhos
 // ============================================================================
 
-fn normalize_git_rel_path(rel_path: &Path) -> Result<String, GitError> {
+pub(crate) fn normalize_git_rel_path(rel_path: &Path) -> Result<String, GitError> {
     if rel_path.is_absolute() {
         return Err(GitError::InvalidGitDir(
             "expected repository-relative path, got absolute path".to_owned(),
@@ -882,7 +892,7 @@ fn is_unsupported_batch_command_stderr(stderr: &str) -> bool {
         || lower.contains("unknown switch")
 }
 
-fn spawn_stderr_drainer(stderr: ChildStderr) -> Option<JoinHandle<Vec<u8>>> {
+pub(crate) fn spawn_stderr_drainer(stderr: ChildStderr) -> Option<JoinHandle<Vec<u8>>> {
     proc_spawn_stderr_drainer("koda-git-stderr", stderr, MAX_STDERR_BYTES, None).ok()
 }
 
@@ -966,8 +976,16 @@ pub fn parse_porcelain_v2_z(raw: &[u8]) -> GitStatusResult {
 }
 
 fn xy_to_git_mask(xy: &str) -> u8 {
+    let b = xy.as_bytes();
+    xy_bytes_to_git_mask(
+        b.first().copied().unwrap_or(b'.'),
+        b.get(1).copied().unwrap_or(b'.'),
+    )
+}
+
+pub(crate) fn xy_bytes_to_git_mask(index: u8, worktree: u8) -> u8 {
     let mut mask = 0u8;
-    for b in xy.bytes().take(2) {
+    for b in [index, worktree] {
         match b {
             b'M' | b'T' => mask |= GIT_STATUS_MODIFIED,
             b'A' => mask |= GIT_STATUS_ADDED,
@@ -981,7 +999,11 @@ fn xy_to_git_mask(xy: &str) -> u8 {
     if mask == 0 { GIT_STATUS_MODIFIED } else { mask }
 }
 
-fn record_status_with_ancestors(result: &mut GitStatusResult, rel_path: &Path, mask: u8) {
+pub(crate) fn record_status_with_ancestors(
+    result: &mut GitStatusResult,
+    rel_path: &Path,
+    mask: u8,
+) {
     if mask == 0 {
         return;
     }

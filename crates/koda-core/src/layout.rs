@@ -47,6 +47,8 @@ pub enum SidebarMode {
     Explorer,
     /// Painel de busca e substituição global no workspace.
     Search,
+    /// Painel Git (*source control*): alterações, commit e histórico.
+    Git,
 }
 
 /// Modo de conteúdo ativo exibido no painel inferior (`BottomDock`).

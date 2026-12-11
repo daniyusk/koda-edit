@@ -7,7 +7,7 @@
 //!   cache de `Arc<BaseBlob>` por documento, cálculo de gutter diffs via `imara-diff 0.2.0`
 //!   e cache LRU de 128 entradas de blame por documento.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use crossbeam_channel::{Receiver, Sender};
 use koda_core::{
     BaseBlob as CoreBaseBlob, DocumentId, GitBlameInfo as CoreGitBlameInfo,
     GitHeadInfo as CoreGitHeadInfo, GitHunk as CoreGitHunk, GitHunkIndex as CoreGitHunkIndex,
+    ScmFailure, ScmRequest, ScmResponse,
 };
 use koda_git::{
     BaseBlob as GitBaseBlob, BlameLruCache, GitHeadInfo, GitLimits, GitTrust,
@@ -32,6 +33,8 @@ use super::WorkerEvent;
 pub(crate) enum GitJob {
     /// Define a raiz do workspace e executa descoberta + leitura passiva de `.git/HEAD`.
     SetWorkspaceRoot { root: PathBuf },
+    /// Limpa o workspace fechado, revoga confiança e encerra subprocessos persistentes.
+    ClearWorkspace,
     /// Atualiza a política de confiança (`Restricted` ou `Trusted`).
     SetTrust { trust: GitTrust },
     /// Calcula/atualiza gutter diffs (`GitHunkIndex`) para `doc_id` na revisão `rev`.
@@ -57,6 +60,8 @@ pub(crate) enum GitJob {
     /// Consulta `git status --porcelain=v2 -z --branch -unormal` (apenas em `Trusted`)
     /// e re-lê `.git/HEAD` passivamente.
     RefreshStatus,
+    /// Operação do painel Git (status, stage, commit, branches, diff, histórico).
+    Scm(koda_core::ScmRequest),
     /// Encerra a thread e coleta todos os subprocessos `git` persistentes.
     Shutdown,
 }
@@ -79,15 +84,26 @@ pub(crate) fn run_git_worker(
     let mut repo: Option<RepoLocation> = None;
     let mut head_key = String::new();
     let mut docs: HashMap<DocumentId, CachedDocGit> = HashMap::new();
+    let mut graph = (0_u64, koda_git::scm::GraphState::new());
+    let mut pending: VecDeque<GitJob> = VecDeque::new();
 
-    while let Ok(job) = rx.recv() {
+    while let Some(job) = next_job(&rx, &mut pending) {
         match job {
             GitJob::Shutdown => {
                 backend.shutdown();
                 break;
             }
+            GitJob::ClearWorkspace => {
+                trust = GitTrust::Restricted;
+                repo = None;
+                head_key.clear();
+                docs.clear();
+                graph = (0, koda_git::scm::GraphState::new());
+                backend.shutdown();
+            }
             GitJob::SetWorkspaceRoot { root } => {
                 docs.clear();
+                graph = (0, koda_git::scm::GraphState::new());
                 backend.shutdown();
                 repo = backend.discover_root(&root).ok().flatten();
                 let head = repo
@@ -99,39 +115,35 @@ pub(crate) fn run_git_worker(
                 let _ = event_tx.send(WorkerEvent::GitHeadUpdated {
                     head: head.as_ref().map(convert_head),
                 });
-                wake.wake();
-
-                if trust.is_trusted()
-                    && let Some(ref r) = repo
-                    && let Ok(status) = backend.query_status(r, trust)
-                {
-                    if let Some(ref oid) = status.head_oid {
-                        head_key = oid.clone();
-                    }
-                    let _ = event_tx.send(WorkerEvent::GitStatusUpdated {
-                        head: status.head.as_ref().map(convert_head),
-                        file_masks: status.file_masks,
-                        dir_masks: status.dir_masks,
-                    });
-                    wake.wake();
+                if trust.is_trusted() {
+                    refresh_status(
+                        &backend,
+                        repo.as_ref(),
+                        trust,
+                        &mut head_key,
+                        &mut docs,
+                        &event_tx,
+                        false,
+                    );
                 }
+                wake.wake();
             }
             GitJob::SetTrust { trust: next_trust } => {
                 trust = next_trust;
                 if !trust.is_trusted() {
                     docs.clear();
+                    graph = (0, koda_git::scm::GraphState::new());
                     backend.shutdown();
-                } else if let Some(ref r) = repo
-                    && let Ok(status) = backend.query_status(r, trust)
-                {
-                    if let Some(ref oid) = status.head_oid {
-                        head_key = oid.clone();
-                    }
-                    let _ = event_tx.send(WorkerEvent::GitStatusUpdated {
-                        head: status.head.as_ref().map(convert_head),
-                        file_masks: status.file_masks,
-                        dir_masks: status.dir_masks,
-                    });
+                } else {
+                    refresh_status(
+                        &backend,
+                        repo.as_ref(),
+                        trust,
+                        &mut head_key,
+                        &mut docs,
+                        &event_tx,
+                        false,
+                    );
                     wake.wake();
                 }
             }
@@ -139,38 +151,56 @@ pub(crate) fn run_git_worker(
                 docs.remove(&doc_id);
             }
             GitJob::RefreshStatus => {
-                let head = repo
-                    .as_ref()
-                    .and_then(|r| backend.read_head_passive(r).ok());
-                if !trust.is_trusted() {
-                    let _ = event_tx.send(WorkerEvent::GitHeadUpdated {
-                        head: head.as_ref().map(convert_head),
-                    });
-                    wake.wake();
-                    continue;
+                let mut emit_scm_errors = false;
+                drain_coalesced_refreshes(&rx, &mut pending, &mut emit_scm_errors);
+                refresh_status(
+                    &backend,
+                    repo.as_ref(),
+                    trust,
+                    &mut head_key,
+                    &mut docs,
+                    &event_tx,
+                    emit_scm_errors,
+                );
+                wake.wake();
+            }
+            GitJob::Scm(ScmRequest::Refresh) => {
+                let mut emit_scm_errors = true;
+                drain_coalesced_refreshes(&rx, &mut pending, &mut emit_scm_errors);
+                refresh_status(
+                    &backend,
+                    repo.as_ref(),
+                    trust,
+                    &mut head_key,
+                    &mut docs,
+                    &event_tx,
+                    emit_scm_errors,
+                );
+                wake.wake();
+            }
+            GitJob::Scm(req) => {
+                let ctx = super::scm_job::ScmContext {
+                    backend: &backend,
+                    repo: repo.as_ref(),
+                    trust,
+                    graph: &mut graph,
+                };
+                let (resp, wrote) = super::scm_job::run_scm_request(ctx, req);
+                let _ = event_tx.send(WorkerEvent::Scm(resp));
+                if wrote {
+                    let mut emit_scm_errors = false;
+                    drain_coalesced_refreshes(&rx, &mut pending, &mut emit_scm_errors);
+                    refresh_status(
+                        &backend,
+                        repo.as_ref(),
+                        trust,
+                        &mut head_key,
+                        &mut docs,
+                        &event_tx,
+                        emit_scm_errors,
+                    );
                 }
-                if let Some(ref r) = repo
-                    && let Ok(status) = backend.query_status(r, trust)
-                {
-                    let next_key = status.head_oid.clone().unwrap_or_else(|| {
-                        head.as_ref()
-                            .map_or_else(String::new, |h| h.display_label().to_owned())
-                    });
-                    if next_key != head_key {
-                        head_key = next_key;
-                        for entry in docs.values_mut() {
-                            entry.base_blob = None;
-                            entry.core_base_blob = None;
-                            entry.blame_cache.clear();
-                        }
-                    }
-                    let _ = event_tx.send(WorkerEvent::GitStatusUpdated {
-                        head: status.head.as_ref().or(head.as_ref()).map(convert_head),
-                        file_masks: status.file_masks,
-                        dir_masks: status.dir_masks,
-                    });
-                    wake.wake();
-                }
+                wake.wake();
             }
             GitJob::RefreshDocument {
                 doc_id,
@@ -388,6 +418,100 @@ fn relative_to_worktree(worktree_root: &Path, file_path: &Path) -> Option<PathBu
         .map(Path::to_path_buf)
 }
 
+fn next_job(rx: &Receiver<GitJob>, pending: &mut VecDeque<GitJob>) -> Option<GitJob> {
+    if let Some(job) = pending.pop_front() {
+        Some(job)
+    } else {
+        rx.recv().ok()
+    }
+}
+
+/// Coalesce rajadas consecutivas de `RefreshStatus` / `Scm(Refresh)` já enfileiradas,
+/// parando diante de qualquer operação que altere estado (preservando ordenação causal).
+fn drain_coalesced_refreshes(
+    rx: &Receiver<GitJob>,
+    pending: &mut VecDeque<GitJob>,
+    emit_scm_errors: &mut bool,
+) {
+    while let Ok(job) = rx.try_recv() {
+        pending.push_back(job);
+    }
+    while matches!(
+        pending.front(),
+        Some(GitJob::RefreshStatus | GitJob::Scm(ScmRequest::Refresh))
+    ) {
+        if let Some(GitJob::Scm(ScmRequest::Refresh)) = pending.pop_front() {
+            *emit_scm_errors = true;
+        }
+    }
+}
+
+/// Relê `HEAD` e o status do workspace em uma única execução de `git status --porcelain=v2`,
+/// emitindo tanto `GitStatusUpdated` (Explorer/barra de status) quanto `ScmResponse::Status`
+/// (painel Git) e invalidando blobs base quando `HEAD` muda.
+fn refresh_status(
+    backend: &HardenedGitCliBackend,
+    repo: Option<&RepoLocation>,
+    trust: GitTrust,
+    head_key: &mut String,
+    docs: &mut HashMap<DocumentId, CachedDocGit>,
+    event_tx: &Sender<WorkerEvent>,
+    emit_scm_errors: bool,
+) {
+    let head = repo.and_then(|r| backend.read_head_passive(r).ok());
+    if !trust.is_trusted() {
+        let _ = event_tx.send(WorkerEvent::GitHeadUpdated {
+            head: head.as_ref().map(convert_head),
+        });
+        if emit_scm_errors {
+            let _ = event_tx.send(WorkerEvent::Scm(ScmResponse::Status(Err(
+                ScmFailure::Restricted,
+            ))));
+        }
+        return;
+    }
+    let Some(r) = repo else {
+        if emit_scm_errors {
+            let _ = event_tx.send(WorkerEvent::Scm(ScmResponse::Status(Err(
+                ScmFailure::NoRepository,
+            ))));
+        }
+        return;
+    };
+    let scm = match backend.scm_status(r, trust) {
+        Ok(s) => s,
+        Err(err) => {
+            if emit_scm_errors {
+                let _ = event_tx.send(WorkerEvent::Scm(ScmResponse::Status(Err(
+                    super::scm_job::scm_failure(err),
+                ))));
+            }
+            return;
+        }
+    };
+    let status = scm.to_git_status_result();
+    let next_key = status.head_oid.clone().unwrap_or_else(|| {
+        head.as_ref()
+            .map_or_else(String::new, |h| h.display_label().to_owned())
+    });
+    if next_key != *head_key {
+        *head_key = next_key;
+        for entry in docs.values_mut() {
+            entry.base_blob = None;
+            entry.core_base_blob = None;
+            entry.blame_cache.clear();
+        }
+    }
+    let _ = event_tx.send(WorkerEvent::GitStatusUpdated {
+        head: status.head.as_ref().or(head.as_ref()).map(convert_head),
+        file_masks: status.file_masks,
+        dir_masks: status.dir_masks,
+    });
+    let _ = event_tx.send(WorkerEvent::Scm(ScmResponse::Status(Ok(
+        super::scm_job::scm_status_to_snapshot(r, scm),
+    ))));
+}
+
 fn convert_head(head: &GitHeadInfo) -> CoreGitHeadInfo {
     match head {
         GitHeadInfo::Branch(name) => CoreGitHeadInfo::Branch(CompactString::new(name)),
@@ -404,5 +528,66 @@ fn convert_blame(info: &koda_git::GitBlameInfo) -> CoreGitBlameInfo {
         author_time: info.author_time,
         summary: CompactString::new(&info.summary),
         is_uncommitted: info.is_uncommitted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossbeam_channel::unbounded;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn drain_coalesced_refreshes_stops_at_causal_barrier() {
+        let (tx, rx) = unbounded();
+        tx.send(GitJob::RefreshStatus).unwrap();
+        tx.send(GitJob::Scm(ScmRequest::Refresh)).unwrap();
+        tx.send(GitJob::Scm(ScmRequest::Stage(vec!["a.rs".into()])))
+            .unwrap();
+        tx.send(GitJob::RefreshStatus).unwrap();
+
+        let mut pending = VecDeque::new();
+        let mut emit_scm_errors = false;
+        drain_coalesced_refreshes(&rx, &mut pending, &mut emit_scm_errors);
+
+        assert!(
+            emit_scm_errors,
+            "coalesced Scm(Refresh) must preserve error emission"
+        );
+        assert_eq!(
+            pending.len(),
+            2,
+            "must keep Stage and trailing RefreshStatus"
+        );
+        assert!(matches!(
+            pending.pop_front(),
+            Some(GitJob::Scm(ScmRequest::Stage(_)))
+        ));
+        assert!(matches!(pending.pop_front(), Some(GitJob::RefreshStatus)));
+    }
+
+    #[test]
+    fn clear_workspace_revokes_trust_and_clears_repo() {
+        let (job_tx, job_rx) = unbounded();
+        let (ev_tx, ev_rx) = unbounded();
+        let wake = CoalescedWaker::for_test(Arc::new(AtomicUsize::new(0)));
+
+        let handle = std::thread::spawn(move || run_git_worker(job_rx, ev_tx, wake));
+
+        job_tx
+            .send(GitJob::SetTrust {
+                trust: GitTrust::Trusted,
+            })
+            .unwrap();
+        job_tx.send(GitJob::ClearWorkspace).unwrap();
+        job_tx.send(GitJob::Scm(ScmRequest::Refresh)).unwrap();
+        job_tx.send(GitJob::Shutdown).unwrap();
+        handle.join().unwrap();
+
+        let events: Vec<WorkerEvent> = ev_rx.try_iter().collect();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            WorkerEvent::Scm(ScmResponse::Status(Err(ScmFailure::Restricted)))
+        )));
     }
 }

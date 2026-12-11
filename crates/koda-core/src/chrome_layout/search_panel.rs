@@ -15,6 +15,8 @@ pub struct WorkspaceSearchChromeGeometry {
     pub header_rect: Rect,
     /// Botões de alternância de aba no cabeçalho (`[0] = Files/Term`, `[1] = Search`).
     pub mode_tab_rects: [Rect; 2],
+    /// Aba `Git` do cabeçalho da sidebar (vazia no `BottomDock` / modo célula).
+    pub git_tab_rect: Rect,
     /// Botão para alternar acoplamento `Sidebar <-> BottomDock`.
     pub dock_toggle_rect: Rect,
     /// Botão para fechar/ocultar a busca global.
@@ -128,6 +130,7 @@ pub fn compute_workspace_search_chrome(
             Rect::ZERO
         };
 
+    let mut git_tab_rect = Rect::ZERO;
     let mode_tab_rects = if !is_bottom_dock && !metrics.cell_mode {
         // Mesmo cabeçalho do Explorador (`K → Files → Search`) para alternância estável.
         let right_limit = if dock_toggle_rect.is_empty() {
@@ -135,7 +138,9 @@ pub fn compute_workspace_search_chrome(
         } else {
             dock_toggle_rect.x
         } - gap_x;
-        compute_sidebar_header_slots(metrics, header_rect, right_limit, [5, 6]).mode_tab_rects
+        let slots = compute_sidebar_header_slots(metrics, header_rect, right_limit, [5, 6, 3]);
+        git_tab_rect = slots.mode_tab_rects[2];
+        [slots.mode_tab_rects[0], slots.mode_tab_rects[1]]
     } else {
         let tab0_x = bounds.x + pad;
         let tab0_w = mode_w0.min((hr - gap_x - tab0_x).max(0.0));
@@ -255,6 +260,7 @@ pub fn compute_workspace_search_chrome(
     WorkspaceSearchChromeGeometry {
         header_rect,
         mode_tab_rects,
+        git_tab_rect,
         dock_toggle_rect,
         close_rect,
         query_rect,

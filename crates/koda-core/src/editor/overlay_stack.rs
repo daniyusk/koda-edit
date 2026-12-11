@@ -46,6 +46,8 @@ pub(crate) enum ModalOverlay {
     DirtyConfirm(DirtyConfirmState),
     /// Seletor modal headless de arquivos e pastas (`PathPicker`).
     PathPicker(Box<PathPickerState>),
+    /// Menu suspenso da barra superior ou de contexto.
+    Menu(Box<crate::menu::MenuState>),
 }
 
 impl ModalOverlay {
@@ -60,6 +62,7 @@ impl ModalOverlay {
             Self::FileOpPrompt(_) => Some(OverlayKind::FileOpPrompt),
             Self::DirtyConfirm(_) => Some(OverlayKind::DirtyConfirm),
             Self::PathPicker(_) => Some(OverlayKind::PathPicker),
+            Self::Menu(_) => Some(OverlayKind::Menu),
         }
     }
 
@@ -257,6 +260,27 @@ impl OverlayStack {
     }
 
     #[inline]
+    pub(crate) fn menu(&self) -> Option<&crate::menu::MenuState> {
+        match &self.modal {
+            ModalOverlay::Menu(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn menu_mut(&mut self) -> Option<&mut crate::menu::MenuState> {
+        match &mut self.modal {
+            ModalOverlay::Menu(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn open_menu(&mut self, state: crate::menu::MenuState) {
+        self.modal = ModalOverlay::Menu(Box::new(state));
+    }
+
+    #[inline]
     pub(crate) const fn completion(&self) -> Option<&CompletionSession> {
         self.completion.as_ref()
     }
@@ -322,7 +346,7 @@ impl OverlayStack {
             ModalOverlay::Rename(r) => Some(&mut r.input),
             ModalOverlay::FileOpPrompt(f) => Some(&mut f.input),
             ModalOverlay::PathPicker(pp) => Some(&mut pp.picker.input),
-            ModalOverlay::DirtyConfirm(_) | ModalOverlay::None => None,
+            ModalOverlay::DirtyConfirm(_) | ModalOverlay::Menu(_) | ModalOverlay::None => None,
         }
     }
 }
@@ -430,6 +454,13 @@ impl EditorCore {
     pub(crate) fn close_active_overlay(&mut self, effects: &mut Vec<CoreEffect>) {
         match self.overlays.active_kind() {
             Some(OverlayKind::Picker) => {
+                if self
+                    .overlays
+                    .picker()
+                    .is_some_and(|p| p.kind == PickerKind::GitBranches)
+                {
+                    self.dock.scm_mut().pending_switch = None;
+                }
                 self.overlays.close_modal();
                 self.input.set_mode(EditorMode::Normal);
                 self.input.set_focus(FocusTarget::Editor);
@@ -453,6 +484,7 @@ impl EditorCore {
             Some(OverlayKind::PathPicker) => {
                 self.cancel_path_picker();
             }
+            Some(OverlayKind::Menu) => self.close_menu(),
             None => {
                 if self.find.is_open() {
                     self.find.close(effects);
@@ -598,6 +630,7 @@ impl EditorCore {
             Some(OverlayKind::PathPicker) => {
                 self.handle_path_picker_key(stroke, text, effects);
             }
+            Some(OverlayKind::Menu) => self.handle_menu_key(stroke, measurer, effects),
             None => {}
         }
     }
@@ -674,6 +707,10 @@ impl EditorCore {
                 self.refilter_recent_workspaces_picker();
                 return;
             }
+            if kind == PickerKind::GitBranches {
+                self.refilter_branch_picker();
+                return;
+            }
             if kind == PickerKind::CommandPalette
                 && query.is_empty()
                 && let Some(picker) = self.overlays.picker_mut()
@@ -743,6 +780,8 @@ impl EditorCore {
                         self.refilter_local_lsp_picker();
                     } else if kind == PickerKind::RecentWorkspaces {
                         self.refilter_recent_workspaces_picker();
+                    } else if kind == PickerKind::GitBranches {
+                        self.refilter_branch_picker();
                     } else {
                         effects.push(
                             RuntimeEffect::FilterPicker {
@@ -776,7 +815,7 @@ impl EditorCore {
             Some(OverlayKind::PathPicker) => {
                 self.handle_path_picker_paste(text, effects);
             }
-            Some(OverlayKind::DirtyConfirm) | None => {}
+            Some(OverlayKind::DirtyConfirm | OverlayKind::Menu) | None => {}
         }
     }
 
@@ -823,6 +862,10 @@ impl EditorCore {
             PickerKind::RecentWorkspaces => {
                 let path = PathBuf::from(item.id.as_str());
                 self.handle_open_workspace_folder(path, effects);
+            }
+            PickerKind::GitBranches => {
+                let id = item.id.clone();
+                self.confirm_branch_picker_item(&id, effects);
             }
         }
     }

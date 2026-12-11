@@ -209,16 +209,51 @@ impl FrameProjector {
                 );
                 text_x = text_x.saturating_add(1);
             }
-            grid.write_text_clipped(
-                text_x,
-                hy0,
-                hx1,
-                &sidebar.header_title,
-                header_fg,
-                Some(sb_bg),
-                PackedColor::DEFAULT,
-                CellFlags::BOLD,
-            );
+            let mut title_x1 = hx1;
+            for tab in sidebar.mode_tabs.iter().flatten() {
+                let (tx0, ty0, tx1, ty1) = rect_bounds(tab.rect, cols, rows);
+                if tx0 < tx1 && ty0 < ty1 {
+                    title_x1 = title_x1.min(tx0.saturating_sub(1));
+                }
+            }
+            if text_x < title_x1 {
+                grid.write_text_clipped(
+                    text_x,
+                    hy0,
+                    title_x1,
+                    &sidebar.header_title,
+                    header_fg,
+                    Some(sb_bg),
+                    PackedColor::DEFAULT,
+                    CellFlags::BOLD,
+                );
+            }
+        }
+
+        for tab in sidebar.mode_tabs.iter().flatten() {
+            let (tx0, ty0, tx1, ty1) = rect_bounds(tab.rect, cols, rows);
+            if tx0 < tx1 && ty0 < ty1 {
+                let tab_fg = PackedColor::from_rgba_on(tab.fg, sidebar.background);
+                let flags = if tab.is_active {
+                    CellFlags::BOLD | CellFlags::UNDERLINE
+                } else {
+                    CellFlags::empty()
+                };
+                grid.write_text_clipped(
+                    tx0,
+                    ty0,
+                    tx1,
+                    tab.label,
+                    tab_fg,
+                    Some(sb_bg),
+                    PackedColor::DEFAULT,
+                    flags,
+                );
+            }
+        }
+        if let Some(scm) = &sidebar.scm_panel {
+            self.project_scm_panel(scm, chrome, grid, out);
+            return;
         }
 
         if let Some(filter) = &sidebar.filter_input {
@@ -735,7 +770,7 @@ impl FrameProjector {
         }
     }
 
-    fn project_scrollbar(
+    pub(super) fn project_scrollbar(
         &self,
         sb: &koda_core::ScrollbarVisual,
         base_bg: koda_core::Rgba8,
@@ -1024,6 +1059,7 @@ impl FrameProjector {
             OverlayFrame::FileOpPrompt(fp) => self.project_file_op_prompt(fp, clear_bg, grid, out),
             OverlayFrame::DirtyConfirm(dc) => self.project_dirty_confirm(dc, clear_bg, grid),
             OverlayFrame::PathPicker(pp) => self.project_path_picker(pp, clear_bg, grid, out),
+            OverlayFrame::Menu(m) => super::menu::project_menu(m, clear_bg, grid),
         }
     }
 
@@ -1710,7 +1746,7 @@ impl FrameProjector {
     }
 }
 
-fn draw_panel_box(
+pub(crate) fn draw_panel_box(
     grid: &mut CellGrid,
     bounds: Rect,
     bg_rgba: koda_core::Rgba8,
@@ -2162,5 +2198,89 @@ mod tests {
         assert!(row_text.contains("Reload from Disk"), "{row_text}");
         assert!(row_text.contains("Keep Local"), "{row_text}");
         assert!(row_text.contains("View Diff"), "{row_text}");
+    }
+
+    #[test]
+    fn tui_sidebar_header_clips_title_before_tabs_and_scm_wraps_unicode_and_renders_scrollbar() {
+        use crate::render::scm_panel::split_notice_two_lines;
+        use koda_core::{
+            Action, EditorCore, InputEvent, ScmEntryKind, ScmFileEntry, ScmResponse,
+            ScmStatusSnapshot, scm_panel::ScmCommand,
+        };
+        use koda_text::MonospaceMeasurer;
+
+        // 1) Quebra de aviso Unicode por colunas de exibição (não por byte UTF-8).
+        let (l1, l2) = split_notice_two_lines("Ação bloqueada: módulo… verifique", 16);
+        assert_eq!(l1, "Ação bloqueada:");
+        assert_eq!(l2, "módulo… verifique");
+
+        // 2) Sidebar Git na largura padrão TUI (28 cols): título não vaza entre Files/Search,
+        //    e scrollbar vertical do painel SCM é desenhada quando há rolagem.
+        let mut core = EditorCore::new();
+        core.configure_tui_cell_metrics();
+        let measurer = MonospaceMeasurer::terminal(4);
+        core.dispatch(
+            InputEvent::WorkspaceTrustChanged {
+                state: koda_core::TrustState::Trusted,
+            },
+            &measurer,
+        );
+        core.dispatch(
+            InputEvent::Action(Action::Scm(ScmCommand::ShowPanel)),
+            &measurer,
+        );
+        let files: Vec<ScmFileEntry> = (0..30)
+            .map(|i| ScmFileEntry {
+                path: format!("src/file_{i}.rs").into(),
+                orig_path: None,
+                index: b' ',
+                worktree: b'M',
+                kind: ScmEntryKind::Tracked,
+            })
+            .collect();
+        core.dispatch(
+            InputEvent::Scm(ScmResponse::Status(Ok(ScmStatusSnapshot {
+                repo_root: std::path::PathBuf::from("/repo"),
+                head: Some(koda_core::GitHeadInfo::Branch("main".into())),
+                has_commits: true,
+                files,
+                ..ScmStatusSnapshot::default()
+            }))),
+            &measurer,
+        );
+
+        let frame = core.build_render_frame((80.0, 20.0), &measurer);
+        let sb = frame.sidebar.as_ref().expect("sidebar");
+        let scm = sb.scm_panel.as_ref().expect("scm panel");
+        assert!(scm.scrollbar_v.is_some(), "painel SCM deve ter scrollbar");
+
+        let mut projector = FrameProjector::new();
+        let mut grid = CellGrid::new(80, 20);
+        projector.project(&frame, &mut grid, 4);
+
+        let header_y = sb.header_rect.y as u16;
+        let header_w = sb.header_rect.right().round() as u16;
+        let header_line: String = (0..header_w)
+            .map(|x| grid.cell_str(grid.cell(x, header_y).unwrap()))
+            .collect();
+        assert!(header_line.contains("Files"), "cabeçalho: {header_line:?}");
+        assert!(header_line.contains("Search"), "cabeçalho: {header_line:?}");
+        // Garantir que nenhuma letra de "CONTROL" vazou entre "Files" e "Search".
+        let files_end = header_line.find("Files").unwrap() + "Files".len();
+        let search_start = header_line.find("Search").unwrap();
+        assert!(
+            header_line[files_end..search_start].trim().is_empty(),
+            "título vazou entre abas no cabeçalho TUI: {header_line:?}"
+        );
+
+        let sb_vis = scm.scrollbar_v.as_ref().unwrap();
+        let sb_x = sb_vis.track_rect.x.round() as u16;
+        let sb_y0 = sb_vis.track_rect.y.round() as u16;
+        let sb_y1 = sb_vis.track_rect.bottom().round() as u16;
+        let has_thumb = (sb_y0..sb_y1).any(|y| grid.cell_str(grid.cell(sb_x, y).unwrap()) == "█");
+        assert!(
+            has_thumb,
+            "scrollbar vertical do SCM não foi renderizada no TUI"
+        );
     }
 }

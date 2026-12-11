@@ -156,13 +156,16 @@ pub fn compute_sidebar_row_geometry(
     }
 }
 
-/// Slots do cabeçalho da sidebar: marca `K` e abas alternadoras `Files` / `Search`.
+/// Quantidade de abas alternadoras do cabeçalho da sidebar (`Files`, `Search`, `Git`).
+pub const SIDEBAR_MODE_TAB_COUNT: usize = 3;
+
+/// Slots do cabeçalho da sidebar: marca `K` e abas alternadoras `Files` / `Search` / `Git`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SidebarHeaderSlots {
     /// Retângulo da marca `K` (vazio em modo célula ou sem espaço).
     pub brand_rect: Rect,
-    /// Abas `[Files, Search]` (vazias quando não cabem).
-    pub mode_tab_rects: [Rect; 2],
+    /// Abas `[Files, Search, Git]` (vazias quando não cabem).
+    pub mode_tab_rects: [Rect; SIDEBAR_MODE_TAB_COUNT],
     /// Área livre restante à direita das abas (ex.: nome do workspace).
     pub trailing_rect: Rect,
 }
@@ -199,7 +202,7 @@ pub fn compute_sidebar_header_slots(
     metrics: &ChromeMetrics,
     header_rect: Rect,
     right_limit_x: f32,
-    label_chars: [usize; 2],
+    label_chars: [usize; SIDEBAR_MODE_TAB_COUNT],
 ) -> SidebarHeaderSlots {
     let pad = if metrics.cell_mode {
         metrics.sidebar_pad_x
@@ -223,19 +226,21 @@ pub fn compute_sidebar_header_slots(
     } else {
         Rect::ZERO
     };
-    // Larguras com rótulo; se não couberem, a primeira aba (inativa no modo
-    // Search) e depois ambas encolhem para somente ícone, mantendo as duas visíveis.
+    // Larguras com rótulo; se não couberem, as abas encolhem para somente ícone
+    // (da esquerda para a direita), mantendo todas visíveis com nome acessível.
     let labeled = label_chars.map(|chars| sidebar_header_tab_width(metrics, chars));
     let icon_only = sidebar_header_icon_tab_width(metrics);
     let avail = (right - x).max(0.0);
-    let widths = if metrics.cell_mode || icon_only <= 0.0 || labeled[0] + labeled[1] <= avail {
-        labeled
-    } else if icon_only + labeled[1] <= avail {
-        [icon_only, labeled[1]]
-    } else {
-        [icon_only, icon_only]
-    };
-    let mut mode_tab_rects = [Rect::ZERO; 2];
+    let mut widths = labeled;
+    if !metrics.cell_mode && icon_only > 0.0 {
+        for i in 0..SIDEBAR_MODE_TAB_COUNT {
+            if widths.iter().sum::<f32>() <= avail {
+                break;
+            }
+            widths[i] = icon_only;
+        }
+    }
+    let mut mode_tab_rects = [Rect::ZERO; SIDEBAR_MODE_TAB_COUNT];
     for (slot, w) in mode_tab_rects.iter_mut().zip(widths) {
         if header_rect.height > 0.0 && x + w <= right {
             *slot = Rect::new(x, header_rect.y, w, header_rect.height);
@@ -253,5 +258,87 @@ pub fn compute_sidebar_header_slots(
         brand_rect,
         mode_tab_rects,
         trailing_rect,
+    }
+}
+
+/// Quantidade de botões de ação no cabeçalho do Explorador
+/// (`New File`, `New Folder`, `Refresh`, `Collapse Folders`).
+pub const EXPLORER_HEADER_ACTION_COUNT: usize = 4;
+
+/// Botões de ícone alinhados à direita do cabeçalho do Explorador (modo pixel).
+///
+/// Retorna retângulos vazios em modo célula ou quando o cabeçalho não comporta as
+/// ações sem esconder as abas `Files` / `Search` (mínimo: duas abas só-ícone).
+#[must_use]
+pub fn compute_explorer_header_actions(
+    metrics: &ChromeMetrics,
+    header_rect: Rect,
+) -> [Rect; EXPLORER_HEADER_ACTION_COUNT] {
+    let mut out = [Rect::ZERO; EXPLORER_HEADER_ACTION_COUNT];
+    if metrics.cell_mode || metrics.icon_size <= 0.0 || header_rect.height <= 0.0 {
+        return out;
+    }
+    let side = (metrics.icon_size + 8.0 * metrics.effective_scale)
+        .round()
+        .min(header_rect.height);
+    let pad = (metrics.sidebar_pad_x * 0.5).round();
+    let total = side * EXPLORER_HEADER_ACTION_COUNT as f32 + pad;
+    let tabs_min = sidebar_header_icon_tab_width(metrics) * SIDEBAR_MODE_TAB_COUNT as f32
+        + metrics.sidebar_brand_w
+        + pad;
+    if header_rect.width < total + tabs_min {
+        return out;
+    }
+    let y = header_rect.y + ((header_rect.height - side) * 0.5).round();
+    let mut x = header_rect.right() - total;
+    for slot in &mut out {
+        *slot = Rect::new(x, y, side, side);
+        x += side;
+    }
+    out
+}
+
+/// Botão `Open Folder` exibido no topo da lista quando nenhuma pasta está aberta.
+#[must_use]
+pub fn compute_sidebar_open_folder_button(metrics: &ChromeMetrics, list_rect: Rect) -> Rect {
+    let pad = metrics.sidebar_pad_x.max(1.0);
+    let h = if metrics.cell_mode {
+        1.0
+    } else {
+        (metrics.sidebar_row_h * 1.5).round()
+    };
+    let w = (list_rect.width - pad * 2.0).max(0.0);
+    if w <= 0.0 || list_rect.height < h + pad {
+        return Rect::ZERO;
+    }
+    Rect::new(list_rect.x + pad, list_rect.y + pad, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EditorConfig;
+
+    #[test]
+    fn explorer_header_actions_reserve_space_for_all_three_mode_tabs() {
+        let m = ChromeMetrics::from_config(&EditorConfig::default(), 8.0);
+        for width in [168.0_f32, 180.0, 196.0, 200.0, 240.0, 320.0] {
+            let header = Rect::new(0.0, 0.0, width, m.sidebar_header_h);
+            let actions = compute_explorer_header_actions(&m, header);
+            let right_limit = if actions[0].is_empty() {
+                header.right()
+            } else {
+                actions[0].x
+            };
+            let slots = compute_sidebar_header_slots(&m, header, right_limit, [5, 6, 3]);
+            for (idx, tab) in slots.mode_tab_rects.iter().enumerate() {
+                assert!(
+                    !tab.is_empty(),
+                    "aba {idx} sumiu na largura {width}px (actions[0]={:?})",
+                    actions[0]
+                );
+                assert!(tab.right() <= right_limit + 0.5);
+            }
+        }
     }
 }

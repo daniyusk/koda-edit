@@ -429,6 +429,17 @@ impl WorkerHub {
         );
     }
 
+    pub(super) fn send_file_tree_if_spawned(&self, job: FileTreeJob) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(slot) = self.file_tree_slot.lock()
+            && let Some(ref tx) = slot.tx
+        {
+            let _ = tx.send(job);
+        }
+    }
+
     pub(super) fn send_file_tree(&self, job: FileTreeJob) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;

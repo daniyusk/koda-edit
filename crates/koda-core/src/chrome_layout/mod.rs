@@ -7,14 +7,19 @@
 //! - `koda-render` (`SceneBuilder` em 2 draw calls GPU),
 //! - `koda-tui` (`FrameProjector` em `CellGrid` 24 B).
 
+pub mod menu;
 pub mod metrics;
 pub mod overlays;
+mod scm_panel;
 pub mod search_panel;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tabs;
 pub mod tooltip;
+pub mod top_bar;
+pub mod welcome;
 
+pub use menu::{MenuGeometry, compute_menu_geometry};
 pub use metrics::{
     CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX, OVERLAY_CORNER_RADIUS_PX,
     STATUS_BAR_PADDING_X_PX,
@@ -25,14 +30,19 @@ pub use overlays::{
     compute_dirty_confirm_overlay_geometry, compute_find_overlay_geometry,
     compute_path_picker_overlay_geometry, compute_picker_overlay_geometry, compute_rename_bounds,
 };
+pub use scm_panel::{
+    ScmPanelGeometry, ScmRowGeometry, compute_scm_panel_chrome, compute_scm_row_geometry,
+    scm_graph_lane_width,
+};
 pub use search_panel::{
     SearchRowGeometry, WorkspaceSearchChromeGeometry, compute_search_row_geometry,
     compute_workspace_search_chrome,
 };
 pub use sidebar::{
-    SidebarChromeGeometry, SidebarHeaderSlots, SidebarRowGeometry, compute_sidebar_chrome,
-    compute_sidebar_header_slots, compute_sidebar_row_geometry, sidebar_header_icon_tab_width,
-    sidebar_header_tab_width,
+    EXPLORER_HEADER_ACTION_COUNT, SIDEBAR_MODE_TAB_COUNT, SidebarChromeGeometry,
+    SidebarHeaderSlots, SidebarRowGeometry, compute_explorer_header_actions,
+    compute_sidebar_chrome, compute_sidebar_header_slots, compute_sidebar_open_folder_button,
+    compute_sidebar_row_geometry, sidebar_header_icon_tab_width, sidebar_header_tab_width,
 };
 pub use status_bar::{
     STATUS_SEGMENT_COUNT, StatusBarLayout, StatusSegment, compute_status_bar_layout,
@@ -45,9 +55,14 @@ pub use tabs::{
     ConflictBannerGeometry, GutterSlots, TabSlotGeometry, compute_conflict_banner_geometry,
     compute_gutter_slots, compute_pane_sub_rects, compute_tab_slot, intersect_rect,
     scroll_to_reveal_tab, split_bottom_dock_rects, split_pane_conflict_banner_rect,
-    split_pane_tab_bar_rect, split_workspace_and_status_rects, tab_width_for,
+    split_pane_tab_bar_rect, split_workspace_and_status_rects, tab_width_for, top_bar_height_for,
+    top_bar_rect,
 };
 pub use tooltip::compute_tooltip_bounds;
+pub use top_bar::{TOP_BAR_BUTTON_COUNT, TopBarLayout, compute_top_bar_layout};
+pub use welcome::{
+    MAX_WELCOME_RECENTS, WELCOME_ACTION_COUNT, WelcomeLayout, compute_welcome_layout,
+};
 
 #[cfg(test)]
 mod tests {

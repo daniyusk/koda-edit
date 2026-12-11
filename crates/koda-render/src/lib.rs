@@ -14,12 +14,17 @@
 
 pub mod backend;
 pub mod chrome_scene;
+pub mod explorer_scene;
 pub mod icons;
+pub mod menu_scene;
 pub mod primitives;
 pub mod scene;
+mod scm_rows_scene;
+pub mod scm_scene;
 pub mod search_scene;
 pub mod term_scene;
 pub mod text;
+pub mod welcome_scene;
 
 pub use backend::{
     AtlasPatch, AtlasTarget, GpuAllocatorSummary, GpuBackendPreference, NullBackend,

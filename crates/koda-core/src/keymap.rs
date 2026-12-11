@@ -62,6 +62,8 @@ pub enum FocusTarget {
     Editor,
     /// Barra lateral do Explorador de Arquivos virtualizado (`SidebarDock`).
     Sidebar,
+    /// Painel de controle de versão Git (*Source Control*) na barra lateral.
+    Scm,
     /// Painel de busca e substituição global no workspace (`Ctrl+Shift+F` / `Ctrl+Shift+H`).
     WorkspaceSearch,
     /// Barra de status.
@@ -109,6 +111,7 @@ impl FocusTarget {
             Self::Overlay => 4,
             Self::Terminal(_) => 5,
             Self::TerminalCopyMode(_) => 6,
+            Self::Scm => 7,
         }
     }
 }
@@ -599,6 +602,32 @@ impl KeyResolver {
             Action::SplitPane(SplitAxis::Horizontal),
         );
         r.bind(KeyStroke::char('t', ctrl), Action::NewTab);
+        r.bind(KeyStroke::char('n', ctrl), Action::NewTab);
+        r.bind(
+            KeyStroke::char('n', Modifiers::CTRL | Modifiers::ALT),
+            Action::NewFile,
+        );
+        r.bind(KeyStroke::char('e', ctrl_shift), Action::ShowExplorer);
+        r.bind(
+            KeyStroke::char('g', ctrl_shift),
+            Action::Scm(crate::scm_panel::ScmCommand::ShowPanel),
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(10), none),
+            Action::OpenMenu(crate::menu::MenuId::File),
+        );
+        // Mnemônicos de menu (`Alt+F/E/V/G`). No macOS `Option+letra` produz texto
+        // (ex.: `ƒ`), então os menus ficam acessíveis por `F10` e pelo clique.
+        if !cfg!(target_os = "macos") {
+            for (ch, menu) in [
+                ('f', crate::menu::MenuId::File),
+                ('e', crate::menu::MenuId::Edit),
+                ('v', crate::menu::MenuId::View),
+                ('g', crate::menu::MenuId::Git),
+            ] {
+                r.bind(KeyStroke::char(ch, Modifiers::ALT), Action::OpenMenu(menu));
+            }
+        }
         r.bind(KeyStroke::char('w', ctrl), Action::CloseTab);
         r.bind(KeyStroke::named(NamedKey::Tab, ctrl), Action::NextTab);
         r.bind(KeyStroke::named(NamedKey::Tab, ctrl_shift), Action::PrevTab);
@@ -657,6 +686,14 @@ impl KeyResolver {
         r.bind_chord(
             &[KeyStroke::char('k', ctrl), KeyStroke::char('w', ctrl)],
             Action::CloseView,
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('s', none)],
+            Action::SaveAll,
+        );
+        r.bind_chord(
+            &[KeyStroke::char('k', ctrl), KeyStroke::char('f', none)],
+            Action::CloseFolder,
         );
 
         // Inteligência LSP (Fase 4)
@@ -986,7 +1023,12 @@ impl KeyResolver {
             }
         }
 
-        if let Some(entry) = current.lookup(stroke, ctx) {
+        // `AltGr` no Windows chega como `CTRL | ALT` + texto imprimível (ex.: `ń`, `/`):
+        // o caractere composto vence atalhos `Ctrl+Alt+<tecla>` fora de chords.
+        let altgr_text = self.pending_path.is_empty()
+            && stroke.mods.contains(Modifiers::CTRL | Modifiers::ALT)
+            && text.is_some_and(is_insertable_text);
+        if let Some(entry) = current.lookup(stroke, ctx).filter(|_| !altgr_text) {
             match &entry.trie {
                 KeyTrie::Leaf(BindingTarget::Action(action)) => {
                     let resolved = action.clone();
@@ -1267,6 +1309,23 @@ pub fn parse_context_matcher(raw: &str) -> Option<ContextMatcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn altgr_text_wins_over_ctrl_alt_shortcuts() {
+        let mut resolver = KeyResolver::with_defaults();
+        let ctx = KeyContext::default();
+        let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
+        // Ctrl+Alt+N real (sem texto) dispara `New File…`.
+        assert_eq!(
+            resolver.resolve(KeyStroke::char('n', ctrl_alt), None, ctx),
+            KeyResolution::Action(Action::NewFile)
+        );
+        // AltGr+N num layout que produz `ń` insere o caractere.
+        assert_eq!(
+            resolver.resolve(KeyStroke::char('n', ctrl_alt), Some("ń"), ctx),
+            KeyResolution::Action(Action::InsertText(CompactString::const_new("ń")))
+        );
+    }
 
     #[test]
     fn resolves_chords_sticky_nodes_unbind_context_and_text_fallback() {

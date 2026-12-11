@@ -805,10 +805,13 @@ impl WorkspaceSearchPanelFrame {
 pub struct SidebarFrame {
     /// Conteúdo atualmente projetado na barra lateral (`Explorer` ou `Search`).
     pub mode: SidebarMode,
-    /// Abas clicáveis do cabeçalho da barra lateral (`[Files, Search]`).
-    pub mode_tabs: [Option<WorkspaceSearchButtonVisual>; 2],
+    /// Abas clicáveis do cabeçalho da barra lateral (`[Files, Search, Git]`).
+    pub mode_tabs:
+        [Option<WorkspaceSearchButtonVisual>; crate::chrome_layout::SIDEBAR_MODE_TAB_COUNT],
     /// Conteúdo completo do painel de busca global quando `mode == SidebarMode::Search`.
     pub search_panel: Option<WorkspaceSearchPanelFrame>,
+    /// Painel Git quando `mode == SidebarMode::Git`.
+    pub scm_panel: Option<crate::scm_frame::ScmPanelFrame>,
     /// Retângulo total da barra lateral.
     pub bounds: Rect,
     /// Retângulo do cabeçalho superior (nome do workspace).
@@ -841,6 +844,11 @@ pub struct SidebarFrame {
     pub rows: Vec<SidebarRowVisual>,
     /// Barra de rolagem vertical da sidebar, quando o conteúdo excede `list_rect.height`.
     pub scrollbar_v: Option<ScrollbarVisual>,
+    /// Ações do cabeçalho do Explorador (`rect` vazio quando ocultas).
+    pub header_actions:
+        [crate::ChromeControlFrame; crate::chrome_layout::EXPLORER_HEADER_ACTION_COUNT],
+    /// Botão `Open Folder` quando nenhuma pasta está aberta (modo pixel).
+    pub open_folder: Option<crate::ChromeControlFrame>,
 }
 
 /// Quadro visual de um overlay flutuante exportado em [`RenderFrame::overlays`].
@@ -864,6 +872,8 @@ pub enum OverlayFrame {
     DirtyConfirm(DirtyConfirmOverlayFrame),
     /// Seletor headless de arquivos e diretórios (`PathPicker`).
     PathPicker(PathPickerOverlayFrame),
+    /// Menu suspenso da barra superior ou de contexto.
+    Menu(crate::chrome_frame::MenuOverlayFrame),
 }
 
 impl OverlayFrame {
@@ -880,6 +890,7 @@ impl OverlayFrame {
             Self::FileOpPrompt(fp) => fp.bounds,
             Self::DirtyConfirm(dc) => dc.bounds,
             Self::PathPicker(pp) => pp.bounds,
+            Self::Menu(m) => m.bounds,
         }
     }
 }
@@ -1161,4 +1172,8 @@ pub struct RenderFrame {
     pub overlays: Vec<OverlayFrame>,
     /// Dica flutuante sob o ponteiro (abas e nomes truncados), sempre acima de tudo.
     pub tooltip: Option<TooltipFrame>,
+    /// Barra superior com menus e ações frequentes (desktop), quando visível.
+    pub top_bar: Option<crate::chrome_frame::TopBarFrame>,
+    /// Tela inicial sobre um documento vazio sem caminho, quando visível.
+    pub welcome: Option<crate::chrome_frame::WelcomeFrame>,
 }

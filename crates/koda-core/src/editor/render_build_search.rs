@@ -112,6 +112,12 @@ impl EditorCore {
                 true,
             ),
             (
+                WorkspaceSearchButtonId::SwitchToGit,
+                geom.git_tab_rect,
+                "Git",
+                false,
+            ),
+            (
                 WorkspaceSearchButtonId::ToggleLocation,
                 geom.dock_toggle_rect,
                 if is_bottom_dock { "Side" } else { "Dock" },

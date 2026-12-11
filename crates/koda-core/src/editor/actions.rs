@@ -797,6 +797,14 @@ impl EditorCore {
                 self.input.set_focus(FocusTarget::Editor);
             }
             Action::CloseTab => self.request_close_active_tab(effects),
+            Action::NewFile => self.new_file_in_folder(measurer, effects),
+            Action::SaveAll => self.request_save_all(effects),
+            Action::CloseFolder => self.request_close_folder(effects),
+            Action::OpenMenu(menu) => self.open_bar_menu(menu, measurer),
+            Action::ShowExplorer => self.show_explorer(),
+            Action::Scm(cmd) => self.execute_scm_command(cmd, effects),
+            Action::ExplorerRefresh => self.handle_file_tree_rescan_expanded(effects),
+            Action::ExplorerCollapseAll => self.collapse_all_explorer_dirs(effects),
             Action::QuitRequested => self.request_close_app(effects),
             Action::QuitWithErrorCode => {
                 effects.push(HostEffect::ExitApp { exit_code: 1 }.into());
@@ -1247,20 +1255,23 @@ impl EditorCore {
         }
         if self.input.focus() == FocusTarget::Overlay && self.overlays.has_modal() {
             self.paste_into_active_overlay(text, effects);
-        } else if self.input.focus() == FocusTarget::Sidebar
-            && self.dock.file_tree().is_filter_active()
-        {
-            if self
-                .dock
-                .file_tree_mut()
-                .filter_input_mut()
-                .insert_str(text)
+        } else if self.input.focus() == FocusTarget::Sidebar {
+            if self.dock.file_tree().is_filter_active()
+                && self
+                    .dock
+                    .file_tree_mut()
+                    .filter_input_mut()
+                    .insert_str(text)
             {
                 self.dock.file_tree_mut().rebuild_filtered_rows();
             }
+        } else if self.input.focus() == FocusTarget::Scm {
+            if self.scm_has_focus() && self.dock.scm().input_focused {
+                self.dock.scm_mut().commit_input.insert_str(text);
+            }
         } else if let FocusTarget::Terminal(term_id) = self.input.focus() {
             self.handle_paste_in_terminal(term_id, text, effects);
-        } else {
+        } else if self.input.focus() == FocusTarget::Editor {
             self.apply_edit_tx(
                 |buf, sel| {
                     Transaction::replace_selection(buf, sel, text)
@@ -2963,6 +2974,29 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "file.save" => Action::Save,
         "file.save_as" => Action::SaveAs,
         "file.new_tab" => Action::NewTab,
+        "file.new_file" => Action::NewFile,
+        "file.save_all" => Action::SaveAll,
+        "file.close_folder" => Action::CloseFolder,
+        "edit.cut" => Action::Cut,
+        "edit.copy" => Action::Copy,
+        "edit.paste" => Action::Paste,
+        "view.command_palette" => Action::OpenCommandPalette,
+        "view.explorer" => Action::ShowExplorer,
+        "git.show_panel" => Action::Scm(crate::scm_panel::ScmCommand::ShowPanel),
+        "git.refresh" => Action::Scm(crate::scm_panel::ScmCommand::Refresh),
+        "git.stage_all" => Action::Scm(crate::scm_panel::ScmCommand::StageAll),
+        "git.unstage_all" => Action::Scm(crate::scm_panel::ScmCommand::UnstageAll),
+        "git.stage_selected" => Action::Scm(crate::scm_panel::ScmCommand::StageSelected),
+        "git.unstage_selected" => Action::Scm(crate::scm_panel::ScmCommand::UnstageSelected),
+        "git.commit" => Action::Scm(crate::scm_panel::ScmCommand::Commit),
+        "git.switch_branch" => Action::Scm(crate::scm_panel::ScmCommand::PickBranch),
+        "git.history" => Action::Scm(crate::scm_panel::ScmCommand::ShowHistory),
+        "git.file_history" => Action::Scm(crate::scm_panel::ScmCommand::FileHistory),
+        "git.branch_history" => Action::Scm(crate::scm_panel::ScmCommand::BranchHistory),
+        "git.clear_history_filter" => Action::Scm(crate::scm_panel::ScmCommand::ClearHistoryFilter),
+        "git.open_diff" => Action::Scm(crate::scm_panel::ScmCommand::OpenSelectedDiff),
+        "explorer.refresh" => Action::ExplorerRefresh,
+        "explorer.collapse_all" => Action::ExplorerCollapseAll,
         "file.close_tab" => Action::CloseTab,
         "view.close_pane" => Action::ClosePane,
         "app.quit" => Action::QuitRequested,

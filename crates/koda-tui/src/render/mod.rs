@@ -4,7 +4,9 @@ pub mod boxes;
 pub mod cell_grid;
 pub mod color;
 pub mod diff;
+pub(crate) mod menu;
 pub mod projector;
+pub mod scm_panel;
 pub mod search_panel;
 
 pub use boxes::{BoxMaskGrid, dir, mask_to_box_char};

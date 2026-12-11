@@ -84,9 +84,115 @@ pub enum IconId {
     DirtyDot,
     /// Marca `K` policromática do Koda.
     Brand,
+    /// Dividir editor à direita.
+    SplitRight,
+    /// Terminal integrado.
+    Terminal,
+    /// Novo arquivo.
+    NewFile,
+    /// Nova pasta.
+    NewFolder,
+    /// Atualizar.
+    Refresh,
+    /// Recolher pastas.
+    CollapseAll,
+    /// Adicionar.
+    Plus,
+    /// Remover.
+    Minus,
+    /// Confirmar.
+    Check,
+    /// Histórico / recentes.
+    History,
+    /// Salvar (disquete).
+    Save,
+    /// Salvar todos.
+    SaveAll,
+    /// Desfazer.
+    Undo,
+    /// Refazer.
+    Redo,
+    /// Recortar (tesoura).
+    Cut,
+    /// Copiar.
+    Copy,
+    /// Colar (prancheta).
+    Paste,
+    /// Substituir.
+    Replace,
+    /// Selecionar tudo.
+    SelectAll,
+    /// Formatar documento.
+    Format,
+    /// Paleta de comandos.
+    CommandPalette,
+    /// Dividir editor abaixo.
+    SplitDown,
+    /// Quebra de linha.
+    WordWrap,
+    /// Sair do aplicativo.
+    Exit,
+    /// Fechar editor.
+    CloseEditor,
+    /// Próxima alteração.
+    ArrowDown,
+    /// Alteração anterior.
+    ArrowUp,
+    /// Reverter alteração.
+    Revert,
+    /// Blame em linha (autor).
+    Blame,
+    /// Fechar pasta.
+    FolderClose,
 }
 
 impl IconId {
+    /// Ícone correspondente a um [`koda_core::ChromeIcon`] semântico do núcleo.
+    #[must_use]
+    pub const fn for_chrome(icon: koda_core::ChromeIcon) -> Self {
+        use koda_core::ChromeIcon as C;
+        match icon {
+            C::Brand => Self::Brand,
+            C::Search => Self::Search,
+            C::Files => Self::Files,
+            C::Branch | C::SourceControl => Self::Branch,
+            C::History | C::Recent => Self::History,
+            C::SplitRight => Self::SplitRight,
+            C::Terminal => Self::Terminal,
+            C::PanelLeft => Self::PanelLeft,
+            C::NewFile => Self::NewFile,
+            C::NewFolder => Self::NewFolder,
+            C::FolderOpen => Self::FolderOpen,
+            C::File => Self::File,
+            C::Refresh => Self::Refresh,
+            C::CollapseAll => Self::CollapseAll,
+            C::Plus => Self::Plus,
+            C::Minus => Self::Minus,
+            C::Check => Self::Check,
+            C::Close => Self::Close,
+            C::Save => Self::Save,
+            C::SaveAll => Self::SaveAll,
+            C::Undo => Self::Undo,
+            C::Redo => Self::Redo,
+            C::Cut => Self::Cut,
+            C::Copy => Self::Copy,
+            C::Paste => Self::Paste,
+            C::Replace => Self::Replace,
+            C::SelectAll => Self::SelectAll,
+            C::Format => Self::Format,
+            C::CommandPalette => Self::CommandPalette,
+            C::SplitDown => Self::SplitDown,
+            C::WordWrap => Self::WordWrap,
+            C::Exit => Self::Exit,
+            C::CloseEditor => Self::CloseEditor,
+            C::ArrowDown => Self::ArrowDown,
+            C::ArrowUp => Self::ArrowUp,
+            C::Revert => Self::Revert,
+            C::Blame => Self::Blame,
+            C::FolderClose => Self::FolderClose,
+        }
+    }
+
     /// Ícone correspondente a um [`FileIconKind`] classificado pelo núcleo.
     #[must_use]
     pub const fn for_file(kind: FileIconKind) -> Self {
@@ -152,6 +258,36 @@ impl IconId {
             Self::PanelLeft => paths::PANEL_LEFT,
             Self::DirtyDot => paths::DIRTY_DOT,
             Self::Brand => paths::BRAND,
+            Self::SplitRight => paths::SPLIT_RIGHT,
+            Self::Terminal => paths::TERMINAL,
+            Self::NewFile => paths::NEW_FILE,
+            Self::NewFolder => paths::NEW_FOLDER,
+            Self::Refresh => paths::REFRESH,
+            Self::CollapseAll => paths::COLLAPSE_ALL,
+            Self::Plus => paths::PLUS,
+            Self::Minus => paths::MINUS,
+            Self::Check => paths::CHECK,
+            Self::History => paths::HISTORY,
+            Self::Save => paths::SAVE,
+            Self::SaveAll => paths::SAVE_ALL,
+            Self::Undo => paths::UNDO,
+            Self::Redo => paths::REDO,
+            Self::Cut => paths::CUT,
+            Self::Copy => paths::COPY,
+            Self::Paste => paths::PASTE,
+            Self::Replace => paths::REPLACE,
+            Self::SelectAll => paths::SELECT_ALL,
+            Self::Format => paths::FORMAT,
+            Self::CommandPalette => paths::COMMAND_PALETTE,
+            Self::SplitDown => paths::SPLIT_DOWN,
+            Self::WordWrap => paths::WORD_WRAP,
+            Self::Exit => paths::EXIT,
+            Self::CloseEditor => paths::CLOSE_EDITOR,
+            Self::ArrowDown => paths::ARROW_DOWN,
+            Self::ArrowUp => paths::ARROW_UP,
+            Self::Revert => paths::REVERT,
+            Self::Blame => paths::BLAME,
+            Self::FolderClose => paths::FOLDER_CLOSE,
         }
     }
 }
@@ -348,8 +484,103 @@ mod tests {
             IconId::PanelLeft,
             IconId::DirtyDot,
             IconId::Brand,
+            IconId::SplitRight,
+            IconId::Terminal,
+            IconId::NewFile,
+            IconId::NewFolder,
+            IconId::Refresh,
+            IconId::CollapseAll,
+            IconId::Plus,
+            IconId::Minus,
+            IconId::Check,
+            IconId::History,
+            IconId::Save,
+            IconId::SaveAll,
+            IconId::Undo,
+            IconId::Redo,
+            IconId::Cut,
+            IconId::Copy,
+            IconId::Paste,
+            IconId::Replace,
+            IconId::SelectAll,
+            IconId::Format,
+            IconId::CommandPalette,
+            IconId::SplitDown,
+            IconId::WordWrap,
+            IconId::Exit,
+            IconId::CloseEditor,
+            IconId::ArrowDown,
+            IconId::ArrowUp,
+            IconId::Revert,
+            IconId::Blame,
+            IconId::FolderClose,
         ];
+        // Garante em tempo de compilação que novas variantes em `IconId` entrem no teste.
+        let assert_covered = |id: IconId| match id {
+            IconId::ChevronRight
+            | IconId::ChevronDown
+            | IconId::Folder
+            | IconId::FolderOpen
+            | IconId::File
+            | IconId::Text
+            | IconId::Rust
+            | IconId::Toml
+            | IconId::Markdown
+            | IconId::Json
+            | IconId::TypeScript
+            | IconId::JavaScript
+            | IconId::Python
+            | IconId::CFamily
+            | IconId::Html
+            | IconId::Css
+            | IconId::Config
+            | IconId::Shell
+            | IconId::Lock
+            | IconId::Branch
+            | IconId::License
+            | IconId::Image
+            | IconId::Files
+            | IconId::Search
+            | IconId::Warning
+            | IconId::Close
+            | IconId::PanelBottom
+            | IconId::PanelLeft
+            | IconId::DirtyDot
+            | IconId::Brand
+            | IconId::SplitRight
+            | IconId::Terminal
+            | IconId::NewFile
+            | IconId::NewFolder
+            | IconId::Refresh
+            | IconId::CollapseAll
+            | IconId::Plus
+            | IconId::Minus
+            | IconId::Check
+            | IconId::History
+            | IconId::Save
+            | IconId::SaveAll
+            | IconId::Undo
+            | IconId::Redo
+            | IconId::Cut
+            | IconId::Copy
+            | IconId::Paste
+            | IconId::Replace
+            | IconId::SelectAll
+            | IconId::Format
+            | IconId::CommandPalette
+            | IconId::SplitDown
+            | IconId::WordWrap
+            | IconId::Exit
+            | IconId::CloseEditor
+            | IconId::ArrowDown
+            | IconId::ArrowUp
+            | IconId::Revert
+            | IconId::Blame
+            | IconId::FolderClose => {}
+        };
+        assert_eq!(all.len(), usize::from(IconId::FolderClose as u8) + 1);
         for id in all {
+            assert_covered(id);
             for size in [14_u16, 16, 32] {
                 let r = rasterize_icon(id, size).expect("raster");
                 assert_eq!(r.pixel_width, size);

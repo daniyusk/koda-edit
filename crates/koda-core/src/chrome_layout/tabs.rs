@@ -52,15 +52,34 @@ pub fn split_workspace_and_status_rects(
     height: f32,
 ) -> (Rect, Option<Rect>) {
     let status_h = metrics.status_bar_height;
-    if status_h > 0.0 && height > status_h {
-        let ws_h = height - status_h;
+    let top_h = top_bar_height_for(metrics, height);
+    let body_h = height - top_h;
+    if status_h > 0.0 && body_h > status_h {
+        let ws_h = body_h - status_h;
         (
-            Rect::new(0.0, 0.0, width, ws_h),
-            Some(Rect::new(0.0, ws_h, width, status_h)),
+            Rect::new(0.0, top_h, width, ws_h),
+            Some(Rect::new(0.0, top_h + ws_h, width, status_h)),
         )
     } else {
-        (Rect::new(0.0, 0.0, width, height), None)
+        (Rect::new(0.0, top_h, width, body_h), None)
     }
+}
+
+/// Altura efetiva da barra superior para uma janela de altura `height` (oculta em
+/// janelas muito baixas para preservar a área de código).
+#[inline]
+#[must_use]
+pub fn top_bar_height_for(metrics: &ChromeMetrics, height: f32) -> f32 {
+    let h = metrics.top_bar_h;
+    if h > 0.0 && height > h * 4.0 { h } else { 0.0 }
+}
+
+/// Retângulo da barra superior, se visível.
+#[inline]
+#[must_use]
+pub fn top_bar_rect(metrics: &ChromeMetrics, width: f32, height: f32) -> Option<Rect> {
+    let h = top_bar_height_for(metrics, height);
+    (h > 0.0).then(|| Rect::new(0.0, 0.0, width, h))
 }
 
 /// Divide um painel BSP em `(tab_bar_rect, content_rect)`.

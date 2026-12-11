@@ -183,8 +183,9 @@ impl EditorCore {
         }
     }
 
-    /// Processa abertura de pasta como nova raiz de workspace (`OpenFolder` / `RecentWorkspaces`).
-    pub(crate) fn handle_open_workspace_folder(
+    /// Aplica a abertura de pasta como nova raiz de workspace depois que a fila de
+    /// confirmação resolveu os documentos modificados (ver `handle_open_workspace_folder`).
+    pub(crate) fn apply_open_workspace_folder(
         &mut self,
         path: PathBuf,
         effects: &mut Vec<CoreEffect>,
@@ -195,6 +196,7 @@ impl EditorCore {
             .is_some_and(|cur| crate::workspace::paths_match(cur, &path));
         if !same_workspace {
             self.emit_save_session_if_writable(effects);
+            self.session.session_state_mut().session_writer = false;
             let closed_docs = self.workspace.close_clean_tabs_keeping_dirty();
             for doc_id in closed_docs {
                 effects.push(RuntimeEffect::CloseSyntax { doc_id }.into());
@@ -204,8 +206,9 @@ impl EditorCore {
                 .session_state_mut()
                 .pending_restored_tabs
                 .clear();
-            self.session.session_state_mut().session_writer = false;
             self.session.session_state_mut().session_layout_restored = false;
+            *self.dock.file_tree_mut() = crate::file_tree::FileTreeState::new();
+            self.reset_workspace_context(effects);
         }
         self.session.set_workspace_root(Some(path.clone()));
         effects.push(

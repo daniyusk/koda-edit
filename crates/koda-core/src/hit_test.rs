@@ -72,6 +72,8 @@ pub enum WorkspaceSearchButtonId {
     SwitchToSearch,
     /// Alternar modo Terminal Integrado (`Terminal`) no `BottomDock`.
     SwitchToTerminal,
+    /// Alternar para o painel Git (*source control*) na sidebar.
+    SwitchToGit,
     /// Alternar acoplamento entre barra lateral esquerda e `BottomDock`.
     ToggleLocation,
     /// Fechar ou ocultar o painel de busca global.
@@ -89,6 +91,14 @@ pub enum WorkspaceSearchButtonId {
 /// Alvo lógico resolvido por [`HitLayout::hit_test`] em ordem reversa de Z-order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HitTarget {
+    /// Alvo dentro do painel Git.
+    Scm(crate::scm_frame::ScmHit),
+    /// Controle do chrome (barra superior, tela inicial, cabeçalho do Explorador).
+    Chrome(crate::chrome_ids::ChromeButtonId),
+    /// Entrada `n` do menu aberto.
+    MenuItem(usize),
+    /// Área fora do menu aberto (fecha o menu).
+    MenuBackdrop,
     /// Campo de entrada da barra Find/Replace.
     FindInput {
         /// Campo clicado (`Query` ou `Replace`).

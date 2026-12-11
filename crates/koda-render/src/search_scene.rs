@@ -68,6 +68,7 @@ impl SceneBuilder {
                     WorkspaceSearchButtonId::SwitchToExplorer
                         | WorkspaceSearchButtonId::SwitchToSearch
                         | WorkspaceSearchButtonId::SwitchToTerminal
+                        | WorkspaceSearchButtonId::SwitchToGit
                 )
             {
                 self.emit_header_mode_tab(btn, chrome, panel.accent_color, text, subpixel_lcd);

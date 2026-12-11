@@ -43,6 +43,7 @@ pub(crate) struct DockState {
     pending_open_at: Vec<(PathBuf, u32, Option<u32>)>,
     file_tree: FileTreeState,
     workspace_search: WorkspaceSearchState,
+    scm: crate::scm_panel::ScmPanelState,
 }
 
 impl Default for DockState {
@@ -63,6 +64,7 @@ impl DockState {
             pending_open_at: Vec::new(),
             file_tree: FileTreeState::new(),
             workspace_search: WorkspaceSearchState::new(),
+            scm: crate::scm_panel::ScmPanelState::default(),
         }
     }
 
@@ -99,6 +101,16 @@ impl DockState {
     #[inline]
     pub(crate) const fn hovered_term_link(&self) -> Option<&TerminalHoverLink> {
         self.hovered_term_link.as_ref()
+    }
+
+    /// Estado do painel Git.
+    pub(crate) const fn scm(&self) -> &crate::scm_panel::ScmPanelState {
+        &self.scm
+    }
+
+    /// Estado mutável do painel Git.
+    pub(crate) fn scm_mut(&mut self) -> &mut crate::scm_panel::ScmPanelState {
+        &mut self.scm
     }
 
     #[inline]
@@ -277,7 +289,7 @@ impl EditorCore {
     pub(crate) fn toggle_sidebar(&mut self) {
         let now_visible = self.dock.sidebar_dock_mut().toggle();
         if !now_visible
-            && (self.input.focus() == FocusTarget::Sidebar
+            && (matches!(self.input.focus(), FocusTarget::Sidebar | FocusTarget::Scm)
                 || (self.input.focus() == FocusTarget::WorkspaceSearch
                     && self.dock.workspace_search().location() == WorkspaceSearchLocation::Sidebar))
         {
@@ -286,15 +298,15 @@ impl EditorCore {
         }
     }
 
-    /// Revela (se oculta) e transfere o foco de teclado para o Explorador (`Ctrl+0`).
+    /// Revela (se oculta) e transfere o foco de teclado para o painel ativo da sidebar (`Ctrl+0`).
     pub(crate) fn focus_sidebar(&mut self) {
         self.dock.sidebar_dock_mut().set_visible(true);
         self.overlays.close_modal();
         self.input.set_mode(EditorMode::Normal);
-        let focus = if self.dock.sidebar_dock().mode == SidebarMode::Search {
-            FocusTarget::WorkspaceSearch
-        } else {
-            FocusTarget::Sidebar
+        let focus = match self.dock.sidebar_dock().mode {
+            SidebarMode::Explorer => FocusTarget::Sidebar,
+            SidebarMode::Search => FocusTarget::WorkspaceSearch,
+            SidebarMode::Git => FocusTarget::Scm,
         };
         self.input.set_focus(focus);
     }
@@ -923,6 +935,7 @@ impl EditorCore {
         };
         self.dock.file_tree_mut().set_hovered_row(hovered);
         self.dock.update_workspace_search_hover(hit);
+        self.update_scm_hover(hit);
         let hovered_tab = match hit {
             Some(HitTarget::TabItem {
                 pane_id, tab_index, ..
@@ -939,6 +952,7 @@ impl EditorCore {
             _ => None,
         };
         self.input.set_hovered_tab(hovered_tab);
+        self.update_chrome_hover(hit);
     }
 
     /// Retira quaisquer efeitos de redimensionamento de terminal detectados durante o layout.

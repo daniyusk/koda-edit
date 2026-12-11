@@ -251,6 +251,7 @@ impl EditorCore {
         let mut tip = self.scratch.take_tooltip();
         let anchor = self
             .tab_tooltip_text(frame, &mut tip.text)
+            .or_else(|| self.chrome_tooltip_text(frame, &mut tip.text))
             .or_else(|| sidebar_tooltip_text(frame, measurer, &mut tip.text));
         let Some(anchor) = anchor.filter(|_| !tip.text.is_empty()) else {
             tip.text.clear();
@@ -333,7 +334,8 @@ fn sidebar_tooltip_text(
 /// Abas `Files` / `Search`, marca `K` e área de título resolvidas para o cabeçalho
 /// da sidebar no modo `Explorer`.
 pub(super) struct SidebarHeaderTabs {
-    pub(super) tabs: [Option<WorkspaceSearchButtonVisual>; 2],
+    pub(super) tabs:
+        [Option<WorkspaceSearchButtonVisual>; crate::chrome_layout::SIDEBAR_MODE_TAB_COUNT],
     pub(super) brand_rect: Rect,
     pub(super) title_rect: Rect,
 }
@@ -343,10 +345,14 @@ pub(super) struct SidebarHeaderTabs {
 pub(super) fn build_sidebar_header_tabs(
     metrics: &ChromeMetrics,
     header_rect: Rect,
+    right_limit_x: f32,
     theme: &Theme,
+    active: crate::layout::SidebarMode,
 ) -> SidebarHeaderTabs {
+    use crate::layout::SidebarMode;
     const FILES: &str = "Files";
     const SEARCH: &str = "Search";
+    const GIT: &str = "Git";
     let active_fg = theme.style(ThemeRole::TabActiveFg).fg;
     let idle_fg = theme.style(ThemeRole::SidebarHeaderFg).fg;
     let accent = theme.style(ThemeRole::TabAccent).fg;
@@ -371,21 +377,42 @@ pub(super) fn build_sidebar_header_tabs(
     if metrics.cell_mode {
         let btn_w = 8.0;
         let pad = metrics.sidebar_pad_x;
-        let search =
-            (header_rect.width >= btn_w + pad * 2.0 && header_rect.height > 0.0).then(|| {
-                let r = Rect::new(
-                    header_rect.right() - pad - btn_w,
+        let fits = |n: f32| header_rect.width >= btn_w * n + pad * 2.0 && header_rect.height > 0.0;
+        let cell_btn = |slot: f32, id, label, is_active: bool| WorkspaceSearchButtonVisual {
+            fg: if is_active {
+                active_fg
+            } else {
+                theme.style(ThemeRole::SidebarIgnoredFg).fg
+            },
+            ..visual(
+                id,
+                Rect::new(
+                    header_rect.right() - pad - btn_w * slot,
                     header_rect.y,
                     btn_w,
                     header_rect.height,
-                );
-                WorkspaceSearchButtonVisual {
-                    fg: theme.style(ThemeRole::SidebarIgnoredFg).fg,
-                    ..visual(WorkspaceSearchButtonId::SwitchToSearch, r, SEARCH, false)
-                }
-            });
+                ),
+                label,
+                is_active,
+            )
+        };
+        let search = fits(1.0)
+            .then(|| cell_btn(1.0, WorkspaceSearchButtonId::SwitchToSearch, SEARCH, false));
+        let git = fits(2.0).then(|| {
+            let id = if active == SidebarMode::Git {
+                WorkspaceSearchButtonId::SwitchToExplorer
+            } else {
+                WorkspaceSearchButtonId::SwitchToGit
+            };
+            let label = if active == SidebarMode::Git {
+                FILES
+            } else {
+                GIT
+            };
+            cell_btn(2.0, id, label, false)
+        });
         return SidebarHeaderTabs {
-            tabs: [None, search],
+            tabs: [None, search, git],
             brand_rect: Rect::ZERO,
             title_rect: Rect::ZERO,
         };
@@ -394,8 +421,8 @@ pub(super) fn build_sidebar_header_tabs(
     let slots = compute_sidebar_header_slots(
         metrics,
         header_rect,
-        header_rect.right(),
-        [FILES.len(), SEARCH.len()],
+        right_limit_x,
+        [FILES.len(), SEARCH.len(), GIT.len()],
     );
     let tab = |i: usize, id, label, active| {
         let r = slots.mode_tab_rects[i];
@@ -403,8 +430,24 @@ pub(super) fn build_sidebar_header_tabs(
     };
     SidebarHeaderTabs {
         tabs: [
-            tab(0, WorkspaceSearchButtonId::SwitchToExplorer, FILES, true),
-            tab(1, WorkspaceSearchButtonId::SwitchToSearch, SEARCH, false),
+            tab(
+                0,
+                WorkspaceSearchButtonId::SwitchToExplorer,
+                FILES,
+                active == SidebarMode::Explorer,
+            ),
+            tab(
+                1,
+                WorkspaceSearchButtonId::SwitchToSearch,
+                SEARCH,
+                active == SidebarMode::Search,
+            ),
+            tab(
+                2,
+                WorkspaceSearchButtonId::SwitchToGit,
+                GIT,
+                active == SidebarMode::Git,
+            ),
         ],
         brand_rect: slots.brand_rect,
         title_rect: slots.trailing_rect,

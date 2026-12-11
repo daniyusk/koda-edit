@@ -90,6 +90,14 @@ pub enum InputEvent {
         /// Coordenada vertical em pixels.
         y: f32,
     },
+    /// Clique secundário (botão direito) em `(x, y)`: abre o menu de contexto do alvo
+    /// (Explorador ou área de texto).
+    ContextMenu {
+        /// Coordenada horizontal em pixels.
+        x: f32,
+        /// Coordenada vertical em pixels.
+        y: f32,
+    },
     /// Liberação do botão primário do mouse, encerrando qualquer arraste/auto-scroll ativo.
     PointerUp {
         /// Coordenada horizontal em pixels.
@@ -437,6 +445,8 @@ pub enum InputEvent {
         /// Branch ativa ou SHA curto *detached* (`None` fora de repositório Git).
         head: Option<GitHeadInfo>,
     },
+    /// Resposta do worker Git a um [`crate::ScmRequest`].
+    Scm(crate::scm::ScmResponse),
     /// Resultado de `git status --porcelain=v2 -z` com máscaras propagadas para diretórios ancestrais.
     GitStatusUpdated {
         /// Branch/HEAD reportado nos cabeçalhos do status.

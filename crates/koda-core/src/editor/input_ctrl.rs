@@ -45,6 +45,9 @@ pub(crate) struct InputController {
     last_pointer_px: (f32, f32),
     last_scroll_applied: (f32, f64),
     hovered_tab: Option<HoveredTab>,
+    hovered_chrome: Option<crate::chrome_ids::ChromeButtonId>,
+    hovered_chrome_tooltip: CompactString,
+    hovered_chrome_tooltip_dirty: bool,
 }
 
 /// Aba sob o ponteiro (`pane`, índice, `true` quando sobre o botão `×`).
@@ -80,6 +83,9 @@ impl InputController {
             last_pointer_px: (-1.0, -1.0),
             last_scroll_applied: (0.0, 0.0),
             hovered_tab: None,
+            hovered_chrome: None,
+            hovered_chrome_tooltip: CompactString::default(),
+            hovered_chrome_tooltip_dirty: false,
         }
     }
 
@@ -90,6 +96,7 @@ impl InputController {
 
     #[inline]
     pub(crate) fn key_resolver_mut(&mut self) -> &mut KeyResolver {
+        self.hovered_chrome_tooltip_dirty = true;
         &mut self.key_resolver
     }
 
@@ -194,6 +201,65 @@ impl InputController {
     #[inline]
     pub(crate) const fn hovered_tab(&self) -> Option<HoveredTab> {
         self.hovered_tab
+    }
+
+    /// Controle do chrome sob o ponteiro.
+    #[inline]
+    pub(crate) const fn hovered_chrome(&self) -> Option<crate::chrome_ids::ChromeButtonId> {
+        self.hovered_chrome
+    }
+
+    /// Atualiza o controle do chrome sob o ponteiro; retorna `true` se mudou.
+    ///
+    /// Resolve o texto de *tooltip* (nome acessível + atalho) uma única vez na troca,
+    /// garantindo **0 alocações por frame** durante o hover estacionário.
+    #[inline]
+    pub(crate) fn set_hovered_chrome(
+        &mut self,
+        id: Option<crate::chrome_ids::ChromeButtonId>,
+    ) -> bool {
+        let changed = self.hovered_chrome != id;
+        if changed || self.hovered_chrome_tooltip_dirty {
+            self.hovered_chrome = id;
+            self.rebuild_hovered_chrome_tooltip();
+        }
+        changed
+    }
+
+    /// Texto em cache do *tooltip* do botão do chrome sob o ponteiro (0 alocações).
+    #[inline]
+    pub(crate) fn hovered_chrome_tooltip(&mut self) -> &str {
+        if self.hovered_chrome_tooltip_dirty {
+            self.rebuild_hovered_chrome_tooltip();
+        }
+        self.hovered_chrome_tooltip.as_str()
+    }
+
+    fn rebuild_hovered_chrome_tooltip(&mut self) {
+        self.hovered_chrome_tooltip_dirty = false;
+        self.hovered_chrome_tooltip.clear();
+        let Some(id) = self.hovered_chrome else {
+            return;
+        };
+        if matches!(id, crate::chrome_ids::ChromeButtonId::Menu(_)) {
+            return;
+        }
+        self.hovered_chrome_tooltip.push_str(id.accessible_name());
+        if let Some(sc) = id
+            .command_id()
+            .and_then(super::actions::command_id_to_action)
+            .and_then(|a| {
+                crate::shortcut_label::shortcut_label(
+                    &self.key_resolver,
+                    &a,
+                    crate::shortcut_label::ShortcutStyle::native(),
+                )
+            })
+        {
+            self.hovered_chrome_tooltip.push_str(" (");
+            self.hovered_chrome_tooltip.push_str(&sc);
+            self.hovered_chrome_tooltip.push(')');
+        }
     }
 
     /// Atualiza a aba sob o ponteiro; retorna `true` se mudou.
@@ -369,8 +435,23 @@ impl EditorCore {
         if self.handle_workspace_search_pointer_target(target, x, y, mods, measurer, effects) {
             return;
         }
+        if self.handle_scm_pointer_target(target, x, y, mods, measurer, effects) {
+            return;
+        }
 
         match target {
+            HitTarget::Chrome(id) => {
+                self.input.reset_clicks();
+                self.activate_chrome_button(id, measurer, effects);
+            }
+            HitTarget::MenuItem(idx) => {
+                self.input.reset_clicks();
+                self.activate_menu_item(idx, measurer, effects);
+            }
+            HitTarget::MenuBackdrop => {
+                self.input.reset_clicks();
+                self.close_menu();
+            }
             HitTarget::FindInput { field, text_rect } => {
                 self.input.reset_clicks();
                 self.overlays.open_find_replace();
@@ -888,7 +969,8 @@ impl EditorCore {
                 }));
                 self.validate_snippet_cursor_after_move();
             }
-            HitTarget::WorkspaceSearchArea
+            HitTarget::Scm(_)
+            | HitTarget::WorkspaceSearchArea
             | HitTarget::WorkspaceSearchInput { .. }
             | HitTarget::WorkspaceSearchButton(_)
             | HitTarget::WorkspaceSearchRow { .. }

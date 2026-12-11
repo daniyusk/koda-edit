@@ -58,7 +58,9 @@ impl EditorCore {
                 PickerItem {
                     id: CompactString::new(path_str.as_ref()),
                     label: CompactString::new(label_name),
-                    detail: Some(CompactString::new(path_str.as_ref())),
+                    detail: Some(CompactString::new(crate::workspace::display_path(
+                        path_str.as_ref(),
+                    ))),
                     match_indices: Vec::new(),
                 }
             })

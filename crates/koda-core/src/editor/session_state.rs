@@ -162,6 +162,27 @@ impl EditorCore {
         self.overlays.picker()
     }
 
+    /// Estado somente-leitura do painel Git.
+    #[inline]
+    #[must_use]
+    pub fn scm_panel(&self) -> &crate::scm_panel::ScmPanelState {
+        self.dock.scm()
+    }
+
+    /// Controle do chrome atualmente sob o ponteiro (para coalescência de redraw no host).
+    #[inline]
+    #[must_use]
+    pub fn hovered_chrome(&self) -> Option<crate::chrome_ids::ChromeButtonId> {
+        self.input.hovered_chrome()
+    }
+
+    /// Menu atualmente aberto e seu índice destacado (para coalescência de redraw no host).
+    #[inline]
+    #[must_use]
+    pub fn active_menu_selected(&self) -> Option<(crate::menu::MenuId, Option<usize>)> {
+        self.overlays.menu().map(|m| (m.menu, m.selected))
+    }
+
     /// Serializa o estado atual de layout BSP, docks, abas, scroll, seleções e dobras manuais.
     ///
     /// Nunca armazena texto de buffers; inclui `FIND_HIST` apenas se `session.persist_search_history == true`.

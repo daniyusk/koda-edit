@@ -1639,16 +1639,91 @@ impl Workspace {
     }
 }
 
-/// Compara dois caminhos considerando case-insensitivity e prefixos verbatim (`\\?\`) no Windows.
+/// Forma de exibição de um caminho: remove o prefixo verbatim do Windows
+/// (`\\?\C:\x` → `C:\x`, `\\?\UNC\srv\s` → `\\srv\s`) sem alocar no caso comum.
+#[must_use]
+pub fn display_path(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{unc}"))
+    } else {
+        std::borrow::Cow::Borrowed(raw.strip_prefix(r"\\?\").unwrap_or(raw))
+    }
+}
+
+/// Atualiza `out` com a forma de exibição de `raw` sem alocar em regime estacionário
+/// (inclusive para caminhos UNC `\\?\UNC\...` no Windows).
+pub(crate) fn write_display_path_if_changed(raw: &str, out: &mut compact_str::CompactString) {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        let already = out.strip_prefix(r"\\").is_some_and(|rest| rest == unc);
+        if !already {
+            out.clear();
+            out.push_str(r"\\");
+            out.push_str(unc);
+        }
+    } else {
+        let shown = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        if out.as_str() != shown {
+            out.clear();
+            out.push_str(shown);
+        }
+    }
+}
+
+/// Compara dois caminhos considerando case-insensitivity e prefixos verbatim (`\\?\`) no Windows,
+/// sem alocar na heap no caminho comum (UTF-8 válido).
 pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        a == b || normalize_windows_cmp_key(a) == normalize_windows_cmp_key(b)
+        if a == b {
+            return true;
+        }
+        if let (Some(sa), Some(sb)) = (a.to_str(), b.to_str()) {
+            return windows_paths_match_str(sa, sb);
+        }
+        normalize_windows_cmp_key(a) == normalize_windows_cmp_key(b)
     }
     #[cfg(not(windows))]
     {
         a == b
     }
+}
+
+#[cfg(windows)]
+fn windows_paths_match_str(a: &str, b: &str) -> bool {
+    fn strip_norm(raw: &str) -> (usize, &[u8]) {
+        let (prefix_slashes, rest) = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            (2usize, unc.as_bytes())
+        } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
+            (0usize, verbatim.as_bytes())
+        } else {
+            (0usize, raw.as_bytes())
+        };
+        let mut end = rest.len();
+        while prefix_slashes + end > 3 && matches!(rest[end - 1], b'/' | b'\\') {
+            end -= 1;
+        }
+        (prefix_slashes, &rest[..end])
+    }
+    let (pa, ra) = strip_norm(a);
+    let (pb, rb) = strip_norm(b);
+    let len_a = pa + ra.len();
+    let len_b = pb + rb.len();
+    if len_a != len_b {
+        return false;
+    }
+    let byte_at = |p: usize, r: &[u8], i: usize| -> u8 {
+        if i < p {
+            b'/'
+        } else {
+            let b = r[i - p];
+            if b == b'\\' {
+                b'/'
+            } else {
+                b.to_ascii_lowercase()
+            }
+        }
+    };
+    (0..len_a).all(|i| byte_at(pa, ra, i) == byte_at(pb, rb, i))
 }
 
 #[cfg(windows)]

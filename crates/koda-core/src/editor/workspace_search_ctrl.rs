@@ -124,7 +124,7 @@ impl EditorCore {
     pub(crate) fn toggle_sidebar_mode(&mut self) {
         let next_mode = match self.dock.sidebar_dock().mode {
             SidebarMode::Explorer => SidebarMode::Search,
-            SidebarMode::Search => SidebarMode::Explorer,
+            SidebarMode::Search | SidebarMode::Git => SidebarMode::Explorer,
         };
         if next_mode == SidebarMode::Search {
             self.dock
@@ -603,6 +603,9 @@ impl EditorCore {
                 self.dock.sidebar_dock_mut().mode = SidebarMode::Explorer;
                 self.dock.sidebar_dock_mut().set_visible(true);
                 self.input.set_focus(FocusTarget::Sidebar);
+            }
+            WorkspaceSearchButtonId::SwitchToGit => {
+                self.execute_scm_command(crate::scm_panel::ScmCommand::ShowPanel, effects);
             }
             WorkspaceSearchButtonId::SwitchToSearch => {
                 self.open_workspace_search(self.dock.workspace_search().show_replace, effects);

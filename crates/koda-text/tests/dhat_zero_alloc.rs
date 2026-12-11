@@ -42,6 +42,20 @@ fn assert_zero_heap_allocs<F: FnMut()>(label: &str, iterations: usize, mut f: F)
     );
 }
 
+/// Aguarda a thread do harness `libtest` estacionar após o `spawn` do teste para que
+/// alocações de inicialização do runner não poluam o contador global `dhat::Alloc`.
+fn wait_for_harness_quiescence() {
+    let mut prev = dhat::HeapStats::get().total_blocks;
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let now = dhat::HeapStats::get().total_blocks;
+        if now == prev {
+            return;
+        }
+        prev = now;
+    }
+}
+
 #[test]
 fn hot_cache_viewport_and_coordinate_conversions_perform_zero_heap_allocations() {
     let _profiler = dhat::Profiler::builder().testing().build();
@@ -67,6 +81,8 @@ fn hot_cache_viewport_and_coordinate_conversions_perform_zero_heap_allocations()
                 .expect("boundary")
         })
         .collect();
+
+    wait_for_harness_quiescence();
 
     // 1a. `byte_to_point` (Tier 1) -> 0 alocações na heap.
     let mut cursor_idx = 0usize;

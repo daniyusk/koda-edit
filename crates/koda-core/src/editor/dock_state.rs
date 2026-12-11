@@ -1356,7 +1356,7 @@ impl EditorCore {
 
         match stroke.key {
             CoreKey::Named(NamedKey::Escape) | CoreKey::Character('q') => just_exit = true,
-            CoreKey::Character('`') if stroke.mods.contains(Modifiers::CTRL) => just_exit = true,
+            _ if is_toggle_terminal_stroke(stroke) => just_exit = true,
             CoreKey::Character('/') => {
                 copy.search_active = true;
                 copy.search_query.clear();

@@ -981,15 +981,30 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     let prev_hover = self.session.editor().file_tree().hovered_row();
                     let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
                     let prev_tab_hover = self.session.editor().hovered_tab();
-                    if prev_hover.is_some() || prev_ws_hover.is_some() || prev_tab_hover.is_some() {
+                    let prev_chrome_hover = self.session.editor().hovered_chrome();
+                    let prev_scm_hover = (
+                        self.session.editor().scm_panel().hovered_row,
+                        self.session.editor().scm_panel().hovered_button,
+                    );
+                    if prev_hover.is_some()
+                        || prev_ws_hover.is_some()
+                        || prev_tab_hover.is_some()
+                        || prev_chrome_hover.is_some()
+                        || prev_scm_hover.0.is_some()
+                        || prev_scm_hover.1.is_some()
+                    {
                         self.session.dispatch(
                             InputEvent::PointerMove { x: -1.0, y: -1.0 },
                             HostDirtyHint::empty(),
                         );
-                        if self.session.editor().file_tree().hovered_row() != prev_hover
-                            || self.session.editor().workspace_search().hovered_row()
-                                != prev_ws_hover
-                            || self.session.editor().hovered_tab() != prev_tab_hover
+                        let ed = self.session.editor();
+                        let scm_hover_now =
+                            (ed.scm_panel().hovered_row, ed.scm_panel().hovered_button);
+                        if ed.file_tree().hovered_row() != prev_hover
+                            || ed.workspace_search().hovered_row() != prev_ws_hover
+                            || ed.hovered_tab() != prev_tab_hover
+                            || ed.hovered_chrome() != prev_chrome_hover
+                            || scm_hover_now != prev_scm_hover
                         {
                             self.session.host_mut().dirty |= DirtyFlags::CONTENT;
                         }

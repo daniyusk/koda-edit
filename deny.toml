@@ -1,5 +1,5 @@
 # cargo-deny 0.22.x configuration for koda-edit
-# Enforce permissive OSS licenses, RustSec advisories, crates.io-only sources,
+# Enforce approved OSS licenses, RustSec advisories, crates.io-only sources,
 # and strict duplicate-crate hygiene (AGENTS.md §1, Phase 6C).
 
 [graph]
@@ -30,6 +30,7 @@ allow = [
     "CC0-1.0",
     "ISC",
     "MIT",
+    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",

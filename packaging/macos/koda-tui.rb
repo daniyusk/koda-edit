@@ -2,7 +2,7 @@ class KodaTui < Formula
   desc "Lightweight native terminal code editor (TUI) for koda-edit"
   homepage "https://github.com/koda-edit/koda-edit"
   version "0.1.0"
-  license "MIT"
+  license "MPL-2.0"
 
   on_macos do
     if Hardware::CPU.arm?

@@ -30,7 +30,7 @@ koda-edit/
 ├── Cargo.toml                 # Workspace root (resolver = "3", Rust 1.90+, edition 2024)
 ├── AGENTS.md                  # Governança arquitetural, invariantes e anti-patterns
 ├── README.md                  # Visão geral e mapa arquitetural
-├── LICENSE                    # MIT
+├── LICENSE                    # MPL-2.0
 ├── crates/
 │   ├── koda-process/          # Supervisão de processos (Unix PGID / Win Job Object), stderr drain, opt: jsonrpc stdio
 │   ├── koda-text/             # Text Engine headless: B+ Tree Dual-Tier, TextSummary (48 B), FilePiece (56 B),
@@ -105,4 +105,4 @@ cargo tree -p koda-tui
 
 ## Licença
 
-Distribuído sob a licença **MIT**. Veja [LICENSE](LICENSE) para mais informações.
+Distribuído sob a licença **MPL-2.0** (Mozilla Public License 2.0). Veja [LICENSE](LICENSE) para mais informações.

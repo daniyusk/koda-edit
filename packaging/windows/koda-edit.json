@@ -2,7 +2,7 @@
   "version": "0.1.0",
   "description": "High-performance GPU and terminal code editor built on a 2D-virtualized Rust text engine.",
   "homepage": "https://github.com/koda-edit/koda-edit",
-  "license": "MIT",
+  "license": "MPL-2.0",
   "architecture": {
     "64bit": {
       "url": "https://github.com/koda-edit/koda-edit/releases/download/v0.1.0/koda-0.1.0-x86_64-pc-windows-msvc-portable.zip",

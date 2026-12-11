@@ -424,7 +424,10 @@ pub(crate) fn spawn_pty(
 
     let program = config.program.clone().unwrap_or_else(resolve_default_shell);
     let mut cmdline = build_command_line(&program, &config.args);
-    let cwd_wide = config.cwd.as_deref().map(|p| to_wide_null(p.as_os_str()));
+    let cwd_wide = config
+        .cwd
+        .as_deref()
+        .map(|p| shell_cwd_wide_null(p.as_os_str()));
     let env_block = build_unicode_env_block(&config.env);
 
     let mut pi: PROCESS_INFORMATION =
@@ -607,6 +610,38 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
     out
 }
 
+/// Converte o diretório inicial para UTF-16 removendo o prefixo verbatim `\\?\` produzido
+/// por `fs::canonicalize`: `cmd.exe` recusa caminhos UNC como diretório corrente e cairia
+/// silenciosamente em `C:\Windows`. Mantém o prefixo verbatim quando o caminho excede
+/// `MAX_PATH` (260 unidades UTF-16 com NUL) para não quebrar `CreateProcessW`.
+fn shell_cwd_wide_null(s: &OsStr) -> Vec<u16> {
+    const BS: u16 = b'\\' as u16;
+    const VERBATIM: [u16; 4] = [BS, BS, b'?' as u16, BS];
+    const UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, BS];
+    const MAX_PATH_WIDE_WITH_NUL: usize = 260;
+    let wide = to_wide_null(s);
+    let Some(rest) = wide.strip_prefix(&VERBATIM[..]) else {
+        return wide;
+    };
+    if let Some(unc_rest) = rest.strip_prefix(&UNC[..]) {
+        if unc_rest.len() + 2 > MAX_PATH_WIDE_WITH_NUL {
+            return wide;
+        }
+        let mut out = Vec::with_capacity(unc_rest.len() + 2);
+        out.extend_from_slice(&[BS, BS]);
+        out.extend_from_slice(unc_rest);
+        return out;
+    }
+    let is_drive = matches!(rest, [d, c, sep, ..] if *c == u16::from(b':')
+        && *sep == BS
+        && char::from_u32(u32::from(*d)).is_some_and(|ch| ch.is_ascii_alphabetic()));
+    if is_drive && rest.len() <= MAX_PATH_WIDE_WITH_NUL {
+        rest.to_vec()
+    } else {
+        wide
+    }
+}
+
 fn build_command_line(program: &std::path::Path, args: &[String]) -> Vec<u16> {
     let mut line = OsString::new();
     push_quoted_win_arg(&mut line, program.as_os_str());
@@ -665,4 +700,31 @@ fn build_unicode_env_block(extra: &[(String, String)]) -> Vec<u16> {
     }
     block.push(0);
     block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_cwd_wide_null;
+    use std::ffi::OsStr;
+
+    fn conv(p: &str) -> String {
+        let mut w = shell_cwd_wide_null(OsStr::new(p));
+        assert_eq!(w.pop(), Some(0));
+        String::from_utf16(&w).unwrap_or_default()
+    }
+
+    #[test]
+    fn strips_verbatim_prefix_for_shell_cwd() {
+        assert_eq!(conv(r"\\?\C:\work\proj"), r"C:\work\proj");
+        assert_eq!(conv(r"\\?\UNC\srv\share\dir"), r"\\srv\share\dir");
+        assert_eq!(conv(r"C:\work"), r"C:\work");
+        assert_eq!(conv(r"\\?\Volume{abc}\x"), r"\\?\Volume{abc}\x");
+        assert_eq!(conv(r"\\?\C:rel"), r"\\?\C:rel");
+
+        // Caminhos acima de MAX_PATH preservam o prefixo verbatim `\\?\`.
+        let long_drive = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(conv(&long_drive), long_drive);
+        let long_unc = format!(r"\\?\UNC\srv\share\{}", "b".repeat(260));
+        assert_eq!(conv(&long_unc), long_unc);
+    }
 }

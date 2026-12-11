@@ -870,6 +870,25 @@ impl<H: UiHost> SessionDriver<H> {
                 }
                 self.workers.submit(WorkerJob::StartWorkspaceSearch(req));
             }
+            RuntimeEffect::TermSpawn {
+                term_id,
+                cols,
+                rows,
+                cwd,
+                shell,
+                max_scrollback_bytes,
+            } => {
+                // Sem File Tree carregado, o shell abre na raiz do workspace (nunca no CWD do processo).
+                let cwd = cwd.or_else(|| Some(self.workspace_root.clone()));
+                self.workers.submit(WorkerJob::TermSpawn {
+                    term_id,
+                    cols,
+                    rows,
+                    cwd,
+                    shell,
+                    max_scrollback_bytes,
+                });
+            }
             other => {
                 if !self.editor.is_session_enabled()
                     && matches!(

@@ -12,7 +12,7 @@
 use bitflags::bitflags;
 use compact_str::CompactString;
 
-use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
+use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey, PhysicalCode};
 use crate::arena::TermId;
 use crate::workspace::SplitAxis;
 
@@ -635,7 +635,10 @@ impl KeyResolver {
             Action::OpenCommandPalette,
         );
         r.bind(KeyStroke::char('z', Modifiers::ALT), Action::ToggleWordWrap);
-        r.bind(KeyStroke::char('`', ctrl), Action::ToggleTerminal);
+        r.bind(
+            KeyStroke::char('`', ctrl).with_physical(PhysicalCode::Backquote),
+            Action::ToggleTerminal,
+        );
         r.bind_with_context(
             KeyStroke::named(NamedKey::Escape, none),
             ContextMatcher::always().in_focus(FocusTarget::Overlay),
@@ -1170,9 +1173,13 @@ pub fn parse_single_key_stroke(raw: &str) -> Option<KeyStroke> {
         }
     };
 
+    let physical = match key {
+        CoreKey::Character(ch) => KeyStroke::layout_anchor_physical(ch),
+        CoreKey::Named(_) => None,
+    };
     Some(KeyStroke {
         key,
-        physical: None,
+        physical,
         mods,
     })
 }
@@ -1260,7 +1267,6 @@ pub fn parse_context_matcher(raw: &str) -> Option<ContextMatcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::PhysicalCode;
 
     #[test]
     fn resolves_chords_sticky_nodes_unbind_context_and_text_fallback() {
@@ -1370,6 +1376,31 @@ mod tests {
             resolver.resolve(non_latin_event, None, ctx),
             KeyResolution::Action(Action::Dynamic(CompactString::const_new("toggle_sidebar")))
         );
+    }
+
+    #[test]
+    fn toggle_terminal_resolves_on_abnt2_physical_backquote() {
+        let mut resolver = KeyResolver::with_defaults();
+        let ctx = KeyContext::default();
+        // ABNT2: a tecla física à esquerda do `1` produz `'` (a crase é dead key).
+        let abnt2 = KeyStroke::char('\'', Modifiers::CTRL).with_physical(PhysicalCode::Backquote);
+        assert_eq!(
+            resolver.resolve(abnt2, None, ctx),
+            KeyResolution::Action(Action::ToggleTerminal)
+        );
+        // US: crase lógica com código físico preenchido pelo host.
+        let us = KeyStroke::char('`', Modifiers::CTRL).with_physical(PhysicalCode::Backquote);
+        assert_eq!(
+            resolver.resolve(us, None, ctx),
+            KeyResolution::Action(Action::ToggleTerminal)
+        );
+        // Strings de configuração (`intercept_keys`) casam com eventos com código físico.
+        let parsed = parse_single_key_stroke("Ctrl+`").expect("stroke");
+        assert!(abnt2.matches_binding(parsed));
+        let copy = parse_single_key_stroke("Ctrl+Shift+C").expect("stroke");
+        let event = KeyStroke::char('C', Modifiers::CTRL | Modifiers::SHIFT)
+            .with_physical(PhysicalCode::KeyC);
+        assert!(event.matches_binding(copy));
     }
 
     #[test]

@@ -289,7 +289,7 @@ impl SceneBuilder {
                     bold: cell.flags.contains(CellFlags::BOLD),
                     italic: cell.flags.contains(CellFlags::ITALIC),
                 };
-                text.shape_into(text_slice, style_key, &mut self.shaped_scratch);
+                text.shape_cell_into(text_slice, style_key, &mut self.shaped_scratch);
                 let cell_x = clip.x + (c as f32) * cell_w;
                 self.emit_shaped_glyphs(cell_x, baseline_y, fg, clip, text, subpixel_lcd, true);
             }

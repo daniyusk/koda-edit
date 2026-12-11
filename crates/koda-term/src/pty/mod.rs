@@ -157,6 +157,17 @@ impl PtySession {
 pub fn resolve_default_shell() -> PathBuf {
     #[cfg(windows)]
     {
+        // Mesmo padrão do Windows Terminal/VS Code: PowerShell 7 → Windows PowerShell → COMSPEC.
+        if let Some(pwsh) = find_in_path("pwsh.exe") {
+            return pwsh;
+        }
+        if let Ok(root) = std::env::var("SystemRoot") {
+            let legacy =
+                PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            if legacy.is_file() {
+                return legacy;
+            }
+        }
         if let Ok(comspec) = std::env::var("COMSPEC")
             && !comspec.trim().is_empty()
         {
@@ -172,5 +183,50 @@ pub fn resolve_default_shell() -> PathBuf {
             return PathBuf::from(shell);
         }
         PathBuf::from("/bin/sh")
+    }
+}
+
+/// Procura `exe` apenas nos diretórios absolutos de `PATH` (sem executar nada; apenas `is_file`).
+#[cfg(windows)]
+fn find_in_path(exe: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    find_in_path_list(exe, &path)
+}
+
+/// Procura `exe` somente em entradas absolutas de uma variável `PATH` (evita CWE-427 em
+/// entradas vazias `;;` ou relativas `.` que resolveriam no CWD de repositórios não confiáveis).
+#[cfg(any(windows, test))]
+fn find_in_path_list(exe: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(exe))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_in_path_list;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn find_in_path_ignores_empty_and_relative_entries() {
+        let dir = std::env::temp_dir().join(format!("koda_term_path_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let exe_name = "koda_fake_pwsh.exe";
+        let abs_exe = dir.join(exe_name);
+        std::fs::write(&abs_exe, b"").expect("write fake exe");
+
+        // Entradas vazias ou relativas não podem resolver nenhum executável.
+        let rel_only = std::env::join_paths([PathBuf::new(), PathBuf::from(".")]).expect("join");
+        assert!(find_in_path_list(exe_name, &rel_only).is_none());
+
+        // Entrada absoluta após entradas vazias/relativas é encontrada com segurança.
+        let mixed: OsString =
+            std::env::join_paths([PathBuf::new(), PathBuf::from("."), dir.clone()]).expect("join");
+        assert_eq!(find_in_path_list(exe_name, &mixed), Some(abs_exe));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

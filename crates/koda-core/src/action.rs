@@ -252,6 +252,28 @@ impl KeyStroke {
             other => other,
         }
     }
+
+    /// Código físico canônico para caracteres cuja posição lógica varia muito entre layouts.
+    ///
+    /// Ex.: no ABNT2 a crase é *dead key* (`Shift+´`) e a tecla física à esquerda do `1`
+    /// produz `'`; ancorar ``Ctrl+` `` em [`PhysicalCode::Backquote`] mantém o atalho do
+    /// terminal acessível sem alterar o comportamento em US/US-Intl.
+    #[inline]
+    pub const fn layout_anchor_physical(ch: char) -> Option<PhysicalCode> {
+        match ch {
+            '`' => Some(PhysicalCode::Backquote),
+            _ => None,
+        }
+    }
+
+    /// Indica se este evento corresponde ao atalho `binding`: mesmos modificadores e mesma
+    /// tecla lógica normalizada, ou mesmo código físico quando o atalho declara um.
+    #[inline]
+    pub fn matches_binding(self, binding: Self) -> bool {
+        self.mods == binding.mods
+            && (self.normalized_key() == binding.normalized_key()
+                || (binding.physical.is_some() && self.physical == binding.physical))
+    }
 }
 
 /// Comandos semânticos zero-allocation despachados pelo [`crate::EditorCore`].
@@ -528,7 +550,7 @@ pub enum Action {
     SidebarToggleAutoFoldDirs,
 
     // --- Terminal Integrado e Copy Mode (Etapa 6C.2) ---
-    /// Abre, fecha ou foca o painel inferior do terminal integrado (`Ctrl+\``).
+    /// Abre, fecha ou foca o painel inferior do terminal integrado (``Ctrl+` ``).
     ToggleTerminal,
     /// Abre uma nova sessão de terminal integrado dentro de um split BSP.
     TerminalInSplit,

@@ -923,6 +923,22 @@ impl EditorCore {
         };
         self.dock.file_tree_mut().set_hovered_row(hovered);
         self.dock.update_workspace_search_hover(hit);
+        let hovered_tab = match hit {
+            Some(HitTarget::TabItem {
+                pane_id, tab_index, ..
+            }) => Some(super::HoveredTab {
+                pane_id,
+                tab_index,
+                on_close: false,
+            }),
+            Some(HitTarget::TabClose { pane_id, tab_index }) => Some(super::HoveredTab {
+                pane_id,
+                tab_index,
+                on_close: true,
+            }),
+            _ => None,
+        };
+        self.input.set_hovered_tab(hovered_tab);
     }
 
     /// Retira quaisquer efeitos de redimensionamento de terminal detectados durante o layout.

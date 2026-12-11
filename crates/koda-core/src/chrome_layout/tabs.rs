@@ -9,8 +9,14 @@ use super::ChromeMetrics;
 pub struct TabSlotGeometry {
     /// Retângulo total da aba em coordenadas de barra.
     pub tab_rect: Rect,
-    /// Retângulo do botão de fechar `×`.
+    /// Retângulo do botão de fechar `×` (também o slot do indicador de alterações).
     pub close_rect: Rect,
+    /// Retângulo do ícone de tipo de arquivo (largura `0.0` em modo célula).
+    pub icon_rect: Rect,
+    /// Origem horizontal do título da aba.
+    pub label_x: f32,
+    /// Limite horizontal direito do título (antes do slot `×` / indicador).
+    pub label_limit_x: f32,
     /// Retângulo visível recortado para hit-testing da aba.
     pub clipped_tab: Option<Rect>,
     /// Retângulo visível recortado para hit-testing do botão `×`.
@@ -262,18 +268,41 @@ pub fn compute_gutter_slots(metrics: &ChromeMetrics, gutter_rect: Rect) -> Gutte
     }
 }
 
+/// Largura de uma aba cujo título mede `label_w` (pixels no modo GPU; colunas no
+/// modo célula), na ordem `padding → ícone → título → slot (× / indicador) →
+/// margem`, limitada a `[tab_min_w, tab_max_w]`.
+///
+/// No modo pixel a soma espelha exatamente as reservas de [`compute_tab_slot`]
+/// (`tab_close_gap + tab_close_w + tab_close_right_margin` à direita), de modo
+/// que um título que cabe em `tab_max_w` nunca é truncado. O modo célula mantém
+/// a fórmula histórica do TUI.
+#[inline]
+#[must_use]
+pub fn tab_width_for(metrics: &ChromeMetrics, label_w: f32) -> f32 {
+    let label_w = label_w.max(0.0);
+    let raw = if metrics.cell_mode {
+        label_w + metrics.tab_pad_x * 2.0 + metrics.tab_close_w
+    } else {
+        metrics.tab_pad_x
+            + metrics.tab_icon_w
+            + metrics.tab_icon_gap
+            + label_w.ceil()
+            + metrics.tab_close_gap
+            + metrics.tab_close_w
+            + metrics.tab_close_right_margin
+    };
+    raw.clamp(metrics.tab_min_w, metrics.tab_max_w).round()
+}
+
 /// Calcula geometria de uma aba em passagem única para renderização e `HitLayout`.
 #[must_use]
 pub fn compute_tab_slot(
     metrics: &ChromeMetrics,
     bar_rect: Rect,
     x: f32,
-    label_chars: usize,
+    label_w: f32,
 ) -> TabSlotGeometry {
-    let tab_w =
-        ((label_chars as f32) * metrics.tab_cell_w + metrics.tab_pad_x * 2.0 + metrics.tab_close_w)
-            .clamp(metrics.tab_min_w, metrics.tab_max_w)
-            .round();
+    let tab_w = tab_width_for(metrics, label_w);
     let tab_rect = Rect::new(x, bar_rect.y, tab_w, bar_rect.height);
     let close_rect = Rect::new(
         tab_rect.right() - metrics.tab_close_w - metrics.tab_close_right_margin,
@@ -281,10 +310,52 @@ pub fn compute_tab_slot(
         metrics.tab_close_w,
         metrics.tab_close_w.min(bar_rect.height),
     );
+    let icon_x = tab_rect.x + metrics.tab_pad_x;
+    let icon_rect = Rect::new(
+        icon_x,
+        bar_rect.y + (bar_rect.height - metrics.tab_icon_w).max(0.0) * 0.5,
+        metrics.tab_icon_w,
+        metrics.tab_icon_w.min(bar_rect.height),
+    );
+    let label_x = if metrics.cell_mode {
+        tab_rect.x + metrics.tab_label_inset_x
+    } else {
+        icon_x + metrics.tab_icon_w + metrics.tab_icon_gap
+    };
+    let label_limit_x = (close_rect.x - metrics.tab_close_gap).max(label_x);
     TabSlotGeometry {
         tab_rect,
         close_rect,
+        icon_rect,
+        label_x,
+        label_limit_x,
         clipped_tab: intersect_rect(tab_rect, bar_rect),
         clipped_close: intersect_rect(close_rect, bar_rect),
     }
+}
+
+/// Ajusta a rolagem horizontal de uma barra de abas para que a aba ativa
+/// (`[active_x0, active_x1)` em coordenadas de conteúdo, a partir de `0.0`) fique
+/// inteiramente visível em `bar_w`, limitando a rolagem a `[0, total_w - bar_w]`.
+#[must_use]
+pub fn scroll_to_reveal_tab(
+    current_scroll: f32,
+    bar_w: f32,
+    total_w: f32,
+    active_x0: f32,
+    active_x1: f32,
+) -> f32 {
+    let max_scroll = (total_w - bar_w).max(0.0);
+    let mut scroll = if current_scroll.is_finite() {
+        current_scroll.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    if active_x1 - scroll > bar_w {
+        scroll = active_x1 - bar_w;
+    }
+    if active_x0 < scroll {
+        scroll = active_x0;
+    }
+    scroll.clamp(0.0, max_scroll)
 }

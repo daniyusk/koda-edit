@@ -110,6 +110,37 @@ pub struct ChromeMetrics {
     pub sidebar_chevron_w: f32,
     /// Reserva lateral direita quando a linha possui badge Git na sidebar.
     pub sidebar_badge_w: f32,
+    /// Largura do slot de ícone de tipo de arquivo/pasta após o chevron (`0.0` em célula).
+    pub sidebar_icon_w: f32,
+    /// Espaço entre o ícone e o nome do item na sidebar (`0.0` em célula).
+    pub sidebar_icon_gap: f32,
+    /// Padding horizontal interno das abas `Files` / `Search` do cabeçalho da sidebar.
+    pub sidebar_header_tab_pad_x: f32,
+    /// Largura do slot da marca `K` no cabeçalho da sidebar (`0.0` em célula).
+    pub sidebar_brand_w: f32,
+
+    // Ícones vetoriais do chrome (rasterizados fora do caminho por frame):
+    /// Tamanho óptico dos ícones de árvore, abas e cabeçalho (`16 px` × escala; `0.0` em célula).
+    pub icon_size: f32,
+    /// Tamanho óptico dos ícones compactos da barra de status (`14 px` × escala).
+    pub status_icon_size: f32,
+    /// Largura do slot de ícone de tipo de arquivo dentro de cada aba (`0.0` em célula).
+    pub tab_icon_w: f32,
+    /// Espaço entre o ícone e o título da aba (`0.0` em célula).
+    pub tab_icon_gap: f32,
+    /// `true` quando o indicador de alterações pendentes ocupa o slot do botão `×`
+    /// (largura da aba estável); `false` mantém o sufixo textual ` •` do modo célula.
+    pub tab_dirty_in_close_slot: bool,
+    /// Espaço entre grupos da barra de status (`Trust → Branch → Arquivo`, `Ln/Col → EOL → Linguagem`).
+    pub status_bar_item_gap: f32,
+    /// Espaço mínimo entre grupos da barra de status quando a janela estreita.
+    pub status_bar_item_gap_min: f32,
+    /// Espaço entre ícone e texto em um item da barra de status.
+    pub status_bar_icon_gap: f32,
+    /// Padding horizontal interno de dicas flutuantes (*tooltips*).
+    pub tooltip_pad_x: f32,
+    /// Altura de dicas flutuantes (*tooltips*).
+    pub tooltip_h: f32,
 
     // MiniInput:
     /// Padding horizontal interno de [`crate::MiniInputVisual`].
@@ -278,23 +309,15 @@ impl ChromeMetrics {
             cursor_width: config.cursor_width_px.max(1.0),
 
             tab_cell_w,
-            tab_pad_x: if cell_mode {
-                1.0
-            } else {
-                (tab_cell_w * 1.4).round()
-            },
+            tab_pad_x: if cell_mode { 1.0 } else { (10.0 * sf).round() },
             tab_label_inset_x: if cell_mode { 1.0 } else { 8.0 },
-            tab_close_gap: if cell_mode { 1.0 } else { 10.0 },
-            tab_close_w: if cell_mode {
-                2.0
-            } else {
-                (tab_cell_w * 2.2).max(18.0).round()
-            },
-            tab_close_right_margin: if cell_mode { 0.0 } else { 4.0 },
+            tab_close_gap: if cell_mode { 1.0 } else { (6.0 * sf).round() },
+            tab_close_w: if cell_mode { 2.0 } else { (20.0 * sf).round() },
+            tab_close_right_margin: if cell_mode { 0.0 } else { (6.0 * sf).round() },
             tab_min_w: if cell_mode {
                 10.0
             } else {
-                (tab_cell_w * 12.0).max(96.0).round()
+                (tab_cell_w * 9.0).max(88.0 * sf).round()
             },
             tab_max_w: if cell_mode {
                 28.0
@@ -347,6 +370,25 @@ impl ChromeMetrics {
             sidebar_indent_step: if cell_mode { 2.0 } else { (14.0 * sf).round() },
             sidebar_chevron_w: if cell_mode { 2.0 } else { (16.0 * sf).round() },
             sidebar_badge_w: if cell_mode { 2.0 } else { (18.0 * sf).round() },
+            sidebar_icon_w: if cell_mode { 0.0 } else { (16.0 * sf).round() },
+            sidebar_icon_gap: if cell_mode { 0.0 } else { (6.0 * sf).round() },
+            sidebar_header_tab_pad_x: if cell_mode { 1.0 } else { (8.0 * sf).round() },
+            sidebar_brand_w: if cell_mode { 0.0 } else { (24.0 * sf).round() },
+
+            icon_size: if cell_mode { 0.0 } else { (16.0 * sf).round() },
+            status_icon_size: if cell_mode { 0.0 } else { (14.0 * sf).round() },
+            tab_icon_w: if cell_mode { 0.0 } else { (16.0 * sf).round() },
+            tab_icon_gap: if cell_mode { 0.0 } else { (6.0 * sf).round() },
+            tab_dirty_in_close_slot: !cell_mode,
+            status_bar_item_gap: if cell_mode { 2.0 } else { (16.0 * sf).round() },
+            status_bar_item_gap_min: if cell_mode { 1.0 } else { (8.0 * sf).round() },
+            status_bar_icon_gap: if cell_mode { 1.0 } else { (5.0 * sf).round() },
+            tooltip_pad_x: if cell_mode { 1.0 } else { (8.0 * sf).round() },
+            tooltip_h: if cell_mode {
+                1.0
+            } else {
+                (config.line_height_px + 8.0 * sf).round()
+            },
 
             mini_pad_x: if cell_mode { 0.0 } else { 6.0 },
             mini_pad_y: if cell_mode { 0.0 } else { 2.0 },

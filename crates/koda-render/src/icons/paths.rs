@@ -1,0 +1,206 @@
+//! Definições vetoriais estáticas dos ícones do chrome.
+//!
+//! Todos os ícones de interface usam a mesma grade óptica `16×16`, traço único
+//! [`STROKE_UNITS`] com terminações e junções arredondadas, garantindo espessura
+//! e tamanho óptico consistentes entre árvore, abas, cabeçalho e barra de status.
+//! A marca `K` reproduz os quatro planos do logotipo oficial do Koda.
+
+/// Espessura do traço em unidades da grade `16×16` (≈ `1.4 px` em `16 px`).
+pub(crate) const STROKE_UNITS: f32 = 1.4;
+
+/// Tamanho da grade de desenho dos ícones de interface.
+pub(crate) const ICON_GRID_UNITS: f32 = 16.0;
+
+/// Modo de pintura de uma camada vetorial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Paint {
+    /// Contorno com o traço padrão [`STROKE_UNITS`].
+    Stroke,
+    /// Preenchimento *non-zero*.
+    Fill,
+}
+
+/// Camada de um ícone: dados de path SVG + modo de pintura + cor opcional (`0xRRGGBB`)
+/// usada apenas por ícones policromáticos (a marca `K`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Layer {
+    pub(crate) d: &'static str,
+    pub(crate) paint: Paint,
+    pub(crate) rgb: u32,
+}
+
+const fn s(d: &'static str) -> Layer {
+    Layer {
+        d,
+        paint: Paint::Stroke,
+        rgb: 0,
+    }
+}
+
+const fn f(d: &'static str) -> Layer {
+    Layer {
+        d,
+        paint: Paint::Fill,
+        rgb: 0,
+    }
+}
+
+const fn c(d: &'static str, rgb: u32) -> Layer {
+    Layer {
+        d,
+        paint: Paint::Fill,
+        rgb,
+    }
+}
+
+pub(crate) const CHEVRON_RIGHT: &[Layer] = &[s("M6.25 4 L10.25 8 L6.25 12")];
+pub(crate) const CHEVRON_DOWN: &[Layer] = &[s("M4 6.25 L8 10.25 L12 6.25")];
+
+pub(crate) const FOLDER: &[Layer] = &[s(
+    "M1.75 4.25 A1 1 0 0 1 2.75 3.25 H6.25 L7.75 4.75 H13.25 A1 1 0 0 1 14.25 5.75 V12 A1 1 0 0 1 13.25 13 H2.75 A1 1 0 0 1 1.75 12 Z",
+)];
+pub(crate) const FOLDER_OPEN: &[Layer] = &[
+    s("M1.75 12 V4.25 A1 1 0 0 1 2.75 3.25 H6.25 L7.75 4.75 H12.25 A1 1 0 0 1 13.25 5.75 V7.25"),
+    s(
+        "M1.75 12.6 L3.55 8.05 A1.1 1.1 0 0 1 4.55 7.35 H14.05 A0.6 0.6 0 0 1 14.6 8.2 L12.85 12.4 A1 1 0 0 1 11.9 13 H2.35 A0.6 0.6 0 0 1 1.75 12.6 Z",
+    ),
+];
+
+const FILE_OUTLINE: &str = "M3.75 2.75 A1 1 0 0 1 4.75 1.75 H9.25 L12.75 5.25 V13.25 A1 1 0 0 1 11.75 14.25 H4.75 A1 1 0 0 1 3.75 13.25 Z M9.25 1.75 V5.25 H12.75";
+pub(crate) const FILE: &[Layer] = &[s(FILE_OUTLINE)];
+pub(crate) const TEXT: &[Layer] = &[s(FILE_OUTLINE), s("M6 8.5 H10.5 M6 11 H9.5")];
+
+pub(crate) const RUST: &[Layer] = &[
+    s(
+        "M12.93 7.18 L14.55 7.22 L14.55 8.78 L12.93 8.82 L12.07 10.91 L13.18 12.09 L12.09 13.18 L10.91 12.07 L8.82 12.93 L8.78 14.55 L7.22 14.55 L7.18 12.93 L5.09 12.07 L3.91 13.18 L2.82 12.09 L3.93 10.91 L3.07 8.82 L1.45 8.78 L1.45 7.22 L3.07 7.18 L3.93 5.09 L2.82 3.91 L3.91 2.82 L5.09 3.93 L7.18 3.07 L7.22 1.45 L8.78 1.45 L8.82 3.07 L10.91 3.93 L12.09 2.82 L13.18 3.91 L12.07 5.09 Z",
+    ),
+    s("M6 8 A2 2 0 1 0 10 8 A2 2 0 1 0 6 8 Z"),
+];
+
+pub(crate) const TOML: &[Layer] = &[
+    s("M5.5 2.5 H3.25 V13.5 H5.5 M10.5 2.5 H12.75 V13.5 H10.5"),
+    s("M6.5 6 H9.5 M6.5 10 H9.5"),
+];
+
+pub(crate) const MARKDOWN: &[Layer] = &[
+    s(
+        "M2.75 3.5 H13.25 A1 1 0 0 1 14.25 4.5 V11.5 A1 1 0 0 1 13.25 12.5 H2.75 A1 1 0 0 1 1.75 11.5 V4.5 A1 1 0 0 1 2.75 3.5 Z",
+    ),
+    s("M4.25 10 V6 L6.25 8.25 L8.25 6 V10"),
+    s("M11.25 6 V10 M9.85 8.65 L11.25 10.05 L12.65 8.65"),
+];
+
+pub(crate) const JSON: &[Layer] = &[s(
+    "M6 2.75 C4.75 2.75 4.25 3.25 4.25 4.5 V6.5 C4.25 7.4 3.75 8 2.75 8 C3.75 8 4.25 8.6 4.25 9.5 V11.5 C4.25 12.75 4.75 13.25 6 13.25 M10 2.75 C11.25 2.75 11.75 3.25 11.75 4.5 V6.5 C11.75 7.4 12.25 8 13.25 8 C12.25 8 11.75 8.6 11.75 9.5 V11.5 C11.75 12.75 11.25 13.25 10 13.25",
+)];
+
+const ROUNDED_SQUARE: &str = "M3.5 2.25 H12.5 A1.25 1.25 0 0 1 13.75 3.5 V12.5 A1.25 1.25 0 0 1 12.5 13.75 H3.5 A1.25 1.25 0 0 1 2.25 12.5 V3.5 A1.25 1.25 0 0 1 3.5 2.25 Z";
+pub(crate) const TYPESCRIPT: &[Layer] = &[s(ROUNDED_SQUARE), s("M5.25 6.75 H9.75 M7.5 6.75 V11")];
+pub(crate) const JAVASCRIPT: &[Layer] = &[
+    s(ROUNDED_SQUARE),
+    s("M9.25 6.5 V9.75 A1.6 1.6 0 0 1 6.05 9.75"),
+];
+pub(crate) const SHELL: &[Layer] = &[
+    s(ROUNDED_SQUARE),
+    s("M5 6.25 L7.25 8.25 L5 10.25 M8.75 10.5 H11.25"),
+];
+
+pub(crate) const PYTHON: &[Layer] = &[
+    s(
+        "M4 5 C4 3 5 2.25 8 2.25 C11 2.25 12 3 12 4.75 V7 C12 8 11.25 8.75 10.25 8.75 H5.75 C4.75 8.75 4 9.5 4 10.5 V11.25 C4 13 5 13.75 8 13.75 C11 13.75 12 13 12 11",
+    ),
+    f("M5.45 4.75 A0.8 0.8 0 1 0 7.05 4.75 A0.8 0.8 0 1 0 5.45 4.75 Z"),
+    f("M8.95 11.25 A0.8 0.8 0 1 0 10.55 11.25 A0.8 0.8 0 1 0 8.95 11.25 Z"),
+];
+
+pub(crate) const C_FAMILY: &[Layer] = &[s("M11.6 5 A4.5 4.5 0 1 0 11.6 11")];
+pub(crate) const HTML: &[Layer] = &[s(
+    "M5.25 4.5 L1.75 8 L5.25 11.5 M10.75 4.5 L14.25 8 L10.75 11.5 M9.1 3 L6.9 13",
+)];
+pub(crate) const CSS: &[Layer] = &[s(
+    "M6.5 2.5 L5.25 13.5 M10.75 2.5 L9.5 13.5 M3 6 H13.25 M2.5 10 H12.75",
+)];
+
+pub(crate) const CONFIG: &[Layer] = &[
+    s("M2.5 4.25 H13.5 M2.5 8 H13.5 M2.5 11.75 H13.5"),
+    f("M3.5 4.25 A1.5 1.5 0 1 0 6.5 4.25 A1.5 1.5 0 1 0 3.5 4.25 Z"),
+    f("M9 8 A1.5 1.5 0 1 0 12 8 A1.5 1.5 0 1 0 9 8 Z"),
+    f("M5 11.75 A1.5 1.5 0 1 0 8 11.75 A1.5 1.5 0 1 0 5 11.75 Z"),
+];
+
+pub(crate) const LOCK: &[Layer] = &[
+    s(
+        "M4.75 7.25 H11.25 A0.75 0.75 0 0 1 12 8 V13 A0.75 0.75 0 0 1 11.25 13.75 H4.75 A0.75 0.75 0 0 1 4 13 V8 A0.75 0.75 0 0 1 4.75 7.25 Z",
+    ),
+    s("M5.75 7.25 V5.25 A2.25 2.25 0 0 1 10.25 5.25 V7.25"),
+];
+
+pub(crate) const BRANCH: &[Layer] = &[
+    s("M3.5 3.5 A1.5 1.5 0 1 0 6.5 3.5 A1.5 1.5 0 1 0 3.5 3.5 Z"),
+    s("M3.5 12.5 A1.5 1.5 0 1 0 6.5 12.5 A1.5 1.5 0 1 0 3.5 12.5 Z"),
+    s("M9.5 4.5 A1.5 1.5 0 1 0 12.5 4.5 A1.5 1.5 0 1 0 9.5 4.5 Z"),
+    s("M5 5 V11 M11 6 C11 9 5 8.25 5 11"),
+];
+
+pub(crate) const LICENSE: &[Layer] = &[
+    s("M4.25 6 A3.75 3.75 0 1 0 11.75 6 A3.75 3.75 0 1 0 4.25 6 Z"),
+    s("M5.9 9.1 L5 14 L8 12.6 L11 14 L10.1 9.1"),
+];
+
+pub(crate) const IMAGE: &[Layer] = &[
+    s(
+        "M2.75 2.75 H13.25 A1 1 0 0 1 14.25 3.75 V12.25 A1 1 0 0 1 13.25 13.25 H2.75 A1 1 0 0 1 1.75 12.25 V3.75 A1 1 0 0 1 2.75 2.75 Z",
+    ),
+    s("M2 11.25 L5.5 7.75 L8.5 10.75 L10.25 9 L14 12.75"),
+    f("M9.4 5.6 A1.1 1.1 0 1 0 11.6 5.6 A1.1 1.1 0 1 0 9.4 5.6 Z"),
+];
+
+pub(crate) const FILES: &[Layer] = &[s(
+    "M5.25 1.75 H9.75 L13.25 5.25 V11.25 A1 1 0 0 1 12.25 12.25 H5.25 A1 1 0 0 1 4.25 11.25 V2.75 A1 1 0 0 1 5.25 1.75 Z M9.75 1.75 V5.25 H13.25 M2.25 4.75 V13.25 A1 1 0 0 0 3.25 14.25 H10.25",
+)];
+pub(crate) const SEARCH: &[Layer] = &[s(
+    "M2.5 7 A4.5 4.5 0 1 0 11.5 7 A4.5 4.5 0 1 0 2.5 7 Z M10.4 10.4 L13.75 13.75",
+)];
+pub(crate) const WARNING: &[Layer] = &[
+    s("M8 2.4 L14.2 13.1 H1.8 Z"),
+    s("M8 6.4 V9.2"),
+    f("M7.2 11.15 A0.8 0.8 0 1 0 8.8 11.15 A0.8 0.8 0 1 0 7.2 11.15 Z"),
+];
+pub(crate) const CLOSE: &[Layer] = &[s("M4.75 4.75 L11.25 11.25 M11.25 4.75 L4.75 11.25")];
+/// Painel ancorado embaixo (mover a busca para o dock inferior).
+pub(crate) const PANEL_BOTTOM: &[Layer] = &[
+    s(
+        "M3.5 2.5 H12.5 A1.5 1.5 0 0 1 14 4 V12 A1.5 1.5 0 0 1 12.5 13.5 H3.5 A1.5 1.5 0 0 1 2 12 V4 A1.5 1.5 0 0 1 3.5 2.5 Z",
+    ),
+    f("M2.6 9.4 H13.4 V12 A0.9 0.9 0 0 1 12.5 12.9 H3.5 A0.9 0.9 0 0 1 2.6 12 Z"),
+];
+/// Painel ancorado à esquerda (mover a busca de volta para a lateral).
+pub(crate) const PANEL_LEFT: &[Layer] = &[
+    s(
+        "M3.5 2.5 H12.5 A1.5 1.5 0 0 1 14 4 V12 A1.5 1.5 0 0 1 12.5 13.5 H3.5 A1.5 1.5 0 0 1 2 12 V4 A1.5 1.5 0 0 1 3.5 2.5 Z",
+    ),
+    f("M3.5 3.1 H6.4 V12.9 H3.5 A0.9 0.9 0 0 1 2.6 12 V4 A0.9 0.9 0 0 1 3.5 3.1 Z"),
+];
+pub(crate) const DIRTY_DOT: &[Layer] = &[f(
+    "M4.75 8 A3.25 3.25 0 1 0 11.25 8 A3.25 3.25 0 1 0 4.75 8 Z",
+)];
+
+/// Caixa de visualização `(x, y, w, h)` do logotipo `K` (coordenadas do SVG oficial).
+pub(crate) const BRAND_VIEWBOX: (f32, f32, f32, f32) = (456.0, 434.0, 387.0, 402.0);
+
+/// Marca `K` do Koda: diagonal inferior, dobra, diagonal superior e haste.
+pub(crate) const BRAND: &[Layer] = &[
+    c(
+        "M670 595 L831 771 C839 780 843 789 843 799 C843 818 828 834 807 834 H744 C726 834 711 825 700 813 L590 694 Z",
+        0xA3E76D,
+    ),
+    c("M689 615 L706 636 L604 710 L594 699 Z", 0x71B543),
+    c(
+        "M553 581 L686 457 C701 443 719 434 742 434 H807 C827 434 843 448 843 467 C843 477 840 484 833 492 L554 739 Z",
+        0xA5E86F,
+    ),
+    c(
+        "M499 434 H513 A43 43 0 0 1 556 477 V793 A43 43 0 0 1 513 836 H499 A43 43 0 0 1 456 793 V477 A43 43 0 0 1 499 434 Z",
+        0x6DB53C,
+    ),
+];

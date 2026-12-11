@@ -1035,6 +1035,7 @@ mod mock_server {
         let mut order_log: Vec<String> = Vec::new();
         let mut priority_log: Vec<String> = Vec::new();
         let mut pending_cancel_id: Option<RequestId> = None;
+        let mut early_cancelled: Vec<RequestId> = Vec::new();
         let mut pending_progress_burst_req: Option<RequestId> = None;
         let mut waiting_progress_create_id: Option<RequestId> = None;
 
@@ -1178,22 +1179,38 @@ mod mock_server {
                     let _ = write_raw_frame(&mut writer, &resp, false);
                 }
                 "koda/waitForCancel" => {
-                    pending_cancel_id = msg.id;
+                    if let Some(req_id) = msg.id {
+                        if let Some(pos) = early_cancelled.iter().position(|id| id == &req_id) {
+                            early_cancelled.remove(pos);
+                            let id_json = serde_json::to_string(&req_id).expect("id");
+                            let resp = format!(
+                                r#"{{"jsonrpc":"2.0","id":{id_json},"error":{{"code":{},"message":"cancelled"}}}}"#,
+                                error_codes::REQUEST_CANCELLED
+                            );
+                            let _ = write_raw_frame(&mut writer, &resp, false);
+                        } else {
+                            pending_cancel_id = Some(req_id);
+                        }
+                    }
                 }
                 "$/cancelRequest" => {
                     priority_log.push("$/cancelRequest".to_owned());
                     if let Some(raw) = msg.params
                         && let Ok(cancel) =
                             serde_json::from_str::<koda_lsp::CancelParams>(raw.get())
-                        && pending_cancel_id.as_ref() == Some(&cancel.id)
                     {
-                        pending_cancel_id = None;
-                        let id_json = serde_json::to_string(&cancel.id).expect("id");
-                        let resp = format!(
-                            r#"{{"jsonrpc":"2.0","id":{id_json},"error":{{"code":{},"message":"cancelled"}}}}"#,
-                            error_codes::REQUEST_CANCELLED
-                        );
-                        let _ = write_raw_frame(&mut writer, &resp, false);
+                        if pending_cancel_id.as_ref() == Some(&cancel.id) {
+                            pending_cancel_id = None;
+                            let id_json = serde_json::to_string(&cancel.id).expect("id");
+                            let resp = format!(
+                                r#"{{"jsonrpc":"2.0","id":{id_json},"error":{{"code":{},"message":"cancelled"}}}}"#,
+                                error_codes::REQUEST_CANCELLED
+                            );
+                            let _ = write_raw_frame(&mut writer, &resp, false);
+                        } else {
+                            // `$/cancelRequest` (fila High) pode ultrapassar a requisição (fila Normal).
+                            early_cancelled.push(cancel.id);
+                        }
                     }
                 }
                 "koda/ping" => {

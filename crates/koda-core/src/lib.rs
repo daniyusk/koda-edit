@@ -24,6 +24,7 @@ pub mod dialog;
 pub mod document;
 pub mod editor;
 pub mod effect;
+pub mod file_icon;
 pub mod file_tree;
 pub mod folding;
 pub mod git;
@@ -76,11 +77,12 @@ pub use document::{
     Document, ExternalConflict, LineEnding, TIER1_EXTERNAL_DIFF_MAX_BYTES,
     TIER1_EXTERNAL_DIFF_MAX_LINE_BYTES, Tier2IndexingState,
 };
-pub use editor::{AcceptedLspResponse, EditorCore, MAX_REGEX_REPLACE_SELECTION_BYTES};
+pub use editor::{AcceptedLspResponse, EditorCore, HoveredTab, MAX_REGEX_REPLACE_SELECTION_BYTES};
 pub use effect::{
     CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, ExternalCheckTarget,
     FormatTrigger, HostEffect, InlineRanges, InlineRangesIter, PluginMarkBatch, RuntimeEffect,
 };
+pub use file_icon::FileIconKind;
 pub use file_tree::{
     DirEntryData, DirReadRequest, FileTreeState, FilteredTreeRow, NodeId, TreeNode,
     VisibleRowDisplay, compare_entries, natural_cmp_ignore_ascii_case, path_touches_git_dir,
@@ -145,8 +147,8 @@ pub use render_frame::{
     PathPickerOverlayFrame, PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame,
     RenderFrame, RenderRow, RenderSpan, ScrollbarVisual, SearchHighlightRect, SelectionRect,
     SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame, TabBarFrame,
-    TabItemVisual, TermPaneRenderFrame, WorkspaceSearchButtonVisual, WorkspaceSearchPanelFrame,
-    WorkspaceSearchRowVisual,
+    TabItemVisual, TermPaneRenderFrame, TooltipFrame, WorkspaceSearchButtonVisual,
+    WorkspaceSearchPanelFrame, WorkspaceSearchRowVisual,
 };
 pub use search_panel::{
     MAX_WORKSPACE_SEARCH_MATCH_CAP, MAX_WORKSPACE_SEARCH_PREVIEW_BYTES, SearchFileGroup,

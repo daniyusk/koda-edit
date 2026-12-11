@@ -44,6 +44,18 @@ pub(crate) struct InputController {
     active_mods: Modifiers,
     last_pointer_px: (f32, f32),
     last_scroll_applied: (f32, f64),
+    hovered_tab: Option<HoveredTab>,
+}
+
+/// Aba sob o ponteiro (`pane`, índice, `true` quando sobre o botão `×`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoveredTab {
+    /// Painel folha dono da aba.
+    pub pane_id: crate::arena::PaneId,
+    /// Índice da aba no painel.
+    pub tab_index: usize,
+    /// `true` quando o ponteiro está sobre o botão `×`.
+    pub on_close: bool,
 }
 
 impl Default for InputController {
@@ -67,6 +79,7 @@ impl InputController {
             active_mods: Modifiers::empty(),
             last_pointer_px: (-1.0, -1.0),
             last_scroll_applied: (0.0, 0.0),
+            hovered_tab: None,
         }
     }
 
@@ -175,6 +188,20 @@ impl InputController {
     #[inline]
     pub(crate) fn set_last_pointer_px(&mut self, pos: (f32, f32)) {
         self.last_pointer_px = pos;
+    }
+
+    /// Aba atualmente sob o ponteiro.
+    #[inline]
+    pub(crate) const fn hovered_tab(&self) -> Option<HoveredTab> {
+        self.hovered_tab
+    }
+
+    /// Atualiza a aba sob o ponteiro; retorna `true` se mudou.
+    #[inline]
+    pub(crate) fn set_hovered_tab(&mut self, tab: Option<HoveredTab>) -> bool {
+        let changed = self.hovered_tab != tab;
+        self.hovered_tab = tab;
+        changed
     }
 
     #[inline]

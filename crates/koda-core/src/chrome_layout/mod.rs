@@ -13,6 +13,7 @@ pub mod search_panel;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tabs;
+pub mod tooltip;
 
 pub use metrics::{
     CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX, OVERLAY_CORNER_RADIUS_PX,
@@ -29,15 +30,24 @@ pub use search_panel::{
     compute_workspace_search_chrome,
 };
 pub use sidebar::{
-    SidebarChromeGeometry, SidebarRowGeometry, compute_sidebar_chrome, compute_sidebar_row_geometry,
+    SidebarChromeGeometry, SidebarHeaderSlots, SidebarRowGeometry, compute_sidebar_chrome,
+    compute_sidebar_header_slots, compute_sidebar_row_geometry, sidebar_header_icon_tab_width,
+    sidebar_header_tab_width,
 };
-pub use status_bar::{format_status_bar_left, format_status_bar_right, format_status_bar_segments};
+pub use status_bar::{
+    STATUS_SEGMENT_COUNT, StatusBarLayout, StatusSegment, compute_status_bar_layout,
+};
+pub use status_bar::{
+    format_status_bar_left, format_status_bar_right, format_status_bar_segments,
+    write_status_bar_extras,
+};
 pub use tabs::{
     ConflictBannerGeometry, GutterSlots, TabSlotGeometry, compute_conflict_banner_geometry,
     compute_gutter_slots, compute_pane_sub_rects, compute_tab_slot, intersect_rect,
-    split_bottom_dock_rects, split_pane_conflict_banner_rect, split_pane_tab_bar_rect,
-    split_workspace_and_status_rects,
+    scroll_to_reveal_tab, split_bottom_dock_rects, split_pane_conflict_banner_rect,
+    split_pane_tab_bar_rect, split_workspace_and_status_rects, tab_width_for,
 };
+pub use tooltip::compute_tooltip_bounds;
 
 #[cfg(test)]
 mod tests {

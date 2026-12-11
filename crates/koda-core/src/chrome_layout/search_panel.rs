@@ -4,6 +4,7 @@
 //! `koda-tui` (células) garantindo alinhamento pixel/célula exato sem alocações.
 
 use crate::chrome_layout::metrics::ChromeMetrics;
+use crate::chrome_layout::sidebar::compute_sidebar_header_slots;
 use crate::chrome_layout::tabs::intersect_rect;
 use crate::render_frame::Rect;
 
@@ -74,8 +75,10 @@ pub fn compute_workspace_search_chrome(
     let gap_x = if metrics.cell_mode { 1.0 } else { 4.0 };
     let input_h = metrics.sidebar_filter_h.max(1.0);
     let btn_w = metrics.find_btn_w.max(1.0);
-    let close_w = if metrics.cell_mode { 3.0 } else { btn_w };
-    let dock_w = if metrics.cell_mode { 6.0 } else { btn_w * 1.9 };
+    // Modo pixel: `Dock`/`Side` e `×` são botões de ícone quadrados e compactos.
+    let icon_btn = (metrics.icon_size * 1.625).round();
+    let close_w = if metrics.cell_mode { 3.0 } else { icon_btn };
+    let dock_w = if metrics.cell_mode { 6.0 } else { icon_btn };
     let rep_toggle_w = if metrics.cell_mode { 4.0 } else { btn_w * 1.4 };
     let rep_all_w = if metrics.cell_mode {
         5.0
@@ -97,39 +100,60 @@ pub fn compute_workspace_search_chrome(
     };
     let mode_w1 = metrics.tab_cell_w * 7.0 + metrics.tab_pad_x;
 
+    // Botões do cabeçalho: altura total em célula; quadrado centralizado em pixel.
+    let (btn_y, btn_h, btn_gap) = if metrics.cell_mode {
+        (bounds.y, header_h, gap_x)
+    } else {
+        let h = icon_btn.min(header_h);
+        (
+            bounds.y + ((header_h - h) * 0.5).round(),
+            h,
+            2.0 * metrics.scale_factor,
+        )
+    };
     let mut hr = bounds.right() - pad;
     let close_rect = if bounds.width >= close_w + pad * 2.0 && header_h > 0.0 {
         hr -= close_w;
-        Rect::new(hr, bounds.y, close_w, header_h)
+        Rect::new(hr, btn_y, close_w, btn_h)
     } else {
         Rect::ZERO
     };
-    if hr > bounds.x + pad + dock_w + gap_x {
-        hr -= gap_x + dock_w;
+    if hr > bounds.x + pad + dock_w + btn_gap {
+        hr -= btn_gap + dock_w;
     }
     let dock_toggle_rect =
         if hr >= bounds.x + pad && bounds.width >= close_w + dock_w + pad * 2.0 && header_h > 0.0 {
-            Rect::new(hr, bounds.y, dock_w, header_h)
+            Rect::new(hr, btn_y, dock_w, btn_h)
         } else {
             Rect::ZERO
         };
 
-    let tab0_x = bounds.x + pad;
-    let tab0_w = mode_w0.min((hr - gap_x - tab0_x).max(0.0));
-    let tab1_x = tab0_x + tab0_w + gap_x;
-    let tab1_w = mode_w1.min((hr - gap_x - tab1_x).max(0.0));
-    let mode_tab_rects = [
-        if tab0_w > 1.0 && header_h > 0.0 {
-            Rect::new(tab0_x, bounds.y, tab0_w, header_h)
+    let mode_tab_rects = if !is_bottom_dock && !metrics.cell_mode {
+        // Mesmo cabeçalho do Explorador (`K → Files → Search`) para alternância estável.
+        let right_limit = if dock_toggle_rect.is_empty() {
+            hr
         } else {
-            Rect::ZERO
-        },
-        if tab1_w > 1.0 && header_h > 0.0 {
-            Rect::new(tab1_x, bounds.y, tab1_w, header_h)
-        } else {
-            Rect::ZERO
-        },
-    ];
+            dock_toggle_rect.x
+        } - gap_x;
+        compute_sidebar_header_slots(metrics, header_rect, right_limit, [5, 6]).mode_tab_rects
+    } else {
+        let tab0_x = bounds.x + pad;
+        let tab0_w = mode_w0.min((hr - gap_x - tab0_x).max(0.0));
+        let tab1_x = tab0_x + tab0_w + gap_x;
+        let tab1_w = mode_w1.min((hr - gap_x - tab1_x).max(0.0));
+        [
+            if tab0_w > 1.0 && header_h > 0.0 {
+                Rect::new(tab0_x, bounds.y, tab0_w, header_h)
+            } else {
+                Rect::ZERO
+            },
+            if tab1_w > 1.0 && header_h > 0.0 {
+                Rect::new(tab1_x, bounds.y, tab1_w, header_h)
+            } else {
+                Rect::ZERO
+            },
+        ]
+    };
 
     let mut cur_y = header_rect.bottom() + gap_y;
     let inner_x = bounds.x + pad;

@@ -1238,6 +1238,37 @@ impl FileTreeState {
         Some(cur)
     }
 
+    /// Verifica, sem alocar, se `node_id` corresponde ao caminho absoluto `target`
+    /// (comparando segmento a segmento dos ancestrais até a raiz do workspace).
+    #[must_use]
+    pub fn node_matches_path(&self, node_id: NodeId, target: &Path) -> bool {
+        let Some(root) = self.root_path.as_deref() else {
+            return false;
+        };
+        let mut rest = target;
+        let mut cur = node_id;
+        while cur != NodeId::ROOT {
+            if !cur.is_valid() {
+                return false;
+            }
+            let Some(node) = self.node(cur) else {
+                return false;
+            };
+            let Some(seg) = rest.file_name().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            if !names_equal_platform(node.name.as_str(), seg) {
+                return false;
+            }
+            let Some(parent) = rest.parent() else {
+                return false;
+            };
+            rest = parent;
+            cur = NodeId(node.parent);
+        }
+        paths_equal_loose(rest, root)
+    }
+
     /// Lista todos os caminhos absolutos de diretórios atualmente expandidos (excluindo raiz).
     #[must_use]
     pub fn expanded_subdir_paths(&self) -> Vec<PathBuf> {
@@ -1573,7 +1604,7 @@ fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
     &digits[first_non_zero..]
 }
 
-fn names_equal_platform(a: &str, b: &str) -> bool {
+pub(crate) fn names_equal_platform(a: &str, b: &str) -> bool {
     #[cfg(windows)]
     {
         a.eq_ignore_ascii_case(b)

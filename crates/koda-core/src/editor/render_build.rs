@@ -1481,7 +1481,8 @@ impl EditorCore {
             let is_selected = selected_node == Some(disp.node_id);
             let is_hovered = hovered_row == Some(idx);
             let is_active_document = !node.is_dir()
-                && active_doc_name.is_some_and(|n| n == node.name.as_str())
+                && active_doc_name
+                    .is_some_and(|n| crate::file_tree::names_equal_platform(n, node.name.as_str()))
                 && active_doc_path.is_some_and(|p| file_tree.node_matches_path(disp.node_id, p));
             // Destaque persistente: documento aberto no editor (modo pixel) ou nó
             // selecionado (modo célula, contrato do TUI). O foco por teclado é um

@@ -244,7 +244,7 @@ impl EditorCore {
         frame: &mut RenderFrame,
         measurer: &dyn TextMeasurer,
     ) {
-        if metrics.cell_mode || self.input.drag_state().is_some() {
+        if metrics.cell_mode || self.input.drag_state().is_some() || !frame.overlays.is_empty() {
             return;
         }
         let viewport = Rect::new(0.0, 0.0, frame.viewport_px.0, frame.viewport_px.1);
@@ -408,5 +408,51 @@ pub(super) fn build_sidebar_header_tabs(
         ],
         brand_rect: slots.brand_rect,
         title_rect: slots.trailing_rect,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use koda_text::{MonospaceMeasurer, TextBuffer};
+
+    use crate::{Action, EditorCore, InputEvent};
+
+    #[test]
+    fn chrome_tooltip_is_suppressed_while_overlay_is_open() {
+        let measurer = MonospaceMeasurer::new(8.0, 4);
+        let mut core = EditorCore::new();
+        core.config_mut().line_height_px = 18.0;
+        core.dispatch(
+            InputEvent::FileLoaded {
+                path: PathBuf::from("/workspace/src/very_long_module_name.rs"),
+                buffer: TextBuffer::from_str("fn main() {}\n"),
+            },
+            &measurer,
+        );
+
+        let frame = core.build_render_frame((1280.0, 800.0), &measurer);
+        let tab_rect = frame.tab_bars[0].tabs[0].rect;
+        core.dispatch(
+            InputEvent::PointerMove {
+                x: tab_rect.x + tab_rect.width * 0.3,
+                y: tab_rect.y + tab_rect.height * 0.5,
+            },
+            &measurer,
+        );
+        let hovered = core.build_render_frame((1280.0, 800.0), &measurer);
+        assert!(
+            hovered.tooltip.is_some(),
+            "hover sobre aba deve gerar tooltip"
+        );
+
+        core.dispatch(InputEvent::Action(Action::OpenCommandPalette), &measurer);
+        let with_overlay = core.build_render_frame((1280.0, 800.0), &measurer);
+        assert!(!with_overlay.overlays.is_empty());
+        assert!(
+            with_overlay.tooltip.is_none(),
+            "tooltip do chrome não deve flutuar sobre overlays abertos"
+        );
     }
 }

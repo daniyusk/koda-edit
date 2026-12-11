@@ -1604,7 +1604,7 @@ fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
     &digits[first_non_zero..]
 }
 
-fn names_equal_platform(a: &str, b: &str) -> bool {
+pub(crate) fn names_equal_platform(a: &str, b: &str) -> bool {
     #[cfg(windows)]
     {
         a.eq_ignore_ascii_case(b)

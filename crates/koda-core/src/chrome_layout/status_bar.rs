@@ -224,23 +224,55 @@ pub fn compute_status_bar_layout(
         w[seg as usize] = 0.0;
     }
 
-    // 5. Posiciona: esquerda a partir de `pad`, direita ancorada em `right - pad`.
-    let mut slots = [Rect::ZERO; STATUS_SEGMENT_COUNT];
-    let mut x = rect.x + pad;
-    for seg in StatusSegment::ALL.iter().filter(|s| s.is_left()) {
-        let i = *seg as usize;
-        if w[i] > 0.0 {
-            slots[i] = Rect::new(x, rect.y, w[i], rect.height);
-            x += w[i] + gap;
+    // 4.5. Se `Trust` e `Cursor` ainda excederem `avail`, encolhe o gap e divide o
+    // espaço restante proporcionalmente para impedir sobreposição em janelas extremas.
+    if total(&w, gap) > avail {
+        let trust = StatusSegment::Trust as usize;
+        let cursor = StatusSegment::Cursor as usize;
+        let both = w[trust] > 0.0 && w[cursor] > 0.0;
+        let sum = w[trust] + w[cursor];
+        if both {
+            gap = (avail - sum).clamp(0.0, gap);
+            let budget = (avail - gap).max(0.0);
+            if sum > budget && sum > 0.0 {
+                let scale = budget / sum;
+                w[trust] *= scale;
+                w[cursor] *= scale;
+            }
+        } else {
+            w[trust] = w[trust].min(avail);
+            w[cursor] = w[cursor].min(avail);
         }
     }
-    let mut rx = rect.right() - pad;
+
+    // 5. Posiciona: direita ancorada em `right - pad`, esquerda a partir de `pad` sem invadir a direita.
+    let mut slots = [Rect::ZERO; STATUS_SEGMENT_COUNT];
+    let min_x = rect.x + pad;
+    let max_x = (rect.right() - pad).max(min_x);
+    let mut rx = max_x;
+    let mut has_right = false;
     for seg in StatusSegment::ALL.iter().rev().filter(|s| !s.is_left()) {
         let i = *seg as usize;
         if w[i] > 0.0 {
-            rx -= w[i];
-            slots[i] = Rect::new(rx, rect.y, w[i], rect.height);
-            rx -= gap;
+            let x0 = (rx - w[i]).max(min_x);
+            let cw = (rx - x0).max(0.0);
+            if cw > 0.0 {
+                slots[i] = Rect::new(x0, rect.y, cw, rect.height);
+                has_right = true;
+            }
+            rx = x0 - gap;
+        }
+    }
+    let left_limit = if has_right { rx.max(min_x) } else { max_x };
+    let mut x = min_x;
+    for seg in StatusSegment::ALL.iter().filter(|s| s.is_left()) {
+        let i = *seg as usize;
+        if w[i] > 0.0 && x < left_limit {
+            let cw = w[i].min(left_limit - x);
+            if cw > 0.0 {
+                slots[i] = Rect::new(x, rect.y, cw, rect.height);
+                x += cw + gap;
+            }
         }
     }
     StatusBarLayout { slots }
@@ -301,5 +333,24 @@ mod layout_tests {
         assert!(l.slot(StatusSegment::Eol).is_none());
         assert!(l.slot(StatusSegment::Branch).is_none());
         assert!(l.slot(StatusSegment::Extras).is_none());
+    }
+
+    #[test]
+    fn very_narrow_bar_never_overlaps_trust_and_cursor() {
+        let m = gpu_metrics();
+        for width in [200.0_f32, 160.0, 120.0, 60.0, 24.0] {
+            let rect = Rect::new(0.0, 0.0, width, 24.0);
+            let l = compute_status_bar_layout(&m, rect, NATURAL, 40.0);
+            let trust = l.slot(StatusSegment::Trust).expect("trust visible");
+            let cursor = l.slot(StatusSegment::Cursor).expect("cursor visible");
+            assert!(
+                trust.x >= rect.x && cursor.right() <= rect.right() + 0.01,
+                "width={width}: trust={trust:?} cursor={cursor:?}"
+            );
+            assert!(
+                trust.right() <= cursor.x + 0.01,
+                "width={width}: trust={trust:?} sobrepõe cursor={cursor:?}"
+            );
+        }
     }
 }

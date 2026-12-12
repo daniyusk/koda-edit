@@ -921,6 +921,8 @@ fn bottom_panel_header_follows_live_theme_changes() {
                 dock.tab_bar.accent_color,
                 theme.style(ThemeRole::TabAccent).fg
             );
+            assert_eq!(dock.header_fg, theme.style(ThemeRole::TabActiveFg).fg);
+            assert_eq!(dock.header_dim_fg, theme.style(ThemeRole::TabInactiveFg).fg);
             assert_eq!(
                 dock.tab_bar.hover_bg,
                 theme.bg_or_fg(ThemeRole::SidebarHoverBg)
@@ -958,6 +960,15 @@ fn settings_menu_theme_picker_system_theme_and_short_pane_scrollbar_hide() {
     assert_eq!(
         frame.tab_bars[0].tabs[0].item,
         koda_core::PaneItem::Settings
+    );
+    let top_after = frame.top_bar.expect("top bar with active Settings");
+    assert!(
+        top_after.buttons[3].active,
+        "Settings gear button must show active highlight while Settings tab is active"
+    );
+    assert!(
+        top_after.rail_footer_buttons[1].active,
+        "Activity Bar Settings button must show active highlight while Settings tab is active"
     );
 
     // 3. System theme follows OS dark/light notifications.
@@ -1252,5 +1263,31 @@ fn focus_loss_cancels_drag_and_bottom_divider_drag_clears_maximize_and_clamps_sm
             .iter()
             .all(|a| a.id != koda_core::ChromeButtonId::ToggleBottomMaximize || !a.active),
         "dragging divider manually must clear maximized active state"
+    );
+}
+
+#[test]
+fn goto_line_picker_does_not_leak_filter_picker_runtime_effects() {
+    let (mut core, m) = desktop_core();
+    let effects = core.dispatch(InputEvent::Action(Action::OpenGoToLine), &m);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::FilterPicker { .. }))),
+        "opening GoToLine should not emit FilterPicker"
+    );
+    let key_effects = core.dispatch(char_key('4'), &m);
+    assert!(
+        !key_effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::FilterPicker { .. }))),
+        "typing in GoToLine should not emit FilterPicker"
+    );
+    let paste_effects = core.dispatch(InputEvent::Paste("2".into()), &m);
+    assert!(
+        !paste_effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::Runtime(RuntimeEffect::FilterPicker { .. }))),
+        "pasting in GoToLine should not emit FilterPicker"
     );
 }

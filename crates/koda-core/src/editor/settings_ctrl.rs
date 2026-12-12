@@ -92,7 +92,7 @@ impl EditorCore {
         let body_w = (bounds.width - sb_w).max(0.0);
         let body_rect = Rect::new(bounds.x, body_y, body_w, body_h);
         let max_col_w = if metrics.cell_mode {
-            body_w
+            (body_w - 2.0).max(1.0)
         } else {
             (920.0 * sf).min((body_w - pad_x * 2.0).max(0.0))
         };
@@ -103,7 +103,7 @@ impl EditorCore {
         };
 
         let open_btn_w = if metrics.cell_mode {
-            16.0
+            18.0f32.min((max_col_w * 0.35).max(8.0))
         } else {
             (132.0 * sf).round().min((max_col_w * 0.35).max(0.0))
         };
@@ -118,24 +118,24 @@ impl EditorCore {
             (10.0 * sf).round()
         };
         let title_w = if metrics.cell_mode {
-            10.0
+            9.0
         } else {
             (96.0 * sf).round().min(max_col_w * 0.25)
         };
+        let header_ctrl_y = if metrics.cell_mode {
+            header_rect.y
+        } else {
+            header_rect.y + ((header_rect.height - btn_h) * 0.5).round()
+        };
         let open_btn_rect = Rect::new(
             (content_x + max_col_w - open_btn_w).max(content_x),
-            header_rect.y + ((header_rect.height - btn_h) * 0.5).round(),
+            header_ctrl_y,
             open_btn_w,
             btn_h,
         );
         let filter_x = content_x + title_w + gap;
         let filter_w = (open_btn_rect.x - gap - filter_x).max(0.0);
-        let filter_box = Rect::new(
-            filter_x,
-            header_rect.y + ((header_rect.height - btn_h) * 0.5).round(),
-            filter_w,
-            btn_h,
-        );
+        let filter_box = Rect::new(filter_x, header_ctrl_y, filter_w, btn_h);
 
         let theme = *self.session.theme();
         let cfg = self.session.config_arc();
@@ -263,7 +263,11 @@ impl EditorCore {
                 } else {
                     (28.0 * sf).round()
                 };
-                let chip_y = rect.y + ((rect.height - chip_h) * 0.5).round();
+                let chip_y = if metrics.cell_mode {
+                    rect.y
+                } else {
+                    rect.y + ((rect.height - chip_h) * 0.5).round()
+                };
                 let chip_gap = if metrics.cell_mode {
                     1.0
                 } else {
@@ -276,7 +280,7 @@ impl EditorCore {
                         continue;
                     }
                     let w = if metrics.cell_mode {
-                        (label.len() as f32 + 2.0).max(4.0)
+                        (label.chars().count() as f32 + 2.0).max(3.0)
                     } else {
                         (width_px * sf).round()
                     };

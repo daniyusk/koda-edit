@@ -986,7 +986,7 @@ impl EditorCore {
             }
             HitTarget::Settings(hit) => {
                 self.input.reset_clicks();
-                self.handle_settings_pointer_down(hit, x, y, measurer, effects);
+                self.handle_settings_pointer_down(hit, x, y, mods, measurer, effects);
             }
             HitTarget::Scm(_)
             | HitTarget::BottomPanel(_)

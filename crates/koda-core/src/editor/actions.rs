@@ -1408,6 +1408,14 @@ impl EditorCore {
                 self.dock.bottom_panel_mut().selected_row = 0;
                 self.dock.bottom_panel_mut().scroll_row = 0;
             }
+        } else if self.input.focus() == FocusTarget::Settings {
+            if self.dock.settings_page().filter_focused
+                && self.dock.settings_page_mut().filter.insert_str(text)
+            {
+                let st = self.dock.settings_page_mut();
+                st.scroll_y = 0.0;
+                st.focused_control = None;
+            }
         } else if let FocusTarget::Terminal(term_id) = self.input.focus() {
             self.handle_paste_in_terminal(term_id, text, effects);
         } else if self.input.focus() == FocusTarget::Editor {

@@ -250,12 +250,12 @@ impl SceneBuilder {
         };
         let bg = if chip.active {
             page.selected_bg
-        } else if chip.hovered {
+        } else if chip.hovered || chip.focused {
             page.hover_bg
         } else {
             page.surface_bg
         };
-        let border = if chip.active || chip.hovered {
+        let border = if chip.active || chip.hovered || chip.focused {
             page.accent
         } else {
             page.border_color
@@ -264,10 +264,14 @@ impl SceneBuilder {
             [clip.x, clip.y, clip.width, clip.height],
             bg,
             border,
-            sf.max(1.0),
+            if chip.focused {
+                (1.5 * sf).max(1.0)
+            } else {
+                sf.max(1.0)
+            },
             radius,
         ));
-        let fg = if chip.active || chip.hovered {
+        let fg = if chip.active || chip.hovered || chip.focused {
             page.fg
         } else {
             page.dim_fg
@@ -311,12 +315,12 @@ impl SceneBuilder {
         };
         let bg = if card.active {
             page.selected_bg
-        } else if card.hovered {
+        } else if card.hovered || card.focused {
             page.hover_bg
         } else {
             page.surface_bg
         };
-        let border = if card.active {
+        let border = if card.active || card.focused {
             page.accent
         } else if card.hovered {
             page.fg
@@ -327,7 +331,7 @@ impl SceneBuilder {
             [clip.x, clip.y, clip.width, clip.height],
             bg,
             border,
-            if card.active {
+            if card.active || card.focused {
                 (1.5 * sf).max(1.0)
             } else {
                 1.0

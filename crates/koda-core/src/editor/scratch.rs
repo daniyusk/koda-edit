@@ -651,6 +651,7 @@ impl FrameScratch {
                     label: "Open config.toml",
                     active: false,
                     hovered: false,
+                    focused: false,
                     swatch: None,
                 },
                 text_arena: String::with_capacity(512),

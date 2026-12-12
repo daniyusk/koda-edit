@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use koda_text::TextMeasurer;
 
-use crate::action::{Action, CoreKey, KeyStroke, NamedKey};
+use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
 use crate::arena::PaneId;
 use crate::chrome_layout::ChromeMetrics;
 use crate::config::ThemePreset;
@@ -51,7 +51,9 @@ impl EditorCore {
         self.workspace.open_or_focus_settings();
         self.input.set_focus(FocusTarget::Settings);
         self.input.set_mode(EditorMode::Normal);
-        self.dock.settings_page_mut().filter_focused = true;
+        let st = self.dock.settings_page_mut();
+        st.filter_focused = true;
+        st.focused_control = None;
     }
 
     /// Constrói o [`SettingsPageFrame`] de `pane_id` dentro de `bounds` (0 alocações/frame).
@@ -140,6 +142,11 @@ impl EditorCore {
         let sys_dark = self.session.system_dark();
         let inline_blame = self.session.inline_blame_enabled();
         let hovered = self.dock.settings_page().hovered;
+        let focused_ctrl = if is_focused && !self.dock.settings_page().filter_focused {
+            self.dock.settings_page().focused_control
+        } else {
+            None
+        };
         let filter_focused = is_focused && self.dock.settings_page().filter_focused;
 
         let mut frame = self.scratch.take_settings_page();
@@ -162,6 +169,7 @@ impl EditorCore {
             label: "Open config.toml",
             active: false,
             hovered: hovered == Some(SettingsControlId::OpenConfigToml),
+            focused: focused_ctrl == Some(SettingsControlId::OpenConfigToml),
             swatch: None,
         };
 
@@ -222,7 +230,8 @@ impl EditorCore {
 
         let mut cursor_y = body_rect.y + top_pad - scroll_y;
         {
-            let query = self.dock.settings_page().filter.text();
+            let (query, nav_controls) = self.dock.settings_page_mut().filter_and_nav_mut();
+            nav_controls.clear();
             let matches_query = |a: &str, b: &str| -> bool {
                 contains_ascii_icase(a, query) || contains_ascii_icase(b, query)
             };
@@ -235,8 +244,14 @@ impl EditorCore {
                                     specs: &[(SettingsControlId, &'static str, bool, f32)],
                                     arena: &mut String,
                                     rows: &mut Vec<SettingsRowVisual>,
+                                    nav_controls: &mut Vec<(SettingsControlId, f32, f32)>,
                                     hl: &mut crate::HitLayout| {
                 let rect = Rect::new(content_x, *cursor_y, max_col_w, row_h);
+                let content_top = rect.y + scroll_y - body_rect.y;
+                let content_bottom = content_top + row_h;
+                for &(id, _, _, _) in specs.iter().take(4) {
+                    nav_controls.push((id, content_top, content_bottom));
+                }
                 *cursor_y += row_h + row_gap;
                 if rect.bottom() < body_rect.y || rect.y > body_rect.bottom() {
                     return;
@@ -274,6 +289,7 @@ impl EditorCore {
                         label,
                         active,
                         hovered: hovered == Some(id),
+                        focused: focused_ctrl == Some(id),
                         swatch: None,
                     });
                     if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
@@ -327,6 +343,7 @@ impl EditorCore {
                     ],
                     &mut frame.text_arena,
                     &mut frame.rows,
+                    nav_controls,
                     hl,
                 );
             }
@@ -371,6 +388,7 @@ impl EditorCore {
                     label: "",
                     active: false,
                     hovered: false,
+                    focused: false,
                     swatch: None,
                 };
                 let mut row_cards = [empty_card; 3];
@@ -391,12 +409,15 @@ impl EditorCore {
                         pt.style(ThemeRole::Syntax(syntax_role::KEYWORD)).fg,
                     ]);
                     let cid = SettingsControlId::ThemePreset(preset);
+                    let card_top = crect.y + scroll_y - body_rect.y;
+                    nav_controls.push((cid, card_top, card_top + card_h));
                     row_cards[col_idx] = SettingsChipVisual {
                         id: cid,
                         rect: crect,
                         label: preset.display_name(),
                         active: cfg.theme == preset,
                         hovered: hovered == Some(cid),
+                        focused: focused_ctrl == Some(cid),
                         swatch,
                     };
                     if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
@@ -462,6 +483,7 @@ impl EditorCore {
                         ],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -478,6 +500,7 @@ impl EditorCore {
                         ],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -495,6 +518,7 @@ impl EditorCore {
                         )],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -512,6 +536,7 @@ impl EditorCore {
                         )],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -529,6 +554,7 @@ impl EditorCore {
                         )],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -546,6 +572,7 @@ impl EditorCore {
                         )],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -581,6 +608,7 @@ impl EditorCore {
                         )],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -598,6 +626,7 @@ impl EditorCore {
                         )],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -615,6 +644,7 @@ impl EditorCore {
                         )],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -631,6 +661,7 @@ impl EditorCore {
                         &[(SettingsControlId::ManageTrust, "Manage…", trusted, 78.0)],
                         &mut frame.text_arena,
                         &mut frame.rows,
+                        nav_controls,
                         hl,
                     );
                 }
@@ -677,6 +708,7 @@ impl EditorCore {
         hit: SettingsHit,
         x: f32,
         y: f32,
+        mods: Modifiers,
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
@@ -684,12 +716,22 @@ impl EditorCore {
         self.input.set_mode(EditorMode::Normal);
         match hit {
             SettingsHit::Area => {
-                self.dock.settings_page_mut().filter_focused = false;
+                let st = self.dock.settings_page_mut();
+                st.filter_focused = false;
+                st.focused_control = None;
             }
-            SettingsHit::FilterInput { .. } => {
-                self.dock.settings_page_mut().filter_focused = true;
+            SettingsHit::FilterInput { text_rect } => {
+                let st = self.dock.settings_page_mut();
+                st.filter_focused = true;
+                st.focused_control = None;
+                let off = measurer.hit_test_x(st.filter.text(), text_rect.x, x);
+                st.filter
+                    .set_cursor_clamped(off, mods.contains(Modifiers::SHIFT));
             }
             SettingsHit::Control(id) => {
+                let st = self.dock.settings_page_mut();
+                st.filter_focused = false;
+                st.focused_control = Some(id);
                 self.activate_settings_control(id, measurer, effects);
             }
             SettingsHit::ScrollbarTrack { track_rect } => {
@@ -699,7 +741,6 @@ impl EditorCore {
                 st.scroll_y = frac * max_scroll;
                 self.input
                     .set_drag_state(Some(DragState::SettingsScrollbar { track_rect }));
-                let _ = x;
             }
         }
     }
@@ -768,6 +809,56 @@ impl EditorCore {
         }
     }
 
+    fn step_settings_focus(&mut self, delta: isize, measurer: &dyn TextMeasurer) {
+        if self.dock.settings_page().nav_controls.is_empty() {
+            let _ = self.build_render_frame(self.input.viewport_px(), measurer);
+        }
+        let st = self.dock.settings_page_mut();
+        if st.nav_controls.is_empty() {
+            st.filter_focused = true;
+            st.focused_control = None;
+            return;
+        }
+        let len = st.nav_controls.len();
+        if st.filter_focused {
+            if delta > 0 {
+                let (id, y0, y1) = st.nav_controls[0];
+                st.filter_focused = false;
+                st.focused_control = Some(id);
+                st.scroll_to_reveal(y0, y1);
+            } else if delta < 0 {
+                let (id, y0, y1) = st.nav_controls[len - 1];
+                st.filter_focused = false;
+                st.focused_control = Some(id);
+                st.scroll_to_reveal(y0, y1);
+            }
+            return;
+        }
+        let cur_idx = st
+            .focused_control
+            .and_then(|id| st.nav_controls.iter().position(|(c, _, _)| *c == id));
+        match cur_idx {
+            Some(idx) => {
+                let next = idx as isize + delta;
+                if next < 0 || next as usize >= len {
+                    st.filter_focused = true;
+                    st.focused_control = None;
+                    st.scroll_y = 0.0;
+                } else {
+                    let (id, y0, y1) = st.nav_controls[next as usize];
+                    st.focused_control = Some(id);
+                    st.scroll_to_reveal(y0, y1);
+                }
+            }
+            None => {
+                let idx = if delta >= 0 { 0 } else { len - 1 };
+                let (id, y0, y1) = st.nav_controls[idx];
+                st.focused_control = Some(id);
+                st.scroll_to_reveal(y0, y1);
+            }
+        }
+    }
+
     pub(crate) fn handle_settings_key(
         &mut self,
         stroke: KeyStroke,
@@ -775,24 +866,105 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
-        if self.dock.settings_page().filter_focused {
-            if matches!(stroke.key, CoreKey::Named(NamedKey::Escape)) {
-                if !self.dock.settings_page().filter.text().is_empty() {
-                    self.dock.settings_page_mut().filter.clear();
-                    self.dock.settings_page_mut().scroll_y = 0.0;
-                } else {
-                    self.dock.settings_page_mut().filter_focused = false;
+        let ctrl = stroke.mods.contains(Modifiers::CTRL);
+        let alt = stroke.mods.contains(Modifiers::ALT);
+        let shift = stroke.mods.contains(Modifiers::SHIFT);
+
+        match stroke.normalized_key() {
+            CoreKey::Named(NamedKey::Tab) if !ctrl && !alt => {
+                self.step_settings_focus(if shift { -1 } else { 1 }, measurer);
+                return;
+            }
+            CoreKey::Named(NamedKey::ArrowDown) if !ctrl && !alt => {
+                self.step_settings_focus(1, measurer);
+                return;
+            }
+            CoreKey::Named(NamedKey::ArrowUp) if !ctrl && !alt => {
+                if !self.dock.settings_page().filter_focused {
+                    self.step_settings_focus(-1, measurer);
                 }
                 return;
             }
+            CoreKey::Named(NamedKey::ArrowRight)
+                if !ctrl && !alt && !self.dock.settings_page().filter_focused =>
+            {
+                self.step_settings_focus(1, measurer);
+                return;
+            }
+            CoreKey::Named(NamedKey::ArrowLeft)
+                if !ctrl && !alt && !self.dock.settings_page().filter_focused =>
+            {
+                self.step_settings_focus(-1, measurer);
+                return;
+            }
+            CoreKey::Named(NamedKey::Enter | NamedKey::Space) | CoreKey::Character(' ')
+                if !ctrl && !alt && !self.dock.settings_page().filter_focused =>
+            {
+                if let Some(id) = self.dock.settings_page().focused_control {
+                    self.activate_settings_control(id, measurer, effects);
+                    return;
+                }
+            }
+            CoreKey::Character('/')
+                if stroke.mods.is_empty() && !self.dock.settings_page().filter_focused =>
+            {
+                let st = self.dock.settings_page_mut();
+                st.filter_focused = true;
+                st.focused_control = None;
+                return;
+            }
+            CoreKey::Named(NamedKey::Escape) if stroke.mods.is_empty() => {
+                let st = self.dock.settings_page_mut();
+                if st.filter_focused {
+                    if !st.filter.text().is_empty() {
+                        st.filter.clear();
+                        st.scroll_y = 0.0;
+                    } else {
+                        st.filter_focused = false;
+                    }
+                    return;
+                }
+                if st.focused_control.is_some() {
+                    st.focused_control = None;
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        if self.dock.settings_page().filter_focused {
             let (changed, clip_eff) =
                 apply_mini_input_key(&mut self.dock.settings_page_mut().filter, stroke, text);
+            let had_clip_eff = clip_eff.is_some();
             if let Some(eff) = clip_eff {
                 let (clip, seq) = self.session.clipboard_slots_mut();
                 super::overlay_stack::push_clipboard_effect_into(clip, seq, eff, effects);
             }
             if changed {
-                self.dock.settings_page_mut().scroll_y = 0.0;
+                let st = self.dock.settings_page_mut();
+                st.scroll_y = 0.0;
+                st.focused_control = None;
+                return;
+            }
+            let input_nav_or_clip = had_clip_eff
+                || matches!(
+                    stroke.normalized_key(),
+                    CoreKey::Named(
+                        NamedKey::Backspace
+                            | NamedKey::Delete
+                            | NamedKey::ArrowLeft
+                            | NamedKey::ArrowRight
+                            | NamedKey::Home
+                            | NamedKey::End
+                    )
+                )
+                || (ctrl
+                    && !alt
+                    && matches!(
+                        stroke.normalized_key(),
+                        CoreKey::Character('a' | 'c' | 'x' | 'v')
+                    ));
+            if input_nav_or_clip {
                 return;
             }
         }

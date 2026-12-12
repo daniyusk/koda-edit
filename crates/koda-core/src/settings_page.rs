@@ -80,6 +80,8 @@ pub struct SettingsChipVisual {
     pub active: bool,
     /// Destaque sob o ponteiro.
     pub hovered: bool,
+    /// Controle focado via navegação por teclado (`↑`/`↓`/`Tab`).
+    pub focused: bool,
     /// Paleta resumida `[editor_bg, accent, keyword]` quando representa um preset de tema.
     pub swatch: Option<[Rgba8; 3]>,
 }
@@ -185,6 +187,10 @@ pub struct SettingsPageState {
     pub viewport_height: f32,
     /// Controle atualmente sob o ponteiro.
     pub hovered: Option<SettingsControlId>,
+    /// Controle atualmente focado pela navegação por teclado (`↑`/`↓`/`Tab`).
+    pub focused_control: Option<SettingsControlId>,
+    /// Lista ordenada reciclável `(id, content_y_top, content_y_bottom)` dos controles filtrados.
+    pub(crate) nav_controls: Vec<(SettingsControlId, f32, f32)>,
 }
 
 impl Default for SettingsPageState {
@@ -196,11 +202,29 @@ impl Default for SettingsPageState {
             content_height: 0.0,
             viewport_height: 400.0,
             hovered: None,
+            focused_control: None,
+            nav_controls: Vec::new(),
         }
     }
 }
 
 impl SettingsPageState {
+    /// Acesso simultâneo ao texto do filtro e à lista reciclável de controles navegáveis.
+    #[inline]
+    pub(crate) fn filter_and_nav_mut(&mut self) -> (&str, &mut Vec<(SettingsControlId, f32, f32)>) {
+        (self.filter.text(), &mut self.nav_controls)
+    }
+
+    /// Ajusta `scroll_y` para manter a faixa vertical `[y_top, y_bottom]` visível.
+    pub fn scroll_to_reveal(&mut self, y_top: f32, y_bottom: f32) {
+        let vp = self.viewport_height.max(1.0);
+        if y_top < self.scroll_y {
+            self.scroll_y = y_top;
+        } else if y_bottom > self.scroll_y + vp {
+            self.scroll_y = y_bottom - vp;
+        }
+        self.clamp_scroll();
+    }
     /// Ajusta a rolagem vertical respeitando os limites do conteúdo atual.
     pub fn scroll_by(&mut self, dy: f32) {
         let max_scroll = (self.content_height - self.viewport_height).max(0.0);

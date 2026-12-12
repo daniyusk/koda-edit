@@ -530,7 +530,7 @@ struct HitRegion {
 /// Cache plano de hit-testing retido a cada `build_render_frame`.
 ///
 /// Armazena regiões separadas por camada de Z-order para resolução determinística
-/// em ordem reversa (`overlays -> abas -> divisores -> scrollbars -> gutter -> texto`).
+/// em ordem reversa (`overlays -> abas -> scrollbars -> divisores -> gutter -> texto`).
 #[derive(Debug, Default, Clone)]
 pub struct HitLayout {
     overlay_regions: Vec<HitRegion>,
@@ -546,12 +546,21 @@ pub struct HitLayout {
     pane_rows_pool: Vec<HitPaneRows>,
     row_pool: Vec<HitRow>,
     desktop_divider_slop: Option<f32>,
+    generation: u64,
 }
 
 impl HitLayout {
+    /// Geração monotônica incrementada a cada reconstrução de quadro (`clear()`).
+    #[inline]
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Limpa todas as camadas reciclando `HitPaneRows`, `HitRow` e suas arenas
     /// (`text_buf` / `spans`) para zero alocações em regime estacionário.
     pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.overlay_regions.clear();
         self.tab_regions.clear();
         self.divider_regions.clear();
@@ -881,26 +890,94 @@ impl HitLayout {
             .collect()
     }
 
-    /// Retorna o índice da aba sob `(x, y)` para `pane_id` (`None` = abas do `BottomDock`).
+    /// Retorna o retângulo registrado da aba `tab_index` para `pane_id` (`None` = `BottomDock`).
     #[must_use]
-    pub fn tab_index_at(&self, pane_id: Option<PaneId>, x: f32, y: f32) -> Option<usize> {
+    pub fn tab_rect_for(&self, pane_id: Option<PaneId>, tab_index: usize) -> Option<Rect> {
         self.tab_regions.iter().rev().find_map(|r| match r.target {
             HitTarget::TabItem {
                 pane_id: pid,
-                tab_index,
-                ..
-            } if pane_id == Some(pid) && r.rect.contains(x, y) => Some(tab_index),
-            HitTarget::BottomDockTabItem { tab_index, .. }
-                if pane_id.is_none() && r.rect.contains(x, y) =>
-            {
-                Some(tab_index)
-            }
+                tab_index: idx,
+                rect,
+            } if pane_id == Some(pid) && idx == tab_index => Some(rect),
+            HitTarget::BottomDockTabItem {
+                tab_index: idx,
+                rect,
+            } if pane_id.is_none() && idx == tab_index => Some(rect),
             _ => None,
         })
     }
 
+    /// Resolve o alvo de reordenação horizontal para `pane_id` (`None` = `BottomDock`)
+    /// com tolerância vertical de ±48 px e clamp nas extremidades esquerda/direita (0 alocações).
+    #[must_use]
+    pub fn tab_drop_target(
+        &self,
+        pane_id: Option<PaneId>,
+        x: f32,
+        y: f32,
+    ) -> Option<(usize, Rect)> {
+        const VERTICAL_TOLERANCE_PX: f32 = 48.0;
+        let mut band_top = f32::INFINITY;
+        let mut band_bottom = f32::NEG_INFINITY;
+        let mut leftmost: Option<(usize, Rect)> = None;
+        let mut rightmost: Option<(usize, Rect)> = None;
+        let mut exact: Option<(usize, Rect)> = None;
+
+        for r in &self.tab_regions {
+            let (idx, tab_rect) = match r.target {
+                HitTarget::TabItem {
+                    pane_id: pid,
+                    tab_index,
+                    rect,
+                } if pane_id == Some(pid) => (tab_index, rect),
+                HitTarget::BottomDockTabItem { tab_index, rect } if pane_id.is_none() => {
+                    (tab_index, rect)
+                }
+                _ => continue,
+            };
+            band_top = band_top.min(r.rect.y);
+            band_bottom = band_bottom.max(r.rect.bottom());
+            if leftmost.is_none_or(|(_, lr)| tab_rect.x < lr.x) {
+                leftmost = Some((idx, tab_rect));
+            }
+            if rightmost.is_none_or(|(_, rr)| tab_rect.right() > rr.right()) {
+                rightmost = Some((idx, tab_rect));
+            }
+            if x >= r.rect.x && x < r.rect.right() {
+                exact = Some((idx, tab_rect));
+            }
+        }
+
+        if band_top > band_bottom
+            || y < band_top - VERTICAL_TOLERANCE_PX
+            || y > band_bottom + VERTICAL_TOLERANCE_PX
+        {
+            return None;
+        }
+        if let Some(hit) = exact {
+            return Some(hit);
+        }
+        if let Some(first) = leftmost
+            && x < first.1.x
+        {
+            return Some(first);
+        }
+        if let Some(last) = rightmost
+            && x >= last.1.right()
+        {
+            return Some(last);
+        }
+        None
+    }
+
+    /// Retorna o índice da aba sob `(x, y)` para `pane_id` (`None` = abas do `BottomDock`).
+    #[must_use]
+    pub fn tab_index_at(&self, pane_id: Option<PaneId>, x: f32, y: f32) -> Option<usize> {
+        self.tab_drop_target(pane_id, x, y).map(|(idx, _)| idx)
+    }
+
     /// Executa hit-testing determinístico em ordem reversa de Z-order:
-    /// `overlays -> abas -> divisores BSP -> scrollbars -> gutter -> área de texto`.
+    /// `overlays -> abas -> scrollbars -> divisores -> sidebar -> busca -> terminal -> gutter -> texto`.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<HitTarget> {
         if let Some(region) = self
             .overlay_regions
@@ -919,7 +996,7 @@ impl HitLayout {
             return Some(region.target);
         }
         if let Some(region) = self
-            .divider_regions
+            .scrollbar_regions
             .iter()
             .rev()
             .find(|r| r.rect.contains(x, y))
@@ -927,7 +1004,7 @@ impl HitLayout {
             return Some(region.target);
         }
         if let Some(region) = self
-            .scrollbar_regions
+            .divider_regions
             .iter()
             .rev()
             .find(|r| r.rect.contains(x, y))
@@ -1132,6 +1209,8 @@ pub enum DragState {
         item: crate::workspace::PaneItem,
         /// Posição X onde o drag começou ou efetuou a última troca.
         start_x: f32,
+        /// Geração do [`HitLayout`] em que ocorreu a última troca (evita trocas com geometria obsoleta).
+        last_swap_gen: Option<u64>,
     },
     /// Arraste no trilho da barra de rolagem vertical da página de Configurações.
     SettingsScrollbar {

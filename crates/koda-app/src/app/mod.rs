@@ -1069,6 +1069,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 self.cursor_icon = None;
                 self.session.cancel_hover_dwell();
                 if !self.left_button_down {
+                    self.pending_layout_drag = None;
                     let prev_hover = self.session.editor().file_tree().hovered_row();
                     let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
                     let prev_tab_hover = self.session.editor().hovered_tab();

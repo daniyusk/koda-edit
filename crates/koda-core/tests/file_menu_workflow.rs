@@ -989,3 +989,268 @@ fn settings_menu_theme_picker_system_theme_and_short_pane_scrollbar_hide() {
     );
     assert_eq!(core.config().theme, koda_core::ThemePreset::CatppuccinMocha);
 }
+
+#[test]
+fn split_editor_right_and_down_match_horizontal_and_vertical_axes() {
+    let (mut core, m) = desktop_core();
+    let viewport = (1280.0, 800.0);
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("a.rs"),
+            buffer: TextBuffer::from_str("fn a() {}\n"),
+        },
+        &m,
+    );
+
+    // 1. Top-bar SplitRight button must split left/right (two panes side by side, same Y).
+    let frame = core.build_render_frame(viewport, &m);
+    let bar = frame.top_bar.expect("top bar");
+    let split_btn = bar
+        .buttons
+        .iter()
+        .find(|b| b.id == koda_core::ChromeButtonId::SplitRight)
+        .expect("SplitRight top bar button");
+    click(&mut core, &m, center(split_btn.rect));
+    let frame = core.build_render_frame(viewport, &m);
+    assert_eq!(frame.panes.len(), 2);
+    assert!(
+        (frame.panes[0].bounds.y - frame.panes[1].bounds.y).abs() <= 1.0,
+        "SplitRight should keep panes side by side on the same Y"
+    );
+    assert!(frame.panes[1].bounds.x > frame.panes[0].bounds.x);
+
+    // 2. View -> Split Editor Down must split top/bottom (same X, second pane below first).
+    let bar = frame.top_bar.expect("top bar");
+    let view_menu_btn = bar
+        .menus
+        .iter()
+        .find(|b| b.id == koda_core::ChromeButtonId::Menu(MenuId::View))
+        .expect("View menu button");
+    click(&mut core, &m, center(view_menu_btn.rect));
+    let frame = core.build_render_frame(viewport, &m);
+    let menu = frame
+        .overlays
+        .iter()
+        .find_map(|o| match o {
+            koda_core::OverlayFrame::Menu(menu) => Some(menu),
+            _ => None,
+        })
+        .expect("View menu overlay");
+    let split_down = menu
+        .items
+        .iter()
+        .find(|i| i.label == "Split Editor Down")
+        .expect("Split Editor Down menu item");
+    click(&mut core, &m, center(split_down.rect));
+    let frame = core.build_render_frame(viewport, &m);
+    assert_eq!(frame.panes.len(), 3);
+    let bottom_pane = frame
+        .panes
+        .iter()
+        .max_by(|a, b| a.bounds.y.total_cmp(&b.bounds.y))
+        .expect("bottom pane");
+    assert!(
+        bottom_pane.bounds.y > frame.panes[0].bounds.y + 50.0,
+        "Split Editor Down must place a pane below the original row"
+    );
+}
+
+#[test]
+fn sidebar_scrollbar_beats_sidebar_divider_at_1x_and_2x_dpi() {
+    use koda_core::HitTarget;
+    use koda_core::file_tree::DirEntryData;
+
+    for scale in [1.0_f32, 2.0_f32] {
+        let (mut core, m) = desktop_core();
+        core.config_mut().ui_scale_factor = scale;
+        let root = PathBuf::from("/demo/scroll");
+        core.dispatch(
+            InputEvent::FileTreeSetRoot {
+                root,
+                root_file_id: None,
+                entries: (0..80)
+                    .map(|i| DirEntryData {
+                        name: CompactString::new(format!("file_{i:02}.rs")),
+                        is_dir: false,
+                        is_symlink: false,
+                        is_ignored: false,
+                        file_id: None,
+                    })
+                    .collect(),
+                open_sidebar: true,
+            },
+            &m,
+        );
+        let frame = core.build_render_frame((1280.0 * scale, 500.0 * scale), &m);
+        let sb = frame.sidebar.expect("sidebar visible");
+        let scrollbar = sb.scrollbar_v.expect("sidebar scrollbar visible");
+
+        // Clicking anywhere on the scrollbar track/thumb must hit scrollbar, never SidebarDivider.
+        let hit_sb = core.hit_layout().hit_test(
+            scrollbar.thumb_rect.x + scrollbar.thumb_rect.width * 0.5,
+            scrollbar.thumb_rect.y + scrollbar.thumb_rect.height * 0.5,
+        );
+        assert!(
+            matches!(
+                hit_sb,
+                Some(
+                    HitTarget::SidebarScrollbarThumb { .. }
+                        | HitTarget::SidebarScrollbarTrack { .. }
+                )
+            ),
+            "at scale {scale}, sidebar scrollbar was stolen by {hit_sb:?}"
+        );
+
+        // Clicking on the divider itself or slightly to its right still hits SidebarDivider.
+        let hit_div = core.hit_layout().hit_test(
+            sb.divider_rect.right() + 2.0 * scale,
+            sb.divider_rect.y + sb.divider_rect.height * 0.5,
+        );
+        assert!(
+            matches!(hit_div, Some(HitTarget::SidebarDivider { .. })),
+            "at scale {scale}, divider right slop expected SidebarDivider, got {hit_div:?}"
+        );
+    }
+}
+
+#[test]
+fn tab_reorder_avoids_ping_pong_on_unequal_widths_and_tolerates_vertical_drift() {
+    let (mut core, m) = desktop_core();
+    let viewport = (1280.0, 800.0);
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("a.rs"),
+            buffer: TextBuffer::from_str("a\n"),
+        },
+        &m,
+    );
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("very_long_module_filename_example.rs"),
+            buffer: TextBuffer::from_str("b\n"),
+        },
+        &m,
+    );
+
+    let frame = core.build_render_frame(viewport, &m);
+    let tabs = &frame.tab_bars[0].tabs;
+    assert_eq!(tabs.len(), 2);
+    let narrow = tabs[0].rect;
+    let wide = tabs[1].rect;
+    assert!(wide.width > narrow.width, "second tab should be wider");
+    let first_item = tabs[0].item;
+
+    // Start dragging the narrow tab at index 0.
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: narrow.x + narrow.width * 0.5,
+            y: narrow.y + narrow.height * 0.5,
+            mods: Modifiers::empty(),
+            timestamp_ms: 1,
+        },
+        &m,
+    );
+
+    // Drag across the swap threshold WITH 20px vertical drift below the tab bar.
+    let swap_x = wide.right() - 10.0;
+    let drift_y = wide.bottom() + 20.0;
+    core.dispatch(
+        InputEvent::PointerDrag {
+            x: swap_x,
+            y: drift_y,
+        },
+        &m,
+    );
+    // A second coalesced drag in the same frame must not swap back on stale hit_layout.
+    core.dispatch(
+        InputEvent::PointerDrag {
+            x: swap_x + 5.0,
+            y: drift_y,
+        },
+        &m,
+    );
+
+    let frame_after = core.build_render_frame(viewport, &m);
+    assert_eq!(
+        frame_after.tab_bars[0].tabs[1].item, first_item,
+        "narrow tab should have moved to index 1 despite vertical drift"
+    );
+
+    // Continuing slightly right after layout rebuild must NOT ping-pong back to index 0.
+    core.dispatch(
+        InputEvent::PointerDrag {
+            x: swap_x + 8.0,
+            y: drift_y,
+        },
+        &m,
+    );
+    let frame_stable = core.build_render_frame(viewport, &m);
+    assert_eq!(
+        frame_stable.tab_bars[0].tabs[1].item, first_item,
+        "tab reorder must not ping-pong back to index 0"
+    );
+
+    // Esc cancels the active drag cleanly.
+    core.dispatch(named_key(NamedKey::Escape), &m);
+    assert!(!core.is_layout_dragging());
+}
+
+#[test]
+fn focus_loss_cancels_drag_and_bottom_divider_drag_clears_maximize_and_clamps_small_window() {
+    use koda_core::layout::BottomDockMode;
+
+    let (mut core, m) = desktop_core();
+    let viewport = (1000.0, 600.0);
+    core.dispatch(
+        InputEvent::Action(Action::ShowBottomPanel(BottomDockMode::Problems)),
+        &m,
+    );
+    core.dispatch(InputEvent::Action(Action::ToggleBottomMaximize), &m);
+    let frame = core.build_render_frame(viewport, &m);
+    let dock = frame.bottom_dock.expect("bottom dock open");
+    assert!(
+        dock.header_actions
+            .iter()
+            .any(|a| a.id == koda_core::ChromeButtonId::ToggleBottomMaximize && a.active),
+        "bottom dock should report maximized active state"
+    );
+
+    // Start dragging the bottom dock divider way past the top of a small window.
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: dock.divider_rect.x + dock.divider_rect.width * 0.5,
+            y: dock.divider_rect.y + dock.divider_rect.height * 0.5,
+            mods: Modifiers::empty(),
+            timestamp_ms: 10,
+        },
+        &m,
+    );
+    assert!(core.is_layout_dragging());
+    core.dispatch(
+        InputEvent::PointerDrag {
+            x: dock.divider_rect.x + 20.0,
+            y: 10.0,
+        },
+        &m,
+    );
+    let dragged_h = core.bottom_dock().height_logical_px;
+    assert!(
+        dragged_h < 500.0,
+        "stored height ({dragged_h}) must clamp to available window space, not max_height_px"
+    );
+
+    // Window losing focus must cancel the active drag cleanly.
+    core.dispatch(InputEvent::WindowFocused(false), &m);
+    assert!(!core.is_layout_dragging());
+
+    // Manual divider drag must clear maximized state.
+    let frame_after = core.build_render_frame(viewport, &m);
+    let dock_after = frame_after.bottom_dock.expect("bottom dock still open");
+    assert!(
+        dock_after
+            .header_actions
+            .iter()
+            .all(|a| a.id != koda_core::ChromeButtonId::ToggleBottomMaximize || !a.active),
+        "dragging divider manually must clear maximized active state"
+    );
+}

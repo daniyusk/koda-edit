@@ -703,6 +703,14 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
+        if stroke.mods.is_empty()
+            && stroke.normalized_key()
+                == crate::action::CoreKey::Named(crate::action::NamedKey::Escape)
+            && self.input.drag_state().is_some()
+        {
+            self.handle_pointer_up(effects);
+            return;
+        }
         let focus = self.input.focus();
         if focus == FocusTarget::Overlay && self.overlays.has_modal() {
             self.handle_overlay_key(stroke, text, measurer, effects);

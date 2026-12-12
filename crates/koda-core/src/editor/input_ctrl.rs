@@ -668,6 +668,7 @@ impl EditorCore {
                         pane_id: None,
                         item: crate::workspace::PaneItem::Terminal(tid),
                         start_x: x,
+                        last_swap_gen: None,
                     }));
                     let next_focus = if self
                         .dock
@@ -752,6 +753,7 @@ impl EditorCore {
                         pane_id: Some(pane_id),
                         item,
                         start_x: x,
+                        last_swap_gen: None,
                     }));
                 }
                 if self.find.is_open() {
@@ -1010,10 +1012,12 @@ impl EditorCore {
 
         match drag {
             DragState::SidebarDivider { workspace_bounds } => {
-                let scale = self.session.config().ui_scale_factor;
+                let scale =
+                    crate::chrome_layout::ChromeMetrics::from_config(self.session.config(), 1.0)
+                        .effective_scale;
                 self.dock
                     .sidebar_dock_mut()
-                    .resize_from_pointer_x(x, workspace_bounds.x, scale);
+                    .resize_from_pointer_x_in_bounds(x, workspace_bounds, scale);
             }
             DragState::SidebarScrollbarThumb {
                 track_rect,
@@ -1053,9 +1057,10 @@ impl EditorCore {
             DragState::BottomDockDivider { area_bounds } => {
                 let metrics =
                     crate::chrome_layout::ChromeMetrics::from_config(self.session.config(), 1.0);
-                self.dock.bottom_dock_mut().resize_from_pointer_y(
+                self.dock.bottom_panel_mut().saved_restore_height = None;
+                self.dock.bottom_dock_mut().resize_from_pointer_y_in_bounds(
                     y,
-                    area_bounds.bottom(),
+                    area_bounds,
                     metrics.effective_scale,
                 );
             }
@@ -1083,11 +1088,18 @@ impl EditorCore {
                 pane_id,
                 item,
                 start_x,
+                last_swap_gen,
             } => {
+                let hit_gen = self.input.hit_layout().generation();
+                if last_swap_gen == Some(hit_gen) {
+                    return;
+                }
                 if (x - start_x).abs() < 4.0 {
                     return;
                 }
-                let Some(target_idx) = self.input.hit_layout().tab_index_at(pane_id, x, y) else {
+                let Some((target_idx, target_rect)) =
+                    self.input.hit_layout().tab_drop_target(pane_id, x, y)
+                else {
                     return;
                 };
                 let from = match (pane_id, item) {
@@ -1104,6 +1116,24 @@ impl EditorCore {
                     (None, _) => None,
                 };
                 let Some(from) = from else { return };
+                if target_idx == from {
+                    return;
+                }
+                // Limiar anti-oscilação para abas de larguras desiguais:
+                // garante que, após a troca, o novo retângulo da aba arrastada contenha `x`.
+                let dragged_w = self
+                    .input
+                    .hit_layout()
+                    .tab_rect_for(pane_id, from)
+                    .map_or(0.0, |r| r.width);
+                let margin = dragged_w.min(target_rect.width * 0.5);
+                if target_idx > from {
+                    if x < target_rect.right() - margin {
+                        return;
+                    }
+                } else if x > target_rect.x + margin {
+                    return;
+                }
                 let changed = match pane_id {
                     Some(pane) => self.workspace.reorder_tab(pane, from, target_idx),
                     None => self.dock.bottom_dock_mut().reorder_tab(from, target_idx),
@@ -1113,6 +1143,7 @@ impl EditorCore {
                         pane_id,
                         item,
                         start_x: x,
+                        last_swap_gen: Some(hit_gen),
                     }));
                 }
             }

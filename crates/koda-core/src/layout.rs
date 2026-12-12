@@ -195,6 +195,28 @@ impl SidebarDock {
         let logical = (pointer_x - bounds_x) / sf;
         self.set_width_logical(logical)
     }
+
+    /// Como [`Self::resize_from_pointer_x`], mas também limita a largura armazenada ao
+    /// máximo efetivo disponível dentro de `bounds` (reservando `MIN_BSP_WIDTH_LOGICAL_PX`),
+    /// evitando zona morta ou salto latente ao redimensionar janelas pequenas.
+    #[inline]
+    pub fn resize_from_pointer_x_in_bounds(
+        &mut self,
+        pointer_x: f32,
+        bounds: Rect,
+        scale_factor: f32,
+    ) -> f32 {
+        let sf = sanitize_scale(scale_factor);
+        let divider_w = (SIDEBAR_DIVIDER_PX * sf).round().max(1.0);
+        let min_bsp_w = if self.min_width_px < 100.0 {
+            20.0
+        } else {
+            (MIN_BSP_WIDTH_LOGICAL_PX * sf).round()
+        };
+        let max_allowed_logical = ((bounds.width - divider_w - min_bsp_w).max(0.0)) / sf;
+        let logical = ((pointer_x - bounds.x) / sf).min(max_allowed_logical.max(self.min_width_px));
+        self.set_width_logical(logical)
+    }
 }
 
 /// Estado geométrico ortogonal do painel inferior (`BottomDock`).
@@ -355,6 +377,33 @@ impl BottomDock {
     ) -> f32 {
         let sf = sanitize_scale(scale_factor);
         let logical = (bounds_bottom - pointer_y) / sf;
+        self.set_height_logical(logical)
+    }
+
+    /// Como [`Self::resize_from_pointer_y`], mas também limita a altura armazenada ao
+    /// espaço efetivo disponível em `bounds` (reservando `MIN_BSP_HEIGHT_LOGICAL_PX`).
+    #[inline]
+    pub fn resize_from_pointer_y_in_bounds(
+        &mut self,
+        pointer_y: f32,
+        bounds: Rect,
+        scale_factor: f32,
+    ) -> f32 {
+        let sf = sanitize_scale(scale_factor);
+        let is_cell = self.min_height_px < 20.0;
+        let divider_h = if is_cell {
+            1.0
+        } else {
+            (BOTTOM_DOCK_DIVIDER_PX * sf).round().max(1.0)
+        };
+        let min_top_h = if is_cell {
+            4.0
+        } else {
+            (MIN_BSP_HEIGHT_LOGICAL_PX * sf).round()
+        };
+        let max_allowed_logical = ((bounds.height - divider_h - min_top_h).max(0.0)) / sf;
+        let logical =
+            ((bounds.bottom() - pointer_y) / sf).min(max_allowed_logical.max(self.min_height_px));
         self.set_height_logical(logical)
     }
 }

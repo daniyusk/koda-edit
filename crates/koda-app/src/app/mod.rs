@@ -251,7 +251,11 @@ impl DesktopHost {
         let line_height = self.text_system.metrics().line_height.max(12.0 * sf);
         let mut scaled = (*base).clone();
         scaled.line_height_px = line_height;
-        scaled.status_bar_height_px = (BASE_STATUS_BAR_HEIGHT_PX * sf).round();
+        scaled.status_bar_height_px = if base.status_bar_visible {
+            (BASE_STATUS_BAR_HEIGHT_PX * sf).round()
+        } else {
+            0.0
+        };
         scaled.top_bar_height_px = (BASE_TOP_BAR_HEIGHT_PX * sf).round();
         scaled.tab_bar_height_px = (BASE_TAB_BAR_HEIGHT_PX * sf).round();
         scaled.scrollbar_width_px = (BASE_SCROLLBAR_WIDTH_PX * sf).round().max(6.0);

@@ -481,6 +481,8 @@ pub struct EditorConfig {
     // --- Métricas geométricas de layout ---
     /// Espaçamento horizontal (em cada lado) dentro da calha de números de linha.
     pub gutter_padding_px: f32,
+    /// Exibe a barra de status inferior (`[editor] status_bar`, padrão `true`).
+    pub status_bar_visible: bool,
     /// Altura da barra de status inferior em pixels (`0.0` oculta a barra).
     pub status_bar_height_px: f32,
     /// Altura da barra superior com menus e ações frequentes (`0.0` oculta; o frontend
@@ -576,6 +578,7 @@ impl Default for EditorConfig {
             smooth_scroll: true,
             clipboard_os_max_bytes: DEFAULT_CLIPBOARD_OS_MAX_BYTES,
             gutter_padding_px: 10.0,
+            status_bar_visible: true,
             status_bar_height_px: 24.0,
             top_bar_height_px: 0.0,
             tab_bar_height_px: 30.0,
@@ -620,6 +623,7 @@ pub const fn default_config_toml_template() -> &'static str {
         "word_wrap = false\n",
         "cursor_blink = true\n",
         "smooth_scroll = true\n",
+        "status_bar = true\n",
         "clipboard_os_max_bytes = 134217728 # 128 MiB\n\n",
         "[font]\n",
         "family = \"\"             # e.g. \"JetBrains Mono\", \"Cascadia Mono\"\n",
@@ -897,6 +901,20 @@ fn parse_editor_section(
                     source,
                     item.span(),
                     "editor.smooth_scroll must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "status_bar" => match item.as_bool() {
+                Some(b) => {
+                    cfg.status_bar_visible = b;
+                    if !b {
+                        cfg.status_bar_height_px = 0.0;
+                    }
+                }
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "editor.status_bar must be a boolean",
                     diagnostics,
                 ),
             },

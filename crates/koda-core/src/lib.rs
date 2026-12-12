@@ -23,6 +23,7 @@ pub mod chrome_ids;
 pub mod chrome_layout;
 pub mod completion;
 pub mod config;
+pub mod config_patch;
 pub mod dialog;
 pub mod document;
 pub mod editor;
@@ -83,6 +84,7 @@ pub use config::{
     TerminalConfig, ThemePreset, TuiColorMode, TuiConfig, TuiUndercurlMode,
     default_config_toml_template, parse_editor_config_toml, span_to_line_col,
 };
+pub use config_patch::{ConfigSettingPatch, coalesce_config_patches, patch_config_toml};
 pub use dialog::{
     FileDialogKind, FileDialogOutcome, FileDialogRequest, HostCapabilities, PathPickerPurpose,
     PickerDirEntry,

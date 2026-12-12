@@ -184,7 +184,7 @@ impl EditorCore {
             let cfg = self.session.config_mut();
             cfg.line_height_px = 1.0;
             cfg.gutter_padding_px = 1.0;
-            cfg.status_bar_height_px = 1.0;
+            cfg.status_bar_height_px = if cfg.status_bar_visible { 1.0 } else { 0.0 };
             cfg.tab_bar_height_px = 1.0;
             cfg.scrollbar_width_px = 1.0;
             cfg.pane_divider_px = 1.0;

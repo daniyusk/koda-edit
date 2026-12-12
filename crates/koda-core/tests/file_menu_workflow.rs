@@ -1291,3 +1291,324 @@ fn goto_line_picker_does_not_leak_filter_picker_runtime_effects() {
         "pasting in GoToLine should not emit FilterPicker"
     );
 }
+
+#[test]
+fn settings_page_supports_paste_caret_click_and_keyboard_navigation() {
+    use koda_core::settings_page::{SettingsControlId, SettingsRowVisual};
+
+    let (mut core, m) = desktop_core();
+    let viewport = (1200.0, 800.0);
+    core.dispatch(InputEvent::Action(Action::OpenSettingsPicker), &m);
+    let frame = core.build_render_frame(viewport, &m);
+    let sp = frame
+        .settings_pages
+        .first()
+        .expect("settings page rendered");
+    let filter_rect = sp.filter.text_rect;
+
+    // Paste into Settings filter input works directly.
+    core.dispatch(InputEvent::Paste("wrap".into()), &m);
+    assert_eq!(core.settings_page().filter.text(), "wrap");
+
+    // Clicking inside the filter input moves caret to clicked char offset instead of end.
+    let _ = core.build_render_frame(viewport, &m);
+    core.dispatch(
+        InputEvent::PointerDown {
+            x: filter_rect.x + 12.0,
+            y: filter_rect.y + filter_rect.height * 0.5,
+            mods: Modifiers::empty(),
+            timestamp_ms: 10,
+        },
+        &m,
+    );
+    let cursor_after_click = core.settings_page().filter.cursor();
+    assert!(
+        cursor_after_click < 4,
+        "clicking near start of filter should move caret before end, got {cursor_after_click}"
+    );
+    core.dispatch(char_key('X'), &m);
+    assert!(
+        core.settings_page().filter.text().contains('X')
+            && !core.settings_page().filter.text().ends_with('X'),
+        "typing after caret click should insert mid-string, got {:?}",
+        core.settings_page().filter.text()
+    );
+
+    // Clear filter via Escape, rebuild frame, then navigate controls via Tab / ArrowRight / Enter.
+    core.dispatch(named_key(NamedKey::Escape), &m);
+    assert!(core.settings_page().filter.text().is_empty());
+    let _ = core.build_render_frame(viewport, &m);
+
+    core.dispatch(named_key(NamedKey::Tab), &m);
+    assert!(!core.settings_page().filter_focused);
+    let first_focus = core.settings_page().focused_control;
+    assert_eq!(first_focus, Some(SettingsControlId::ThemeModeSystem));
+
+    // Render frame must propagate `focused == true` to the focused chip.
+    let frame_focused = core.build_render_frame(viewport, &m);
+    let sp_focused = frame_focused.settings_pages.first().expect("settings page");
+    let has_focused_chip = sp_focused.rows.iter().any(|r| match r {
+        SettingsRowVisual::SettingItem { buttons, .. } => buttons
+            .iter()
+            .flatten()
+            .any(|b| b.id == SettingsControlId::ThemeModeSystem && b.focused),
+        _ => false,
+    });
+    assert!(
+        has_focused_chip,
+        "focused Settings chip must report focused == true in SettingsPageFrame"
+    );
+
+    // ArrowRight moves to Light mode (ThemeModeLight) and Enter activates it.
+    core.dispatch(named_key(NamedKey::ArrowRight), &m);
+    assert_eq!(
+        core.settings_page().focused_control,
+        Some(SettingsControlId::ThemeModeLight)
+    );
+    core.dispatch(named_key(NamedKey::Enter), &m);
+    assert_eq!(core.config().theme, koda_core::ThemePreset::Light);
+
+    // Pressing '/' returns focus to the filter input.
+    core.dispatch(char_key('/'), &m);
+    assert!(core.settings_page().filter_focused);
+    assert_eq!(core.settings_page().focused_control, None);
+}
+
+fn find_menu_overlay(frame: &koda_core::RenderFrame) -> Option<&koda_core::MenuOverlayFrame> {
+    frame.overlays.iter().find_map(|o| match o {
+        koda_core::OverlayFrame::Menu(m) => Some(m),
+        _ => None,
+    })
+}
+
+#[test]
+fn workspace_trust_hover_highlights_without_moving_enter_selection() {
+    let (mut core, m) = desktop_core();
+    let viewport = (1200.0, 800.0);
+    core.set_trust_state(koda_core::TrustState::Restricted);
+    core.dispatch(InputEvent::Action(Action::ManageWorkspaceTrust), &m);
+    let frame = core.build_render_frame(viewport, &m);
+    let menu = find_menu_overlay(&frame).expect("WorkspaceTrust menu open");
+    assert_eq!(menu.menu, MenuId::WorkspaceTrust);
+    assert!(
+        menu.items[0].selected,
+        "Restricted must be default selected"
+    );
+    assert!(!menu.items[1].selected);
+    assert!(!menu.items[1].hovered);
+
+    // Hover over "Trust Workspace" (item 1).
+    let trust_rect = menu.items[1].rect;
+    core.dispatch(
+        InputEvent::PointerMove {
+            x: trust_rect.x + trust_rect.width * 0.5,
+            y: trust_rect.y + trust_rect.height * 0.5,
+        },
+        &m,
+    );
+    let frame_hov = core.build_render_frame(viewport, &m);
+    let menu_hov = find_menu_overlay(&frame_hov).expect("WorkspaceTrust still open");
+    assert!(
+        menu_hov.items[1].hovered,
+        "Trust Workspace should report hovered == true on pointer hover"
+    );
+    assert!(
+        !menu_hov.items[1].selected && menu_hov.items[0].selected,
+        "Hovering Trust Workspace must NOT change keyboard selection (fail-closed)"
+    );
+
+    // Moving pointer outside clears hovered without moving selection.
+    core.dispatch(InputEvent::PointerMove { x: 2.0, y: 2.0 }, &m);
+    let frame_out = core.build_render_frame(viewport, &m);
+    let menu_out = find_menu_overlay(&frame_out).expect("WorkspaceTrust still open");
+    assert!(!menu_out.items[1].hovered);
+    assert!(menu_out.items[0].selected);
+
+    // Pressing Enter executes default Restricted option, keeping workspace untrusted.
+    core.dispatch(named_key(NamedKey::Enter), &m);
+    assert_eq!(core.trust_state(), koda_core::TrustState::Restricted);
+}
+
+#[test]
+fn bottom_dock_mode_tab_hover_respects_menu_overlay_and_terminal_tabs_hover() {
+    let (mut core, m) = desktop_core();
+    let viewport = (1200.0, 800.0);
+    core.dispatch(InputEvent::Action(Action::NewTerminalTab), &m);
+    let frame = core.build_render_frame(viewport, &m);
+    let dock = frame.bottom_dock.expect("bottom dock visible");
+    let problems_tab = dock.panel_tabs[0].rect;
+    let term_tab = dock.tab_bar.tabs[0].rect;
+    let term_close = dock.tab_bar.tabs[0].close_rect;
+
+    // Hovering PROBLEMS mode tab lights it up.
+    core.dispatch(
+        InputEvent::PointerMove {
+            x: problems_tab.x + problems_tab.width * 0.5,
+            y: problems_tab.y + problems_tab.height * 0.5,
+        },
+        &m,
+    );
+    let frame_hov = core.build_render_frame(viewport, &m);
+    assert!(
+        frame_hov.bottom_dock.as_ref().unwrap().panel_tabs[0].is_hovered,
+        "PROBLEMS mode tab should highlight on hover"
+    );
+
+    // Opening a menu overlay over the viewport suppresses mode-tab hover underneath.
+    core.dispatch(InputEvent::Action(Action::OpenMenu(MenuId::File)), &m);
+    let _ = core.build_render_frame(viewport, &m);
+    core.dispatch(
+        InputEvent::PointerMove {
+            x: problems_tab.x + problems_tab.width * 0.5,
+            y: problems_tab.y + problems_tab.height * 0.5,
+        },
+        &m,
+    );
+    let frame_under_menu = core.build_render_frame(viewport, &m);
+    assert!(
+        !frame_under_menu.bottom_dock.as_ref().unwrap().panel_tabs[0].is_hovered,
+        "PROBLEMS mode tab must NOT hover underneath an open menu overlay"
+    );
+
+    // Close menu and verify terminal tab body & close button hover states.
+    core.dispatch(named_key(NamedKey::Escape), &m);
+    let _ = core.build_render_frame(viewport, &m);
+    core.dispatch(
+        InputEvent::PointerMove {
+            x: term_tab.x + 8.0,
+            y: term_tab.y + term_tab.height * 0.5,
+        },
+        &m,
+    );
+    let frame_tab = core.build_render_frame(viewport, &m);
+    let t0 = &frame_tab.bottom_dock.as_ref().unwrap().tab_bar.tabs[0];
+    assert!(t0.is_hovered && !t0.is_close_hovered);
+
+    core.dispatch(
+        InputEvent::PointerMove {
+            x: term_close.x + term_close.width * 0.5,
+            y: term_close.y + term_close.height * 0.5,
+        },
+        &m,
+    );
+    let frame_close = core.build_render_frame(viewport, &m);
+    let t0_close = &frame_close.bottom_dock.as_ref().unwrap().tab_bar.tabs[0];
+    assert!(t0_close.is_hovered && t0_close.is_close_hovered);
+}
+
+#[test]
+fn scm_actions_menu_gates_contextual_commands_and_selects_right_clicked_row() {
+    use koda_core::scm::{ScmEntryKind, ScmFileEntry, ScmResponse, ScmStatusSnapshot};
+
+    let (mut core, m) = desktop_core();
+    let viewport = (1200.0, 800.0);
+    core.set_trust_state(koda_core::TrustState::Trusted);
+    core.dispatch(
+        InputEvent::Action(Action::Scm(koda_core::scm_panel::ScmCommand::ShowPanel)),
+        &m,
+    );
+    let snap = ScmStatusSnapshot {
+        repo_root: PathBuf::from("/repo"),
+        head: None,
+        has_commits: true,
+        upstream: None,
+        ahead: 0,
+        behind: 0,
+        files: vec![
+            ScmFileEntry {
+                path: "staged.rs".into(),
+                orig_path: None,
+                index: b'M',
+                worktree: b'.',
+                kind: ScmEntryKind::Tracked,
+            },
+            ScmFileEntry {
+                path: "changed.rs".into(),
+                orig_path: None,
+                index: b'.',
+                worktree: b'M',
+                kind: ScmEntryKind::Tracked,
+            },
+        ],
+    };
+    core.dispatch(InputEvent::Scm(ScmResponse::Status(Ok(snap))), &m);
+    let frame = core.build_render_frame(viewport, &m);
+    let scm = frame
+        .sidebar
+        .as_ref()
+        .and_then(|s| s.scm_panel.as_ref())
+        .expect("SCM panel rendered");
+
+    // Find visual rows: row 0 is Staged section header, row 1 is staged.rs, row 2 is Changes header, row 3 is changed.rs.
+    let row_staged_hdr = scm.rows[0].rect;
+    let row_staged_file = scm.rows[1].rect;
+    let row_changed_file = scm.rows[3].rect;
+
+    let item_enabled = |frame: &koda_core::RenderFrame, label: &str| -> bool {
+        find_menu_overlay(frame)
+            .expect("ScmActions menu")
+            .items
+            .iter()
+            .find(|it| it.label == label)
+            .expect(label)
+            .enabled
+    };
+
+    // Right-click section header -> stage/unstage/diff disabled, commit enabled.
+    core.dispatch(
+        InputEvent::ContextMenu {
+            x: row_staged_hdr.x + 12.0,
+            y: row_staged_hdr.y + row_staged_hdr.height * 0.5,
+        },
+        &m,
+    );
+    let f_hdr = core.build_render_frame(viewport, &m);
+    assert!(!item_enabled(&f_hdr, "Stage Selected File"));
+    assert!(!item_enabled(&f_hdr, "Unstage Selected File"));
+    assert!(!item_enabled(&f_hdr, "Open Selected Diff"));
+    assert!(item_enabled(&f_hdr, "Commit Staged"));
+    core.dispatch(named_key(NamedKey::Escape), &m);
+    let _ = core.build_render_frame(viewport, &m);
+
+    // Right-click staged file -> unstage & diff enabled, stage disabled.
+    core.dispatch(
+        InputEvent::ContextMenu {
+            x: row_staged_file.x + 12.0,
+            y: row_staged_file.y + row_staged_file.height * 0.5,
+        },
+        &m,
+    );
+    let f_staged = core.build_render_frame(viewport, &m);
+    assert!(!item_enabled(&f_staged, "Stage Selected File"));
+    assert!(item_enabled(&f_staged, "Unstage Selected File"));
+    assert!(item_enabled(&f_staged, "Open Selected Diff"));
+    core.dispatch(named_key(NamedKey::Escape), &m);
+    let _ = core.build_render_frame(viewport, &m);
+
+    // Right-click unstaged file -> stage & diff enabled, unstage disabled.
+    core.dispatch(
+        InputEvent::ContextMenu {
+            x: row_changed_file.x + 12.0,
+            y: row_changed_file.y + row_changed_file.height * 0.5,
+        },
+        &m,
+    );
+    let f_changed = core.build_render_frame(viewport, &m);
+    assert!(item_enabled(&f_changed, "Stage Selected File"));
+    assert!(!item_enabled(&f_changed, "Unstage Selected File"));
+    assert!(item_enabled(&f_changed, "Open Selected Diff"));
+    core.dispatch(named_key(NamedKey::Escape), &m);
+
+    // Untrust workspace -> Commit Staged must be disabled (fail-closed).
+    core.set_trust_state(koda_core::TrustState::Restricted);
+    let _ = core.build_render_frame(viewport, &m);
+    core.dispatch(
+        InputEvent::ContextMenu {
+            x: row_staged_hdr.x + 12.0,
+            y: row_staged_hdr.y + row_staged_hdr.height * 0.5,
+        },
+        &m,
+    );
+    let f_untrusted = core.build_render_frame(viewport, &m);
+    assert!(!item_enabled(&f_untrusted, "Commit Staged"));
+}

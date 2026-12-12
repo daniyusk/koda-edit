@@ -2,7 +2,7 @@
 //! e emissão *push* de progresso de indexação Tier 2 via [`IndexingNotifier`].
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
@@ -39,6 +39,7 @@ pub(super) fn run_io_worker(
     event_tx: Sender<WorkerEvent>,
     wake: CoalescedWaker,
     self_saves: SelfSaveMap,
+    config_write_lock: Arc<Mutex<()>>,
 ) {
     while let Ok(job) = rx.recv() {
         match job {
@@ -111,8 +112,20 @@ pub(super) fn run_io_worker(
             WorkerJob::LoadConfig { path } => {
                 load_and_emit_config(&path, &event_tx, &wake);
             }
-            WorkerJob::PersistConfigPatches { path, patches } => {
-                handle_persist_config_patches(&path, &patches, &self_saves, &event_tx, &wake);
+            WorkerJob::PersistConfigPatches {
+                path,
+                patches,
+                open_after,
+            } => {
+                {
+                    let _guard = config_write_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    handle_persist_config_patches(&path, &patches, &self_saves, &event_tx, &wake);
+                }
+                if open_after {
+                    handle_open_file(path, None, &event_tx, &wake);
+                }
             }
             WorkerJob::EvaluateWorkspaceTrust { workspace_root } => {
                 evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);

@@ -219,6 +219,7 @@ impl WorkerHub {
         let (watch_tx, watch_rx) = unbounded::<WatcherCmd>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
+        let config_write_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
         let active_search_gen = Arc::new(AtomicU64::new(0));
         let active_ws_search_gen = Arc::new(AtomicU64::new(0));
         let active_picker_gen = Arc::new(AtomicU64::new(0));
@@ -232,9 +233,10 @@ impl WorkerHub {
             let tx = event_tx.clone();
             let wake_clone = wake.clone();
             let saves_clone = Arc::clone(&self_saves);
+            let cfg_lock = Arc::clone(&config_write_lock);
             if let Ok(handle) = thread::Builder::new()
                 .name(format!("koda-io-worker-{idx}"))
-                .spawn(move || run_io_worker(rx, tx, wake_clone, saves_clone))
+                .spawn(move || run_io_worker(rx, tx, wake_clone, saves_clone, cfg_lock))
             {
                 io_threads.push(handle);
             }

@@ -540,6 +540,7 @@ impl<H: UiHost> SessionDriver<H> {
         self.workers.submit(WorkerJob::PersistConfigPatches {
             path: self.config_path.clone(),
             patches,
+            open_after: false,
         });
     }
 
@@ -620,6 +621,18 @@ impl<H: UiHost> SessionDriver<H> {
                 });
                 self.config_watched = true;
             }
+        }
+        // Se houver patches debounced pendentes, executa gravação + abertura na mesma thread de I/O
+        // para eliminar corrida entre os 2 workers do pool (`IO_WORKER_COUNT = 2`).
+        if !self.pending_config_patches.is_empty() {
+            self.config_persist_due = None;
+            let patches = core::mem::take(&mut self.pending_config_patches);
+            self.workers.submit(WorkerJob::PersistConfigPatches {
+                path: self.config_path.clone(),
+                patches,
+                open_after: true,
+            });
+            return;
         }
         if !self.config_path.exists()
             && let Err(err) = std::fs::write(&self.config_path, default_config_toml_template())
@@ -2514,6 +2527,46 @@ size = 14.0 # keep font note
             broken_src,
             "syntactically broken config.toml must never be overwritten"
         );
+
+        // D. Abrir `config.toml` imediatamente após alterar preferência faz flush FIFO antes do OpenFile.
+        let open_cfg = tmp.join("open_after_edit").join("config.toml");
+        let mut d4 = make_driver(open_cfg.clone());
+        d4.dispatch(
+            InputEvent::Action(Action::SetTheme(ThemePreset::TokyoNight)),
+            HostDirtyHint::CONTENT,
+        );
+        d4.open_or_create_config_file();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            d4.drain_worker_events();
+            let loaded = d4
+                .editor()
+                .workspace()
+                .active_document_id()
+                .and_then(|id| d4.editor().workspace().document(id))
+                .is_some_and(|doc| doc.path() == Some(open_cfg.as_path()));
+            if loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let opened_id = d4
+            .editor()
+            .workspace()
+            .active_document_id()
+            .expect("config.toml should open in a tab");
+        let opened_text = d4
+            .editor()
+            .workspace()
+            .document(opened_id)
+            .expect("opened config doc")
+            .buffer()
+            .to_string();
+        assert!(
+            opened_text.contains("theme = \"tokyo-night\""),
+            "OpenConfigFile must flush pending patches before reading config.toml"
+        );
+        d4.shutdown();
 
         let _ = fs::remove_dir_all(&tmp);
     }

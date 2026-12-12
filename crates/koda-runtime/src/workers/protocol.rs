@@ -83,6 +83,8 @@ pub enum WorkerJob {
         path: PathBuf,
         /// Patches coalescidos por chave a aplicar preservando comentários e formatação.
         patches: Vec<ConfigSettingPatch>,
+        /// Quando `true`, abre o arquivo na mesma thread imediatamente após a gravação.
+        open_after: bool,
     },
     /// Dispara busca streaming cancelável sobre `snapshot`.
     StartSearch {

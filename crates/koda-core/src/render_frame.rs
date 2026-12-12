@@ -1127,18 +1127,32 @@ pub struct TermPaneRenderFrame {
 /// Quadro visual completo do painel inferior ortogonal (`BottomDock`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BottomDockFrame {
-    /// Modo de conteúdo exibido no dock inferior (`Terminal` ou `Search`).
+    /// Modo de conteúdo exibido no dock inferior (`Problems`, `Output`, `Terminal` ou `Search`).
     pub mode: BottomDockMode,
-    /// Abas alternadoras de modo (`[Terminal, Search]`) no cabeçalho/barra do dock.
+    /// Abas legadas alternadoras de modo (`[Terminal, Search]`) em modo célula compacto.
     pub mode_tabs: [Option<WorkspaceSearchButtonVisual>; 2],
+    /// Abas unificadas de modo (`[PROBLEMS, OUTPUT, TERMINAL]`) no cabeçalho do painel inferior.
+    pub panel_tabs: [crate::bottom_panel::BottomModeTabVisual; 3],
+    /// Retângulo completo da faixa de cabeçalho do painel inferior.
+    pub header_rect: Rect,
+    /// Cor semântica do texto/aba ativa no cabeçalho (derivada do [`crate::Theme`]).
+    pub header_fg: Rgba8,
+    /// Cor semântica do texto/ícone inativo no cabeçalho (derivada do [`crate::Theme`]).
+    pub header_dim_fg: Rgba8,
+    /// Botões de ação à direita do cabeçalho (`[Plus/Clear, Maximize/Restore, Close ×]`).
+    pub header_actions: [crate::chrome_frame::ChromeControlFrame; 3],
     /// Retângulo total ocupado pelo dock.
     pub bounds: Rect,
     /// Retângulo do divisor horizontal acima do dock.
     pub divider_rect: Rect,
-    /// Barra de abas dos terminais do dock.
+    /// Barra de abas das sessões PTY do dock (quando `mode == BottomDockMode::Terminal`).
     pub tab_bar: TabBarFrame,
+    /// Botão desktop para abrir outra aba de terminal (espelha `header_actions[0]` em `Terminal`).
+    pub new_terminal: Option<crate::chrome_frame::ChromeControlFrame>,
     /// Conteúdo do terminal ativo no dock quando `mode == BottomDockMode::Terminal`.
     pub terminal: Option<TermPaneRenderFrame>,
+    /// Conteúdo virtualizado de `PROBLEMS` ou `OUTPUT` (0 alocações/frame).
+    pub list_panel: Option<crate::bottom_panel::BottomPanelListFrame>,
     /// Conteúdo completo da busca global quando `mode == BottomDockMode::Search`.
     pub search_panel: Option<WorkspaceSearchPanelFrame>,
 }
@@ -1166,6 +1180,8 @@ pub struct RenderFrame {
     pub panes: Vec<PaneRenderFrame>,
     /// Painéis BSP folha cuja aba ativa é um terminal integrado.
     pub terminal_panes: Vec<TermPaneRenderFrame>,
+    /// Páginas nativas de Configurações abertas em abas de editor (`PaneItem::Settings`).
+    pub settings_pages: Vec<crate::settings_page::SettingsPageFrame>,
     /// Barra de status inferior (omitida apenas se a altura do viewport for insuficiente).
     pub status_bar: Option<StatusBarFrame>,
     /// Overlays flutuantes em ordem de Z-order (`Find/Replace`, `Command Palette`, `Quick Open`).

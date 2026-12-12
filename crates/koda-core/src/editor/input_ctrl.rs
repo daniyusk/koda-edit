@@ -241,9 +241,6 @@ impl InputController {
         let Some(id) = self.hovered_chrome else {
             return;
         };
-        if matches!(id, crate::chrome_ids::ChromeButtonId::Menu(_)) {
-            return;
-        }
         self.hovered_chrome_tooltip.push_str(id.accessible_name());
         if let Some(sc) = id
             .command_id()
@@ -436,6 +433,9 @@ impl EditorCore {
             return;
         }
         if self.handle_scm_pointer_target(target, x, y, mods, measurer, effects) {
+            return;
+        }
+        if self.handle_bottom_panel_pointer_target(target, x, y, mods, measurer, effects) {
             return;
         }
 
@@ -664,6 +664,12 @@ impl EditorCore {
                 if tab_index < self.dock.bottom_dock().tabs.len() {
                     self.dock.bottom_dock_mut().active_tab = tab_index;
                     let tid = self.dock.bottom_dock().tabs[tab_index];
+                    self.input.set_drag_state(Some(DragState::TabReorder {
+                        pane_id: None,
+                        item: crate::workspace::PaneItem::Terminal(tid),
+                        start_x: x,
+                        last_swap_gen: None,
+                    }));
                     let next_focus = if self
                         .dock
                         .terminals()
@@ -727,20 +733,29 @@ impl EditorCore {
             HitTarget::TabItem {
                 pane_id, tab_index, ..
             } => {
+                self.record_nav_checkpoint();
                 self.input.reset_clicks();
                 self.workspace.select_tab(pane_id, tab_index);
                 self.sync_focus_to_active_pane_item();
+                self.record_nav_checkpoint();
                 if self.overlays.active_kind() == Some(crate::overlay::OverlayKind::Picker) {
                     self.input.set_mode(EditorMode::Normal);
                 }
                 self.cancel_path_picker_if_open();
                 self.cancel_pending_close();
                 self.overlays.close_modal();
-                self.input.set_drag_state(Some(DragState::TabReorder {
-                    pane_id,
-                    tab_index,
-                    start_x: x,
-                }));
+                if let Some(&item) = self
+                    .workspace
+                    .pane(pane_id)
+                    .and_then(|pane| pane.tabs.get(tab_index))
+                {
+                    self.input.set_drag_state(Some(DragState::TabReorder {
+                        pane_id: Some(pane_id),
+                        item,
+                        start_x: x,
+                        last_swap_gen: None,
+                    }));
+                }
                 if self.find.is_open() {
                     self.trigger_find_search(effects);
                 }
@@ -969,7 +984,12 @@ impl EditorCore {
                 }));
                 self.validate_snippet_cursor_after_move();
             }
+            HitTarget::Settings(hit) => {
+                self.input.reset_clicks();
+                self.handle_settings_pointer_down(hit, x, y, mods, measurer, effects);
+            }
             HitTarget::Scm(_)
+            | HitTarget::BottomPanel(_)
             | HitTarget::WorkspaceSearchArea
             | HitTarget::WorkspaceSearchInput { .. }
             | HitTarget::WorkspaceSearchButton(_)
@@ -992,10 +1012,12 @@ impl EditorCore {
 
         match drag {
             DragState::SidebarDivider { workspace_bounds } => {
-                let scale = self.session.config().ui_scale_factor;
+                let scale =
+                    crate::chrome_layout::ChromeMetrics::from_config(self.session.config(), 1.0)
+                        .effective_scale;
                 self.dock
                     .sidebar_dock_mut()
-                    .resize_from_pointer_x(x, workspace_bounds.x, scale);
+                    .resize_from_pointer_x_in_bounds(x, workspace_bounds, scale);
             }
             DragState::SidebarScrollbarThumb {
                 track_rect,
@@ -1035,9 +1057,10 @@ impl EditorCore {
             DragState::BottomDockDivider { area_bounds } => {
                 let metrics =
                     crate::chrome_layout::ChromeMetrics::from_config(self.session.config(), 1.0);
-                self.dock.bottom_dock_mut().resize_from_pointer_y(
+                self.dock.bottom_panel_mut().saved_restore_height = None;
+                self.dock.bottom_dock_mut().resize_from_pointer_y_in_bounds(
                     y,
-                    area_bounds.bottom(),
+                    area_bounds,
                     metrics.effective_scale,
                 );
             }
@@ -1063,26 +1086,72 @@ impl EditorCore {
             }
             DragState::TabReorder {
                 pane_id,
-                tab_index,
+                item,
                 start_x,
+                last_swap_gen,
             } => {
+                let hit_gen = self.input.hit_layout().generation();
+                if last_swap_gen == Some(hit_gen) {
+                    return;
+                }
                 if (x - start_x).abs() < 4.0 {
                     return;
                 }
-                let tabs = self.input.hit_layout().tab_items_for_pane(pane_id);
-                if let Some((target_idx, _)) = tabs
-                    .iter()
-                    .find(|(idx, rect)| *idx != tab_index && x >= rect.x && x < rect.right())
-                {
-                    let target_idx = *target_idx;
-                    if self.workspace.reorder_tab(pane_id, tab_index, target_idx) {
-                        self.input.set_drag_state(Some(DragState::TabReorder {
-                            pane_id,
-                            tab_index: target_idx,
-                            start_x: x,
-                        }));
-                    }
+                let Some((target_idx, target_rect)) =
+                    self.input.hit_layout().tab_drop_target(pane_id, x, y)
+                else {
+                    return;
+                };
+                let from = match (pane_id, item) {
+                    (Some(pane), _) => self
+                        .workspace
+                        .pane(pane)
+                        .and_then(|pane| pane.tabs.iter().position(|tab| *tab == item)),
+                    (None, crate::workspace::PaneItem::Terminal(term)) => self
+                        .dock
+                        .bottom_dock()
+                        .tabs
+                        .iter()
+                        .position(|tab| *tab == term),
+                    (None, _) => None,
+                };
+                let Some(from) = from else { return };
+                if target_idx == from {
+                    return;
                 }
+                // Limiar anti-oscilação para abas de larguras desiguais:
+                // garante que, após a troca, o novo retângulo da aba arrastada contenha `x`.
+                let dragged_w = self
+                    .input
+                    .hit_layout()
+                    .tab_rect_for(pane_id, from)
+                    .map_or(0.0, |r| r.width);
+                let margin = dragged_w.min(target_rect.width * 0.5);
+                if target_idx > from {
+                    if x < target_rect.right() - margin {
+                        return;
+                    }
+                } else if x > target_rect.x + margin {
+                    return;
+                }
+                let changed = match pane_id {
+                    Some(pane) => self.workspace.reorder_tab(pane, from, target_idx),
+                    None => self.dock.bottom_dock_mut().reorder_tab(from, target_idx),
+                };
+                if changed {
+                    self.input.set_drag_state(Some(DragState::TabReorder {
+                        pane_id,
+                        item,
+                        start_x: x,
+                        last_swap_gen: Some(hit_gen),
+                    }));
+                }
+            }
+            DragState::SettingsScrollbar { track_rect } => {
+                let frac = ((y - track_rect.y) / track_rect.height.max(1.0)).clamp(0.0, 1.0);
+                let st = self.dock.settings_page_mut();
+                let max_scroll = (st.content_height - st.viewport_height).max(0.0);
+                st.scroll_y = frac * max_scroll;
             }
             DragState::TextSelection {
                 pane_id,

@@ -30,6 +30,7 @@ pub(crate) struct FrameScratch {
     visible_matches: Vec<MatchSpan>,
     visible_diag_spans: Vec<ResolvedSpan>,
     row_fold_indices: Vec<(u32, u32)>,
+    tab_label_widths: Vec<f32>,
     pane_pool: Vec<PaneRenderFrame>,
     term_pane_pool: Vec<TermPaneRenderFrame>,
     row_pool: Vec<RenderRow>,
@@ -46,6 +47,8 @@ pub(crate) struct FrameScratch {
     welcome_pool: Option<crate::chrome_frame::WelcomeFrame>,
     sidebar_row_pool: Vec<SidebarRowVisual>,
     bottom_dock_pool: Option<BottomDockFrame>,
+    bottom_list_pool: Option<crate::bottom_panel::BottomPanelListFrame>,
+    settings_pool: Vec<crate::settings_page::SettingsPageFrame>,
     search_panel_pool: Vec<WorkspaceSearchPanelFrame>,
     scm_panel_pool: Option<crate::scm_frame::ScmPanelFrame>,
 }
@@ -128,6 +131,9 @@ impl FrameScratch {
             if let Some(sp) = dock.search_panel.take() {
                 self.recycle_search_panel(sp);
             }
+            if let Some(lp) = dock.list_panel.take() {
+                self.bottom_list_pool = Some(lp);
+            }
             self.bottom_dock_pool = Some(dock);
         }
         while let Some(mut term) = frame.terminal_panes.pop() {
@@ -136,6 +142,12 @@ impl FrameScratch {
             term.selection_ranges.clear();
             term.search_match_ranges.clear();
             self.term_pane_pool.push(term);
+        }
+        while let Some(mut sp) = frame.settings_pages.pop() {
+            sp.text_arena.clear();
+            sp.rows.clear();
+            sp.scrollbar_v = None;
+            self.settings_pool.push(sp);
         }
         while let Some(mut tb) = frame.tab_bars.pop() {
             while let Some(item) = tb.tabs.pop() {
@@ -212,6 +224,16 @@ impl FrameScratch {
     #[inline]
     pub(crate) fn row_fold_indices_mut(&mut self) -> &mut Vec<(u32, u32)> {
         &mut self.row_fold_indices
+    }
+
+    #[inline]
+    pub(crate) fn tab_label_widths_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.tab_label_widths
+    }
+
+    #[inline]
+    pub(crate) fn tab_label_width_at(&self, index: usize) -> Option<f32> {
+        self.tab_label_widths.get(index).copied()
     }
 
     /// Split-borrow seguro para o loop de linhas de `build_pane_frame` sem expor campos privados.
@@ -610,21 +632,108 @@ impl FrameScratch {
     }
 
     #[inline]
+    pub(crate) fn take_settings_page(&mut self) -> crate::settings_page::SettingsPageFrame {
+        if let Some(mut sp) = self.settings_pool.pop() {
+            sp.text_arena.clear();
+            sp.rows.clear();
+            sp.scrollbar_v = None;
+            sp
+        } else {
+            crate::settings_page::SettingsPageFrame {
+                pane_id: PaneId::sentinel(),
+                bounds: Rect::ZERO,
+                body_rect: Rect::ZERO,
+                header_rect: Rect::ZERO,
+                filter: empty_mini_input(),
+                open_config_btn: crate::settings_page::SettingsChipVisual {
+                    id: crate::settings_page::SettingsControlId::OpenConfigToml,
+                    rect: Rect::ZERO,
+                    label: "Open config.toml",
+                    active: false,
+                    hovered: false,
+                    focused: false,
+                    swatch: None,
+                },
+                text_arena: String::with_capacity(512),
+                rows: Vec::with_capacity(32),
+                scrollbar_v: None,
+                background: Rgba8::TRANSPARENT,
+                surface_bg: Rgba8::TRANSPARENT,
+                border_color: Rgba8::TRANSPARENT,
+                fg: Rgba8::TRANSPARENT,
+                dim_fg: Rgba8::TRANSPARENT,
+                accent: Rgba8::TRANSPARENT,
+                hover_bg: Rgba8::TRANSPARENT,
+                selected_bg: Rgba8::TRANSPARENT,
+                is_focused: false,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_bottom_list_frame(&mut self) -> crate::bottom_panel::BottomPanelListFrame {
+        if let Some(mut lp) = self.bottom_list_pool.take() {
+            lp.text_arena.clear();
+            lp.rows.clear();
+            lp.empty_notice = (0, 0);
+            lp.scrollbar_v = None;
+            lp
+        } else {
+            crate::bottom_panel::BottomPanelListFrame {
+                bounds: Rect::ZERO,
+                list_rect: Rect::ZERO,
+                text_arena: String::with_capacity(1024),
+                filter: empty_mini_input(),
+                empty_notice: (0, 0),
+                rows: Vec::with_capacity(32),
+                scrollbar_v: None,
+                background: Rgba8::TRANSPARENT,
+                fg: Rgba8::TRANSPARENT,
+                dim_fg: Rgba8::TRANSPARENT,
+                accent: Rgba8::TRANSPARENT,
+                is_focused: false,
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn take_bottom_dock_frame(&mut self, tab_bar: TabBarFrame) -> BottomDockFrame {
+        let empty_ptab = crate::bottom_panel::BottomModeTabVisual {
+            mode: BottomDockMode::Terminal,
+            rect: Rect::ZERO,
+            label: "",
+            badge_count: 0,
+            is_active: false,
+            is_hovered: false,
+        };
         if let Some(mut dock) = self.bottom_dock_pool.take() {
             dock.tab_bar = tab_bar;
             dock.terminal = None;
+            dock.list_panel = None;
             dock.search_panel = None;
             dock.mode_tabs = [None, None];
+            dock.panel_tabs = [empty_ptab; 3];
+            dock.header_rect = Rect::ZERO;
+            dock.header_fg = Rgba8::TRANSPARENT;
+            dock.header_dim_fg = Rgba8::TRANSPARENT;
+            dock.header_actions = [crate::ChromeControlFrame::EMPTY; 3];
+            dock.new_terminal = None;
             dock
         } else {
             BottomDockFrame {
                 mode: BottomDockMode::Terminal,
                 mode_tabs: [None, None],
+                panel_tabs: [empty_ptab; 3],
+                header_rect: Rect::ZERO,
+                header_fg: Rgba8::TRANSPARENT,
+                header_dim_fg: Rgba8::TRANSPARENT,
+                header_actions: [crate::ChromeControlFrame::EMPTY; 3],
                 bounds: Rect::ZERO,
                 divider_rect: Rect::ZERO,
                 tab_bar,
                 terminal: None,
+                new_terminal: None,
+                list_panel: None,
                 search_panel: None,
             }
         }

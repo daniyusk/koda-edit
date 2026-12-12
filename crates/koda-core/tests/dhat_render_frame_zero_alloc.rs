@@ -630,7 +630,7 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
         frame
             .tooltip
             .as_ref()
-            .is_some_and(|t| t.text.contains("Sidebar")),
+            .is_some_and(|t| t.text.contains("Side Bar")),
         "hover em botão do chrome deve exibir tooltip com atalho"
     );
     let before_chrome_tip = dhat::HeapStats::get();
@@ -733,4 +733,177 @@ fn steady_state_render_frame_into_performs_zero_heap_allocations() {
         "welcome screen com recentes (incluindo UNC) deve executar com 0 alocações por frame"
     );
     assert_eq!(after_welcome.total_bytes - before_welcome.total_bytes, 0);
+
+    // 6) Página nativa de Configurações (`PaneItem::Settings`) com filtro preenchido -> 0 alocações/frame.
+    core.dispatch(InputEvent::Action(Action::CloseOverlay), &measurer);
+    core.dispatch(InputEvent::Action(Action::OpenSettingsPicker), &measurer);
+    for ch in "theme".chars() {
+        let mut s = compact_str::CompactString::default();
+        s.push(ch);
+        core.dispatch(
+            InputEvent::Key {
+                stroke: koda_core::KeyStroke::char(ch, koda_core::Modifiers::empty()),
+                text: Some(s),
+            },
+            &measurer,
+        );
+    }
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert_eq!(
+        frame.settings_pages.len(),
+        1,
+        "página Settings deve constar no frame"
+    );
+    assert!(
+        !frame.settings_pages[0].rows.is_empty(),
+        "Settings filtrado por 'theme' deve projetar linhas visíveis"
+    );
+    let before_settings = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_settings = dhat::HeapStats::get();
+    assert_eq!(
+        after_settings.total_blocks - before_settings.total_blocks,
+        0,
+        "página Settings com filtro ativo deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_settings.total_bytes - before_settings.total_bytes, 0);
+
+    // 7) Painel inferior `PROBLEMS` com diagnósticos LSP -> 0 alocações/frame.
+    core.set_trust_state(TrustState::Trusted);
+    core.dispatch(
+        InputEvent::FileLoaded {
+            path: PathBuf::from("problems_zero_alloc_check.rs"),
+            buffer: TextBuffer::from_str("fn demo() { let x = 1; }\n"),
+        },
+        &measurer,
+    );
+    let prob_doc = core
+        .workspace()
+        .active_document_id()
+        .expect("documento aberto para diagnósticos");
+    core.dispatch(
+        InputEvent::LspDiagnostics {
+            doc_id: prob_doc,
+            server_id: CompactString::const_new("rust-analyzer"),
+            version: None,
+            encoding: LspPositionEncoding::Utf8,
+            diagnostics: vec![
+                LspDiagnosticInput {
+                    range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 4)),
+                    severity: DiagnosticSeverity::Error,
+                    code: Some(koda_core::DiagnosticCode::String(CompactString::const_new(
+                        "E0308",
+                    ))),
+                    source: Some(CompactString::const_new("rustc")),
+                    message: "mismatched types in settings workflow".to_owned(),
+                    related_information: Vec::new(),
+                    raw_data: None,
+                },
+                LspDiagnosticInput {
+                    range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 2)),
+                    severity: DiagnosticSeverity::Warning,
+                    code: None,
+                    source: Some(CompactString::const_new("rustc")),
+                    message: "unused variable".to_owned(),
+                    related_information: Vec::new(),
+                    raw_data: None,
+                },
+            ],
+        },
+        &measurer,
+    );
+    core.dispatch(
+        InputEvent::Action(Action::ShowBottomPanel(
+            koda_core::layout::BottomDockMode::Problems,
+        )),
+        &measurer,
+    );
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(
+        frame
+            .bottom_dock
+            .as_ref()
+            .and_then(|d| d.list_panel.as_ref())
+            .is_some_and(|lp| lp.rows.len() == 2),
+        "painel PROBLEMS deve exibir os 2 diagnósticos LSP no frame"
+    );
+    let before_problems = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_problems = dhat::HeapStats::get();
+    assert_eq!(
+        after_problems.total_blocks - before_problems.total_blocks,
+        0,
+        "painel inferior PROBLEMS deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_problems.total_bytes - before_problems.total_bytes, 0);
+
+    // 8) Painel inferior `OUTPUT` com mensagens registradas -> 0 alocações/frame.
+    core.set_status_notice("LSP workspace ready");
+    core.set_status_notice("Saved Cargo.toml");
+    core.dispatch(
+        InputEvent::Action(Action::ShowBottomPanel(
+            koda_core::layout::BottomDockMode::Output,
+        )),
+        &measurer,
+    );
+    for _ in 0..3 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    assert!(
+        frame
+            .bottom_dock
+            .as_ref()
+            .and_then(|d| d.list_panel.as_ref())
+            .is_some_and(|lp| !lp.rows.is_empty()),
+        "painel OUTPUT deve exibir linhas de log no frame"
+    );
+    let before_output = dhat::HeapStats::get();
+    for _ in 0..50 {
+        core.build_render_frame_with_syntax_into(
+            (1280.0, 800.0),
+            &measurer,
+            Some(&mut highlighter),
+            &mut frame,
+        );
+    }
+    let after_output = dhat::HeapStats::get();
+    assert_eq!(
+        after_output.total_blocks - before_output.total_blocks,
+        0,
+        "painel inferior OUTPUT deve executar com 0 alocações por frame"
+    );
+    assert_eq!(after_output.total_bytes - before_output.total_bytes, 0);
 }

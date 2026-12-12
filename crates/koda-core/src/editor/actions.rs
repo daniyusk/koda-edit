@@ -58,6 +58,7 @@ enum MoveHorizKind {
 #[derive(Debug)]
 pub(crate) struct SessionMeta {
     theme: Theme,
+    system_dark: bool,
     config: Arc<EditorConfig>,
     config_diagnostics: Vec<ConfigDiagnostic>,
     trust_state: TrustState,
@@ -81,12 +82,15 @@ pub(crate) struct SessionMeta {
     status_notice: Option<CompactString>,
     host_capabilities: HostCapabilities,
     workspace_root: Option<PathBuf>,
+    offer_workspace_trust: bool,
     home_dir: Option<PathBuf>,
     next_dialog_req_id: u64,
     pending_dialog: Option<PendingFileDialog>,
     pending_save_as: HashMap<DocumentId, (u64, PathBuf)>,
     pending_close: Option<PendingCloseQueue>,
     session_state: super::session_state::CoreSessionRuntimeState,
+    nav_history: crate::bottom_panel::NavHistory,
+    output_log: crate::bottom_panel::OutputLog,
 }
 
 impl Default for SessionMeta {
@@ -99,6 +103,7 @@ impl SessionMeta {
     pub(crate) fn new() -> Self {
         Self {
             theme: Theme::dark(),
+            system_dark: true,
             config: Arc::new(EditorConfig::default()),
             config_diagnostics: Vec::new(),
             trust_state: TrustState::Restricted,
@@ -122,12 +127,15 @@ impl SessionMeta {
             status_notice: None,
             host_capabilities: HostCapabilities::default(),
             workspace_root: None,
+            offer_workspace_trust: false,
             home_dir: detect_home_dir(),
             next_dialog_req_id: 0,
             pending_dialog: None,
             pending_save_as: HashMap::new(),
             pending_close: None,
             session_state: super::session_state::CoreSessionRuntimeState::default(),
+            nav_history: crate::bottom_panel::NavHistory::default(),
+            output_log: crate::bottom_panel::OutputLog::default(),
         }
     }
 
@@ -163,13 +171,27 @@ impl SessionMeta {
             cfg.session.enabled = false;
             cfg.recovery.mode = crate::config::RecoveryMode::Off;
         }
-        self.theme = match config.theme {
-            ThemePreset::Dark => Theme::dark(),
-            ThemePreset::Light => Theme::light(),
-        };
+        self.theme = Theme::for_preset(config.theme, self.system_dark);
         self.inline_blame_enabled = config.git_inline_blame;
         self.config = config;
         self.config_diagnostics.clear();
+    }
+
+    #[inline]
+    pub(crate) const fn system_dark(&self) -> bool {
+        self.system_dark
+    }
+
+    pub(crate) fn set_system_dark(&mut self, is_dark: bool) -> bool {
+        if self.system_dark == is_dark {
+            return false;
+        }
+        self.system_dark = is_dark;
+        if self.config.theme == ThemePreset::System {
+            self.theme = Theme::for_preset(ThemePreset::System, is_dark);
+            return true;
+        }
+        false
     }
 
     #[inline]
@@ -241,7 +263,29 @@ impl SessionMeta {
 
     #[inline]
     pub(crate) fn set_status_notice(&mut self, msg: impl Into<CompactString>) {
-        self.status_notice = Some(msg.into());
+        let s = msg.into();
+        self.output_log.push(s.as_str());
+        self.status_notice = Some(s);
+    }
+
+    #[inline]
+    pub(crate) const fn nav_history(&self) -> &crate::bottom_panel::NavHistory {
+        &self.nav_history
+    }
+
+    #[inline]
+    pub(crate) fn nav_history_mut(&mut self) -> &mut crate::bottom_panel::NavHistory {
+        &mut self.nav_history
+    }
+
+    #[inline]
+    pub(crate) const fn output_log(&self) -> &crate::bottom_panel::OutputLog {
+        &self.output_log
+    }
+
+    #[inline]
+    pub(crate) fn output_log_mut(&mut self) -> &mut crate::bottom_panel::OutputLog {
+        &mut self.output_log
     }
 
     #[inline]
@@ -325,7 +369,20 @@ impl SessionMeta {
 
     #[inline]
     pub(crate) fn set_workspace_root(&mut self, root: Option<PathBuf>) {
+        if root.as_deref().is_some_and(|next| {
+            self.workspace_root
+                .as_deref()
+                .is_none_or(|current| !crate::workspace::paths_match(current, next))
+        }) {
+            self.offer_workspace_trust = true;
+        } else if root.is_none() {
+            self.offer_workspace_trust = false;
+        }
         self.workspace_root = root;
+    }
+
+    pub(crate) fn take_workspace_trust_offer(&mut self) -> bool {
+        std::mem::take(&mut self.offer_workspace_trust)
     }
 
     #[inline]
@@ -457,16 +514,10 @@ impl SessionMeta {
 
     pub(crate) fn select_theme(&mut self, id: &str) -> bool {
         let lower = id.trim().to_ascii_lowercase();
-        if lower == "dark" {
-            self.theme = Theme::dark();
-            self.active_theme_name = Some(CompactString::const_new("dark"));
-            self.config_mut().theme = ThemePreset::Dark;
-            return true;
-        }
-        if lower == "light" {
-            self.theme = Theme::light();
-            self.active_theme_name = Some(CompactString::const_new("light"));
-            self.config_mut().theme = ThemePreset::Light;
+        if let Some(preset) = ThemePreset::from_config_str(&lower) {
+            self.theme = Theme::for_preset(preset, self.system_dark);
+            self.active_theme_name = Some(CompactString::const_new(preset.as_str()));
+            self.config_mut().theme = preset;
             return true;
         }
         if let Some(&theme) = self.custom_themes.get(lower.as_str()) {
@@ -893,11 +944,12 @@ impl EditorCore {
             Action::OpenQuickOpen => self.open_picker(PickerKind::QuickOpen, effects),
             Action::CloseOverlay => self.close_active_overlay(effects),
             Action::ToggleWordWrap => {
-                let mut next = (*self.session.config()).clone();
-                next.word_wrap = !next.word_wrap;
-                let arc = Arc::new(next);
-                self.apply_config(Arc::clone(&arc));
-                effects.push(HostEffect::ConfigApplied(arc).into());
+                let next = !self.session.config().word_wrap;
+                self.mutate_config_and_notify(|c| c.word_wrap = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::WordWrap(next))
+                        .into(),
+                );
             }
             Action::SetTheme(preset) => {
                 let mut next = (*self.session.config()).clone();
@@ -906,14 +958,151 @@ impl EditorCore {
                 self.session.active_theme_name = Some(CompactString::const_new(preset.as_str()));
                 self.apply_config(Arc::clone(&arc));
                 effects.push(HostEffect::ConfigApplied(arc).into());
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::Theme(preset))
+                        .into(),
+                );
+            }
+            Action::ToggleTheme => {
+                let next_preset = match self.session.config().theme {
+                    ThemePreset::System => ThemePreset::Light,
+                    ThemePreset::Light => ThemePreset::Dark,
+                    _ => ThemePreset::System,
+                };
+                self.execute_action(Action::SetTheme(next_preset), measurer, effects);
+            }
+            Action::OpenThemePicker => self.open_picker(PickerKind::Theme, effects),
+            Action::OpenSettingsPicker => self.open_or_focus_settings_tab(),
+            Action::FontSizeIncrease => {
+                let next_font = (self.session.config().font_size_px + 1.0).clamp(8.0, 48.0);
+                self.mutate_config_and_notify(
+                    |c| {
+                        c.font_size_px = next_font;
+                        c.line_height_px = (next_font * 1.43).round().max(next_font + 2.0);
+                    },
+                    effects,
+                );
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FontSizePx(
+                        next_font,
+                    ))
+                    .into(),
+                );
+            }
+            Action::FontSizeDecrease => {
+                let next_font = (self.session.config().font_size_px - 1.0).clamp(8.0, 48.0);
+                self.mutate_config_and_notify(
+                    |c| {
+                        c.font_size_px = next_font;
+                        c.line_height_px = (next_font * 1.43).round().max(next_font + 2.0);
+                    },
+                    effects,
+                );
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FontSizePx(
+                        next_font,
+                    ))
+                    .into(),
+                );
+            }
+            Action::FontSizeReset => {
+                self.mutate_config_and_notify(
+                    |c| {
+                        c.font_size_px = 14.0;
+                        c.line_height_px = 20.0;
+                    },
+                    effects,
+                );
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FontSizePx(14.0))
+                        .into(),
+                );
+            }
+            Action::CycleTabSize => {
+                let next_tab = match self.session.config().tab_size {
+                    2 => 4,
+                    4 => 8,
+                    _ => 2,
+                };
+                self.mutate_config_and_notify(|c| c.tab_size = next_tab, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::TabSize(
+                        next_tab,
+                    ))
+                    .into(),
+                );
+            }
+            Action::ToggleFormatOnSave => {
+                let next = !self.session.config().format_on_save;
+                self.mutate_config_and_notify(|c| c.format_on_save = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FormatOnSave(
+                        next,
+                    ))
+                    .into(),
+                );
+            }
+            Action::ToggleCursorBlink => {
+                let next = !self.session.config().cursor_blink;
+                self.mutate_config_and_notify(|c| c.cursor_blink = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::CursorBlink(
+                        next,
+                    ))
+                    .into(),
+                );
+            }
+            Action::ToggleSmoothScroll => {
+                let next = !self.session.config().smooth_scroll;
+                self.mutate_config_and_notify(|c| c.smooth_scroll = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::SmoothScroll(
+                        next,
+                    ))
+                    .into(),
+                );
+            }
+            Action::ToggleStatusBar => {
+                let next_vis = !(self.session.config().status_bar_visible
+                    && self.session.config().status_bar_height_px > 0.0);
+                self.mutate_config_and_notify(
+                    |c| {
+                        c.status_bar_visible = next_vis;
+                        c.status_bar_height_px = if next_vis {
+                            24.0 * c.ui_scale_factor.max(1.0)
+                        } else {
+                            0.0
+                        };
+                    },
+                    effects,
+                );
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(
+                        crate::ConfigSettingPatch::StatusBarVisible(next_vis),
+                    )
+                    .into(),
+                );
             }
             Action::SetNamedTheme(name) => {
-                if !self.session.select_theme(&name) {
+                if let Some(preset) = ThemePreset::from_config_str(&name) {
+                    self.execute_action(Action::SetTheme(preset), measurer, effects);
+                } else if !self.session.select_theme(&name) {
                     self.session
                         .set_status_notice(CompactString::new(format!("Theme '{name}' not found")));
                 }
             }
             Action::OpenConfig => effects.push(HostEffect::OpenConfigFile.into()),
+            Action::OpenGoToLine => self.open_picker(PickerKind::GoToLine, effects),
+            Action::NavigateBack => self.navigate_history(true, measurer, effects),
+            Action::NavigateForward => self.navigate_history(false, measurer, effects),
+            Action::ManageWorkspaceTrust => self.open_workspace_trust_prompt(),
+            Action::ShowBottomPanel(mode) => {
+                self.show_bottom_panel_mode(mode, measurer, effects);
+            }
+            Action::ToggleBottomPanel => self.toggle_bottom_panel(measurer, effects),
+            Action::CloseBottomPanel => self.close_bottom_panel(effects),
+            Action::ToggleBottomMaximize => self.toggle_bottom_maximize(measurer),
+            Action::ClearOutput => self.clear_output_log(),
             Action::TrustWorkspace => effects.push(RuntimeEffect::TrustWorkspace.into()),
             Action::UntrustWorkspace => effects.push(RuntimeEffect::UntrustWorkspace.into()),
             Action::FormatDocument => self.trigger_format_active(false, false, effects),
@@ -992,9 +1181,16 @@ impl EditorCore {
             Action::SidebarPromptDeletePermanent => self.open_sidebar_delete_prompt(true),
             Action::SidebarToggleAutoFoldDirs => {
                 let next = !self.dock.file_tree().auto_fold_dirs();
-                self.dock.file_tree_mut().set_auto_fold_dirs(next);
+                self.mutate_config_and_notify(|c| c.auto_fold_dirs = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::AutoFoldDirs(
+                        next,
+                    ))
+                    .into(),
+                );
             }
             Action::ToggleTerminal => self.toggle_terminal(measurer, effects),
+            Action::NewTerminalTab => self.new_terminal_tab(measurer, effects),
             Action::TerminalInSplit => self.open_terminal_in_split(measurer, effects),
             Action::TerminalCopyMode => {
                 if let Some(tid) = self.active_focused_term_id() {
@@ -1268,6 +1464,20 @@ impl EditorCore {
         } else if self.input.focus() == FocusTarget::Scm {
             if self.scm_has_focus() && self.dock.scm().input_focused {
                 self.dock.scm_mut().commit_input.insert_str(text);
+            }
+        } else if self.input.focus() == FocusTarget::BottomPanel {
+            if self.dock.bottom_panel().filter_focused {
+                self.dock.bottom_panel_mut().filter.insert_str(text);
+                self.dock.bottom_panel_mut().selected_row = 0;
+                self.dock.bottom_panel_mut().scroll_row = 0;
+            }
+        } else if self.input.focus() == FocusTarget::Settings {
+            if self.dock.settings_page().filter_focused
+                && self.dock.settings_page_mut().filter.insert_str(text)
+            {
+                let st = self.dock.settings_page_mut();
+                st.scroll_y = 0.0;
+                st.focused_control = None;
             }
         } else if let FocusTarget::Terminal(term_id) = self.input.focus() {
             self.handle_paste_in_terminal(term_id, text, effects);
@@ -2285,7 +2495,8 @@ impl EditorCore {
                     FocusTarget::Terminal(tid)
                 }
             }
-            _ => FocusTarget::Editor,
+            Some(PaneItem::Settings) => FocusTarget::Settings,
+            Some(PaneItem::Editor(_)) | None => FocusTarget::Editor,
         };
         self.input.set_focus(next);
     }
@@ -2600,8 +2811,13 @@ impl EditorCore {
 
     fn toggle_inline_blame(&mut self, effects: &mut Vec<CoreEffect>) {
         let next = !self.session.inline_blame_enabled();
+        self.mutate_config_and_notify(|c| c.git_inline_blame = next, effects);
         self.session.set_inline_blame_enabled(next);
         self.session.clear_last_blame_cursor();
+        effects.push(
+            RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::GitInlineBlame(next))
+                .into(),
+        );
         if next {
             if !self.session.trust_state().is_trusted() {
                 self.session.set_status_notice(CompactString::const_new(
@@ -2983,6 +3199,7 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "view.command_palette" => Action::OpenCommandPalette,
         "view.explorer" => Action::ShowExplorer,
         "git.show_panel" => Action::Scm(crate::scm_panel::ScmCommand::ShowPanel),
+        "git.show_changes" => Action::Scm(crate::scm_panel::ScmCommand::ShowChanges),
         "git.refresh" => Action::Scm(crate::scm_panel::ScmCommand::Refresh),
         "git.stage_all" => Action::Scm(crate::scm_panel::ScmCommand::StageAll),
         "git.unstage_all" => Action::Scm(crate::scm_panel::ScmCommand::UnstageAll),
@@ -3026,8 +3243,19 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "view.focus_next_pane" => Action::FocusNextPane,
         "view.focus_prev_pane" => Action::FocusPrevPane,
         "view.toggle_word_wrap" => Action::ToggleWordWrap,
+        "theme.system" => Action::SetTheme(ThemePreset::System),
         "theme.dark" => Action::SetTheme(ThemePreset::Dark),
         "theme.light" => Action::SetTheme(ThemePreset::Light),
+        "theme.select" => Action::OpenThemePicker,
+        "settings.open" => Action::OpenSettingsPicker,
+        "editor.font_size.increase" => Action::FontSizeIncrease,
+        "editor.font_size.decrease" => Action::FontSizeDecrease,
+        "editor.font_size.reset" => Action::FontSizeReset,
+        "editor.cycle_tab_size" => Action::CycleTabSize,
+        "editor.toggle_format_on_save" => Action::ToggleFormatOnSave,
+        "editor.toggle_cursor_blink" => Action::ToggleCursorBlink,
+        "editor.toggle_smooth_scroll" => Action::ToggleSmoothScroll,
+        "view.toggle_status_bar" => Action::ToggleStatusBar,
         "lsp.hover" => Action::LspHover,
         "lsp.completion" => Action::LspCompletion,
         "lsp.signature_help" => Action::LspSignatureHelp,
@@ -3062,11 +3290,26 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "explorer.delete_permanent" => Action::SidebarPromptDeletePermanent,
         "explorer.toggle_auto_fold_dirs" => Action::SidebarToggleAutoFoldDirs,
         "terminal.toggle" => Action::ToggleTerminal,
+        "terminal.new_tab" => Action::NewTerminalTab,
         "terminal.in_split" => Action::TerminalInSplit,
         "terminal.copy_mode" => Action::TerminalCopyMode,
         "terminal.prev_prompt" => Action::PrevPrompt,
         "terminal.next_prompt" => Action::NextPrompt,
         "terminal.copy_last_command_output" => Action::CopyLastCommandOutput,
+        "nav.back" => Action::NavigateBack,
+        "nav.forward" => Action::NavigateForward,
+        "editor.goto_line" => Action::OpenGoToLine,
+        "selection.collapse" => Action::CollapseCursors,
+        "selection.add_cursor_above" => Action::AddCursorAbove,
+        "selection.add_cursor_below" => Action::AddCursorBelow,
+        "theme.toggle" => Action::ToggleTheme,
+        "workspace.manage_trust" => Action::ManageWorkspaceTrust,
+        "panel.problems" => Action::ShowBottomPanel(crate::layout::BottomDockMode::Problems),
+        "panel.output" => Action::ShowBottomPanel(crate::layout::BottomDockMode::Output),
+        "panel.toggle" => Action::ToggleBottomPanel,
+        "panel.close" => Action::CloseBottomPanel,
+        "panel.toggle_maximize" => Action::ToggleBottomMaximize,
+        "panel.clear_output" => Action::ClearOutput,
         other => {
             if let Some(theme_id) = other.strip_prefix("theme.")
                 && !theme_id.is_empty()

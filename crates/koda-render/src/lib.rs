@@ -22,6 +22,7 @@ pub mod scene;
 mod scm_rows_scene;
 pub mod scm_scene;
 pub mod search_scene;
+pub mod settings_scene;
 pub mod term_scene;
 pub mod text;
 pub mod welcome_scene;

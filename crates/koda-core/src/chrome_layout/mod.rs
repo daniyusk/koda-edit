@@ -7,11 +7,13 @@
 //! - `koda-render` (`SceneBuilder` em 2 draw calls GPU),
 //! - `koda-tui` (`FrameProjector` em `CellGrid` 24 B).
 
+pub mod bottom_panel;
 pub mod menu;
 pub mod metrics;
 pub mod overlays;
 mod scm_panel;
 pub mod search_panel;
+pub mod settings;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tabs;
@@ -19,6 +21,10 @@ pub mod tooltip;
 pub mod top_bar;
 pub mod welcome;
 
+pub use bottom_panel::{
+    BOTTOM_PANEL_ACTION_COUNT, BOTTOM_PANEL_MODE_TAB_COUNT, BottomPanelHeaderGeometry,
+    compute_bottom_panel_body, compute_bottom_panel_header,
+};
 pub use menu::{MenuGeometry, compute_menu_geometry};
 pub use metrics::{
     CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX, OVERLAY_CORNER_RADIUS_PX,
@@ -37,6 +43,10 @@ pub use scm_panel::{
 pub use search_panel::{
     SearchRowGeometry, WorkspaceSearchChromeGeometry, compute_search_row_geometry,
     compute_workspace_search_chrome,
+};
+pub use settings::{
+    SettingsPageGeometry, ThemeGridMetrics, compute_settings_page_geometry,
+    compute_settings_scrollbar_rects, compute_theme_grid_metrics,
 };
 pub use sidebar::{
     EXPLORER_HEADER_ACTION_COUNT, SIDEBAR_MODE_TAB_COUNT, SidebarChromeGeometry,
@@ -59,7 +69,11 @@ pub use tabs::{
     top_bar_rect,
 };
 pub use tooltip::compute_tooltip_bounds;
-pub use top_bar::{TOP_BAR_BUTTON_COUNT, TopBarLayout, compute_top_bar_layout};
+pub use top_bar::{
+    RAIL_FOOTER_BUTTON_COUNT, RAIL_TOP_BUTTON_COUNT, RailLayout, TOP_BAR_BUTTON_COUNT,
+    TOP_BAR_NAV_COUNT, TopBarLayout, compute_rail_layout, compute_top_bar_layout,
+    desktop_rail_width,
+};
 pub use welcome::{
     MAX_WELCOME_RECENTS, WELCOME_ACTION_COUNT, WelcomeLayout, compute_welcome_layout,
 };

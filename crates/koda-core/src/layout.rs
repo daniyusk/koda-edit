@@ -54,10 +54,14 @@ pub enum SidebarMode {
 /// Modo de conteúdo ativo exibido no painel inferior (`BottomDock`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BottomDockMode {
-    /// Abas de terminal integrado.
+    /// Lista de diagnósticos LSP e de configuração (`PROBLEMS`).
+    Problems,
+    /// Log de mensagens e eventos da sessão (`OUTPUT`).
+    Output,
+    /// Abas de terminal integrado (`TERMINAL`).
     #[default]
     Terminal,
-    /// Painel de busca e substituição global no workspace.
+    /// Painel de busca e substituição global no workspace (`SEARCH`).
     Search,
 }
 
@@ -191,6 +195,28 @@ impl SidebarDock {
         let logical = (pointer_x - bounds_x) / sf;
         self.set_width_logical(logical)
     }
+
+    /// Como [`Self::resize_from_pointer_x`], mas também limita a largura armazenada ao
+    /// máximo efetivo disponível dentro de `bounds` (reservando `MIN_BSP_WIDTH_LOGICAL_PX`),
+    /// evitando zona morta ou salto latente ao redimensionar janelas pequenas.
+    #[inline]
+    pub fn resize_from_pointer_x_in_bounds(
+        &mut self,
+        pointer_x: f32,
+        bounds: Rect,
+        scale_factor: f32,
+    ) -> f32 {
+        let sf = sanitize_scale(scale_factor);
+        let divider_w = (SIDEBAR_DIVIDER_PX * sf).round().max(1.0);
+        let min_bsp_w = if self.min_width_px < 100.0 {
+            20.0
+        } else {
+            (MIN_BSP_WIDTH_LOGICAL_PX * sf).round()
+        };
+        let max_allowed_logical = ((bounds.width - divider_w - min_bsp_w).max(0.0)) / sf;
+        let logical = ((pointer_x - bounds.x) / sf).min(max_allowed_logical.max(self.min_width_px));
+        self.set_width_logical(logical)
+    }
 }
 
 /// Estado geométrico ortogonal do painel inferior (`BottomDock`).
@@ -202,6 +228,7 @@ pub struct BottomDock {
     pub mode: BottomDockMode,
     /// Altura atual em pixels lógicos (ou linhas em modo célula TUI).
     pub height_logical_px: f32,
+    pub(crate) height_initialized: bool,
     /// Altura mínima permitida.
     pub min_height_px: f32,
     /// Altura máxima permitida.
@@ -222,6 +249,20 @@ impl Default for BottomDock {
 }
 
 impl BottomDock {
+    /// Reordena uma aba sem recriar a sessão de terminal.
+    pub(crate) fn reorder_tab(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return false;
+        }
+        let active = self.active_term_id();
+        let terminal = self.tabs.remove(from);
+        self.tabs.insert(to, terminal);
+        if let Some(index) = self.tabs.iter().position(|&id| Some(id) == active) {
+            self.active_tab = index;
+        }
+        true
+    }
+
     /// Cria um [`BottomDock`] com limites canônicos e altura padrão `240.0 px` lógicos.
     #[must_use]
     pub const fn new(visible: bool) -> Self {
@@ -229,6 +270,7 @@ impl BottomDock {
             visible,
             mode: BottomDockMode::Terminal,
             height_logical_px: BOTTOM_DOCK_DEFAULT_HEIGHT_PX,
+            height_initialized: false,
             min_height_px: BOTTOM_DOCK_MIN_HEIGHT_PX,
             max_height_px: BOTTOM_DOCK_MAX_HEIGHT_PX,
             tabs: Vec::new(),
@@ -267,6 +309,7 @@ impl BottomDock {
     #[inline]
     pub fn set_height_logical(&mut self, height_logical_px: f32) -> f32 {
         if height_logical_px.is_finite() {
+            self.height_initialized = true;
             self.height_logical_px =
                 height_logical_px.clamp(self.min_height_px, self.max_height_px);
         }
@@ -294,7 +337,7 @@ impl BottomDock {
     ) -> (Option<Rect>, Option<Rect>, Rect) {
         let has_content = match self.mode {
             BottomDockMode::Terminal => !self.tabs.is_empty(),
-            BottomDockMode::Search => true,
+            BottomDockMode::Problems | BottomDockMode::Output | BottomDockMode::Search => true,
         };
         if !self.visible || !has_content || bounds.is_empty() {
             return (None, None, bounds);
@@ -334,6 +377,33 @@ impl BottomDock {
     ) -> f32 {
         let sf = sanitize_scale(scale_factor);
         let logical = (bounds_bottom - pointer_y) / sf;
+        self.set_height_logical(logical)
+    }
+
+    /// Como [`Self::resize_from_pointer_y`], mas também limita a altura armazenada ao
+    /// espaço efetivo disponível em `bounds` (reservando `MIN_BSP_HEIGHT_LOGICAL_PX`).
+    #[inline]
+    pub fn resize_from_pointer_y_in_bounds(
+        &mut self,
+        pointer_y: f32,
+        bounds: Rect,
+        scale_factor: f32,
+    ) -> f32 {
+        let sf = sanitize_scale(scale_factor);
+        let is_cell = self.min_height_px < 20.0;
+        let divider_h = if is_cell {
+            1.0
+        } else {
+            (BOTTOM_DOCK_DIVIDER_PX * sf).round().max(1.0)
+        };
+        let min_top_h = if is_cell {
+            4.0
+        } else {
+            (MIN_BSP_HEIGHT_LOGICAL_PX * sf).round()
+        };
+        let max_allowed_logical = ((bounds.height - divider_h - min_top_h).max(0.0)) / sf;
+        let logical =
+            ((bounds.bottom() - pointer_y) / sf).min(max_allowed_logical.max(self.min_height_px));
         self.set_height_logical(logical)
     }
 }

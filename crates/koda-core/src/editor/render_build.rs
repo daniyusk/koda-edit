@@ -17,8 +17,7 @@ use crate::chrome_layout::{
     compute_conflict_banner_geometry, compute_find_overlay_geometry, compute_pane_sub_rects,
     compute_picker_overlay_geometry, compute_rename_bounds, compute_sidebar_chrome,
     compute_sidebar_header_slots, compute_sidebar_row_geometry, compute_tab_slot,
-    split_bottom_dock_rects, split_pane_conflict_banner_rect, split_pane_tab_bar_rect,
-    split_workspace_and_status_rects,
+    split_pane_conflict_banner_rect, split_pane_tab_bar_rect, split_workspace_and_status_rects,
 };
 use crate::completion::MAX_COMPLETION_VISIBLE_ROWS;
 use crate::file_icon::FileIconKind;
@@ -28,17 +27,17 @@ use crate::git::{
 };
 use crate::hit_test::{DragState, HitSpan, HitTarget, OverlayButtonId};
 use crate::keymap::FocusTarget;
-use crate::layout::{BottomDockMode, SidebarMode, resolve_layout_parts_into};
+use crate::layout::{SidebarMode, resolve_layout_parts_into};
 use crate::lsp::{DiagnosticCounts, DiagnosticSeverity, LspSyncStatus};
 use crate::overlay::{ActiveOverlay, FileOpKind, FindField, MiniInput, PickerState};
 use crate::render_frame::{
-    BottomDockFrame, CompletionItemVisual, CompletionOverlayFrame, CursorVisual,
-    DiagnosticUndercurlRect, FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind,
-    GitGutterMarkerVisual, HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame,
-    PickerItemVisual, Rect, RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual,
-    SearchHighlightRect, SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame,
-    StatusBarFrame, TabBarFrame, TabItemVisual, TermPaneRenderFrame,
+    CompletionItemVisual, CompletionOverlayFrame, CursorVisual, DiagnosticUndercurlRect,
+    FileOpPromptFrame, FindReplaceOverlayFrame, GitGutterMarkerKind, GitGutterMarkerVisual,
+    HoverCardFrame, HoverLineVisual, ImePreeditVisual, InlineBlameVisual, MiniInputVisual,
+    OverlayButtonVisual, OverlayFrame, PaneConflictBannerFrame, PaneRenderFrame, PickerItemVisual,
+    Rect, RenameOverlayFrame, RenderFrame, RenderSpan, ScrollbarVisual, SearchHighlightRect,
+    SelectionRect, SidebarFrame, SidebarRowVisual, SignatureHelpCardFrame, StatusBarFrame,
+    TabBarFrame, TabItemVisual, TermPaneRenderFrame,
 };
 use crate::syntax::{HighlightSpan, SyntaxHighlighter};
 use crate::terminal::{TerminalCursorShape, TerminalHoverLink};
@@ -102,8 +101,12 @@ impl EditorCore {
         let width = viewport_px.0.max(0.0);
         let height = viewport_px.1.max(0.0);
         let metrics = self.chrome_metrics(measurer);
+        let rail_width = crate::chrome_layout::desktop_rail_width(&metrics, width, height);
         self.input.set_viewport_px((width, height));
         self.input.hit_layout_mut().clear();
+        self.input
+            .hit_layout_mut()
+            .set_desktop_divider_slop((!metrics.cell_mode).then_some(metrics.effective_scale));
         let recycled_status = out.status_bar.take();
         self.scratch.recycle_render_frame(out);
         out.chrome = metrics;
@@ -115,7 +118,8 @@ impl EditorCore {
             .root_node()
             .and_then(|id| self.workspace.bsp_node(id).copied());
         let pane_divider_px = metrics.pane_divider;
-        let ui_scale_factor = metrics.scale_factor;
+        let ui_scale_factor = metrics.effective_scale;
+        let has_desktop_rail = rail_width > 0.0;
         let sidebar_dock = self.dock.sidebar_dock();
         let (
             sidebar_rect,
@@ -140,7 +144,14 @@ impl EditorCore {
 
         out.sidebar = if let (Some(sb_rect), Some(div_rect)) = (sidebar_rect, sidebar_divider_rect)
         {
-            Some(self.build_sidebar_frame(&metrics, sb_rect, div_rect, workspace_rect, measurer))
+            Some(self.build_sidebar_frame(
+                &metrics,
+                sb_rect,
+                div_rect,
+                workspace_rect,
+                has_desktop_rail,
+                measurer,
+            ))
         } else {
             self.input.hit_layout_mut().set_sidebar_bounds(None);
             None
@@ -162,6 +173,9 @@ impl EditorCore {
         let mut active_cursor_point: Option<Point> = None;
         let pane_count = self.scratch.pane_layouts_len();
 
+        let show_welcome = crate::chrome_layout::top_bar_rect(&metrics, width, height).is_some()
+            && self.welcome_visible();
+
         for idx in 0..pane_count {
             let layout = self.scratch.pane_layout_at(idx);
             let is_focused = active_pane == Some(layout.pane_id)
@@ -169,7 +183,11 @@ impl EditorCore {
                     focus,
                     FocusTarget::Sidebar | FocusTarget::WorkspaceSearch | FocusTarget::Overlay
                 );
-            let (tab_bar_opt, content_rect) = split_pane_tab_bar_rect(&metrics, layout.rect);
+            let (tab_bar_opt, content_rect) = if show_welcome {
+                (None, layout.rect)
+            } else {
+                split_pane_tab_bar_rect(&metrics, layout.rect)
+            };
             if let Some(tb_rect) = tab_bar_opt
                 && let Some(tab_bar) = self.build_tab_bar_frame(
                     &metrics,
@@ -184,7 +202,29 @@ impl EditorCore {
 
             match layout.item {
                 PaneItem::Editor(view_id) => {
-                    if let Some((pane_frame, primary_pt)) = self.build_pane_frame(
+                    if show_welcome {
+                        if let Some(view) = self.workspace.view(view_id) {
+                            let doc_id = view.doc_id();
+                            let theme = self.session.theme();
+                            let mut pane_frame =
+                                self.scratch
+                                    .take_pane_frame(layout.pane_id, view_id, doc_id);
+                            pane_frame.is_focused = is_focused;
+                            pane_frame.bounds = layout.rect;
+                            pane_frame.gutter_rect = Rect::ZERO;
+                            pane_frame.text_rect = layout.rect;
+                            pane_frame.background = theme.bg_or_fg(ThemeRole::EditorBg);
+                            pane_frame.gutter_bg = theme.bg_or_fg(ThemeRole::GutterBg);
+                            pane_frame.gutter_fg = theme.style(ThemeRole::GutterFg).fg;
+                            pane_frame.gutter_active_fg = theme.style(ThemeRole::GutterActiveFg).fg;
+                            pane_frame.active_line_bg = theme.bg_or_fg(ThemeRole::ActiveLineBg);
+                            pane_frame.total_logical_lines = 1;
+                            if active_view_id == Some(view_id) {
+                                active_cursor_point = Some(Point::ZERO);
+                            }
+                            out.panes.push(pane_frame);
+                        }
+                    } else if let Some((pane_frame, primary_pt)) = self.build_pane_frame(
                         &metrics,
                         layout,
                         content_rect,
@@ -211,6 +251,16 @@ impl EditorCore {
                         term_focus,
                     ));
                 }
+                PaneItem::Settings => {
+                    let page = self.build_settings_page_frame(
+                        &metrics,
+                        layout.pane_id,
+                        content_rect,
+                        is_focused,
+                        measurer,
+                    );
+                    out.settings_pages.push(page);
+                }
             }
         }
 
@@ -227,7 +277,13 @@ impl EditorCore {
                 (workspace_rect.right() - right_x).max(0.0),
                 workspace_rect.height,
             );
-            self.build_bottom_dock_frame(&metrics, bd_rect, bd_div_rect, area_bounds, measurer)
+            self.build_bottom_dock_unified_frame(
+                &metrics,
+                bd_rect,
+                bd_div_rect,
+                area_bounds,
+                measurer,
+            )
         } else {
             self.input.hit_layout_mut().set_bottom_dock_bounds(None);
             None
@@ -235,8 +291,14 @@ impl EditorCore {
 
         out.status_bar = status_rect
             .map(|rect| self.build_status_bar(rect, active_cursor_point, recycled_status));
-        out.top_bar = crate::chrome_layout::top_bar_rect(&metrics, width, height)
-            .map(|rect| self.build_top_bar_frame(&metrics, rect, measurer));
+        out.top_bar = crate::chrome_layout::top_bar_rect(&metrics, width, height).map(|rect| {
+            self.build_top_bar_frame(
+                &metrics,
+                rect,
+                Rect::new(0.0, workspace_rect.y, rail_width, workspace_rect.height),
+                measurer,
+            )
+        });
         if out.top_bar.is_some()
             && self.welcome_visible()
             && let Some(area) = out.panes.first().map(|p| p.bounds)
@@ -759,7 +821,11 @@ impl EditorCore {
             .diagnostic_undercurls
             .sort_unstable_by_key(|c| c.severity.draw_order());
 
-        let scrollbar_v = scrollbar_track.map(|track| {
+        let visible_h = f64::from(text_rect.height);
+        let content_overflows = !snapshot_buf.is_fully_indexed()
+            || f64::from(total_display_lines) * f64::from(lh) > visible_h + 1.0
+            || is_dragging_scrollbar;
+        let scrollbar_v = scrollbar_track.filter(|_| content_overflows).map(|track| {
             let byte_proportional = !snapshot_buf.is_fully_indexed();
             let (ratio, thumb_frac) = if byte_proportional {
                 let top_byte = hit_pane.rows.first().map_or(0, |r| r.byte_range.start.0);
@@ -1334,6 +1400,7 @@ impl EditorCore {
         sidebar_rect: Rect,
         divider_rect: Rect,
         workspace_bounds: Rect,
+        has_desktop_rail: bool,
         measurer: &dyn TextMeasurer,
     ) -> SidebarFrame {
         let mode = self.dock.sidebar_dock().mode;
@@ -1343,6 +1410,7 @@ impl EditorCore {
                 sidebar_rect,
                 divider_rect,
                 workspace_bounds,
+                has_desktop_rail,
                 measurer,
             );
         }
@@ -1353,8 +1421,13 @@ impl EditorCore {
             self.input
                 .hit_layout_mut()
                 .push_sidebar_divider(divider_rect, workspace_bounds);
-            let search_panel =
-                self.build_workspace_search_panel_frame(metrics, sidebar_rect, false, measurer);
+            let search_panel = self.build_workspace_search_panel_frame(
+                metrics,
+                sidebar_rect,
+                false,
+                has_desktop_rail,
+                measurer,
+            );
             let theme = self.session.theme();
             let mut sb = self.scratch.take_sidebar_frame();
             sb.mode = SidebarMode::Search;
@@ -1369,6 +1442,23 @@ impl EditorCore {
             .brand_rect;
             sb.title_rect = Rect::ZERO;
             sb.header_title.clear();
+            if has_desktop_rail {
+                let header = search_panel.header_rect;
+                let x = header.x + metrics.sidebar_pad_x;
+                let right = search_panel
+                    .buttons
+                    .iter()
+                    .filter(|b| b.rect.y < header.bottom())
+                    .fold(header.right(), |edge, b| edge.min(b.rect.x));
+                sb.title_rect = Rect::new(
+                    x,
+                    header.y,
+                    (right - x - metrics.sidebar_pad_x).max(0.0),
+                    header.height,
+                );
+                sb.brand_rect = Rect::ZERO;
+                sb.header_title.push_str("SEARCH");
+            }
             sb.filter_input = None;
             sb.list_rect = search_panel.list_rect;
             sb.divider_rect = divider_rect;
@@ -1404,6 +1494,7 @@ impl EditorCore {
             explorer.tabs_right_limit,
             theme,
             SidebarMode::Explorer,
+            has_desktop_rail,
         );
         for tab in header_tabs.tabs.iter().flatten() {
             hit_layout.push_sidebar(tab.rect, HitTarget::WorkspaceSearchButton(tab.id));
@@ -1990,53 +2081,7 @@ impl EditorCore {
         frame
     }
 
-    pub(crate) fn build_bottom_dock_frame(
-        &mut self,
-        metrics: &ChromeMetrics,
-        dock_rect: Rect,
-        divider_rect: Rect,
-        area_bounds: Rect,
-        measurer: &dyn TextMeasurer,
-    ) -> Option<BottomDockFrame> {
-        let mode = self.dock.bottom_dock().mode;
-        self.input
-            .hit_layout_mut()
-            .push_bottom_dock_divider(divider_rect, area_bounds);
-
-        if mode == BottomDockMode::Search {
-            let search_panel =
-                self.build_workspace_search_panel_frame(metrics, dock_rect, true, measurer);
-            let empty_tb = self
-                .scratch
-                .take_tab_bar(PaneId::from_parts(0, core::num::NonZeroU32::MIN));
-            let mut frame = self.scratch.take_bottom_dock_frame(empty_tb);
-            frame.mode = BottomDockMode::Search;
-            frame.bounds = dock_rect;
-            frame.divider_rect = divider_rect;
-            frame.search_panel = Some(search_panel);
-            return Some(frame);
-        }
-
-        let active_tid = self.dock.bottom_dock().active_term_id()?;
-        let (tab_rect, term_rect) = split_bottom_dock_rects(metrics, dock_rect);
-
-        let is_focused = matches!(
-            self.input.focus(),
-            FocusTarget::Terminal(t) | FocusTarget::TerminalCopyMode(t) if t == active_tid
-        );
-
-        let tab_bar = self.build_bottom_dock_tab_bar(metrics, tab_rect, is_focused, measurer);
-        let terminal = self.build_term_pane_frame(metrics, active_tid, None, term_rect, is_focused);
-
-        let mut frame = self.scratch.take_bottom_dock_frame(tab_bar);
-        frame.mode = BottomDockMode::Terminal;
-        frame.bounds = dock_rect;
-        frame.divider_rect = divider_rect;
-        frame.terminal = Some(terminal);
-        Some(frame)
-    }
-
-    fn build_bottom_dock_tab_bar(
+    pub(super) fn build_bottom_dock_tab_bar(
         &mut self,
         metrics: &ChromeMetrics,
         rect: Rect,
@@ -2050,6 +2095,7 @@ impl EditorCore {
         let inactive_fg = theme.style(ThemeRole::TabInactiveFg).fg;
         let accent = theme.style(ThemeRole::TabAccent).fg;
         let border = theme.bg_or_fg(ThemeRole::PaneDivider);
+        let hover_bg = theme.bg_or_fg(ThemeRole::SidebarHoverBg);
 
         let hit_layout = self.input.hit_layout_mut();
         if !rect.is_empty() {
@@ -2070,7 +2116,45 @@ impl EditorCore {
             return tab_bar;
         }
 
+        // Mede as abas uma única vez (reciclando `scratch.tab_label_widths`) e garante reveal da ativa.
+        let mut total_w = 0.0f32;
+        let mut active_span = (0.0f32, 0.0f32);
+        {
+            let dock = self.dock.bottom_dock();
+            let terminals = self.dock.terminals();
+            let active_tab = dock.active_tab;
+            let widths = self.scratch.tab_label_widths_mut();
+            widths.clear();
+            for (index, &term_id) in dock.tabs.iter().enumerate() {
+                let title_str = terminals
+                    .get(term_id)
+                    .map(|s| s.snapshot.title.as_str())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("terminal");
+                let label_w = if metrics.cell_mode {
+                    title_str.chars().count() as f32 * metrics.tab_cell_w
+                } else {
+                    measurer.fit_prefix(title_str, 0.0, f32::MAX).1
+                };
+                widths.push(label_w);
+                let w = crate::chrome_layout::tab_width_for(metrics, label_w);
+                if index == active_tab {
+                    active_span = (total_w, total_w + w);
+                }
+                total_w += w;
+            }
+        }
+        let next_scroll = crate::chrome_layout::scroll_to_reveal_tab(
+            self.dock.bottom_dock().tab_scroll_x,
+            rect.width,
+            total_w,
+            active_span.0,
+            active_span.1,
+        );
+        self.dock.bottom_dock_mut().tab_scroll_x = next_scroll;
+
         let dock = self.dock.bottom_dock();
+        let hovered_term_tab = self.dock.bottom_panel().hovered_term_tab;
         let terminals = self.dock.terminals();
         let mut x = rect.x - dock.tab_scroll_x;
         let active_tab = dock.active_tab;
@@ -2080,11 +2164,13 @@ impl EditorCore {
                 .map(|s| s.snapshot.title.as_str())
                 .filter(|t| !t.is_empty())
                 .unwrap_or("terminal");
-            let label_w = if metrics.cell_mode {
-                title_str.chars().count() as f32 * metrics.tab_cell_w
-            } else {
-                measurer.fit_prefix(title_str, 0.0, f32::MAX).1
-            };
+            let label_w = self.scratch.tab_label_width_at(index).unwrap_or_else(|| {
+                if metrics.cell_mode {
+                    title_str.chars().count() as f32 * metrics.tab_cell_w
+                } else {
+                    measurer.fit_prefix(title_str, 0.0, f32::MAX).1
+                }
+            });
             let slot = compute_tab_slot(metrics, rect, x, label_w);
             let is_active = index == active_tab;
 
@@ -2124,17 +2210,29 @@ impl EditorCore {
                     fg: Rgba8::TRANSPARENT,
                 }
             };
+            let is_hovered = hovered_term_tab.is_some_and(|(idx, _)| idx == index);
+            let is_close_hovered = hovered_term_tab == Some((index, true));
             item.index = index;
             item.item = PaneItem::Terminal(term_id);
-            item.is_hovered = false;
-            item.is_close_hovered = false;
+            item.is_hovered = is_hovered;
+            item.is_close_hovered = is_close_hovered;
             item.icon = FileIconKind::Terminal;
             item.rect = slot.tab_rect;
             item.close_rect = slot.close_rect;
             item.is_modified = false;
             item.is_active = is_active;
-            item.bg = if is_active { active_bg } else { bar_bg };
-            item.fg = if is_active { active_fg } else { inactive_fg };
+            item.bg = if is_active {
+                active_bg
+            } else if is_hovered {
+                hover_bg
+            } else {
+                bar_bg
+            };
+            item.fg = if is_active || is_hovered {
+                active_fg
+            } else {
+                inactive_fg
+            };
             tab_bar.tabs.push(item);
             x += slot.tab_rect.width;
         }

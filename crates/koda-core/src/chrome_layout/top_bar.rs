@@ -1,13 +1,90 @@
-//! Geometria pura da barra superior (marca, títulos de menu, Quick Open e botões de
-//! ícone), compartilhada entre construção de frame, hit-testing e renderização.
+//! Geometria pura da barra superior (marca, títulos de menu limpos, setas `←`/`→`,
+//! barra central de busca/projeto e controles de layout à direita), compartilhada
+//! entre construção de frame, hit-testing e renderização.
 
 use crate::menu::MenuId;
 use crate::render_frame::Rect;
 
 use super::ChromeMetrics;
 
-/// Quantidade de botões de ícone à direita da barra superior.
-pub const TOP_BAR_BUTTON_COUNT: usize = 3;
+/// Quantidade de botões de navegação (`←`, `→`) ao lado da barra central.
+pub const TOP_BAR_NAV_COUNT: usize = 2;
+
+/// Quantidade de botões de layout/aparência à direita da barra superior.
+pub const TOP_BAR_BUTTON_COUNT: usize = 4;
+
+/// Quantidade de botões de modo no topo da Activity Bar lateral esquerda.
+pub const RAIL_TOP_BUTTON_COUNT: usize = 4;
+
+/// Quantidade de botões fixados no rodapé da Activity Bar lateral esquerda (`Trust`, `Settings`).
+pub const RAIL_FOOTER_BUTTON_COUNT: usize = 2;
+
+/// Largura da coluna de navegação desktop (Activity Bar) quando há espaço para topo + rodapé.
+#[must_use]
+pub fn desktop_rail_width(metrics: &ChromeMetrics, width: f32, height: f32) -> f32 {
+    let rail = (48.0 * metrics.effective_scale).round();
+    let min_slots = (RAIL_TOP_BUTTON_COUNT + RAIL_FOOTER_BUTTON_COUNT) as f32;
+    if !metrics.cell_mode
+        && metrics.top_bar_h > 0.0
+        && height >= metrics.top_bar_h + metrics.status_bar_height + min_slots * rail * 0.92 + 16.0
+        && width >= rail * 5.0
+    {
+        rail
+    } else {
+        0.0
+    }
+}
+
+/// Geometria pura dos botões da Activity Bar lateral esquerda (`topo` + `rodapé`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RailLayout {
+    /// Botões superiores (`Explorer`, `Search`, `Source Control`, `Problems`).
+    pub top_buttons: [Rect; RAIL_TOP_BUTTON_COUNT],
+    /// Botões inferiores (`Manage Trust`, `Settings`), omitidos quando colidiriam com o topo.
+    pub footer_buttons: [Rect; RAIL_FOOTER_BUTTON_COUNT],
+}
+
+/// Calcula os retângulos dos botões da Activity Bar sem sobreposição em janelas baixas.
+#[must_use]
+pub fn compute_rail_layout(metrics: &ChromeMetrics, rail: Rect) -> RailLayout {
+    if rail.is_empty() {
+        return RailLayout::default();
+    }
+    let sf = metrics.effective_scale.max(1.0);
+    let row_h = (rail.width * 0.92).round().max(1.0);
+    let inset = (4.0 * sf).round();
+    let gap = (4.0 * sf).round();
+    let slot_h = (row_h - gap).max(0.0);
+    let slot_w = (rail.width - 2.0 * inset).max(0.0);
+    if slot_w <= 0.0 || slot_h <= 0.0 {
+        return RailLayout::default();
+    }
+
+    let mut top_buttons = [Rect::ZERO; RAIL_TOP_BUTTON_COUNT];
+    let mut top_bottom = rail.y + inset;
+    for (index, slot) in top_buttons.iter_mut().enumerate() {
+        let y = rail.y + inset + row_h * index as f32;
+        if y + slot_h <= rail.bottom() - inset + 0.5 {
+            *slot = Rect::new(rail.x + inset, y, slot_w, slot_h);
+            top_bottom = y + slot_h;
+        }
+    }
+
+    let mut footer_buttons = [Rect::ZERO; RAIL_FOOTER_BUTTON_COUNT];
+    let min_footer_y = top_bottom + gap;
+    for (index, slot) in footer_buttons.iter_mut().enumerate() {
+        let from_bottom = (RAIL_FOOTER_BUTTON_COUNT - index) as f32;
+        let y = rail.bottom() - inset - row_h * from_bottom;
+        if y >= min_footer_y && y + slot_h <= rail.bottom() + 0.5 {
+            *slot = Rect::new(rail.x + inset, y, slot_w, slot_h);
+        }
+    }
+
+    RailLayout {
+        top_buttons,
+        footer_buttons,
+    }
+}
 
 /// Retângulos resolvidos da barra superior.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -18,9 +95,13 @@ pub struct TopBarLayout {
     pub brand: Rect,
     /// Títulos de menu na ordem de [`MenuId::BAR`].
     pub menus: [Rect; MenuId::BAR.len()],
-    /// Caixa de Quick Open (largura `0.0` quando a janela é estreita demais).
+    /// Mostra rótulos textuais quando a barra comporta os menus; `false` cai para ícones compactos.
+    pub menu_labels: bool,
+    /// Setas de histórico de navegação (`[←, →]`) imediatamente à esquerda de [`Self::quick_open`].
+    pub nav_buttons: [Rect; TOP_BAR_NAV_COUNT],
+    /// Caixa central de busca / título do projeto (`width == 0.0` quando estreita demais).
     pub quick_open: Rect,
-    /// Botões de ícone alinhados à direita (`sidebar`, `split`, `terminal`).
+    /// Botões de layout/tema alinhados à direita (`sidebar`, `panel`, `split`, `theme`).
     pub buttons: [Rect; TOP_BAR_BUTTON_COUNT],
 }
 
@@ -33,54 +114,92 @@ pub fn compute_top_bar_layout(
 ) -> TopBarLayout {
     let pad = metrics.top_bar_pad_x;
     let h = rect.height;
-    let brand_w = metrics.sidebar_brand_w.max(h * 0.75).round();
-    let brand = Rect::new(rect.x + pad, rect.y, brand_w, h);
+    let sf = metrics.effective_scale;
+    let brand_w = (32.0 * sf).max(h * 0.85).round();
+    let brand = Rect::new(rect.x + (pad * 0.5).round(), rect.y, brand_w, h);
 
-    let mut x = brand.right() + pad * 0.5;
-    let mut menus = [Rect::default(); MenuId::BAR.len()];
-    for (slot, w) in menus.iter_mut().zip(menu_label_w) {
-        let item_w = (w + metrics.top_bar_item_pad_x * 2.0).round();
-        let item_h = (h - 8.0 * metrics.effective_scale).max(h * 0.6).round();
-        *slot = Rect::new(x, rect.y + ((h - item_h) * 0.5).round(), item_w, item_h);
-        x += item_w;
-    }
-    let menus_right = x;
-
-    let btn_w = metrics.top_bar_button_w;
-    let btn_h = (h - 8.0 * metrics.effective_scale).max(h * 0.6).round();
-    let mut buttons = [Rect::default(); TOP_BAR_BUTTON_COUNT];
-    let mut bx = rect.right() - pad - btn_w * TOP_BAR_BUTTON_COUNT as f32;
-    let buttons_left = bx;
-    for slot in &mut buttons {
-        *slot = Rect::new(bx, rect.y + ((h - btn_h) * 0.5).round(), btn_w, btn_h);
-        bx += btn_w;
+    let item_h = (h - (8.0 * sf).round()).clamp(0.0, h);
+    let y = rect.y + ((h - item_h) * 0.5).round();
+    let btn_w = (28.0 * sf).round().max(22.0);
+    let btn_gap = (4.0 * sf).round();
+    let step = btn_w + btn_gap;
+    let actions_w = btn_w * TOP_BAR_BUTTON_COUNT as f32
+        + btn_gap * (TOP_BAR_BUTTON_COUNT.saturating_sub(1)) as f32;
+    let buttons_left = (rect.right() - pad - actions_w).max(rect.x);
+    let mut buttons = [Rect::ZERO; TOP_BAR_BUTTON_COUNT];
+    for (i, slot) in buttons.iter_mut().enumerate() {
+        let bx = buttons_left + i as f32 * step;
+        if bx >= brand.right() && bx + btn_w <= rect.right() {
+            *slot = Rect::new(bx, y, btn_w, item_h);
+        }
     }
 
-    // Quick Open centralizado na janela, encolhendo entre menus e botões.
-    let gap = pad * 2.0;
-    let avail_l = menus_right + gap;
-    let avail_r = buttons_left - gap;
-    let avail = (avail_r - avail_l).max(0.0);
-    let qo_w = metrics.top_bar_quick_open_max_w.min(avail);
-    let qo_h = (h - 10.0 * metrics.effective_scale).max(h * 0.55).round();
-    let quick_open = if qo_w >= 120.0 * metrics.effective_scale {
-        let centered = rect.x + (rect.width - qo_w) * 0.5;
-        let max_x = (avail_r - qo_w).max(avail_l);
-        let qx = centered.clamp(avail_l, max_x);
-        Rect::new(
-            qx.round(),
-            rect.y + ((h - qo_h) * 0.5).round(),
-            qo_w.round(),
-            qo_h,
-        )
+    let mut x = brand.right() + (4.0 * sf).round();
+    let item_pad = (7.0 * sf).round();
+    let labeled = menu_label_w.map(|w| (w + item_pad * 2.0).round());
+    let labeled_total: f32 = labeled.iter().sum();
+    let menu_labels = x + labeled_total <= buttons_left - (12.0 * sf).round();
+    let compact_w = (26.0 * sf).round();
+    let widths = if menu_labels {
+        labeled
     } else {
-        Rect::default()
+        [compact_w; MenuId::BAR.len()]
+    };
+    let mut menus = [Rect::ZERO; MenuId::BAR.len()];
+    for (slot, w) in menus.iter_mut().zip(widths) {
+        if x + w <= buttons_left {
+            *slot = Rect::new(x, y, w, item_h);
+            x += w;
+        } else {
+            break;
+        }
+    }
+    let menus_right = menus
+        .iter()
+        .rfind(|r| !r.is_empty())
+        .map_or(brand.right(), |r| r.right());
+
+    // Bloco central estilo IBM Bob / VS Code: `[←] [→]  [ 🔍 workspace / busca ]`.
+    let center = rect.x + rect.width * 0.5;
+    let nav_btn_w = (24.0 * sf).round();
+    let nav_gap = (2.0 * sf).round();
+    let nav_group_w = nav_btn_w * 2.0 + nav_gap + (8.0 * sf).round();
+    let avail_left = menus_right + pad;
+    let avail_right = buttons_left - pad;
+    let avail_total = (avail_right - avail_left).max(0.0);
+
+    let min_qo_w = (128.0 * sf).round();
+    let mut nav_buttons = [Rect::ZERO; TOP_BAR_NAV_COUNT];
+    let quick_open = if avail_total >= min_qo_w + nav_group_w {
+        let max_qo = metrics
+            .top_bar_quick_open_max_w
+            .min(avail_total - nav_group_w)
+            .floor();
+        // Centraliza a caixa de busca na janela sempre que houver folga; caso contrário, encaixa entre menus e botões.
+        let desired_qo_x = (center - max_qo * 0.5).round();
+        let min_qo_x = avail_left + nav_group_w;
+        let max_qo_x = (avail_right - max_qo).max(min_qo_x);
+        let qo_x = desired_qo_x.clamp(min_qo_x, max_qo_x);
+        let nav_x0 = qo_x - nav_group_w;
+        nav_buttons[0] = Rect::new(nav_x0, y, nav_btn_w, item_h);
+        nav_buttons[1] = Rect::new(nav_x0 + nav_btn_w + nav_gap, y, nav_btn_w, item_h);
+        Rect::new(qo_x, y, max_qo, item_h)
+    } else if avail_total >= min_qo_w {
+        let qo_w = metrics.top_bar_quick_open_max_w.min(avail_total).floor();
+        let qo_x = (center - qo_w * 0.5)
+            .round()
+            .clamp(avail_left, (avail_right - qo_w).max(avail_left));
+        Rect::new(qo_x, y, qo_w, item_h)
+    } else {
+        Rect::ZERO
     };
 
     TopBarLayout {
         rect,
         brand,
         menus,
+        menu_labels,
+        nav_buttons,
         quick_open,
         buttons,
     }
@@ -93,40 +212,76 @@ mod tests {
 
     fn metrics() -> ChromeMetrics {
         let cfg = EditorConfig {
-            top_bar_height_px: 34.0,
+            top_bar_height_px: 36.0,
             ..Default::default()
         };
         ChromeMetrics::from_config(&cfg, 8.0)
     }
 
     #[test]
-    fn wide_window_centers_quick_open_between_menus_and_buttons() {
+    fn wide_window_places_seven_clean_menus_nav_arrows_quick_open_and_four_buttons() {
         let m = metrics();
-        let l = compute_top_bar_layout(&m, Rect::new(0.0, 0.0, 1400.0, 34.0), [30.0; 4]);
-        assert!(l.menus[0].x > l.brand.right());
+        let l = compute_top_bar_layout(&m, Rect::new(0.0, 0.0, 1400.0, 36.0), [36.0; 7]);
+        assert!(l.menu_labels);
+        assert!(l.menus.iter().all(|r| !r.is_empty()));
+        assert!(!l.nav_buttons[0].is_empty() && !l.nav_buttons[1].is_empty());
+        assert!(l.nav_buttons[0].x >= l.menus[6].right());
+        assert!(l.nav_buttons[1].right() <= l.quick_open.x);
         assert!(l.quick_open.width > 0.0);
-        assert!(l.quick_open.x > l.menus[3].right());
-        assert!(l.quick_open.right() < l.buttons[0].x);
-        assert!((l.buttons[2].right() - (1400.0 - m.top_bar_pad_x)).abs() < 0.5);
+        assert!((l.quick_open.x + l.quick_open.width * 0.5 - 700.0).abs() <= 1.0);
+        assert!(l.quick_open.right() <= l.buttons[0].x);
+        assert!((l.buttons[3].right() - (1400.0 - m.top_bar_pad_x)).abs() < 0.5);
     }
 
     #[test]
     fn narrow_window_hides_quick_open_without_overlapping_controls() {
         let m = metrics();
-        let l = compute_top_bar_layout(&m, Rect::new(0.0, 0.0, 420.0, 34.0), [30.0; 4]);
-        assert_eq!(l.quick_open.width, 0.0);
-        assert!(l.menus[3].right() <= l.buttons[0].x);
+        let l = compute_top_bar_layout(&m, Rect::new(0.0, 0.0, 420.0, 36.0), [36.0; 7]);
+        for menu in l.menus.iter().filter(|r| !r.is_empty()) {
+            assert!(menu.right() <= l.buttons[0].x + 0.5);
+        }
     }
 
     #[test]
     fn boundary_and_fractional_widths_never_panic_on_clamp() {
         let m = metrics();
-        for step in 0..=800 {
-            let w = step as f32 * 0.75 + 0.125;
-            let l = compute_top_bar_layout(&m, Rect::new(0.0, 0.0, w, 34.0), [31.3; 4]);
+        for step in 0..=900 {
+            let w = step as f32 * 0.85 + 0.125;
+            let l = compute_top_bar_layout(&m, Rect::new(0.0, 0.0, w, 36.0), [34.2; 7]);
+            let menus_right = l
+                .menus
+                .iter()
+                .rfind(|r| !r.is_empty())
+                .map_or(l.brand.right(), |r| r.right());
+            if !l.nav_buttons[0].is_empty() {
+                assert!(l.nav_buttons[0].x >= menus_right - 0.5);
+                assert!(l.nav_buttons[1].right() <= l.quick_open.x + 0.5);
+            }
             if !l.quick_open.is_empty() {
-                assert!(l.quick_open.x >= l.menus[3].right() - 0.5);
+                assert!(l.quick_open.x >= menus_right - 0.5);
                 assert!(l.quick_open.right() <= l.buttons[0].x + 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn rail_layout_never_overlaps_footer_with_top_buttons_on_short_windows() {
+        let m = metrics();
+        for height in [40.0, 120.0, 180.0, 220.0, 260.0, 320.0, 600.0] {
+            let rail = Rect::new(0.0, 36.0, 48.0, height);
+            let layout = compute_rail_layout(&m, rail);
+            let max_top_bottom = layout
+                .top_buttons
+                .iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| r.bottom())
+                .fold(rail.y, f32::max);
+            for footer in layout.footer_buttons.iter().filter(|r| !r.is_empty()) {
+                assert!(
+                    footer.y >= max_top_bottom,
+                    "footer {footer:?} overlapped top bottom {max_top_bottom} at rail height {height}"
+                );
+                assert!(footer.bottom() <= rail.bottom() + 0.5);
             }
         }
     }

@@ -28,6 +28,7 @@ pub use codec::{
     TAB_FLAG_HAS_PATH, TAB_FLAG_HAS_WAL_UUID, TAB_FLAG_PINNED, TLV_FIND_HIST, TLV_LAYOUT, TLV_TABS,
     decode_session, encode_session, sanitize_history_list,
 };
+pub(crate) use locking::atomic_write_config_file;
 pub use locking::{
     SessionLockGuard, acquire_blocking_lock, atomic_write_file, default_koda_state_dir,
     ensure_private_dir, normalize_workspace_key, read_file_capped, try_acquire_session_lock,

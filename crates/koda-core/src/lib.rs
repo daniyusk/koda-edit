@@ -16,12 +16,14 @@
 
 pub mod action;
 pub mod arena;
+pub mod bottom_panel;
 pub mod cell;
 pub mod chrome_frame;
 pub mod chrome_ids;
 pub mod chrome_layout;
 pub mod completion;
 pub mod config;
+pub mod config_patch;
 pub mod dialog;
 pub mod document;
 pub mod editor;
@@ -46,6 +48,7 @@ pub mod scm_panel;
 pub mod search_panel;
 pub mod search_protocol;
 pub mod session_types;
+pub mod settings_page;
 pub mod shortcut_label;
 pub mod snippet;
 pub mod syntax;
@@ -55,13 +58,13 @@ pub mod trust;
 pub mod view;
 pub mod workspace;
 
-pub use crate::session_types::{
-    DEFAULT_MAX_RECENT_WORKSPACES, MAX_FIND_HISTORY_TERMS, MAX_HISTORY_TERM_BYTES,
-    MAX_REPLACE_HISTORY_TERMS, RecentWorkspaceItem, SessionBspNodeData, SessionFindHistoryData,
-    SessionFoldData, SessionLayoutData, SessionSnapshotData, SessionTabData,
-};
 pub use action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey, PhysicalCode};
 pub use arena::{Arena, ArenaKey, BspNodeId, DocumentId, PaneId, TermId, ViewId};
+pub use bottom_panel::{
+    BottomModeTabVisual, BottomPanelHit, BottomPanelListFrame, BottomPanelRowVisual,
+    BottomPanelState, MAX_NAV_HISTORY_ENTRIES, MAX_OUTPUT_LOG_LINES, NavHistory, NavLocation,
+    OutputLog, ProblemTarget,
+};
 pub use cell::{CellFlags, CellStyle, OVERFLOW_LEN_SENTINEL, PackedColor, ScreenCell, blend_over};
 pub use chrome_frame::{
     ChromeControlFrame, MenuItemFrame, MenuOverlayFrame, TopBarFrame, WelcomeActionFrame,
@@ -81,6 +84,7 @@ pub use config::{
     TerminalConfig, ThemePreset, TuiColorMode, TuiConfig, TuiUndercurlMode,
     default_config_toml_template, parse_editor_config_toml, span_to_line_col,
 };
+pub use config_patch::{ConfigSettingPatch, coalesce_config_patches, patch_config_toml};
 pub use dialog::{
     FileDialogKind, FileDialogOutcome, FileDialogRequest, HostCapabilities, PathPickerPurpose,
     PickerDirEntry,
@@ -178,6 +182,15 @@ pub use search_protocol::{
     LiveSearchBuffer, OpenDocReplacePatch, OpenDocReplaceTarget, SearchBatchMatch, SearchFileBatch,
     SearchFileFlags, SearchMatchFlags, WorkspaceReplaceIssue, WorkspaceReplaceReport,
     WorkspaceReplaceRequest, WorkspaceReplaceSpan, WorkspaceSearchRequest,
+};
+pub use session_types::{
+    DEFAULT_MAX_RECENT_WORKSPACES, MAX_FIND_HISTORY_TERMS, MAX_HISTORY_TERM_BYTES,
+    MAX_REPLACE_HISTORY_TERMS, RecentWorkspaceItem, SessionBspNodeData, SessionFindHistoryData,
+    SessionFoldData, SessionLayoutData, SessionSnapshotData, SessionTabData,
+};
+pub use settings_page::{
+    SettingsChipVisual, SettingsControlId, SettingsHit, SettingsPageFrame, SettingsPageState,
+    SettingsRowVisual,
 };
 pub use shortcut_label::{ShortcutStyle, format_sequence, shortcut_label};
 pub use snippet::{

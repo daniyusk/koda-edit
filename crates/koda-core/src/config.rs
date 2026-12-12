@@ -16,24 +16,204 @@ use toml_spanner::{Arena, Item, Span, Table, Value};
 use crate::action::KeyStroke;
 use crate::keymap::parse_single_key_stroke;
 
-/// Predefinição de tema visual do editor.
+/// Predefinição de tema visual do editor (inclui suporte ao tema do sistema e 21 paletas).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThemePreset {
-    /// Tema escuro de alto contraste (padrão).
+    /// Segue automaticamente a aparência clara/escura do sistema operacional.
+    System,
+    /// Tema escuro padrão moderno do `koda-edit`.
     #[default]
     Dark,
     /// Tema claro de alto contraste.
     Light,
+    /// Tema escuro clássico legado (alto contraste em grafite profundo).
+    LegacyDark,
+    /// Catppuccin Mocha (escuro).
+    CatppuccinMocha,
+    /// Catppuccin Macchiato (escuro médio).
+    CatppuccinMacchiato,
+    /// Catppuccin Latte (claro).
+    CatppuccinLatte,
+    /// Dracula (escuro vibrante).
+    Dracula,
+    /// Everforest Dark (floresta quente).
+    EverforestDark,
+    /// Everforest Light (pergaminho suave).
+    EverforestLight,
+    /// Tokyo Night (azul noturno).
+    TokyoNight,
+    /// Tokyo Night Storm.
+    TokyoNightStorm,
+    /// Vesper (minimalista preto-âmbar).
+    Vesper,
+    /// Solarized Dark.
+    SolarizedDark,
+    /// Solarized Light.
+    SolarizedLight,
+    /// Monokai Pro.
+    Monokai,
+    /// One Dark Pro.
+    OneDark,
+    /// Gruvbox Dark.
+    GruvboxDark,
+    /// Nord (ártico).
+    Nord,
+    /// Rosé Pine.
+    RosePine,
+    /// GitHub Dark.
+    GitHubDark,
+    /// GitHub Light.
+    GitHubLight,
 }
 
 impl ThemePreset {
+    /// Lista ordenada exibida no seletor de temas e paleta de comandos.
+    pub const ALL: &'static [Self] = &[
+        Self::System,
+        Self::Dark,
+        Self::Light,
+        Self::LegacyDark,
+        Self::CatppuccinMocha,
+        Self::CatppuccinMacchiato,
+        Self::CatppuccinLatte,
+        Self::Dracula,
+        Self::EverforestDark,
+        Self::EverforestLight,
+        Self::TokyoNight,
+        Self::TokyoNightStorm,
+        Self::Vesper,
+        Self::SolarizedDark,
+        Self::SolarizedLight,
+        Self::Monokai,
+        Self::OneDark,
+        Self::GruvboxDark,
+        Self::Nord,
+        Self::RosePine,
+        Self::GitHubDark,
+        Self::GitHubLight,
+    ];
+
     /// Nome canônico usado no `config.toml`.
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::System => "system",
             Self::Dark => "dark",
             Self::Light => "light",
+            Self::LegacyDark => "legacy-dark",
+            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::CatppuccinMacchiato => "catppuccin-macchiato",
+            Self::CatppuccinLatte => "catppuccin-latte",
+            Self::Dracula => "dracula",
+            Self::EverforestDark => "everforest-dark",
+            Self::EverforestLight => "everforest-light",
+            Self::TokyoNight => "tokyo-night",
+            Self::TokyoNightStorm => "tokyo-night-storm",
+            Self::Vesper => "vesper",
+            Self::SolarizedDark => "solarized-dark",
+            Self::SolarizedLight => "solarized-light",
+            Self::Monokai => "monokai",
+            Self::OneDark => "one-dark",
+            Self::GruvboxDark => "gruvbox-dark",
+            Self::Nord => "nord",
+            Self::RosePine => "rose-pine",
+            Self::GitHubDark => "github-dark",
+            Self::GitHubLight => "github-light",
         }
+    }
+
+    /// Nome amigável exibido na interface e no seletor de temas.
+    #[inline]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::System => "System (Follow OS Theme)",
+            Self::Dark => "Default Dark",
+            Self::Light => "Default Light",
+            Self::LegacyDark => "Legacy Dark",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::CatppuccinMacchiato => "Catppuccin Macchiato",
+            Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::Dracula => "Dracula",
+            Self::EverforestDark => "Everforest Dark",
+            Self::EverforestLight => "Everforest Light",
+            Self::TokyoNight => "Tokyo Night",
+            Self::TokyoNightStorm => "Tokyo Night Storm",
+            Self::Vesper => "Vesper",
+            Self::SolarizedDark => "Solarized Dark",
+            Self::SolarizedLight => "Solarized Light",
+            Self::Monokai => "Monokai Pro",
+            Self::OneDark => "One Dark Pro",
+            Self::GruvboxDark => "Gruvbox Dark",
+            Self::Nord => "Nord",
+            Self::RosePine => "Rosé Pine",
+            Self::GitHubDark => "GitHub Dark",
+            Self::GitHubLight => "GitHub Light",
+        }
+    }
+
+    /// Categoria curta (`"System"`, `"Light"`, `"Dark"`) exibida no seletor de temas.
+    #[inline]
+    pub const fn category_label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light
+            | Self::CatppuccinLatte
+            | Self::EverforestLight
+            | Self::SolarizedLight
+            | Self::GitHubLight => "Light",
+            _ => "Dark",
+        }
+    }
+
+    /// `true` quando a paleta efetiva é clara.
+    #[inline]
+    pub const fn is_light_with_system(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => !system_dark,
+            Self::Light
+            | Self::CatppuccinLatte
+            | Self::EverforestLight
+            | Self::SolarizedLight
+            | Self::GitHubLight => true,
+            _ => false,
+        }
+    }
+
+    /// Analisa nomes e aliases comuns de `config.toml` e comandos.
+    #[must_use]
+    pub fn from_config_str(raw: &str) -> Option<Self> {
+        let mut norm = String::with_capacity(raw.len());
+        for ch in raw.trim().chars() {
+            match ch {
+                '_' | ' ' => norm.push('-'),
+                _ => norm.push(ch.to_ascii_lowercase()),
+            }
+        }
+        Some(match norm.as_str() {
+            "system" | "auto" => Self::System,
+            "dark" | "default-dark" => Self::Dark,
+            "light" | "default-light" => Self::Light,
+            "legacy-dark" | "legacy" => Self::LegacyDark,
+            "catppuccin" | "catppuccin-mocha" | "mocha" => Self::CatppuccinMocha,
+            "catppuccin-macchiato" | "macchiato" => Self::CatppuccinMacchiato,
+            "catppuccin-latte" | "latte" => Self::CatppuccinLatte,
+            "dracula" => Self::Dracula,
+            "everforest" | "everforest-dark" | "even-forest" => Self::EverforestDark,
+            "everforest-light" => Self::EverforestLight,
+            "tokyo-night" | "tokyonight" => Self::TokyoNight,
+            "tokyo-night-storm" | "tokyonight-storm" => Self::TokyoNightStorm,
+            "vesper" => Self::Vesper,
+            "solarized" | "solarized-dark" => Self::SolarizedDark,
+            "solarized-light" => Self::SolarizedLight,
+            "monokai" | "monokai-pro" => Self::Monokai,
+            "one-dark" | "one-dark-pro" | "onedark" => Self::OneDark,
+            "gruvbox" | "gruvbox-dark" => Self::GruvboxDark,
+            "nord" => Self::Nord,
+            "rose-pine" | "rosepine" => Self::RosePine,
+            "github-dark" => Self::GitHubDark,
+            "github-light" => Self::GitHubLight,
+            _ => return None,
+        })
     }
 }
 
@@ -301,6 +481,8 @@ pub struct EditorConfig {
     // --- Métricas geométricas de layout ---
     /// Espaçamento horizontal (em cada lado) dentro da calha de números de linha.
     pub gutter_padding_px: f32,
+    /// Exibe a barra de status inferior (`[editor] status_bar`, padrão `true`).
+    pub status_bar_visible: bool,
     /// Altura da barra de status inferior em pixels (`0.0` oculta a barra).
     pub status_bar_height_px: f32,
     /// Altura da barra superior com menus e ações frequentes (`0.0` oculta; o frontend
@@ -396,6 +578,7 @@ impl Default for EditorConfig {
             smooth_scroll: true,
             clipboard_os_max_bytes: DEFAULT_CLIPBOARD_OS_MAX_BYTES,
             gutter_padding_px: 10.0,
+            status_bar_visible: true,
             status_bar_height_px: 24.0,
             top_bar_height_px: 0.0,
             tab_bar_height_px: 30.0,
@@ -440,6 +623,7 @@ pub const fn default_config_toml_template() -> &'static str {
         "word_wrap = false\n",
         "cursor_blink = true\n",
         "smooth_scroll = true\n",
+        "status_bar = true\n",
         "clipboard_os_max_bytes = 134217728 # 128 MiB\n\n",
         "[font]\n",
         "family = \"\"             # e.g. \"JetBrains Mono\", \"Cascadia Mono\"\n",
@@ -660,14 +844,17 @@ fn parse_editor_section(
     for (key, item) in table {
         match key.name {
             "theme" => match item.as_str() {
-                Some(s) if s.eq_ignore_ascii_case("dark") => cfg.theme = ThemePreset::Dark,
-                Some(s) if s.eq_ignore_ascii_case("light") => cfg.theme = ThemePreset::Light,
-                Some(other) => push_diag(
-                    source,
-                    item.span(),
-                    &format!("unknown theme '{other}' (expected \"dark\" or \"light\")"),
-                    diagnostics,
-                ),
+                Some(s) => match ThemePreset::from_config_str(s) {
+                    Some(preset) => cfg.theme = preset,
+                    None => push_diag(
+                        source,
+                        item.span(),
+                        &format!(
+                            "unknown theme '{s}' (try \"system\", \"dark\", \"light\", \"catppuccin-mocha\", \"dracula\", …)"
+                        ),
+                        diagnostics,
+                    ),
+                },
                 None => push_diag(
                     source,
                     item.span(),
@@ -714,6 +901,20 @@ fn parse_editor_section(
                     source,
                     item.span(),
                     "editor.smooth_scroll must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "status_bar" => match item.as_bool() {
+                Some(b) => {
+                    cfg.status_bar_visible = b;
+                    if !b {
+                        cfg.status_bar_height_px = 0.0;
+                    }
+                }
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "editor.status_bar must be a boolean",
                     diagnostics,
                 ),
             },

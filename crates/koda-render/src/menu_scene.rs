@@ -1,7 +1,6 @@
 //! Emissão da barra superior e dos menus nos mesmos 2 draw calls
 //! instanciados (`QuadInstance` + `GlyphInstance`).
 
-use koda_core::chrome_layout::OVERLAY_CORNER_RADIUS_PX;
 use koda_core::render_frame::Rect;
 use koda_core::{ChromeControlFrame, ChromeMetrics, MenuOverlayFrame, Rgba8, TopBarFrame};
 
@@ -112,7 +111,7 @@ impl SceneBuilder {
         }
     }
 
-    /// Barra superior: marca, menus, Quick Open e botões de ícone.
+    /// Barra superior: marca, menus limpos, setas `←`/`→`, Quick Open, controles de layout e Activity Bar.
     pub(crate) fn emit_top_bar(
         &mut self,
         bar: &TopBarFrame,
@@ -134,30 +133,132 @@ impl SceneBuilder {
         self.emit_brand(bar.brand, chrome, text);
         let radius = (5.0 * sf).round();
 
+        if !bar.rail.is_empty() {
+            let rail = bar.rail;
+            self.quads.push(QuadInstance::solid(
+                rail.x,
+                rail.y,
+                rail.width,
+                rail.height,
+                bar.bg,
+            ));
+            self.quads.push(QuadInstance::solid(
+                rail.right() - 1.0,
+                rail.y,
+                1.0,
+                rail.height,
+                bar.border_color,
+            ));
+            let rail_icon_sz = (24.0 * sf).round();
+            for c in &bar.panel_buttons {
+                if c.rect.is_empty() {
+                    continue;
+                }
+                self.emit_control_bg(c, bar.hover_bg, bar.active_bg, radius);
+                if let Some(icon) = c.icon {
+                    self.emit_icon(
+                        text,
+                        IconId::for_chrome(icon),
+                        c.rect.x + c.rect.width * 0.5,
+                        c.rect.y + c.rect.height * 0.5,
+                        rail_icon_sz,
+                        if c.active || c.hovered {
+                            bar.fg
+                        } else {
+                            bar.dim_fg
+                        },
+                        c.rect,
+                        true,
+                    );
+                }
+            }
+            for c in &bar.rail_footer_buttons {
+                if c.rect.is_empty() {
+                    continue;
+                }
+                self.emit_control_bg(c, bar.hover_bg, bar.active_bg, radius);
+                if let Some(icon) = c.icon {
+                    let fg = if c.id == koda_core::ChromeButtonId::ManageTrust && !c.active {
+                        bar.warning_fg
+                    } else if c.active || c.hovered {
+                        bar.fg
+                    } else {
+                        bar.dim_fg
+                    };
+                    self.emit_icon(
+                        text,
+                        IconId::for_chrome(icon),
+                        c.rect.x + c.rect.width * 0.5,
+                        c.rect.y + c.rect.height * 0.5,
+                        rail_icon_sz,
+                        fg,
+                        c.rect,
+                        true,
+                    );
+                }
+            }
+        }
+
+        // Menus do topo limpos (estilo IBM Bob / VS Code): sem cápsula e sem liquid glass.
+        let menu_icon = (14.0 * sf).round();
+        let metrics = text.metrics();
         for c in &bar.menus {
-            self.emit_control_bg(c, bar.hover_bg, bar.active_bg, radius);
-            let label = match c.id {
-                koda_core::ChromeButtonId::Menu(m) => m.label(),
-                _ => "",
+            let koda_core::ChromeButtonId::Menu(menu) = c.id else {
+                continue;
             };
+            if c.rect.is_empty() {
+                continue;
+            }
+            let slot = c.rect;
+            self.emit_control_bg(c, bar.hover_bg, bar.active_bg, radius);
             let fg = if c.active || c.hovered {
                 bar.fg
             } else {
                 with_alpha(bar.fg, 0xD8)
             };
-            self.emit_label_centered(text, label, REGULAR, c.rect, fg, subpixel_lcd, true);
-            if c.active {
-                // Foco visível também por forma: sublinhado verde-lima no menu aberto.
-                let lh = (2.0 * sf).round().max(2.0);
-                let inset = (6.0 * sf).round();
-                self.quads.push(QuadInstance::rounded(
-                    c.rect.x + inset,
-                    c.rect.bottom() - lh,
-                    (c.rect.width - inset * 2.0).max(1.0),
-                    lh,
-                    bar.accent,
-                    lh * 0.5,
-                ));
+            if bar.menu_labels {
+                self.emit_label_centered(text, menu.label(), REGULAR, slot, fg, subpixel_lcd, true);
+            } else if let Some(icon) = c.icon {
+                self.emit_icon(
+                    text,
+                    IconId::for_chrome(icon),
+                    slot.x + slot.width * 0.5,
+                    slot.y + slot.height * 0.5,
+                    menu_icon,
+                    fg,
+                    slot,
+                    true,
+                );
+            }
+        }
+
+        // Setas de navegação `←` / `→` ao lado da barra central.
+        let nav_icon = (14.0 * sf).round();
+        for c in &bar.nav_buttons {
+            if c.rect.is_empty() {
+                continue;
+            }
+            if c.enabled {
+                self.emit_control_bg(c, bar.hover_bg, bar.active_bg, radius);
+            }
+            if let Some(icon) = c.icon {
+                let fg = if !c.enabled {
+                    with_alpha(bar.dim_fg, 0x90)
+                } else if c.hovered {
+                    bar.fg
+                } else {
+                    bar.dim_fg
+                };
+                self.emit_icon(
+                    text,
+                    IconId::for_chrome(icon),
+                    c.rect.x + c.rect.width * 0.5,
+                    c.rect.y + c.rect.height * 0.5,
+                    nav_icon,
+                    fg,
+                    c.rect,
+                    true,
+                );
             }
         }
 
@@ -188,27 +289,37 @@ impl SceneBuilder {
                 qo.rect,
                 true,
             );
+            let hint = if qo.rect.width >= 260.0 * sf {
+                bar.quick_open_hint
+            } else {
+                ""
+            };
             let hint_w = self.emit_label_right(
                 text,
-                bar.quick_open_hint,
+                hint,
                 qo.rect.right() - pad,
                 qo.rect,
                 bar.dim_fg,
                 subpixel_lcd,
                 true,
             );
-            let m = text.metrics();
             let lx = qo.rect.x + pad + icon + chrome.status_bar_icon_gap;
             let max_w = (qo.rect.right() - pad - hint_w - pad - lx).max(0.0);
-            let by = compute_baseline_y(qo.rect.y, qo.rect.height, m.ascent, m.descent);
+            let by = compute_baseline_y(qo.rect.y, qo.rect.height, metrics.ascent, metrics.descent);
+            let label = bar.resolved_quick_open_text();
+            let label_fg = if bar.quick_open_title_len > 0 {
+                bar.fg
+            } else {
+                bar.dim_fg
+            };
             self.emit_text_fit(
                 text,
-                bar.quick_open_label,
+                label,
                 REGULAR,
                 lx,
                 by,
                 max_w,
-                bar.dim_fg,
+                label_fg,
                 qo.rect,
                 subpixel_lcd,
                 true,
@@ -224,6 +335,48 @@ impl SceneBuilder {
         for c in &bar.buttons {
             self.emit_icon_button(c, colors, radius, chrome, text);
         }
+    }
+
+    pub(crate) fn emit_resize_grip(&mut self, divider: Rect, color: Rgba8, chrome: &ChromeMetrics) {
+        let sf = self.ui_sf(chrome);
+        let width = (2.0 * sf).round().max(2.0);
+        let length = (30.0 * sf).round();
+        let vertical = divider.height > divider.width;
+        let (w, h) = if vertical {
+            (width, length.min(divider.height))
+        } else {
+            (length.min(divider.width), width)
+        };
+        if w > 0.0 && h > 0.0 {
+            self.quads.push(QuadInstance::rounded(
+                (divider.x + (divider.width - w) * 0.5).round(),
+                (divider.y + (divider.height - h) * 0.5).round(),
+                w,
+                h,
+                with_alpha(color, 167),
+                width * 0.5,
+            ));
+        }
+    }
+
+    pub(crate) fn emit_popover_surface(
+        &mut self,
+        b: Rect,
+        background: Rgba8,
+        border_color: Rgba8,
+        sf: f32,
+    ) {
+        if b.is_empty() {
+            return;
+        }
+        let radius = (6.0 * sf).round().min(b.height * 0.5).min(b.width * 0.5);
+        self.quads.push(QuadInstance::bordered(
+            [b.x, b.y, b.width, b.height],
+            background,
+            border_color,
+            1.0,
+            radius,
+        ));
     }
 
     /// Botão de ícone centralizado com fundo de realce/ativo arredondado.
@@ -269,19 +422,45 @@ impl SceneBuilder {
     ) {
         let b = menu.bounds;
         let sf = self.ui_sf(chrome);
-        self.quads.push(QuadInstance::bordered(
-            [b.x, b.y, b.width, b.height],
-            menu.bg,
-            menu.border_color,
-            1.0,
-            OVERLAY_CORNER_RADIUS_PX,
-        ));
+        self.emit_popover_surface(b, menu.bg, menu.border_color, sf);
         let inner = Rect::new(
             b.x + 1.0,
             b.y + 1.0,
             (b.width - 2.0).max(0.0),
             (b.height - 2.0).max(0.0),
         );
+        if menu.menu == koda_core::menu::MenuId::WorkspaceTrust {
+            let pad = chrome.menu_pad_x * 2.0;
+            let rect = Rect::new(
+                b.x + pad,
+                b.y + chrome.menu_pad_y,
+                (b.width - pad * 2.0).max(0.0),
+                chrome.menu_item_h,
+            );
+            let mut line = rect;
+            for (i, label) in std::iter::once(menu.menu.label())
+                .chain(koda_core::menu::WORKSPACE_TRUST_DESCRIPTION)
+                .enumerate()
+            {
+                if let Some(clip) = clip_rect(line, inner) {
+                    let m = text.metrics();
+                    let by = compute_baseline_y(line.y, line.height, m.ascent, m.descent);
+                    self.emit_text_fit(
+                        text,
+                        label,
+                        if i == 0 { BOLD } else { REGULAR },
+                        line.x,
+                        by,
+                        clip.width,
+                        menu.fg,
+                        clip,
+                        subpixel_lcd,
+                        false,
+                    );
+                }
+                line.y += chrome.menu_item_h;
+            }
+        }
         let inset = (4.0 * sf).round();
         let m = text.metrics();
         for it in &menu.items {
@@ -335,6 +514,18 @@ impl SceneBuilder {
                         br.height,
                         menu.accent,
                         bar_w * 0.5,
+                    ));
+                }
+            } else if it.hovered {
+                let hov = Rect::new(r.x + inset, r.y, (r.width - inset * 2.0).max(0.0), r.height);
+                if let Some(sr) = clip_rect(hov, inner) {
+                    self.quads.push(QuadInstance::rounded(
+                        sr.x,
+                        sr.y,
+                        sr.width,
+                        sr.height,
+                        with_alpha(menu.selected_bg, 0xB0),
+                        (4.0 * sf).round(),
                     ));
                 }
             }

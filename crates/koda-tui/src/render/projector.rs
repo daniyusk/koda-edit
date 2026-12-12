@@ -6,10 +6,10 @@
 //! unitárias de terminal sem alocações na heap em *steady state*.
 
 use koda_core::{
-    BottomDockFrame, CompletionOverlayFrame, DirtyConfirmOverlayFrame, EditorConfig,
-    FileOpPromptFrame, FindReplaceOverlayFrame, FoldIndicator, GitGutterMarkerKind, HoverCardFrame,
-    MiniInputVisual, OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PathPickerOverlayFrame,
-    PickerItemVisual, PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, SidebarFrame,
+    CompletionOverlayFrame, DirtyConfirmOverlayFrame, EditorConfig, FileOpPromptFrame,
+    FindReplaceOverlayFrame, FoldIndicator, GitGutterMarkerKind, HoverCardFrame, MiniInputVisual,
+    OverlayButtonVisual, OverlayFrame, PaneRenderFrame, PathPickerOverlayFrame, PickerItemVisual,
+    PickerOverlayFrame, Rect, RenameOverlayFrame, RenderFrame, SidebarFrame,
     SignatureHelpCardFrame, StatusBarFrame, TabBarFrame, TermPaneRenderFrame, TrustState,
     chrome_layout::{
         ChromeMetrics, compute_gutter_slots, compute_sidebar_row_geometry,
@@ -105,6 +105,10 @@ impl FrameProjector {
 
         for term in &frame.terminal_panes {
             self.project_term_pane(term, grid, &mut out);
+        }
+
+        for page in &frame.settings_pages {
+            self.project_settings_page(page, frame.clear_color, grid, &mut out);
         }
 
         if let Some(dock) = &frame.bottom_dock {
@@ -386,7 +390,7 @@ impl FrameProjector {
         }
     }
 
-    fn project_tab_bar(
+    pub(super) fn project_tab_bar(
         &self,
         tab_bar: &TabBarFrame,
         chrome: &ChromeMetrics,
@@ -922,27 +926,7 @@ impl FrameProjector {
         }
     }
 
-    fn project_bottom_dock(
-        &self,
-        dock: &BottomDockFrame,
-        chrome: &ChromeMetrics,
-        clear_bg: koda_core::Rgba8,
-        grid: &mut CellGrid,
-        out: &mut ProjectionOutput,
-    ) {
-        if let Some(ref search_panel) = dock.search_panel {
-            self.project_workspace_search_panel(search_panel, chrome, grid, out);
-        } else {
-            if !dock.tab_bar.rect.is_empty() {
-                self.project_tab_bar(&dock.tab_bar, chrome, clear_bg, grid);
-            }
-            if let Some(ref terminal) = dock.terminal {
-                self.project_term_pane(terminal, grid, out);
-            }
-        }
-    }
-
-    fn project_term_pane(
+    pub(super) fn project_term_pane(
         &self,
         term: &TermPaneRenderFrame,
         grid: &mut CellGrid,
@@ -1991,7 +1975,7 @@ fn clip_rect_bounds(rect: Rect, cx0: u16, cy0: u16, cx1: u16, cy1: u16) -> (u16,
 }
 
 #[inline]
-fn format_u32_stack(mut val: u32, buf: &mut [u8; 16]) -> &str {
+pub(super) fn format_u32_stack(mut val: u32, buf: &mut [u8; 16]) -> &str {
     let mut pos = buf.len();
     if val == 0 {
         pos -= 1;

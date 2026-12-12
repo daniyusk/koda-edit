@@ -218,10 +218,10 @@ fn scene_builder_projects_tabs_scrollbars_search_matches_and_overlays_in_two_dra
 
     let mut editor = koda_core::EditorCore::new();
     editor.config_mut().line_height_px = measurer.metrics().line_height;
+    let mut seed = "\n".repeat(60);
+    seed.push_str("needle alpha\nneedle beta\nneedle gamma\n");
     editor.dispatch(
-        InputEvent::Action(Action::InsertText(
-            "needle alpha\nneedle beta\nneedle gamma\n".into(),
-        )),
+        InputEvent::Action(Action::InsertText(seed.into())),
         &measurer,
     );
     editor.dispatch(InputEvent::Action(Action::OpenReplace), &measurer);

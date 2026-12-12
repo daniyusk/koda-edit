@@ -144,6 +144,28 @@ pub enum IconId {
     Blame,
     /// Fechar pasta.
     FolderClose,
+    /// Seta para a esquerda (`←`).
+    ArrowLeft,
+    /// Seta para a direita (`→`).
+    ArrowRight,
+    /// Alternar tema claro/escuro.
+    Theme,
+    /// Engrenagem de configurações (`⚙`).
+    Settings,
+    /// Escudo de Workspace Trust.
+    Shield,
+    /// Aba `PROBLEMS`.
+    Problems,
+    /// Aba `OUTPUT`.
+    Output,
+    /// Mais ações (`⋯`).
+    More,
+    /// Maximizar painel inferior.
+    Maximize,
+    /// Restaurar painel inferior.
+    Restore,
+    /// Limpar saída.
+    ClearAll,
 }
 
 impl IconId {
@@ -187,9 +209,21 @@ impl IconId {
             C::CloseEditor => Self::CloseEditor,
             C::ArrowDown => Self::ArrowDown,
             C::ArrowUp => Self::ArrowUp,
+            C::ArrowLeft => Self::ArrowLeft,
+            C::ArrowRight => Self::ArrowRight,
             C::Revert => Self::Revert,
             C::Blame => Self::Blame,
             C::FolderClose => Self::FolderClose,
+            C::PanelBottom => Self::PanelBottom,
+            C::Theme => Self::Theme,
+            C::Settings => Self::Settings,
+            C::Shield => Self::Shield,
+            C::Problems => Self::Problems,
+            C::Output => Self::Output,
+            C::More => Self::More,
+            C::Maximize => Self::Maximize,
+            C::Restore => Self::Restore,
+            C::ClearAll => Self::ClearAll,
         }
     }
 
@@ -217,6 +251,7 @@ impl IconId {
             FileIconKind::License => Self::License,
             FileIconKind::Image => Self::Image,
             FileIconKind::Text => Self::Text,
+            FileIconKind::Settings => Self::Settings,
         }
     }
 
@@ -288,6 +323,17 @@ impl IconId {
             Self::Revert => paths::REVERT,
             Self::Blame => paths::BLAME,
             Self::FolderClose => paths::FOLDER_CLOSE,
+            Self::ArrowLeft => paths::ARROW_LEFT,
+            Self::ArrowRight => paths::ARROW_RIGHT,
+            Self::Theme => paths::THEME,
+            Self::Settings => paths::SETTINGS,
+            Self::Shield => paths::SHIELD,
+            Self::Problems => paths::PROBLEMS,
+            Self::Output => paths::OUTPUT,
+            Self::More => paths::MORE,
+            Self::Maximize => paths::MAXIMIZE,
+            Self::Restore => paths::RESTORE,
+            Self::ClearAll => paths::CLEAR_ALL,
         }
     }
 }
@@ -313,6 +359,7 @@ pub const fn file_icon_tint(kind: FileIconKind) -> Rgba8 {
         FileIconKind::Git => 0xE8735A,
         FileIconKind::License => 0xD8B45A,
         FileIconKind::Image => 0xC383E0,
+        FileIconKind::Settings => 0x94A3B8,
     };
     Rgba8::from_hex_rgb(rgb)
 }
@@ -514,6 +561,17 @@ mod tests {
             IconId::Revert,
             IconId::Blame,
             IconId::FolderClose,
+            IconId::ArrowLeft,
+            IconId::ArrowRight,
+            IconId::Theme,
+            IconId::Settings,
+            IconId::Shield,
+            IconId::Problems,
+            IconId::Output,
+            IconId::More,
+            IconId::Maximize,
+            IconId::Restore,
+            IconId::ClearAll,
         ];
         // Garante em tempo de compilação que novas variantes em `IconId` entrem no teste.
         let assert_covered = |id: IconId| match id {
@@ -576,9 +634,20 @@ mod tests {
             | IconId::ArrowUp
             | IconId::Revert
             | IconId::Blame
-            | IconId::FolderClose => {}
+            | IconId::FolderClose
+            | IconId::ArrowLeft
+            | IconId::ArrowRight
+            | IconId::Theme
+            | IconId::Settings
+            | IconId::Shield
+            | IconId::Problems
+            | IconId::Output
+            | IconId::More
+            | IconId::Maximize
+            | IconId::Restore
+            | IconId::ClearAll => {}
         };
-        assert_eq!(all.len(), usize::from(IconId::FolderClose as u8) + 1);
+        assert_eq!(all.len(), usize::from(IconId::ClearAll as u8) + 1);
         for id in all {
             assert_covered(id);
             for size in [14_u16, 16, 32] {

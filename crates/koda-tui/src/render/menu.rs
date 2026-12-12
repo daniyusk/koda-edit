@@ -27,6 +27,35 @@ pub(crate) fn project_menu(
     if inner_x0 >= inner_x1 || inner_y0 >= inner_y1 {
         return;
     }
+    if menu.menu == koda_core::MenuId::WorkspaceTrust {
+        let panel_bg_packed = PackedColor::rgb(panel_bg.r, panel_bg.g, panel_bg.b);
+        let title_fg = PackedColor::from_rgba_on(menu.fg, panel_bg);
+        let desc_fg = PackedColor::from_rgba_on(menu.dim_fg, panel_bg);
+        let text_x = inner_x0.saturating_add(1);
+        for (i, line) in core::iter::once(menu.menu.label())
+            .chain(koda_core::menu::WORKSPACE_TRUST_DESCRIPTION)
+            .enumerate()
+        {
+            let y = inner_y0.saturating_add(i as u16);
+            if y >= inner_y1 {
+                break;
+            }
+            grid.write_text_clipped(
+                text_x,
+                y,
+                inner_x1,
+                line,
+                if i == 0 { title_fg } else { desc_fg },
+                Some(panel_bg_packed),
+                PackedColor::DEFAULT,
+                if i == 0 {
+                    CellFlags::BOLD
+                } else {
+                    CellFlags::empty()
+                },
+            );
+        }
+    }
     let sep_fg = PackedColor::from_rgba_on(menu.separator_color, panel_bg);
     for it in &menu.items {
         let (_, y0, _, y1) = rect_bounds(it.rect, cols, rows);
@@ -48,13 +77,13 @@ pub(crate) fn project_menu(
             }
             continue;
         }
-        let row_bg_rgba = if it.selected {
+        let row_bg_rgba = if it.selected || it.hovered {
             blend_over(menu.selected_bg, panel_bg)
         } else {
             panel_bg
         };
         let row_bg = PackedColor::rgb(row_bg_rgba.r, row_bg_rgba.g, row_bg_rgba.b);
-        if it.selected {
+        if it.selected || it.hovered {
             grid.fill_rect(inner_x0, y0, inner_x1, y0 + 1, row_bg, row_bg);
         }
         let fg_rgba = if it.enabled {
@@ -65,6 +94,8 @@ pub(crate) fn project_menu(
         let fg = PackedColor::from_rgba_on(fg_rgba, row_bg_rgba);
         let flags = if it.selected {
             CellFlags::BOLD
+        } else if it.hovered {
+            CellFlags::UNDERLINE
         } else {
             CellFlags::empty()
         };
@@ -140,6 +171,7 @@ mod tests {
                 icon: None,
                 enabled: true,
                 selected: i == 0,
+                hovered: false,
                 is_separator: false,
             });
             y += m.menu_item_h;
@@ -182,6 +214,74 @@ mod tests {
         assert!(
             row_text.contains(label),
             "rótulo mais longo foi truncado no menu TUI: {row_text:?}"
+        );
+    }
+
+    #[test]
+    fn tui_workspace_trust_menu_renders_title_description_and_hover() {
+        use koda_core::{Action, EditorCore, InputEvent, OverlayFrame, TrustState};
+        use koda_text::MonospaceMeasurer;
+
+        let mut core = EditorCore::new();
+        core.configure_tui_cell_metrics();
+        core.set_trust_state(TrustState::Restricted);
+        let measurer = MonospaceMeasurer::terminal(4);
+        core.dispatch(InputEvent::Action(Action::ManageWorkspaceTrust), &measurer);
+        let frame0 = core.build_render_frame((80.0, 24.0), &measurer);
+        let trust_rect = frame0
+            .overlays
+            .iter()
+            .find_map(|o| match o {
+                OverlayFrame::Menu(m) => Some(m.items[1].rect),
+                _ => None,
+            })
+            .expect("WorkspaceTrust menu");
+
+        core.dispatch(
+            InputEvent::PointerMove {
+                x: trust_rect.x + 1.0,
+                y: trust_rect.y,
+            },
+            &measurer,
+        );
+        let frame = core.build_render_frame((80.0, 24.0), &measurer);
+        let menu = frame
+            .overlays
+            .iter()
+            .find_map(|o| match o {
+                OverlayFrame::Menu(m) => Some(m),
+                _ => None,
+            })
+            .expect("WorkspaceTrust menu");
+
+        let mut grid = CellGrid::new(80, 24);
+        project_menu(menu, Rgba8::rgba(16, 18, 24, 255), &mut grid);
+        let dump: String = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| grid.cell_str(grid.cell(x, y).unwrap()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            dump.contains(MenuId::WorkspaceTrust.label()),
+            "missing WorkspaceTrust title:\n{dump}"
+        );
+        for desc in koda_core::menu::WORKSPACE_TRUST_DESCRIPTION {
+            assert!(
+                dump.contains(desc),
+                "missing WorkspaceTrust description line {desc:?}:\n{dump}"
+            );
+        }
+        let hov_y = menu.items[1].rect.y.round() as u16;
+        let hov_x = (menu.bounds.x.round() as u16) + 2;
+        assert!(
+            grid.cell(hov_x, hov_y)
+                .unwrap()
+                .flags
+                .contains(crate::render::cell_grid::CellFlags::UNDERLINE),
+            "hovered Trust Workspace item should carry UNDERLINE in TUI"
         );
     }
 }

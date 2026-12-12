@@ -28,6 +28,9 @@ impl EditorCore {
                     self.open_menu_at(menu, (0.0, 0.0), false, false);
                 }
             }
+            ChromeButtonId::OpenSettingsMenu => {
+                self.open_or_focus_settings_tab();
+            }
             ChromeButtonId::WelcomeRecent(n) => {
                 if let Some(path) = self.welcome_recent_path(usize::from(n)) {
                     self.handle_open_workspace_folder(path, effects);
@@ -63,7 +66,9 @@ impl EditorCore {
             {
                 self.open_menu_at(menu, (0.0, 0.0), false, false);
             }
-            _ => {}
+            _ => {
+                self.clear_menu_hover();
+            }
         }
     }
 

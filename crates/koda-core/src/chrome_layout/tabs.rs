@@ -54,14 +54,15 @@ pub fn split_workspace_and_status_rects(
     let status_h = metrics.status_bar_height;
     let top_h = top_bar_height_for(metrics, height);
     let body_h = height - top_h;
+    let rail_w = super::desktop_rail_width(metrics, width, height);
     if status_h > 0.0 && body_h > status_h {
         let ws_h = body_h - status_h;
         (
-            Rect::new(0.0, top_h, width, ws_h),
+            Rect::new(rail_w, top_h, width - rail_w, ws_h),
             Some(Rect::new(0.0, top_h + ws_h, width, status_h)),
         )
     } else {
-        (Rect::new(0.0, top_h, width, body_h), None)
+        (Rect::new(rail_w, top_h, width - rail_w, body_h), None)
     }
 }
 

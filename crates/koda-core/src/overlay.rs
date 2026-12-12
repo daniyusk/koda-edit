@@ -473,6 +473,10 @@ pub enum PickerKind {
     RecentWorkspaces,
     /// Branches Git locais e remotas (trocar, criar ou filtrar histórico).
     GitBranches,
+    /// Salto rápido para linha/coluna (`Ctrl+G`, ex.: `42` ou `42:10`).
+    GoToLine,
+    /// Seletor de tema visual (`System`, `Light`, `Dark` e presets).
+    Theme,
 }
 
 /// Item exibível em um [`PickerState`] com índices de destaque *fuzzy*.
@@ -575,6 +579,11 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         id: "git.show_panel",
         label: "Git: Show Source Control",
         shortcut: "Ctrl+Shift+G",
+    },
+    CommandSpec {
+        id: "git.show_changes",
+        label: "Git: Show Changes",
+        shortcut: "",
     },
     CommandSpec {
         id: "git.refresh",
@@ -947,6 +956,11 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         shortcut: "Ctrl+`",
     },
     CommandSpec {
+        id: "terminal.new_tab",
+        label: "Terminal: New Tab",
+        shortcut: "",
+    },
+    CommandSpec {
         id: "terminal.in_split",
         label: "Terminal: Open Terminal in Split",
         shortcut: "",
@@ -969,6 +983,131 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: "terminal.copy_last_command_output",
         label: "Terminal: Copy Last Command Output",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "nav.back",
+        label: "Go: Back",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "nav.forward",
+        label: "Go: Forward",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.goto_line",
+        label: "Go: Go to Line...",
+        shortcut: "Ctrl+G",
+    },
+    CommandSpec {
+        id: "selection.collapse",
+        label: "Selection: Single Cursor / Clear Selection",
+        shortcut: "Esc",
+    },
+    CommandSpec {
+        id: "selection.add_cursor_above",
+        label: "Selection: Add Cursor Above",
+        shortcut: "Ctrl+Alt+Up",
+    },
+    CommandSpec {
+        id: "selection.add_cursor_below",
+        label: "Selection: Add Cursor Below",
+        shortcut: "Ctrl+Alt+Down",
+    },
+    CommandSpec {
+        id: "workspace.manage_trust",
+        label: "Workspace: Manage Workspace Trust...",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "panel.problems",
+        label: "View: Focus Problems Panel",
+        shortcut: "Ctrl+Shift+M",
+    },
+    CommandSpec {
+        id: "panel.output",
+        label: "View: Focus Output Panel",
+        shortcut: "Ctrl+Shift+U",
+    },
+    CommandSpec {
+        id: "panel.toggle",
+        label: "View: Toggle Bottom Panel",
+        shortcut: "Ctrl+Shift+J",
+    },
+    CommandSpec {
+        id: "panel.close",
+        label: "View: Close Bottom Panel",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "panel.toggle_maximize",
+        label: "View: Toggle Maximize Bottom Panel",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "panel.clear_output",
+        label: "Output: Clear Output",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "settings.open",
+        label: "Preferences: Open Settings…",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "theme.select",
+        label: "Preferences: Color Theme…",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "theme.system",
+        label: "Theme: Follow System (Auto Light/Dark)",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "theme.toggle",
+        label: "Theme: Cycle System / Light / Dark",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.font_size.increase",
+        label: "Preferences: Increase Font Size",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.font_size.decrease",
+        label: "Preferences: Decrease Font Size",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.font_size.reset",
+        label: "Preferences: Reset Font Size",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.cycle_tab_size",
+        label: "Preferences: Cycle Tab Size (2 / 4 / 8)",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.toggle_format_on_save",
+        label: "Preferences: Toggle Format on Save",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.toggle_cursor_blink",
+        label: "Preferences: Toggle Cursor Blink",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.toggle_smooth_scroll",
+        label: "Preferences: Toggle Smooth Scroll",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "view.toggle_status_bar",
+        label: "View: Toggle Status Bar",
         shortcut: "",
     },
 ];
@@ -1022,6 +1161,8 @@ impl PickerState {
             PickerKind::CodeActions => "Filter code actions...",
             PickerKind::RecentWorkspaces => "Open recent workspace...",
             PickerKind::GitBranches => "Switch to branch, or type a new branch name...",
+            PickerKind::GoToLine => "Type a line[:column] number and press Enter...",
+            PickerKind::Theme => "Select Color Theme (System, Light, Dark & 19+ presets)...",
         };
         let items = match kind {
             PickerKind::CommandPalette => Self::all_builtin_command_items(),
@@ -1029,7 +1170,9 @@ impl PickerState {
             | PickerKind::LspLocations
             | PickerKind::CodeActions
             | PickerKind::RecentWorkspaces
-            | PickerKind::GitBranches => Vec::new(),
+            | PickerKind::GitBranches
+            | PickerKind::GoToLine
+            | PickerKind::Theme => Vec::new(),
         };
         let total_candidates = items.len();
         Self {

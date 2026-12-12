@@ -27,6 +27,7 @@ impl EditorCore {
         sidebar_rect: Rect,
         divider_rect: Rect,
         workspace_bounds: Rect,
+        has_desktop_rail: bool,
         measurer: &dyn TextMeasurer,
     ) -> SidebarFrame {
         let is_focused = self.scm_has_focus();
@@ -104,6 +105,7 @@ impl EditorCore {
             geom.header_rect.right(),
             theme,
             SidebarMode::Git,
+            has_desktop_rail,
         );
         for tab in header_tabs.tabs.iter().flatten() {
             hl.push_sidebar(tab.rect, HitTarget::WorkspaceSearchButton(tab.id));
@@ -114,7 +116,7 @@ impl EditorCore {
         let has_repo = matches!(scm.status, Some(Ok(_)));
         let staged = scm.staged_count();
         let hovered_btn = self.dock.scm().hovered_button;
-        let mut buttons: [(ScmButtonId, Rect, &str, bool, bool); 9] = [
+        let mut buttons: [(ScmButtonId, Rect, &str, bool, bool); 10] = [
             (
                 ScmButtonId::ViewChanges,
                 geom.changes_tab,
@@ -131,6 +133,7 @@ impl EditorCore {
             ),
             (ScmButtonId::Branch, geom.branch_btn, "", false, has_repo),
             (ScmButtonId::Refresh, geom.refresh_btn, "⟳", false, true),
+            (ScmButtonId::MoreActions, geom.more_btn, "⋯", false, true),
             (
                 ScmButtonId::Commit,
                 geom.commit_btn,
@@ -168,7 +171,7 @@ impl EditorCore {
             ),
         ];
         if restricted {
-            buttons[4] = (
+            buttons[5] = (
                 ScmButtonId::TrustWorkspace,
                 geom.commit_btn,
                 "Trust Workspace",
@@ -176,7 +179,7 @@ impl EditorCore {
                 true,
             );
             if history {
-                buttons[6] = (
+                buttons[7] = (
                     ScmButtonId::TrustWorkspace,
                     geom.filter_branch_btn,
                     "Trust",
@@ -273,7 +276,7 @@ impl EditorCore {
         sb.mode = SidebarMode::Git;
         sb.mode_tabs = header_tabs.tabs;
         sb.brand_rect = header_tabs.brand_rect;
-        sb.title_rect = Rect::ZERO;
+        sb.title_rect = header_tabs.title_rect;
         sb.bounds = sidebar_rect;
         sb.header_rect = geom.header_rect;
         sb.header_title.clear();

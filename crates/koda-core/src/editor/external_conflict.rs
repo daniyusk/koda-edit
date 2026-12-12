@@ -25,9 +25,13 @@ pub(crate) struct ExternalDiffReloadArgs {
 }
 
 impl EditorCore {
-    /// Emite verificação não destrutiva de documentos em disco quando a janela ganha foco.
-    pub(crate) fn handle_window_focused(&self, focused: bool, effects: &mut Vec<CoreEffect>) {
+    /// Emite verificação não destrutiva de documentos em disco quando a janela ganha foco
+    /// e cancela arrastes ativos quando a janela perde foco.
+    pub(crate) fn handle_window_focused(&mut self, focused: bool, effects: &mut Vec<CoreEffect>) {
         if !focused {
+            if self.input.drag_state().is_some() {
+                self.handle_pointer_up(effects);
+            }
             return;
         }
         let mut targets = Vec::new();

@@ -93,6 +93,10 @@ pub enum WorkspaceSearchButtonId {
 pub enum HitTarget {
     /// Alvo dentro do painel Git.
     Scm(crate::scm_frame::ScmHit),
+    /// Alvo dentro das abas `PROBLEMS` / `OUTPUT` ou cabeçalho de modos do painel inferior.
+    BottomPanel(crate::bottom_panel::BottomPanelHit),
+    /// Alvo dentro da página nativa de Configurações (`PaneItem::Settings`).
+    Settings(crate::settings_page::SettingsHit),
     /// Controle do chrome (barra superior, tela inicial, cabeçalho do Explorador).
     Chrome(crate::chrome_ids::ChromeButtonId),
     /// Entrada `n` do menu aberto.
@@ -526,7 +530,7 @@ struct HitRegion {
 /// Cache plano de hit-testing retido a cada `build_render_frame`.
 ///
 /// Armazena regiões separadas por camada de Z-order para resolução determinística
-/// em ordem reversa (`overlays -> abas -> divisores -> scrollbars -> gutter -> texto`).
+/// em ordem reversa (`overlays -> abas -> scrollbars -> divisores -> gutter -> texto`).
 #[derive(Debug, Default, Clone)]
 pub struct HitLayout {
     overlay_regions: Vec<HitRegion>,
@@ -541,12 +545,22 @@ pub struct HitLayout {
     pane_rows: Vec<HitPaneRows>,
     pane_rows_pool: Vec<HitPaneRows>,
     row_pool: Vec<HitRow>,
+    desktop_divider_slop: Option<f32>,
+    generation: u64,
 }
 
 impl HitLayout {
+    /// Geração monotônica incrementada a cada reconstrução de quadro (`clear()`).
+    #[inline]
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Limpa todas as camadas reciclando `HitPaneRows`, `HitRow` e suas arenas
     /// (`text_buf` / `spans`) para zero alocações em regime estacionário.
     pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.overlay_regions.clear();
         self.tab_regions.clear();
         self.divider_regions.clear();
@@ -636,6 +650,18 @@ impl HitLayout {
         self.bottom_dock_bounds = rect.filter(|r| !r.is_empty());
     }
 
+    /// Ajusta a folga de hit de divisores em modo desktop conforme o fator de escala.
+    #[inline]
+    pub fn set_desktop_divider_slop(&mut self, scale: Option<f32>) {
+        self.desktop_divider_slop = scale;
+    }
+
+    #[inline]
+    fn divider_slop(&self) -> f32 {
+        self.desktop_divider_slop
+            .map_or(DIVIDER_HIT_SLOP_PX, |s| (6.0 * s).max(DIVIDER_HIT_SLOP_PX))
+    }
+
     /// Retorna o retângulo externo atual do `BottomDock`, se visível.
     #[inline]
     #[must_use]
@@ -678,10 +704,11 @@ impl HitLayout {
 
     /// Registra o divisor vertical de `1 px` da barra lateral com margem de hit [`DIVIDER_HIT_SLOP_PX`].
     pub fn push_sidebar_divider(&mut self, visual_rect: Rect, workspace_bounds: Rect) {
+        let slop = self.divider_slop();
         let hit_rect = Rect::new(
-            visual_rect.x - DIVIDER_HIT_SLOP_PX,
+            visual_rect.x - slop,
             visual_rect.y,
-            visual_rect.width + DIVIDER_HIT_SLOP_PX * 2.0,
+            visual_rect.width + slop * 2.0,
             visual_rect.height,
         );
         if !hit_rect.is_empty() {
@@ -741,13 +768,21 @@ impl HitLayout {
         }
     }
 
+    /// Registra uma região clicável da página nativa de Configurações (`PaneItem::Settings`).
+    pub fn push_settings(&mut self, rect: Rect, target: HitTarget) {
+        if !rect.is_empty() {
+            self.terminal_regions.push(HitRegion { rect, target });
+        }
+    }
+
     /// Registra o divisor horizontal do `BottomDock` com margem de hit [`DIVIDER_HIT_SLOP_PX`].
     pub fn push_bottom_dock_divider(&mut self, visual_rect: Rect, area_bounds: Rect) {
+        let slop = self.divider_slop();
         let hit_rect = Rect::new(
             visual_rect.x,
-            visual_rect.y - DIVIDER_HIT_SLOP_PX,
+            visual_rect.y - slop,
             visual_rect.width,
-            visual_rect.height + DIVIDER_HIT_SLOP_PX * 2.0,
+            visual_rect.height + slop * 2.0,
         );
         if !hit_rect.is_empty() {
             self.divider_regions.push(HitRegion {
@@ -772,18 +807,19 @@ impl HitLayout {
         axis: SplitAxis,
         split_bounds: Rect,
     ) {
+        let slop = self.divider_slop();
         let hit_rect = match axis {
             SplitAxis::Horizontal => Rect::new(
-                visual_rect.x - DIVIDER_HIT_SLOP_PX,
+                visual_rect.x - slop,
                 visual_rect.y,
-                visual_rect.width + DIVIDER_HIT_SLOP_PX * 2.0,
+                visual_rect.width + slop * 2.0,
                 visual_rect.height,
             ),
             SplitAxis::Vertical => Rect::new(
                 visual_rect.x,
-                visual_rect.y - DIVIDER_HIT_SLOP_PX,
+                visual_rect.y - slop,
                 visual_rect.width,
-                visual_rect.height + DIVIDER_HIT_SLOP_PX * 2.0,
+                visual_rect.height + slop * 2.0,
             ),
         };
         if !hit_rect.is_empty() {
@@ -854,8 +890,94 @@ impl HitLayout {
             .collect()
     }
 
+    /// Retorna o retângulo registrado da aba `tab_index` para `pane_id` (`None` = `BottomDock`).
+    #[must_use]
+    pub fn tab_rect_for(&self, pane_id: Option<PaneId>, tab_index: usize) -> Option<Rect> {
+        self.tab_regions.iter().rev().find_map(|r| match r.target {
+            HitTarget::TabItem {
+                pane_id: pid,
+                tab_index: idx,
+                rect,
+            } if pane_id == Some(pid) && idx == tab_index => Some(rect),
+            HitTarget::BottomDockTabItem {
+                tab_index: idx,
+                rect,
+            } if pane_id.is_none() && idx == tab_index => Some(rect),
+            _ => None,
+        })
+    }
+
+    /// Resolve o alvo de reordenação horizontal para `pane_id` (`None` = `BottomDock`)
+    /// com tolerância vertical de ±48 px e clamp nas extremidades esquerda/direita (0 alocações).
+    #[must_use]
+    pub fn tab_drop_target(
+        &self,
+        pane_id: Option<PaneId>,
+        x: f32,
+        y: f32,
+    ) -> Option<(usize, Rect)> {
+        const VERTICAL_TOLERANCE_PX: f32 = 48.0;
+        let mut band_top = f32::INFINITY;
+        let mut band_bottom = f32::NEG_INFINITY;
+        let mut leftmost: Option<(usize, Rect)> = None;
+        let mut rightmost: Option<(usize, Rect)> = None;
+        let mut exact: Option<(usize, Rect)> = None;
+
+        for r in &self.tab_regions {
+            let (idx, tab_rect) = match r.target {
+                HitTarget::TabItem {
+                    pane_id: pid,
+                    tab_index,
+                    rect,
+                } if pane_id == Some(pid) => (tab_index, rect),
+                HitTarget::BottomDockTabItem { tab_index, rect } if pane_id.is_none() => {
+                    (tab_index, rect)
+                }
+                _ => continue,
+            };
+            band_top = band_top.min(r.rect.y);
+            band_bottom = band_bottom.max(r.rect.bottom());
+            if leftmost.is_none_or(|(_, lr)| tab_rect.x < lr.x) {
+                leftmost = Some((idx, tab_rect));
+            }
+            if rightmost.is_none_or(|(_, rr)| tab_rect.right() > rr.right()) {
+                rightmost = Some((idx, tab_rect));
+            }
+            if x >= r.rect.x && x < r.rect.right() {
+                exact = Some((idx, tab_rect));
+            }
+        }
+
+        if band_top > band_bottom
+            || y < band_top - VERTICAL_TOLERANCE_PX
+            || y > band_bottom + VERTICAL_TOLERANCE_PX
+        {
+            return None;
+        }
+        if let Some(hit) = exact {
+            return Some(hit);
+        }
+        if let Some(first) = leftmost
+            && x < first.1.x
+        {
+            return Some(first);
+        }
+        if let Some(last) = rightmost
+            && x >= last.1.right()
+        {
+            return Some(last);
+        }
+        None
+    }
+
+    /// Retorna o índice da aba sob `(x, y)` para `pane_id` (`None` = abas do `BottomDock`).
+    #[must_use]
+    pub fn tab_index_at(&self, pane_id: Option<PaneId>, x: f32, y: f32) -> Option<usize> {
+        self.tab_drop_target(pane_id, x, y).map(|(idx, _)| idx)
+    }
+
     /// Executa hit-testing determinístico em ordem reversa de Z-order:
-    /// `overlays -> abas -> divisores BSP -> scrollbars -> gutter -> área de texto`.
+    /// `overlays -> abas -> scrollbars -> divisores -> sidebar -> busca -> terminal -> gutter -> texto`.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<HitTarget> {
         if let Some(region) = self
             .overlay_regions
@@ -874,7 +996,7 @@ impl HitLayout {
             return Some(region.target);
         }
         if let Some(region) = self
-            .divider_regions
+            .scrollbar_regions
             .iter()
             .rev()
             .find(|r| r.rect.contains(x, y))
@@ -882,7 +1004,7 @@ impl HitLayout {
             return Some(region.target);
         }
         if let Some(region) = self
-            .scrollbar_regions
+            .divider_regions
             .iter()
             .rev()
             .find(|r| r.rect.contains(x, y))
@@ -1079,14 +1201,21 @@ pub enum DragState {
         /// Altura nominal de linha.
         cell_h: f32,
     },
-    /// Reordenação horizontal de uma aba dentro do seu painel folha.
+    /// Reordenação horizontal de uma aba no editor ou no terminal inferior.
     TabReorder {
-        /// Painel folha dono das abas.
-        pane_id: PaneId,
-        /// Índice atual da aba sendo arrastada.
-        tab_index: usize,
-        /// Posição X onde o drag começou.
+        /// Painel folha dono das abas, ou terminal inferior quando ausente.
+        pane_id: Option<PaneId>,
+        /// Identidade da aba, estável mesmo quando outra aba é fechada durante o arraste.
+        item: crate::workspace::PaneItem,
+        /// Posição X onde o drag começou ou efetuou a última troca.
         start_x: f32,
+        /// Geração do [`HitLayout`] em que ocorreu a última troca (evita trocas com geometria obsoleta).
+        last_swap_gen: Option<u64>,
+    },
+    /// Arraste no trilho da barra de rolagem vertical da página de Configurações.
+    SettingsScrollbar {
+        /// Retângulo da trilha vertical.
+        track_rect: Rect,
     },
 }
 

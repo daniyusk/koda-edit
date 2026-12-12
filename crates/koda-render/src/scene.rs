@@ -152,6 +152,9 @@ impl SceneBuilder {
         for term in &frame.terminal_panes {
             self.emit_term_pane(term, text, subpixel_lcd);
         }
+        for page in &frame.settings_pages {
+            self.emit_settings_page(page, &frame.chrome, text, subpixel_lcd);
+        }
         if let Some(ref welcome) = frame.welcome {
             self.emit_welcome(welcome, &frame.chrome, text, subpixel_lcd);
         }
@@ -176,6 +179,11 @@ impl SceneBuilder {
                     divider.height,
                     frame.divider_color,
                 ));
+                let grip = frame
+                    .top_bar
+                    .as_ref()
+                    .map_or(frame.divider_color, |bar| bar.dim_fg);
+                self.emit_resize_grip(divider, grip, &frame.chrome);
             }
         }
 
@@ -226,6 +234,15 @@ impl SceneBuilder {
                     self.emit_path_picker_overlay(pp, text, subpixel_lcd);
                 }
                 OverlayFrame::Menu(m) => {
+                    if m.menu == koda_core::menu::MenuId::WorkspaceTrust {
+                        self.quads.push(QuadInstance::solid(
+                            0.0,
+                            0.0,
+                            frame.viewport_px.0,
+                            frame.viewport_px.1,
+                            Rgba8::rgba(0, 0, 0, 115),
+                        ));
+                    }
                     self.emit_menu_overlay(m, &frame.chrome, text, subpixel_lcd);
                 }
             }
@@ -649,27 +666,22 @@ impl SceneBuilder {
             }
         }
 
-        // 8. Barra de rolagem vertical (trilha + thumb arredondado via SDF).
+        // 8. Barra de rolagem vertical (thumb minimalista via SDF).
         if let Some(sb) = pane.scrollbar_v
-            && !sb.track_rect.is_empty()
+            && !sb.thumb_rect.is_empty()
         {
-            self.quads.push(QuadInstance::solid(
-                sb.track_rect.x,
-                sb.track_rect.y,
-                sb.track_rect.width,
-                sb.track_rect.height,
-                sb.track_color,
+            let r = sb.thumb_rect;
+            let sf = self.scale_factor.max(1.0);
+            let w = r.width.min((6.0 * sf).round()).max(3.0);
+            let x = (r.x + (r.width - w) * 0.5).round();
+            self.quads.push(QuadInstance::rounded(
+                x,
+                r.y,
+                w,
+                r.height,
+                sb.thumb_color,
+                (w * 0.5).min(4.0),
             ));
-            if !sb.thumb_rect.is_empty() {
-                self.quads.push(QuadInstance::rounded(
-                    sb.thumb_rect.x,
-                    sb.thumb_rect.y,
-                    sb.thumb_rect.width,
-                    sb.thumb_rect.height,
-                    sb.thumb_color,
-                    (sb.thumb_rect.width * 0.45).max(2.0),
-                ));
-            }
         }
     }
 
@@ -679,19 +691,12 @@ impl SceneBuilder {
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
-        // Painel flutuante opaco com cantos arredondados e borda SDF.
-        self.quads.push(QuadInstance::bordered(
-            [
-                find.bounds.x,
-                find.bounds.y,
-                find.bounds.width,
-                find.bounds.height,
-            ],
+        self.emit_popover_surface(
+            find.bounds,
             find.bg,
             find.border_color,
-            1.0,
-            OVERLAY_CORNER_RADIUS_PX,
-        ));
+            self.scale_factor.max(1.0),
+        );
 
         self.emit_mini_input(&find.query_input, text, subpixel_lcd);
         if let Some(ref repl) = find.replace_input {
@@ -748,18 +753,12 @@ impl SceneBuilder {
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
-        self.quads.push(QuadInstance::bordered(
-            [
-                picker.bounds.x,
-                picker.bounds.y,
-                picker.bounds.width,
-                picker.bounds.height,
-            ],
+        self.emit_popover_surface(
+            picker.bounds,
             picker.bg,
             picker.border_color,
-            1.0,
-            OVERLAY_CORNER_RADIUS_PX,
-        ));
+            self.scale_factor.max(1.0),
+        );
 
         self.emit_mini_input(&picker.input, text, subpixel_lcd);
 
@@ -1231,18 +1230,12 @@ impl SceneBuilder {
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
-        self.quads.push(QuadInstance::bordered(
-            [
-                prompt.bounds.x,
-                prompt.bounds.y,
-                prompt.bounds.width,
-                prompt.bounds.height,
-            ],
+        self.emit_popover_surface(
+            prompt.bounds,
             prompt.bg,
             prompt.border_color,
-            1.5,
-            OVERLAY_CORNER_RADIUS_PX,
-        ));
+            self.scale_factor.max(1.0),
+        );
 
         let metrics = text.metrics();
         let title_base = compute_baseline_y(
@@ -1318,13 +1311,12 @@ impl SceneBuilder {
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
-        self.quads.push(QuadInstance::bordered(
-            [dc.bounds.x, dc.bounds.y, dc.bounds.width, dc.bounds.height],
+        self.emit_popover_surface(
+            dc.bounds,
             dc.bg,
             dc.border_color,
-            1.5,
-            OVERLAY_CORNER_RADIUS_PX,
-        ));
+            self.scale_factor.max(1.0),
+        );
 
         let metrics = text.metrics();
         let title_base = compute_baseline_y(
@@ -1381,13 +1373,12 @@ impl SceneBuilder {
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
-        self.quads.push(QuadInstance::bordered(
-            [pp.bounds.x, pp.bounds.y, pp.bounds.width, pp.bounds.height],
+        self.emit_popover_surface(
+            pp.bounds,
             pp.bg,
             pp.border_color,
-            1.0,
-            OVERLAY_CORNER_RADIUS_PX,
-        ));
+            self.scale_factor.max(1.0),
+        );
 
         let metrics = text.metrics();
         let title_base = compute_baseline_y(

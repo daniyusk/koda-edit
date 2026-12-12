@@ -29,6 +29,8 @@ pub struct ScmPanelGeometry {
     pub branch_btn: Rect,
     /// Botão `Refresh`.
     pub refresh_btn: Rect,
+    /// Botão `⋯` de todas as ações Git (`MenuId::ScmActions`).
+    pub more_btn: Rect,
     /// Campo da mensagem de commit (aba Changes).
     pub input_rect: Rect,
     /// Botão `Commit` (aba Changes).
@@ -119,8 +121,17 @@ pub fn compute_scm_panel_chrome(
     } else {
         left
     };
-    let refresh_w = if metrics.cell_mode { 3.0 } else { ctrl_h };
-    let refresh_cand = Rect::new(right - refresh_w, y, refresh_w, ctrl_h);
+    let icon_btn_w = if metrics.cell_mode { 3.0 } else { ctrl_h };
+    let more_cand = Rect::new(right - icon_btn_w, y, icon_btn_w, ctrl_h);
+    if fits(more_cand) && (tabs_right == left || more_cand.x >= tabs_right + gap) {
+        g.more_btn = more_cand;
+    }
+    let refresh_right = if g.more_btn.is_empty() {
+        right
+    } else {
+        g.more_btn.x - gap
+    };
+    let refresh_cand = Rect::new(refresh_right - icon_btn_w, y, icon_btn_w, ctrl_h);
     if fits(refresh_cand) && (tabs_right == left || refresh_cand.x >= tabs_right + gap) {
         g.refresh_btn = refresh_cand;
     }
@@ -129,10 +140,12 @@ pub fn compute_scm_panel_chrome(
     } else {
         tabs_right + gap
     };
-    let branch_limit = if g.refresh_btn.is_empty() {
-        right
-    } else {
+    let branch_limit = if !g.refresh_btn.is_empty() {
         g.refresh_btn.x - gap
+    } else if !g.more_btn.is_empty() {
+        g.more_btn.x - gap
+    } else {
+        right
     };
     let branch_w =
         btn_w(metrics, branch_chars.clamp(4, 28) + 2).min((branch_limit - branch_x0).max(0.0));
@@ -290,11 +303,20 @@ pub fn compute_scm_row_geometry(
     } else {
         Rect::ZERO
     };
+    let badge_gap = if metrics.cell_mode {
+        1.0
+    } else {
+        (cw * 0.5).round().max(2.0)
+    };
     ScmRowGeometry {
         graph_rect,
         badge_rect,
         label_x: x,
-        label_limit_x: if has_badge { badge_rect.x } else { limit },
+        label_limit_x: if has_badge {
+            (badge_rect.x - badge_gap).max(x)
+        } else {
+            limit
+        },
         action_rect,
     }
 }
@@ -339,6 +361,7 @@ mod tests {
             g.changes_tab,
             g.history_tab,
             g.refresh_btn,
+            g.more_btn,
             g.branch_btn,
             g.input_rect,
             g.commit_btn,

@@ -1,18 +1,24 @@
-//! Quadros renderizáveis da barra superior, menus e tela inicial.
+//! Quadros renderizáveis da barra superior, Activity Bar, menus e tela inicial.
 //!
-//! `TopBarFrame` usa apenas arrays fixos e `&'static str` (zero alocações por frame);
-//! `MenuOverlayFrame` aloca somente enquanto um menu está aberto e `WelcomeFrame` é
-//! reciclado via `FrameScratch`.
+//! `TopBarFrame` usa apenas arrays fixos e buffers inline (zero alocações por frame);
+//! `MenuOverlayFrame` é reciclado via `FrameScratch` e `WelcomeFrame` preserva
+//! capacidades entre frames.
 
 use compact_str::CompactString;
 
 use crate::chrome_ids::{ChromeButtonId, ChromeIcon};
-use crate::chrome_layout::{TOP_BAR_BUTTON_COUNT, WELCOME_ACTION_COUNT};
+use crate::chrome_layout::{
+    RAIL_FOOTER_BUTTON_COUNT, RAIL_TOP_BUTTON_COUNT, TOP_BAR_BUTTON_COUNT, TOP_BAR_NAV_COUNT,
+    WELCOME_ACTION_COUNT,
+};
 use crate::menu::MenuId;
 use crate::render_frame::Rect;
 use crate::theme::Rgba8;
 
-/// Controle clicável do chrome com estados visuais de foco/realce.
+/// Capacidade inline (bytes UTF-8) para o título dinâmico do projeto/arquivo na barra central.
+pub const TOP_BAR_TITLE_INLINE_CAP: usize = 48;
+
+/// Controle clicável do chrome com estados visuais de foco/realce/habilitação.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChromeControlFrame {
     /// Identificador semântico (ação, *tooltip* e nome acessível).
@@ -23,8 +29,10 @@ pub struct ChromeControlFrame {
     pub icon: Option<ChromeIcon>,
     /// Ponteiro sobre o controle.
     pub hovered: bool,
-    /// Estado ativo/ligado (menu aberto, painel visível).
+    /// Estado ativo/ligado (menu aberto, painel visível, workspace confiável).
     pub active: bool,
+    /// Controle habilitado para interação (`false` esmaece setas `←`/`→` sem histórico).
+    pub enabled: bool,
 }
 
 impl ChromeControlFrame {
@@ -40,42 +48,75 @@ impl ChromeControlFrame {
         icon: None,
         hovered: false,
         active: false,
+        enabled: false,
     };
 }
 
-/// Barra superior com marca, menus, Quick Open e ações frequentes.
+/// Barra superior com marca, menus limpos, navegação `←`/`→`, Quick Open, controles
+/// de layout e Activity Bar lateral completa (topo + rodapé).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TopBarFrame {
     /// Retângulo total da barra.
     pub rect: Rect,
     /// Slot da marca `K`.
     pub brand: Rect,
-    /// Títulos de menu (`File`, `Edit`, `View`, `Git`).
+    /// Títulos de menu (`File`, `Edit`, `Selection`, `View`, `Go`, `Terminal`, `Help`).
     pub menus: [ChromeControlFrame; MenuId::BAR.len()],
-    /// Caixa de Quick Open (`rect.width == 0` quando oculta).
+    /// Rótulos textuais dos menus visíveis (`false` = modo ultra-compacto com ícones).
+    pub menu_labels: bool,
+    /// Botões de histórico de navegação (`[←, →]`) ao lado da barra central.
+    pub nav_buttons: [ChromeControlFrame; TOP_BAR_NAV_COUNT],
+    /// Coluna de navegação desktop (Activity Bar), vazia no layout compacto.
+    pub rail: Rect,
+    /// Atalhos superiores da Activity Bar (`Explorer`, `Search`, `Source Control`, `Problems`).
+    pub panel_buttons: [ChromeControlFrame; RAIL_TOP_BUTTON_COUNT],
+    /// Atalhos fixados no rodapé da Activity Bar (`Workspace Trust`, `Settings`).
+    pub rail_footer_buttons: [ChromeControlFrame; RAIL_FOOTER_BUTTON_COUNT],
+    /// Caixa central de Quick Open (`rect.width == 0` quando oculta).
     pub quick_open: ChromeControlFrame,
-    /// Rótulo da caixa de Quick Open.
+    /// Buffer UTF-8 inline do título atual (nome da pasta aberta) sem alocação na heap.
+    pub quick_open_title: [u8; TOP_BAR_TITLE_INLINE_CAP],
+    /// Comprimento válido em bytes UTF-8 de [`Self::quick_open_title`] (`0` usa [`Self::quick_open_label`]).
+    pub quick_open_title_len: u8,
+    /// Rótulo padrão da caixa de Quick Open quando nenhum workspace está aberto.
     pub quick_open_label: &'static str,
     /// Atalho exibido à direita da caixa de Quick Open.
     pub quick_open_hint: &'static str,
-    /// Botões de ícone à direita.
+    /// Botões de layout/aparência à direita.
     pub buttons: [ChromeControlFrame; TOP_BAR_BUTTON_COUNT],
     /// Fundo da barra.
     pub bg: Rgba8,
-    /// Linha divisória inferior.
+    /// Linha divisória inferior / bordas sutis.
     pub border_color: Rgba8,
     /// Texto principal.
     pub fg: Rgba8,
-    /// Texto secundário (dicas).
+    /// Texto secundário (dicas e controles inativos).
     pub dim_fg: Rgba8,
     /// Fundo de controles sob o ponteiro.
     pub hover_bg: Rgba8,
     /// Fundo de controles ativos.
     pub active_bg: Rgba8,
-    /// Fundo da caixa de Quick Open.
+    /// Fundo da caixa central de Quick Open.
     pub input_bg: Rgba8,
-    /// Cor de destaque (foco).
+    /// Cor de destaque (foco / indicador ativo).
     pub accent: Rgba8,
+    /// Cor de aviso (ex.: escudo de Workspace Trust restrito).
+    pub warning_fg: Rgba8,
+}
+
+impl TopBarFrame {
+    /// Texto exibido na barra central: nome do workspace aberto (se presente) ou o placeholder padrão.
+    #[inline]
+    #[must_use]
+    pub fn resolved_quick_open_text(&self) -> &str {
+        let len = usize::from(self.quick_open_title_len).min(TOP_BAR_TITLE_INLINE_CAP);
+        if len > 0
+            && let Ok(s) = core::str::from_utf8(&self.quick_open_title[..len])
+        {
+            return s;
+        }
+        self.quick_open_label
+    }
 }
 
 /// Entrada resolvida de um menu aberto.
@@ -91,6 +132,8 @@ pub struct MenuItemFrame {
     pub enabled: bool,
     /// Entrada destacada (teclado ou ponteiro).
     pub selected: bool,
+    /// Entrada sob o ponteiro (independente de `selected` em diálogos fail-closed como `WorkspaceTrust`).
+    pub hovered: bool,
     /// Linha separadora.
     pub is_separator: bool,
     /// Ícone à esquerda do rótulo.

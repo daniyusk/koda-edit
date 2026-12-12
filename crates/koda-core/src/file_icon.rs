@@ -52,6 +52,8 @@ pub enum FileIconKind {
     Text,
     /// Sessão de terminal integrado (abas `PaneItem::Terminal`).
     Terminal,
+    /// Página nativa de configurações (`PaneItem::Settings`).
+    Settings,
 }
 
 impl FileIconKind {
@@ -183,7 +185,8 @@ impl FileIconKind {
             | Self::License
             | Self::Image
             | Self::Text
-            | Self::Terminal => None,
+            | Self::Terminal
+            | Self::Settings => None,
         }
     }
 }

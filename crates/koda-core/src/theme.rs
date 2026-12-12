@@ -7,6 +7,8 @@
 
 use bitflags::bitflags;
 
+mod presets;
+
 /// Índices canônicos `u16` para [`ThemeRole::Syntax`], alinhados 1:1 com
 /// `koda_syntax::SyntaxRole` (sem acoplamento de crate).
 pub mod syntax_role {
@@ -711,9 +713,9 @@ impl Theme {
         let tab_active_fg = Rgba8::from_hex_rgb(0x0F172A);
         let tab_inactive_fg = Rgba8::from_hex_rgb(0x64748B);
         let tab_accent = Rgba8::from_hex_rgb(0x2563EB);
-        let sb_track = Rgba8::from_hex_rgb(0xF1F5F9);
-        let sb_thumb = Rgba8::rgba(0x64, 0x74, 0x8B, 0x55);
-        let sb_thumb_active = Rgba8::rgba(0x47, 0x55, 0x69, 0x99);
+        let sb_track = editor_bg;
+        let sb_thumb = Rgba8::rgba(0x64, 0x74, 0x8B, 0x45);
+        let sb_thumb_active = Rgba8::rgba(0x47, 0x55, 0x69, 0x88);
         let search_match = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x40);
         let search_cur_bg = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x88);
         let search_cur_border = Rgba8::from_hex_rgb(0xD97706);
@@ -996,6 +998,30 @@ mod tests {
         assert_eq!(
             Rgba8::rgba(0x11, 0x22, 0x33, 0x44).to_packed_u32(),
             0x4433_2211
+        );
+    }
+
+    #[test]
+    fn theme_presets_include_at_least_15_themes_and_system_resolves_light_or_dark() {
+        use crate::config::ThemePreset;
+
+        assert!(ThemePreset::ALL.len() >= 15);
+        assert_eq!(Theme::for_preset(ThemePreset::System, true), Theme::dark());
+        assert_eq!(
+            Theme::for_preset(ThemePreset::System, false),
+            Theme::light()
+        );
+        for &preset in ThemePreset::ALL {
+            assert_eq!(ThemePreset::from_config_str(preset.as_str()), Some(preset));
+            let resolved = Theme::for_preset(preset, true);
+            assert_ne!(
+                resolved.bg_or_fg(ThemeRole::EditorBg),
+                resolved.style(ThemeRole::EditorFg).fg
+            );
+        }
+        assert_eq!(
+            ThemePreset::from_config_str("even forest"),
+            Some(ThemePreset::EverforestDark)
         );
     }
 }

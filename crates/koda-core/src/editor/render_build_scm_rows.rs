@@ -162,6 +162,11 @@ impl EditorCore {
                     v.label = put(&mut p.text_arena, section.title());
                     v.detail = put_fmt(&mut p.text_arena, format_args!("{count}"));
                     v.fg = theme.style(ThemeRole::SidebarHeaderFg).fg;
+                    v.action = match section {
+                        ScmSection::Staged => Some(false),
+                        ScmSection::Changes | ScmSection::Untracked => Some(true),
+                        ScmSection::Conflicts => None,
+                    };
                 }
                 ScmRow::File { section, entry } => {
                     let Some(f) = scm.snapshot().and_then(|s| s.files.get(entry as usize)) else {
@@ -223,14 +228,9 @@ impl EditorCore {
                     v.fg = accent;
                 }
             }
-            let g = compute_scm_row_geometry(
-                metrics,
-                rect,
-                v.indent,
-                lanes,
-                v.badge != 0,
-                v.action.is_some(),
-            );
+            let show_action = v.action.is_some() && (is_hovered || is_selected);
+            let g =
+                compute_scm_row_geometry(metrics, rect, v.indent, lanes, v.badge != 0, show_action);
             v.graph_rect = g.graph_rect;
             v.action_rect = g.action_rect;
             hl.push_sidebar(rect, HitTarget::Scm(ScmHit::Row(idx as u32)));

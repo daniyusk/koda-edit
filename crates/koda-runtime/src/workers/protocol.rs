@@ -10,13 +10,13 @@ use compact_str::CompactString;
 #[cfg(feature = "syntax")]
 use koda_core::SyntaxMode;
 use koda_core::{
-    ConfigDiagnostic, DirEntryData, DocumentId, EditorConfig, ExternalCheckTarget, FileFingerprint,
-    FormatTrigger, GitBlameInfo, GitHeadInfo, GitHunkIndex, LineEnding, LspContentChange,
-    LspDiagnosticInput, LspPositionEncoding, LspRequestKind, LspRequestPayload, LspResourceOp,
-    LspResponsePayload, LspServerCapabilitiesSummary, LspTextDocumentEdit, PickerDirEntry,
-    PickerItem, PickerKind, PluginMarkBatch, RecoveryMode, SearchFileBatch, TermId,
-    TermViewportSnapshot, TrustState, WorkspaceReplaceReport, WorkspaceReplaceRequest,
-    WorkspaceSearchRequest,
+    ConfigDiagnostic, ConfigSettingPatch, DirEntryData, DocumentId, EditorConfig,
+    ExternalCheckTarget, FileFingerprint, FormatTrigger, GitBlameInfo, GitHeadInfo, GitHunkIndex,
+    LineEnding, LspContentChange, LspDiagnosticInput, LspPositionEncoding, LspRequestKind,
+    LspRequestPayload, LspResourceOp, LspResponsePayload, LspServerCapabilitiesSummary,
+    LspTextDocumentEdit, PickerDirEntry, PickerItem, PickerKind, PluginMarkBatch, RecoveryMode,
+    SearchFileBatch, TermId, TermViewportSnapshot, TrustState, WorkspaceReplaceReport,
+    WorkspaceReplaceRequest, WorkspaceSearchRequest,
 };
 use koda_plugin::{DeclarativeCatalog, FormatterSpec, ResolvedLspServer, WorkspaceTrustState};
 #[cfg(feature = "syntax")]
@@ -76,6 +76,15 @@ pub enum WorkerJob {
     LoadConfig {
         /// Caminho completo do `config.toml`.
         path: PathBuf,
+    },
+    /// Aplica atualizações coalescidas cirurgicamente em `config.toml` e grava atomicamente em background.
+    PersistConfigPatches {
+        /// Caminho completo do `config.toml`.
+        path: PathBuf,
+        /// Patches coalescidos por chave a aplicar preservando comentários e formatação.
+        patches: Vec<ConfigSettingPatch>,
+        /// Quando `true`, abre o arquivo na mesma thread imediatamente após a gravação.
+        open_after: bool,
     },
     /// Dispara busca streaming cancelável sobre `snapshot`.
     StartSearch {

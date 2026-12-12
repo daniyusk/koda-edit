@@ -616,6 +616,11 @@ pub enum InputEvent {
     WorkspaceReplaceFinished(WorkspaceReplaceReport),
     /// Mudança de foco da janela/terminal pelo SO (com `true` disparamos rechecagem de disco).
     WindowFocused(bool),
+    /// Mudança da preferência clara/escura do sistema operacional (`true` = escuro).
+    SystemThemeChanged {
+        /// `true` quando o tema do SO é escuro.
+        is_dark: bool,
+    },
     /// Abertura inicial de arquivo acompanhada de seu [`crate::FileFingerprint`] em disco.
     FileLoadedWithFingerprint {
         /// Caminho aberto.

@@ -223,6 +223,7 @@ mod tests {
                     icon: None,
                     enabled: true,
                     selected: false,
+                    hovered: false,
                     is_separator: false,
                 },
                 // Item abaixo da borda inferior do menu num viewport baixo.
@@ -233,6 +234,7 @@ mod tests {
                     icon: None,
                     enabled: true,
                     selected: true,
+                    hovered: false,
                     is_separator: false,
                 },
             ],

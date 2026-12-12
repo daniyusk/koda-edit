@@ -28,6 +28,7 @@ impl EditorCore {
         metrics: &ChromeMetrics,
         bounds: Rect,
         is_bottom_dock: bool,
+        has_desktop_rail: bool,
         measurer: &dyn TextMeasurer,
     ) -> WorkspaceSearchPanelFrame {
         let mut panel = self.scratch.take_workspace_search_panel();
@@ -146,9 +147,8 @@ impl EditorCore {
 
         for (id, rect, label, active) in header_buttons {
             if rect.is_empty()
-                || (!metrics.cell_mode
+                || (has_desktop_rail
                     && !is_bottom_dock
-                    && bounds.x > 0.0
                     && matches!(
                         id,
                         WorkspaceSearchButtonId::SwitchToExplorer

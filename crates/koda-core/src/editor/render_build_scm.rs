@@ -27,6 +27,7 @@ impl EditorCore {
         sidebar_rect: Rect,
         divider_rect: Rect,
         workspace_bounds: Rect,
+        has_desktop_rail: bool,
         measurer: &dyn TextMeasurer,
     ) -> SidebarFrame {
         let is_focused = self.scm_has_focus();
@@ -104,6 +105,7 @@ impl EditorCore {
             geom.header_rect.right(),
             theme,
             SidebarMode::Git,
+            has_desktop_rail,
         );
         for tab in header_tabs.tabs.iter().flatten() {
             hl.push_sidebar(tab.rect, HitTarget::WorkspaceSearchButton(tab.id));

@@ -353,10 +353,11 @@ pub(super) fn build_sidebar_header_tabs(
     right_limit_x: f32,
     theme: &Theme,
     active: crate::layout::SidebarMode,
+    has_desktop_rail: bool,
 ) -> SidebarHeaderTabs {
     use crate::layout::SidebarMode;
 
-    if !metrics.cell_mode && header_rect.x > 0.0 {
+    if has_desktop_rail {
         let pad = metrics.sidebar_pad_x;
         return SidebarHeaderTabs {
             tabs: [None; 3],

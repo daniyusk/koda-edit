@@ -456,7 +456,7 @@ impl EditorCore {
 
         if mode == BottomDockMode::Search {
             let search_panel =
-                self.build_workspace_search_panel_frame(metrics, dock_rect, true, measurer);
+                self.build_workspace_search_panel_frame(metrics, dock_rect, true, false, measurer);
             let empty_tb = self
                 .scratch
                 .take_tab_bar(PaneId::from_parts(0, core::num::NonZeroU32::MIN));

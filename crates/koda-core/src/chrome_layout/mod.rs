@@ -65,8 +65,9 @@ pub use tabs::{
 };
 pub use tooltip::compute_tooltip_bounds;
 pub use top_bar::{
-    RAIL_FOOTER_BUTTON_COUNT, RAIL_TOP_BUTTON_COUNT, TOP_BAR_BUTTON_COUNT, TOP_BAR_NAV_COUNT,
-    TopBarLayout, compute_top_bar_layout, desktop_rail_width,
+    RAIL_FOOTER_BUTTON_COUNT, RAIL_TOP_BUTTON_COUNT, RailLayout, TOP_BAR_BUTTON_COUNT,
+    TOP_BAR_NAV_COUNT, TopBarLayout, compute_rail_layout, compute_top_bar_layout,
+    desktop_rail_width,
 };
 pub use welcome::{
     MAX_WELCOME_RECENTS, WELCOME_ACTION_COUNT, WelcomeLayout, compute_welcome_layout,

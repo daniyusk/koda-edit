@@ -11,7 +11,8 @@ use crate::chrome_frame::{
 use crate::chrome_ids::{ChromeButtonId, ChromeIcon, WelcomeAction};
 use crate::chrome_layout::{
     ChromeMetrics, RAIL_FOOTER_BUTTON_COUNT, RAIL_TOP_BUTTON_COUNT, TOP_BAR_BUTTON_COUNT,
-    TOP_BAR_NAV_COUNT, compute_menu_geometry, compute_top_bar_layout, compute_welcome_layout,
+    TOP_BAR_NAV_COUNT, compute_menu_geometry, compute_rail_layout, compute_top_bar_layout,
+    compute_welcome_layout,
 };
 use crate::hit_test::HitTarget;
 use crate::layout::{BottomDockMode, SidebarMode};
@@ -89,27 +90,7 @@ impl EditorCore {
         }
         let lateral = !rail.is_empty();
         let layout = compute_top_bar_layout(metrics, rect, widths);
-        let row_h = (rail.width * 0.92).round();
-        let inset = (4.0 * metrics.effective_scale).round();
-        let slot_h = (row_h - (4.0 * metrics.effective_scale).round()).max(0.0);
-        let slot_w = (rail.width - 2.0 * inset).max(0.0);
-        let rail_top_slot = |index: usize| {
-            Rect::new(
-                rail.x + inset,
-                rail.y + inset + row_h * index as f32,
-                slot_w,
-                slot_h,
-            )
-        };
-        let rail_bottom_slot = |index: usize| {
-            let from_bottom = (RAIL_FOOTER_BUTTON_COUNT - index) as f32;
-            Rect::new(
-                rail.x + inset,
-                (rail.bottom() - inset - row_h * from_bottom).max(rail.y),
-                slot_w,
-                slot_h,
-            )
-        };
+        let rail_layout = compute_rail_layout(metrics, rail);
 
         let hovered = self.input.hovered_chrome();
         let open_menu = self.overlays.menu().map(|m| (m.menu, m.is_context));
@@ -178,7 +159,7 @@ impl EditorCore {
                 };
                 panel_buttons[i] = ChromeControlFrame {
                     id,
-                    rect: rail_top_slot(i),
+                    rect: rail_layout.top_buttons[i],
                     icon: Some(icon),
                     hovered: hovered == Some(id),
                     active,
@@ -196,7 +177,7 @@ impl EditorCore {
                 };
                 rail_footer_buttons[i] = ChromeControlFrame {
                     id,
-                    rect: rail_bottom_slot(i),
+                    rect: rail_layout.footer_buttons[i],
                     icon: Some(icon),
                     hovered: hovered == Some(id),
                     active,

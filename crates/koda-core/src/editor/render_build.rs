@@ -118,7 +118,8 @@ impl EditorCore {
             .root_node()
             .and_then(|id| self.workspace.bsp_node(id).copied());
         let pane_divider_px = metrics.pane_divider;
-        let ui_scale_factor = metrics.scale_factor;
+        let ui_scale_factor = metrics.effective_scale;
+        let has_desktop_rail = rail_width > 0.0;
         let sidebar_dock = self.dock.sidebar_dock();
         let (
             sidebar_rect,
@@ -143,7 +144,14 @@ impl EditorCore {
 
         out.sidebar = if let (Some(sb_rect), Some(div_rect)) = (sidebar_rect, sidebar_divider_rect)
         {
-            Some(self.build_sidebar_frame(&metrics, sb_rect, div_rect, workspace_rect, measurer))
+            Some(self.build_sidebar_frame(
+                &metrics,
+                sb_rect,
+                div_rect,
+                workspace_rect,
+                has_desktop_rail,
+                measurer,
+            ))
         } else {
             self.input.hit_layout_mut().set_sidebar_bounds(None);
             None
@@ -1383,6 +1391,7 @@ impl EditorCore {
         sidebar_rect: Rect,
         divider_rect: Rect,
         workspace_bounds: Rect,
+        has_desktop_rail: bool,
         measurer: &dyn TextMeasurer,
     ) -> SidebarFrame {
         let mode = self.dock.sidebar_dock().mode;
@@ -1392,6 +1401,7 @@ impl EditorCore {
                 sidebar_rect,
                 divider_rect,
                 workspace_bounds,
+                has_desktop_rail,
                 measurer,
             );
         }
@@ -1402,8 +1412,13 @@ impl EditorCore {
             self.input
                 .hit_layout_mut()
                 .push_sidebar_divider(divider_rect, workspace_bounds);
-            let search_panel =
-                self.build_workspace_search_panel_frame(metrics, sidebar_rect, false, measurer);
+            let search_panel = self.build_workspace_search_panel_frame(
+                metrics,
+                sidebar_rect,
+                false,
+                has_desktop_rail,
+                measurer,
+            );
             let theme = self.session.theme();
             let mut sb = self.scratch.take_sidebar_frame();
             sb.mode = SidebarMode::Search;
@@ -1418,7 +1433,7 @@ impl EditorCore {
             .brand_rect;
             sb.title_rect = Rect::ZERO;
             sb.header_title.clear();
-            if !metrics.cell_mode && sidebar_rect.x > 0.0 {
+            if has_desktop_rail {
                 let header = search_panel.header_rect;
                 let x = header.x + metrics.sidebar_pad_x;
                 let right = search_panel
@@ -1470,6 +1485,7 @@ impl EditorCore {
             explorer.tabs_right_limit,
             theme,
             SidebarMode::Explorer,
+            has_desktop_rail,
         );
         for tab in header_tabs.tabs.iter().flatten() {
             hit_layout.push_sidebar(tab.rect, HitTarget::WorkspaceSearchButton(tab.id));
@@ -2089,6 +2105,40 @@ impl EditorCore {
         if rect.is_empty() {
             return tab_bar;
         }
+
+        // Garante que a aba ativa do terminal permaneça visível quando o dock for estreito.
+        let mut total_w = 0.0f32;
+        let mut active_span = (0.0f32, 0.0f32);
+        {
+            let dock = self.dock.bottom_dock();
+            let terminals = self.dock.terminals();
+            let active_tab = dock.active_tab;
+            for (index, &term_id) in dock.tabs.iter().enumerate() {
+                let title_str = terminals
+                    .get(term_id)
+                    .map(|s| s.snapshot.title.as_str())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("terminal");
+                let label_w = if metrics.cell_mode {
+                    title_str.chars().count() as f32 * metrics.tab_cell_w
+                } else {
+                    measurer.fit_prefix(title_str, 0.0, f32::MAX).1
+                };
+                let w = crate::chrome_layout::tab_width_for(metrics, label_w);
+                if index == active_tab {
+                    active_span = (total_w, total_w + w);
+                }
+                total_w += w;
+            }
+        }
+        let next_scroll = crate::chrome_layout::scroll_to_reveal_tab(
+            self.dock.bottom_dock().tab_scroll_x,
+            rect.width,
+            total_w,
+            active_span.0,
+            active_span.1,
+        );
+        self.dock.bottom_dock_mut().tab_scroll_x = next_scroll;
 
         let dock = self.dock.bottom_dock();
         let terminals = self.dock.terminals();

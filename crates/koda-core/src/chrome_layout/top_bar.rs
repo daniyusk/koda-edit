@@ -35,6 +35,57 @@ pub fn desktop_rail_width(metrics: &ChromeMetrics, width: f32, height: f32) -> f
     }
 }
 
+/// Geometria pura dos botões da Activity Bar lateral esquerda (`topo` + `rodapé`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RailLayout {
+    /// Botões superiores (`Explorer`, `Search`, `Source Control`, `Problems`).
+    pub top_buttons: [Rect; RAIL_TOP_BUTTON_COUNT],
+    /// Botões inferiores (`Manage Trust`, `Settings`), omitidos quando colidiriam com o topo.
+    pub footer_buttons: [Rect; RAIL_FOOTER_BUTTON_COUNT],
+}
+
+/// Calcula os retângulos dos botões da Activity Bar sem sobreposição em janelas baixas.
+#[must_use]
+pub fn compute_rail_layout(metrics: &ChromeMetrics, rail: Rect) -> RailLayout {
+    if rail.is_empty() {
+        return RailLayout::default();
+    }
+    let sf = metrics.effective_scale.max(1.0);
+    let row_h = (rail.width * 0.92).round().max(1.0);
+    let inset = (4.0 * sf).round();
+    let gap = (4.0 * sf).round();
+    let slot_h = (row_h - gap).max(0.0);
+    let slot_w = (rail.width - 2.0 * inset).max(0.0);
+    if slot_w <= 0.0 || slot_h <= 0.0 {
+        return RailLayout::default();
+    }
+
+    let mut top_buttons = [Rect::ZERO; RAIL_TOP_BUTTON_COUNT];
+    let mut top_bottom = rail.y + inset;
+    for (index, slot) in top_buttons.iter_mut().enumerate() {
+        let y = rail.y + inset + row_h * index as f32;
+        if y + slot_h <= rail.bottom() - inset + 0.5 {
+            *slot = Rect::new(rail.x + inset, y, slot_w, slot_h);
+            top_bottom = y + slot_h;
+        }
+    }
+
+    let mut footer_buttons = [Rect::ZERO; RAIL_FOOTER_BUTTON_COUNT];
+    let min_footer_y = top_bottom + gap;
+    for (index, slot) in footer_buttons.iter_mut().enumerate() {
+        let from_bottom = (RAIL_FOOTER_BUTTON_COUNT - index) as f32;
+        let y = rail.bottom() - inset - row_h * from_bottom;
+        if y >= min_footer_y && y + slot_h <= rail.bottom() + 0.5 {
+            *slot = Rect::new(rail.x + inset, y, slot_w, slot_h);
+        }
+    }
+
+    RailLayout {
+        top_buttons,
+        footer_buttons,
+    }
+}
+
 /// Retângulos resolvidos da barra superior.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TopBarLayout {
@@ -209,6 +260,28 @@ mod tests {
             if !l.quick_open.is_empty() {
                 assert!(l.quick_open.x >= menus_right - 0.5);
                 assert!(l.quick_open.right() <= l.buttons[0].x + 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn rail_layout_never_overlaps_footer_with_top_buttons_on_short_windows() {
+        let m = metrics();
+        for height in [40.0, 120.0, 180.0, 220.0, 260.0, 320.0, 600.0] {
+            let rail = Rect::new(0.0, 36.0, 48.0, height);
+            let layout = compute_rail_layout(&m, rail);
+            let max_top_bottom = layout
+                .top_buttons
+                .iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| r.bottom())
+                .fold(rail.y, f32::max);
+            for footer in layout.footer_buttons.iter().filter(|r| !r.is_empty()) {
+                assert!(
+                    footer.y >= max_top_bottom,
+                    "footer {footer:?} overlapped top bottom {max_top_bottom} at rail height {height}"
+                );
+                assert!(footer.bottom() <= rail.bottom() + 0.5);
             }
         }
     }

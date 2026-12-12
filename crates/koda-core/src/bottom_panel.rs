@@ -193,6 +193,10 @@ pub struct BottomPanelState {
     pub last_visible_rows: usize,
     /// Linha sob o ponteiro.
     pub hovered_row: Option<usize>,
+    /// Aba de modo (`PROBLEMS`, `OUTPUT`, `TERMINAL`) sob o ponteiro.
+    pub hovered_mode_tab: Option<crate::layout::BottomDockMode>,
+    /// Aba de terminal sob o ponteiro: `(tab_index, on_close)`.
+    pub hovered_term_tab: Option<(usize, bool)>,
     /// Altura lógica anterior salva quando o painel está maximizado (`None` = tamanho normal).
     pub saved_restore_height: Option<f32>,
     /// Destinos resolvidos das linhas atualmente filtradas em `PROBLEMS`.
@@ -210,6 +214,8 @@ impl Default for BottomPanelState {
             scroll_row: 0,
             last_visible_rows: 1,
             hovered_row: None,
+            hovered_mode_tab: None,
+            hovered_term_tab: None,
             saved_restore_height: None,
             problem_targets: Vec::new(),
             output_filtered_indices: Vec::new(),

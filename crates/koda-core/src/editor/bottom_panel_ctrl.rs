@@ -402,8 +402,18 @@ impl EditorCore {
     }
 
     pub(crate) fn update_bottom_panel_hover(&mut self, hit: Option<HitTarget>) {
-        self.dock.bottom_panel_mut().hovered_row = match hit {
+        let bp = self.dock.bottom_panel_mut();
+        bp.hovered_row = match hit {
             Some(HitTarget::BottomPanel(BottomPanelHit::Row(r))) => Some(r as usize),
+            _ => None,
+        };
+        bp.hovered_mode_tab = match hit {
+            Some(HitTarget::BottomPanel(BottomPanelHit::ModeTab(m))) => Some(m),
+            _ => None,
+        };
+        bp.hovered_term_tab = match hit {
+            Some(HitTarget::BottomDockTabItem { tab_index, .. }) => Some((tab_index, false)),
+            Some(HitTarget::BottomDockTabClose { tab_index }) => Some((tab_index, true)),
             _ => None,
         };
     }
@@ -483,7 +493,7 @@ impl EditorCore {
             has_primary_action,
         );
 
-        let last_ptr = self.input.last_pointer_px();
+        let hovered_mode_tab = self.dock.bottom_panel().hovered_mode_tab;
         let tab_specs = [
             (BottomDockMode::Problems, "PROBLEMS", problems_count),
             (BottomDockMode::Output, "OUTPUT", 0),
@@ -506,7 +516,7 @@ impl EditorCore {
                 label,
                 badge_count: badge,
                 is_active: mode == m,
-                is_hovered: !r.is_empty() && r.contains(last_ptr.0, last_ptr.1),
+                is_hovered: !r.is_empty() && hovered_mode_tab == Some(m),
             };
             if !r.is_empty() {
                 self.input

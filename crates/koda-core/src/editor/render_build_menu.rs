@@ -477,6 +477,7 @@ impl EditorCore {
             };
             let rect = Rect::new(geom.bounds.x, y, geom.bounds.width, h);
             let selected = menu.selected == Some(i);
+            let hovered = menu.hovered == Some(i);
             let is_separator = it.is_separator();
             let icon = crate::menu::menu_icon(it.command);
             if let Some(slot) = overlay.items.get_mut(i) {
@@ -488,6 +489,7 @@ impl EditorCore {
                 }
                 slot.enabled = it.enabled;
                 slot.selected = selected;
+                slot.hovered = hovered;
                 slot.is_separator = is_separator;
                 slot.icon = icon;
             } else {
@@ -497,6 +499,7 @@ impl EditorCore {
                     shortcut: it.shortcut.clone(),
                     enabled: it.enabled,
                     selected,
+                    hovered,
                     is_separator,
                     icon,
                 });

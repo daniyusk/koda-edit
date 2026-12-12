@@ -516,6 +516,18 @@ impl SceneBuilder {
                         bar_w * 0.5,
                     ));
                 }
+            } else if it.hovered {
+                let hov = Rect::new(r.x + inset, r.y, (r.width - inset * 2.0).max(0.0), r.height);
+                if let Some(sr) = clip_rect(hov, inner) {
+                    self.quads.push(QuadInstance::rounded(
+                        sr.x,
+                        sr.y,
+                        sr.width,
+                        sr.height,
+                        with_alpha(menu.selected_bg, 0xB0),
+                        (4.0 * sf).round(),
+                    ));
+                }
             }
             let fg = if it.enabled {
                 menu.fg

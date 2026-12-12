@@ -183,6 +183,27 @@ impl EditorCore {
         self.overlays.menu().map(|m| (m.menu, m.selected))
     }
 
+    /// Menu atualmente aberto e seu índice sob o ponteiro (para coalescência de redraw no host).
+    #[inline]
+    #[must_use]
+    pub fn active_menu_hovered(&self) -> Option<(crate::menu::MenuId, Option<usize>)> {
+        self.overlays.menu().map(|m| (m.menu, m.hovered))
+    }
+
+    /// Estado somente-leitura do painel inferior unificado (`PROBLEMS` / `OUTPUT` / `TERMINAL`).
+    #[inline]
+    #[must_use]
+    pub fn bottom_panel(&self) -> &crate::bottom_panel::BottomPanelState {
+        self.dock.bottom_panel()
+    }
+
+    /// Estado somente-leitura da página nativa de configurações (`Settings`).
+    #[inline]
+    #[must_use]
+    pub fn settings_page(&self) -> &crate::settings_page::SettingsPageState {
+        self.dock.settings_page()
+    }
+
     /// Serializa o estado atual de layout BSP, docks, abas, scroll, seleções e dobras manuais.
     ///
     /// Nunca armazena texto de buffers; inclui `FIND_HIST` apenas se `session.persist_search_history == true`.

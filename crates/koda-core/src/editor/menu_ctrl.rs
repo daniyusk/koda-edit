@@ -11,6 +11,8 @@ use crate::hit_test::HitTarget;
 use crate::keymap::FocusTarget;
 use crate::menu::{MenuId, MenuItemState, MenuState};
 use crate::overlay::OverlayKind;
+use crate::scm_frame::ScmHit;
+use crate::scm_panel::{ScmRow, ScmSection};
 use crate::shortcut_label::{ShortcutStyle, shortcut_label};
 
 use super::EditorCore;
@@ -56,6 +58,7 @@ impl EditorCore {
             return_focus,
             items,
             selected: None,
+            hovered: None,
         };
         if select_first {
             state.move_selection(1);
@@ -103,14 +106,40 @@ impl EditorCore {
             }
             "file.save_all" => self.workspace.documents().iter().any(|(_, d)| d.is_dirty()),
             "file.close_folder" => self.session.workspace_root().is_some(),
-            "git.commit" => has_git_repo && self.dock.scm().staged_count() > 0,
-            "git.stage_all"
-            | "git.unstage_all"
-            | "git.stage_selected"
-            | "git.unstage_selected"
-            | "git.switch_branch"
-            | "git.branch_history"
-            | "git.open_diff" => self.session.trust_state().is_trusted() && has_git_repo,
+            "git.commit" => {
+                self.session.trust_state().is_trusted()
+                    && has_git_repo
+                    && self.dock.scm().staged_count() > 0
+            }
+            "git.stage_selected" => {
+                self.session.trust_state().is_trusted()
+                    && has_git_repo
+                    && self
+                        .dock
+                        .scm()
+                        .file_at(self.dock.scm().selected)
+                        .is_some_and(|(sec, _)| sec != ScmSection::Staged)
+            }
+            "git.unstage_selected" => {
+                self.session.trust_state().is_trusted()
+                    && has_git_repo
+                    && self
+                        .dock
+                        .scm()
+                        .file_at(self.dock.scm().selected)
+                        .is_some_and(|(sec, _)| sec == ScmSection::Staged)
+            }
+            "git.open_diff" => {
+                self.session.trust_state().is_trusted()
+                    && has_git_repo
+                    && matches!(
+                        self.dock.scm().rows.get(self.dock.scm().selected),
+                        Some(ScmRow::File { .. } | ScmRow::CommitFile(_))
+                    )
+            }
+            "git.stage_all" | "git.unstage_all" | "git.switch_branch" | "git.branch_history" => {
+                self.session.trust_state().is_trusted() && has_git_repo
+            }
             "explorer.rename" | "explorer.delete_trash" => self
                 .dock
                 .file_tree()
@@ -194,11 +223,23 @@ impl EditorCore {
             return false;
         };
         if m.menu == MenuId::WorkspaceTrust {
-            return false;
+            let before = m.hovered;
+            m.set_pointer_hover(Some(idx));
+            return before != m.hovered;
         }
-        let before = m.selected;
+        let before = (m.selected, m.hovered);
         m.hover(idx);
-        before != m.selected
+        before != (m.selected, m.hovered)
+    }
+
+    /// Limpa o realce de ponteiro do menu aberto sem alterar a seleção de teclado.
+    pub(crate) fn clear_menu_hover(&mut self) -> bool {
+        let Some(m) = self.overlays.menu_mut() else {
+            return false;
+        };
+        let before = m.hovered;
+        m.set_pointer_hover(None);
+        before != m.hovered
     }
 
     /// Executa a entrada `idx` do menu aberto e fecha o menu.
@@ -274,7 +315,13 @@ impl EditorCore {
                 self.input.set_focus(FocusTarget::Sidebar);
                 self.open_menu_at(MenuId::ExplorerContext, (x, y), false, true);
             }
-            HitTarget::Scm(_) => {
+            HitTarget::Scm(hit_scm) => {
+                if let ScmHit::Row(r) | ScmHit::RowAction(r) = hit_scm {
+                    let idx = r as usize;
+                    if idx < self.dock.scm().rows.len() {
+                        self.dock.scm_mut().selected = idx;
+                    }
+                }
                 self.input.set_focus(FocusTarget::Scm);
                 self.open_menu_at(MenuId::ScmActions, (x, y), false, true);
             }

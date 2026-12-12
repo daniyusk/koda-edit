@@ -66,7 +66,9 @@ impl EditorCore {
             {
                 self.open_menu_at(menu, (0.0, 0.0), false, false);
             }
-            _ => {}
+            _ => {
+                self.clear_menu_hover();
+            }
         }
     }
 

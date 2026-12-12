@@ -2095,6 +2095,7 @@ impl EditorCore {
         let inactive_fg = theme.style(ThemeRole::TabInactiveFg).fg;
         let accent = theme.style(ThemeRole::TabAccent).fg;
         let border = theme.bg_or_fg(ThemeRole::PaneDivider);
+        let hover_bg = theme.bg_or_fg(ThemeRole::SidebarHoverBg);
 
         let hit_layout = self.input.hit_layout_mut();
         if !rect.is_empty() {
@@ -2153,6 +2154,7 @@ impl EditorCore {
         self.dock.bottom_dock_mut().tab_scroll_x = next_scroll;
 
         let dock = self.dock.bottom_dock();
+        let hovered_term_tab = self.dock.bottom_panel().hovered_term_tab;
         let terminals = self.dock.terminals();
         let mut x = rect.x - dock.tab_scroll_x;
         let active_tab = dock.active_tab;
@@ -2208,17 +2210,29 @@ impl EditorCore {
                     fg: Rgba8::TRANSPARENT,
                 }
             };
+            let is_hovered = hovered_term_tab.is_some_and(|(idx, _)| idx == index);
+            let is_close_hovered = hovered_term_tab == Some((index, true));
             item.index = index;
             item.item = PaneItem::Terminal(term_id);
-            item.is_hovered = false;
-            item.is_close_hovered = false;
+            item.is_hovered = is_hovered;
+            item.is_close_hovered = is_close_hovered;
             item.icon = FileIconKind::Terminal;
             item.rect = slot.tab_rect;
             item.close_rect = slot.close_rect;
             item.is_modified = false;
             item.is_active = is_active;
-            item.bg = if is_active { active_bg } else { bar_bg };
-            item.fg = if is_active { active_fg } else { inactive_fg };
+            item.bg = if is_active {
+                active_bg
+            } else if is_hovered {
+                hover_bg
+            } else {
+                bar_bg
+            };
+            item.fg = if is_active || is_hovered {
+                active_fg
+            } else {
+                inactive_fg
+            };
             tab_bar.tabs.push(item);
             x += slot.tab_rect.width;
         }

@@ -140,6 +140,7 @@ mod tests {
                 icon: None,
                 enabled: true,
                 selected: i == 0,
+                hovered: false,
                 is_separator: false,
             });
             y += m.menu_item_h;

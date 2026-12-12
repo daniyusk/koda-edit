@@ -142,7 +142,8 @@ pub const FILE_MENU: &[MenuEntrySpec] = &[
     item("Save As…", "file.save_as"),
     item("Save All", "file.save_all"),
     SEP,
-    item("Preferences: Open Settings", "file.open_config"),
+    item("Settings…", "settings.open"),
+    item("Open Settings (config.toml)", "file.open_config"),
     SEP,
     item("Close Editor", "file.close_tab"),
     item("Close Folder", "file.close_folder"),
@@ -305,7 +306,7 @@ pub fn menu_icon(command: &str) -> Option<crate::chrome_ids::ChromeIcon> {
         "workspace.open_recent" => I::Recent,
         "file.save" | "file.save_as" => I::Save,
         "file.save_all" => I::SaveAll,
-        "file.open_config" => I::Settings,
+        "file.open_config" | "settings.open" => I::Settings,
         "file.close_tab" | "view.close_pane" => I::CloseEditor,
         "file.close_folder" => I::FolderClose,
         "app.quit" => I::Exit,
@@ -335,16 +336,16 @@ pub fn menu_icon(command: &str) -> Option<crate::chrome_ids::ChromeIcon> {
         "panel.problems" => I::Problems,
         "panel.output" => I::Output,
         "panel.toggle" => I::PanelBottom,
-        "theme.toggle" => I::Theme,
+        "theme.toggle" | "theme.select" | "theme.system" | "theme.light" | "theme.dark" => I::Theme,
         "workspace.trust" | "workspace.manage_trust" => I::Shield,
         "git.switch_branch" | "git.branch_history" => I::Branch,
         "git.history" | "git.file_history" => I::History,
         "git.clear_history_filter" => I::Close,
-        "git.stage_all" | "git.stage_selected" => I::Plus,
-        "git.unstage_all" | "git.unstage_selected" => I::Minus,
+        "git.stage_all" | "git.stage_selected" | "editor.font_size.increase" => I::Plus,
+        "git.unstage_all" | "git.unstage_selected" | "editor.font_size.decrease" => I::Minus,
         "git.commit" => I::Check,
         "git.open_diff" => I::File,
-        "git.refresh" | "explorer.refresh" => I::Refresh,
+        "git.refresh" | "explorer.refresh" | "editor.font_size.reset" => I::Refresh,
         "git.revert_hunk" => I::Revert,
         "git.toggle_inline_blame" => I::Blame,
         "view.split_horizontal" => I::SplitRight,
@@ -403,6 +404,8 @@ pub struct MenuState {
     pub items: Vec<MenuItemState>,
     /// Índice da entrada destacada, se houver.
     pub selected: Option<usize>,
+    /// Índice da entrada sob o ponteiro (usado também em diálogos fail-closed sem mover `selected`).
+    pub hovered: Option<usize>,
 }
 
 impl MenuState {
@@ -429,11 +432,19 @@ impl MenuState {
 
     /// Destaca `idx` se for acionável; caso contrário remove o destaque.
     pub fn hover(&mut self, idx: usize) {
-        self.selected = self
+        let actionable = self
             .items
             .get(idx)
             .filter(|it| it.is_actionable())
             .map(|_| idx);
+        self.selected = actionable;
+        self.hovered = actionable;
+    }
+
+    /// Atualiza apenas o estado visual de ponteiro (sem alterar `selected`, preservando `Enter` seguro).
+    pub fn set_pointer_hover(&mut self, idx: Option<usize>) {
+        self.hovered =
+            idx.and_then(|i| self.items.get(i).filter(|it| it.is_actionable()).map(|_| i));
     }
 
     /// Comando da entrada destacada, se acionável.
@@ -465,6 +476,7 @@ mod tests {
                 })
                 .collect(),
             selected: None,
+            hovered: None,
         }
     }
 

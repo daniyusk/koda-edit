@@ -490,7 +490,7 @@ pub enum Action {
     ManageWorkspaceTrust,
     /// Exibe uma aba específica do painel inferior (`Problems`, `Output` ou `Terminal`).
     ShowBottomPanel(crate::layout::BottomDockMode),
-    /// Alterna a visibilidade do painel inferior (`Ctrl+J`).
+    /// Alterna a visibilidade do painel inferior (`Ctrl+Shift+J`).
     ToggleBottomPanel,
     /// Fecha o painel inferior.
     CloseBottomPanel,

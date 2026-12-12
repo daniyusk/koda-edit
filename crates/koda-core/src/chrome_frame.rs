@@ -132,6 +132,8 @@ pub struct MenuItemFrame {
     pub enabled: bool,
     /// Entrada destacada (teclado ou ponteiro).
     pub selected: bool,
+    /// Entrada sob o ponteiro (independente de `selected` em diálogos fail-closed como `WorkspaceTrust`).
+    pub hovered: bool,
     /// Linha separadora.
     pub is_separator: bool,
     /// Ícone à esquerda do rótulo.

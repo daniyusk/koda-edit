@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod overlays;
 mod scm_panel;
 pub mod search_panel;
+pub mod settings;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tabs;
@@ -42,6 +43,10 @@ pub use scm_panel::{
 pub use search_panel::{
     SearchRowGeometry, WorkspaceSearchChromeGeometry, compute_search_row_geometry,
     compute_workspace_search_chrome,
+};
+pub use settings::{
+    SettingsPageGeometry, ThemeGridMetrics, compute_settings_page_geometry,
+    compute_settings_scrollbar_rects, compute_theme_grid_metrics,
 };
 pub use sidebar::{
     EXPLORER_HEADER_ACTION_COUNT, SIDEBAR_MODE_TAB_COUNT, SidebarChromeGeometry,

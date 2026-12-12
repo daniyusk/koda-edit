@@ -16,11 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use koda_core::ThemePreset;
 use koda_core::{
     ClipboardPayload, CoreEffect, EditorConfig, EditorCore, FileDialogRequest, HitTarget,
-    HostCapabilities, InputEvent, Modifiers, Rect, SplitAxis, SyntaxMode, Tier2IndexingState,
+    HostCapabilities, InputEvent, Modifiers, Rect, SplitAxis, SyntaxMode, ThemePreset,
+    Tier2IndexingState,
 };
 use koda_render::{
     FontConfig, FontTextMeasurer, RenderError, SceneBuilder, SurfaceBackend, TextSystem,
@@ -266,16 +265,13 @@ impl DesktopHost {
     }
 
     fn update_base_config(&mut self, config: Arc<EditorConfig>) {
-        #[cfg(windows)]
         let theme_changed = self.base_config.theme != config.theme;
         self.base_config = config;
-        #[cfg(windows)]
         if theme_changed {
             self.sync_window_theme();
         }
     }
 
-    #[cfg(windows)]
     fn sync_window_theme(&self) {
         if let Some(window) = &self.window {
             let preset = self.base_config.theme;
@@ -775,7 +771,6 @@ impl ApplicationHandler<WakeUp> for KodaApp {
 
         let is_dark = !matches!(window.theme(), Some(winit::window::Theme::Light));
         self.session.host_mut().window = Some(window);
-        #[cfg(windows)]
         self.session.host().sync_window_theme();
         self.handle_resize(size.width, size.height);
         self.dispatch_core_event(
@@ -867,7 +862,6 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     InputEvent::SystemThemeChanged { is_dark },
                     DirtyFlags::all(),
                 );
-                #[cfg(windows)]
                 if self.session.host().base_config.theme != ThemePreset::System {
                     self.session.host().sync_window_theme();
                 }
@@ -1002,13 +996,31 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         self.session.editor().scm_panel().hovered_button,
                     );
                     let prev_menu_sel = self.session.editor().active_menu_selected();
+                    let prev_menu_hover = self.session.editor().active_menu_hovered();
+                    let prev_bp_hover = (
+                        self.session.editor().bottom_panel().hovered_row,
+                        self.session.editor().bottom_panel().hovered_mode_tab,
+                        self.session.editor().bottom_panel().hovered_term_tab,
+                    );
+                    let prev_settings_hover = self.session.editor().settings_page().hovered;
                     let in_tabs = matches!(
                         hit,
-                        Some(HitTarget::TabItem { .. } | HitTarget::TabClose { .. })
+                        Some(
+                            HitTarget::TabItem { .. }
+                                | HitTarget::TabClose { .. }
+                                | HitTarget::BottomDockTabItem { .. }
+                                | HitTarget::BottomDockTabClose { .. }
+                        )
                     );
                     let in_chrome_or_menu = matches!(
                         hit,
-                        Some(HitTarget::Chrome(_) | HitTarget::MenuItem(_) | HitTarget::Scm(_))
+                        Some(
+                            HitTarget::Chrome(_)
+                                | HitTarget::MenuItem(_)
+                                | HitTarget::Scm(_)
+                                | HitTarget::BottomPanel(_)
+                                | HitTarget::Settings(_)
+                        )
                     );
                     let in_sidebar = self
                         .session
@@ -1034,6 +1046,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         || prev_scm_hover.0.is_some()
                         || prev_scm_hover.1.is_some()
                         || prev_menu_sel.is_some()
+                        || prev_menu_hover.is_some()
+                        || prev_bp_hover != (None, None, None)
+                        || prev_settings_hover.is_some()
                         || (in_terminal && self.modifiers.contains(Modifiers::CTRL))
                     {
                         self.session.dispatch(
@@ -1046,12 +1061,20 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         let ed = self.session.editor();
                         let scm_hover_now =
                             (ed.scm_panel().hovered_row, ed.scm_panel().hovered_button);
+                        let bp_hover_now = (
+                            ed.bottom_panel().hovered_row,
+                            ed.bottom_panel().hovered_mode_tab,
+                            ed.bottom_panel().hovered_term_tab,
+                        );
                         if ed.file_tree().hovered_row() != prev_hover
                             || ed.workspace_search().hovered_row() != prev_ws_hover
                             || ed.hovered_tab() != prev_tab_hover
                             || ed.hovered_chrome() != prev_chrome_hover
                             || scm_hover_now != prev_scm_hover
                             || ed.active_menu_selected() != prev_menu_sel
+                            || ed.active_menu_hovered() != prev_menu_hover
+                            || bp_hover_now != prev_bp_hover
+                            || ed.settings_page().hovered != prev_settings_hover
                         {
                             self.session.host_mut().dirty |= DirtyFlags::CONTENT;
                         }
@@ -1078,12 +1101,22 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         self.session.editor().scm_panel().hovered_row,
                         self.session.editor().scm_panel().hovered_button,
                     );
+                    let prev_menu_hover = self.session.editor().active_menu_hovered();
+                    let prev_bp_hover = (
+                        self.session.editor().bottom_panel().hovered_row,
+                        self.session.editor().bottom_panel().hovered_mode_tab,
+                        self.session.editor().bottom_panel().hovered_term_tab,
+                    );
+                    let prev_settings_hover = self.session.editor().settings_page().hovered;
                     if prev_hover.is_some()
                         || prev_ws_hover.is_some()
                         || prev_tab_hover.is_some()
                         || prev_chrome_hover.is_some()
                         || prev_scm_hover.0.is_some()
                         || prev_scm_hover.1.is_some()
+                        || prev_menu_hover.is_some()
+                        || prev_bp_hover != (None, None, None)
+                        || prev_settings_hover.is_some()
                     {
                         self.session.dispatch(
                             InputEvent::PointerMove { x: -1.0, y: -1.0 },
@@ -1092,11 +1125,19 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         let ed = self.session.editor();
                         let scm_hover_now =
                             (ed.scm_panel().hovered_row, ed.scm_panel().hovered_button);
+                        let bp_hover_now = (
+                            ed.bottom_panel().hovered_row,
+                            ed.bottom_panel().hovered_mode_tab,
+                            ed.bottom_panel().hovered_term_tab,
+                        );
                         if ed.file_tree().hovered_row() != prev_hover
                             || ed.workspace_search().hovered_row() != prev_ws_hover
                             || ed.hovered_tab() != prev_tab_hover
                             || ed.hovered_chrome() != prev_chrome_hover
                             || scm_hover_now != prev_scm_hover
+                            || ed.active_menu_hovered() != prev_menu_hover
+                            || bp_hover_now != prev_bp_hover
+                            || ed.settings_page().hovered != prev_settings_hover
                         {
                             self.session.host_mut().dirty |= DirtyFlags::CONTENT;
                         }

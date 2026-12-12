@@ -246,7 +246,7 @@ impl ChromeButtonId {
             Self::ManageTrust => "workspace.manage_trust",
             Self::ToggleSidebar => "view.toggle_sidebar",
             Self::ToggleBottomPanel => "panel.toggle",
-            Self::SplitRight => "view.split_vertical",
+            Self::SplitRight => "view.split_horizontal",
             Self::ToggleTheme => "theme.toggle",
             Self::ToggleTerminal => "terminal.toggle",
             Self::NewTerminalTab => "terminal.new_tab",

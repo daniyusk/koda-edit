@@ -944,7 +944,12 @@ impl EditorCore {
             Action::OpenQuickOpen => self.open_picker(PickerKind::QuickOpen, effects),
             Action::CloseOverlay => self.close_active_overlay(effects),
             Action::ToggleWordWrap => {
-                self.mutate_config_and_notify(|c| c.word_wrap = !c.word_wrap, effects);
+                let next = !self.session.config().word_wrap;
+                self.mutate_config_and_notify(|c| c.word_wrap = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::WordWrap(next))
+                        .into(),
+                );
             }
             Action::SetTheme(preset) => {
                 let mut next = (*self.session.config()).clone();
@@ -953,6 +958,10 @@ impl EditorCore {
                 self.session.active_theme_name = Some(CompactString::const_new(preset.as_str()));
                 self.apply_config(Arc::clone(&arc));
                 effects.push(HostEffect::ConfigApplied(arc).into());
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::Theme(preset))
+                        .into(),
+                );
             }
             Action::ToggleTheme => {
                 let next_preset = match self.session.config().theme {
@@ -965,23 +974,35 @@ impl EditorCore {
             Action::OpenThemePicker => self.open_picker(PickerKind::Theme, effects),
             Action::OpenSettingsPicker => self.open_or_focus_settings_tab(),
             Action::FontSizeIncrease => {
+                let next_font = (self.session.config().font_size_px + 1.0).clamp(8.0, 48.0);
                 self.mutate_config_and_notify(
                     |c| {
-                        let next_font = (c.font_size_px + 1.0).clamp(8.0, 48.0);
                         c.font_size_px = next_font;
                         c.line_height_px = (next_font * 1.43).round().max(next_font + 2.0);
                     },
                     effects,
                 );
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FontSizePx(
+                        next_font,
+                    ))
+                    .into(),
+                );
             }
             Action::FontSizeDecrease => {
+                let next_font = (self.session.config().font_size_px - 1.0).clamp(8.0, 48.0);
                 self.mutate_config_and_notify(
                     |c| {
-                        let next_font = (c.font_size_px - 1.0).clamp(8.0, 48.0);
                         c.font_size_px = next_font;
                         c.line_height_px = (next_font * 1.43).round().max(next_font + 2.0);
                     },
                     effects,
+                );
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FontSizePx(
+                        next_font,
+                    ))
+                    .into(),
                 );
             }
             Action::FontSizeReset => {
@@ -992,38 +1013,74 @@ impl EditorCore {
                     },
                     effects,
                 );
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FontSizePx(14.0))
+                        .into(),
+                );
             }
             Action::CycleTabSize => {
+                let next_tab = match self.session.config().tab_size {
+                    2 => 4,
+                    4 => 8,
+                    _ => 2,
+                };
+                self.mutate_config_and_notify(|c| c.tab_size = next_tab, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::TabSize(
+                        next_tab,
+                    ))
+                    .into(),
+                );
+            }
+            Action::ToggleFormatOnSave => {
+                let next = !self.session.config().format_on_save;
+                self.mutate_config_and_notify(|c| c.format_on_save = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FormatOnSave(
+                        next,
+                    ))
+                    .into(),
+                );
+            }
+            Action::ToggleCursorBlink => {
+                let next = !self.session.config().cursor_blink;
+                self.mutate_config_and_notify(|c| c.cursor_blink = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::CursorBlink(
+                        next,
+                    ))
+                    .into(),
+                );
+            }
+            Action::ToggleSmoothScroll => {
+                let next = !self.session.config().smooth_scroll;
+                self.mutate_config_and_notify(|c| c.smooth_scroll = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::SmoothScroll(
+                        next,
+                    ))
+                    .into(),
+                );
+            }
+            Action::ToggleStatusBar => {
+                let next_vis = !(self.session.config().status_bar_visible
+                    && self.session.config().status_bar_height_px > 0.0);
                 self.mutate_config_and_notify(
                     |c| {
-                        c.tab_size = match c.tab_size {
-                            2 => 4,
-                            4 => 8,
-                            _ => 2,
+                        c.status_bar_visible = next_vis;
+                        c.status_bar_height_px = if next_vis {
+                            24.0 * c.ui_scale_factor.max(1.0)
+                        } else {
+                            0.0
                         };
                     },
                     effects,
                 );
-            }
-            Action::ToggleFormatOnSave => {
-                self.mutate_config_and_notify(|c| c.format_on_save = !c.format_on_save, effects);
-            }
-            Action::ToggleCursorBlink => {
-                self.mutate_config_and_notify(|c| c.cursor_blink = !c.cursor_blink, effects);
-            }
-            Action::ToggleSmoothScroll => {
-                self.mutate_config_and_notify(|c| c.smooth_scroll = !c.smooth_scroll, effects);
-            }
-            Action::ToggleStatusBar => {
-                self.mutate_config_and_notify(
-                    |c| {
-                        c.status_bar_height_px = if c.status_bar_height_px > 0.0 {
-                            0.0
-                        } else {
-                            24.0 * c.ui_scale_factor.max(1.0)
-                        };
-                    },
-                    effects,
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(
+                        crate::ConfigSettingPatch::StatusBarVisible(next_vis),
+                    )
+                    .into(),
                 );
             }
             Action::SetNamedTheme(name) => {
@@ -1124,7 +1181,13 @@ impl EditorCore {
             Action::SidebarPromptDeletePermanent => self.open_sidebar_delete_prompt(true),
             Action::SidebarToggleAutoFoldDirs => {
                 let next = !self.dock.file_tree().auto_fold_dirs();
-                self.dock.file_tree_mut().set_auto_fold_dirs(next);
+                self.mutate_config_and_notify(|c| c.auto_fold_dirs = next, effects);
+                effects.push(
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::AutoFoldDirs(
+                        next,
+                    ))
+                    .into(),
+                );
             }
             Action::ToggleTerminal => self.toggle_terminal(measurer, effects),
             Action::NewTerminalTab => self.new_terminal_tab(measurer, effects),
@@ -2748,8 +2811,13 @@ impl EditorCore {
 
     fn toggle_inline_blame(&mut self, effects: &mut Vec<CoreEffect>) {
         let next = !self.session.inline_blame_enabled();
+        self.mutate_config_and_notify(|c| c.git_inline_blame = next, effects);
         self.session.set_inline_blame_enabled(next);
         self.session.clear_last_blame_cursor();
+        effects.push(
+            RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::GitInlineBlame(next))
+                .into(),
+        );
         if next {
             if !self.session.trust_state().is_trusted() {
                 self.session.set_status_notice(CompactString::const_new(

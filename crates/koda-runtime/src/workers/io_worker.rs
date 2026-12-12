@@ -7,7 +7,8 @@ use std::sync::Arc;
 use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
 use koda_core::{
-    ConfigDiagnostic, DocumentId, GitHeadInfo, PickerDirEntry, TrustState, parse_editor_config_toml,
+    ConfigDiagnostic, ConfigSettingPatch, DocumentId, GitHeadInfo, PickerDirEntry, TrustState,
+    default_config_toml_template, parse_editor_config_toml, patch_config_toml,
 };
 use koda_plugin::{DeclarativeCatalog, WorkspaceTrustState, WorkspaceTrustStore};
 use koda_text::{IndexingNotifier, OpenConfig, TextBuffer};
@@ -109,6 +110,9 @@ pub(super) fn run_io_worker(
             }
             WorkerJob::LoadConfig { path } => {
                 load_and_emit_config(&path, &event_tx, &wake);
+            }
+            WorkerJob::PersistConfigPatches { path, patches } => {
+                handle_persist_config_patches(&path, &patches, &self_saves, &event_tx, &wake);
             }
             WorkerJob::EvaluateWorkspaceTrust { workspace_root } => {
                 evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);
@@ -291,6 +295,62 @@ pub(super) fn load_and_emit_config(
         }
     }
     wake.wake();
+}
+
+pub(super) fn handle_persist_config_patches(
+    path: &Path,
+    patches: &[ConfigSettingPatch],
+    self_saves: &SelfSaveMap,
+    event_tx: &Sender<WorkerEvent>,
+    wake: &CoalescedWaker,
+) {
+    if patches.is_empty() {
+        return;
+    }
+
+    let (source, existed) = match std::fs::read_to_string(path) {
+        Ok(content) => (content, true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (default_config_toml_template().to_owned(), false)
+        }
+        Err(err) => {
+            let _ = event_tx.send(WorkerEvent::IoError {
+                operation: "save-config",
+                path: path.to_path_buf(),
+                message: err.to_string(),
+            });
+            wake.wake();
+            return;
+        }
+    };
+
+    let updated = match patch_config_toml(&source, patches) {
+        Ok(text) => text,
+        Err(diagnostics) => {
+            let _ = event_tx.send(WorkerEvent::ConfigError {
+                path: path.to_path_buf(),
+                diagnostics,
+            });
+            wake.wake();
+            return;
+        }
+    };
+
+    if existed && updated == source {
+        return;
+    }
+
+    record_self_save(self_saves, path);
+    if let Err(err) = crate::session_store::atomic_write_config_file(path, updated.as_bytes()) {
+        let _ = event_tx.send(WorkerEvent::IoError {
+            operation: "save-config",
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        });
+        wake.wake();
+        return;
+    }
+    record_self_save(self_saves, path);
 }
 
 fn handle_open_file(

@@ -189,11 +189,29 @@ pub fn read_file_capped(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// `flush()` + `sync_data()` + `fs::rename` (com backoff `[10, 20, 30, 40] ms`
 /// para erros Windows `5`/`32` e permissão `0o600` no Unix).
 pub fn atomic_write_file(target_path: &Path, contents: &[u8]) -> io::Result<()> {
+    atomic_write_impl(target_path, contents, true)
+}
+
+/// Variante de [`atomic_write_file`] para `config.toml` que cria o diretório pai se necessário
+/// sem alterar permissões de diretórios compartilhados pré-existentes (ex.: `~/.config` ou `/tmp`).
+pub(crate) fn atomic_write_config_file(target_path: &Path, contents: &[u8]) -> io::Result<()> {
+    atomic_write_impl(target_path, contents, false)
+}
+
+fn atomic_write_impl(
+    target_path: &Path,
+    contents: &[u8],
+    enforce_private_dir: bool,
+) -> io::Result<()> {
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    ensure_private_dir(parent)?;
+    if enforce_private_dir {
+        ensure_private_dir(parent)?;
+    } else {
+        fs::create_dir_all(parent)?;
+    }
 
     let file_name = target_path
         .file_name()
@@ -207,7 +225,7 @@ pub fn atomic_write_file(target_path: &Path, contents: &[u8]) -> io::Result<()> 
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        {
+        if enforce_private_dir {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
@@ -216,7 +234,9 @@ pub fn atomic_write_file(target_path: &Path, contents: &[u8]) -> io::Result<()> 
         tmp_file.flush()?;
         tmp_file.sync_data()?;
         drop(tmp_file);
-        set_private_file_permissions(&tmp_path)?;
+        if enforce_private_dir {
+            set_private_file_permissions(&tmp_path)?;
+        }
         rename_with_windows_backoff(&tmp_path, target_path)
     })();
 

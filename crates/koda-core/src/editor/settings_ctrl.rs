@@ -594,7 +594,7 @@ impl EditorCore {
                     });
                 }
                 if show_status {
-                    let status_on = cfg.status_bar_height_px > 0.0;
+                    let status_on = cfg.status_bar_visible && cfg.status_bar_height_px > 0.0;
                     push_setting_row(
                         &mut cursor_y,
                         "Status Bar Visibility",
@@ -778,6 +778,12 @@ impl EditorCore {
             }
             SettingsControlId::TabSize(n) => {
                 self.mutate_config_and_notify(|c| c.tab_size = n, effects);
+                effects.push(
+                    crate::effect::RuntimeEffect::PersistConfigUpdate(
+                        crate::ConfigSettingPatch::TabSize(n),
+                    )
+                    .into(),
+                );
             }
             SettingsControlId::ToggleWordWrap => {
                 self.execute_action(Action::ToggleWordWrap, measurer, effects);
@@ -798,7 +804,14 @@ impl EditorCore {
                 self.execute_action(Action::ToggleInlineBlame, measurer, effects);
             }
             SettingsControlId::ToggleAutoFoldDirs => {
-                self.mutate_config_and_notify(|c| c.auto_fold_dirs = !c.auto_fold_dirs, effects);
+                let next = !self.session.config().auto_fold_dirs;
+                self.mutate_config_and_notify(|c| c.auto_fold_dirs = next, effects);
+                effects.push(
+                    crate::effect::RuntimeEffect::PersistConfigUpdate(
+                        crate::ConfigSettingPatch::AutoFoldDirs(next),
+                    )
+                    .into(),
+                );
             }
             SettingsControlId::OpenConfigToml => {
                 self.execute_action(Action::OpenConfig, measurer, effects);

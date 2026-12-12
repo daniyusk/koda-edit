@@ -403,7 +403,9 @@ fn flush_pending_debounces(state: &mut WatcherState<'_>, now: Instant) {
         && now >= due
     {
         state.pending_config = None;
-        load_and_emit_config(&path, state.event_tx, state.wake);
+        if !is_recently_self_saved(state.self_saves, &path, now) {
+            load_and_emit_config(&path, state.event_tx, state.wake);
+        }
     }
 
     if let Some(due) = state.pending_trust_recheck
@@ -616,6 +618,7 @@ fn process_notify_event(
 
         if let Some((cfg_key, cfg_path)) = config_target
             && *cfg_key == key
+            && !is_recently_self_saved(self_saves, cfg_path, now)
         {
             *pending_config = Some((cfg_path.clone(), now + CONFIG_WATCHER_DEBOUNCE));
         }
@@ -757,5 +760,75 @@ mod tests {
             WorkerEvent::ExternalFileChanged { doc_id: id, path } if *id == doc_id && *path == file
         )));
         assert!(wake_cnt.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn config_self_save_suppresses_watcher_echo() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("koda_cfg_echo_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, "[editor]\ntheme = \"dark\"\n").unwrap();
+
+        let (event_tx, event_rx) = unbounded();
+        let wake_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_sig = crate::CoalescedWaker::for_test(Arc::clone(&wake_cnt));
+        let self_saves: SelfSaveMap = Arc::new(Mutex::new(HashMap::new()));
+        let file_tree_tx = Arc::new(Mutex::new(None));
+        #[cfg(feature = "git")]
+        let git_tx = Arc::new(Mutex::new(None));
+
+        super::super::io_worker::handle_persist_config_patches(
+            &cfg_path,
+            &[koda_core::ConfigSettingPatch::Theme(
+                koda_core::ThemePreset::Nord,
+            )],
+            &self_saves,
+            &event_tx,
+            &wake_sig,
+        );
+
+        let key = (normalize_dir(&dir), normalize_filename("config.toml"));
+        let mut state = WatcherState {
+            watcher: None,
+            watched_dirs: HashSet::new(),
+            non_tree_watched_dirs: HashSet::new(),
+            doc_targets: HashMap::new(),
+            pending_docs: HashMap::new(),
+            config_target: Some((key, cfg_path.clone())),
+            pending_config: None,
+            trust_ws_root: None,
+            pending_trust_recheck: None,
+            tree_root: None,
+            expanded_tree_dirs: HashSet::new(),
+            tree_only_watched: HashSet::new(),
+            pending_tree_dirs: HashMap::new(),
+            pending_tree_rescan: None,
+            pending_gitignore_rebuild: false,
+            pending_git_status_refresh: None,
+            event_tx: &event_tx,
+            wake: &wake_sig,
+            self_saves: &self_saves,
+            file_tree_tx: &file_tree_tx,
+            #[cfg(feature = "git")]
+            git_tx: &git_tx,
+        };
+
+        let ev = Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(cfg_path.clone());
+        handle_fs_event(&mut state, &ev);
+        assert!(
+            state.pending_config.is_none(),
+            "self-saved config.toml must not queue a redundant reload"
+        );
+        flush_pending_debounces(&mut state, Instant::now() + Duration::from_secs(1));
+        assert!(
+            event_rx.try_recv().is_err(),
+            "suppressed self-save must emit zero ConfigReloaded events"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

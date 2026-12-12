@@ -13,9 +13,9 @@ use compact_str::CompactString;
 #[cfg(feature = "syntax")]
 use koda_core::SyntaxMode;
 use koda_core::{
-    ClipboardPayload, CoreEffect, Document, DocumentId, EditorConfig, EditorCore,
-    FileDialogRequest, FormatTrigger, HostCapabilities, HostEffect, InputEvent, Rect, RenderFrame,
-    RuntimeEffect, TrustState, default_config_toml_template,
+    ClipboardPayload, ConfigSettingPatch, CoreEffect, Document, DocumentId, EditorConfig,
+    EditorCore, FileDialogRequest, FormatTrigger, HostCapabilities, HostEffect, InputEvent, Rect,
+    RenderFrame, RuntimeEffect, TrustState, coalesce_config_patches, default_config_toml_template,
 };
 use koda_plugin::{DeclarativeCatalog, FormatterRegistry, WorkspaceTrustState};
 use koda_text::TextMeasurer;
@@ -152,6 +152,9 @@ pub struct SessionDriver<H: UiHost> {
     formatters: FormatterRegistry,
     config_path: PathBuf,
     config_watched: bool,
+    persist_config_enabled: bool,
+    pending_config_patches: Vec<ConfigSettingPatch>,
+    config_persist_due: Option<Instant>,
     session_store: SessionStore,
     session_lock_guard: Option<SessionLockGuard>,
     pending_initial_session: bool,
@@ -301,6 +304,9 @@ impl<H: UiHost> SessionDriver<H> {
             formatters: FormatterRegistry::with_builtin_defaults(),
             config_path,
             config_watched,
+            persist_config_enabled: cfg.watch_and_load_config,
+            pending_config_patches: Vec::new(),
+            config_persist_due: None,
             session_store,
             session_lock_guard: None,
             pending_initial_session: defer_session_load,
@@ -509,12 +515,32 @@ impl<H: UiHost> SessionDriver<H> {
             self.lsp_flush_due,
             self.git_diff_debounce_due,
             self.workspace_search_debounce_due,
+            self.config_persist_due,
             self.hover_dwell_due,
             self.auto_scroll_next,
         ]
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// Configura um caminho explícito de `config.toml` e ativa persistência (útil em testes isolados).
+    pub fn set_config_path_for_persistence(&mut self, path: PathBuf, enabled: bool) {
+        self.config_path = path;
+        self.persist_config_enabled = enabled;
+    }
+
+    /// Despacha imediatamente quaisquer patches de `config.toml` pendentes para o worker I/O.
+    pub fn flush_pending_config_patches(&mut self) {
+        self.config_persist_due = None;
+        if self.pending_config_patches.is_empty() {
+            return;
+        }
+        let patches = core::mem::take(&mut self.pending_config_patches);
+        self.workers.submit(WorkerJob::PersistConfigPatches {
+            path: self.config_path.clone(),
+            patches,
+        });
     }
 
     /// Dispara quaisquer timers vencidos (`lsp_flush`, `git_diff_debounce`, `hover_dwell`, `auto_scroll`).
@@ -545,6 +571,11 @@ impl<H: UiHost> SessionDriver<H> {
                 InputEvent::WorkspaceSearchDebounceTick,
                 HostDirtyHint::CONTENT,
             );
+        }
+        if let Some(due) = self.config_persist_due
+            && now >= due
+        {
+            self.flush_pending_config_patches();
         }
         if let Some(due) = self.hover_dwell_due
             && now >= due
@@ -936,6 +967,12 @@ impl<H: UiHost> SessionDriver<H> {
                     max_scrollback_bytes,
                 });
             }
+            RuntimeEffect::PersistConfigUpdate(patch) => {
+                if self.persist_config_enabled {
+                    coalesce_config_patches(&mut self.pending_config_patches, patch);
+                    self.config_persist_due = Some(Instant::now() + Duration::from_millis(250));
+                }
+            }
             other => {
                 if !self.editor.is_session_enabled()
                     && matches!(
@@ -1319,6 +1356,7 @@ impl<H: UiHost> SessionDriver<H> {
     /// Libera árvores sintáticas fora da thread principal e encerra o pool de workers,
     /// persistindo `sessions/<blake3_16hex>.ksess` enquanto o sidecar `.lock` ainda é retido.
     pub fn shutdown(&mut self) {
+        self.flush_pending_config_patches();
         if self.editor.is_session_writer() {
             let store = self.active_session_store();
             if store.is_enabled()
@@ -1685,7 +1723,8 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         | RuntimeEffect::SaveSession { .. }
         | RuntimeEffect::RecordRecentWorkspace { .. }
         | RuntimeEffect::LoadRecentWorkspaces { .. }
-        | RuntimeEffect::PruneRecentWorkspaces { .. } => return None,
+        | RuntimeEffect::PruneRecentWorkspaces { .. }
+        | RuntimeEffect::PersistConfigUpdate(_) => return None,
     })
 }
 
@@ -2330,6 +2369,151 @@ mod session_wal_tests {
         d_eph.shutdown();
         assert!(!state_eph.exists());
         assert!(!wal_dir_eph.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn settings_persistence_coalesces_preserves_comments_flushes_on_shutdown_and_guards_broken_toml()
+     {
+        use koda_core::{Action, ThemePreset, parse_editor_config_toml};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("koda_rt_cfg_persist_{nanos}"));
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // A. Patch cirúrgico com comentários preservados + coalescência + flush no shutdown.
+        let cfg_path = tmp.join("config.toml");
+        let initial = "\
+# Custom user header
+[editor]
+theme = \"dark\" # inline theme comment
+tab_size = 4
+word_wrap = false
+
+[font]
+size = 14.0 # keep font note
+";
+        fs::write(&cfg_path, initial).unwrap();
+
+        let make_driver = |path: PathBuf| -> SessionDriver<DummyHost> {
+            let wake = CoalescedWaker::new(Arc::new(CountingWake::default()));
+            let workers = WorkerHub::start(wake.clone());
+            let mut d = SessionDriver::new(
+                EditorCore::new(),
+                workers,
+                wake,
+                SessionConfig {
+                    workspace_root: ws.clone(),
+                    initial_file: None,
+                    open_sidebar: false,
+                    watch_and_load_config: false,
+                    no_session: true,
+                    session_state_root: None,
+                },
+                DummyHost(koda_text::MonospaceMeasurer::terminal(4)),
+            );
+            d.set_config_path_for_persistence(path, true);
+            d
+        };
+
+        let mut d1 = make_driver(cfg_path.clone());
+        d1.dispatch(
+            InputEvent::Action(Action::SetTheme(ThemePreset::Light)),
+            HostDirtyHint::CONTENT,
+        );
+        d1.dispatch(
+            InputEvent::Action(Action::SetTheme(ThemePreset::Dracula)),
+            HostDirtyHint::CONTENT,
+        );
+        d1.dispatch(
+            InputEvent::Action(Action::FontSizeIncrease),
+            HostDirtyHint::CONTENT,
+        );
+        d1.dispatch(
+            InputEvent::Action(Action::FontSizeIncrease),
+            HostDirtyHint::CONTENT,
+        );
+        d1.dispatch(
+            InputEvent::Action(Action::ToggleWordWrap),
+            HostDirtyHint::CONTENT,
+        );
+        d1.dispatch(
+            InputEvent::Action(Action::ToggleStatusBar),
+            HostDirtyHint::CONTENT,
+        );
+        d1.dispatch(
+            InputEvent::Action(Action::ToggleFormatOnSave),
+            HostDirtyHint::CONTENT,
+        );
+        d1.dispatch(
+            InputEvent::Action(Action::ToggleInlineBlame),
+            HostDirtyHint::CONTENT,
+        );
+
+        // Deve estar debounced (não gravado síncronamente na thread principal).
+        assert!(d1.next_shared_deadline().is_some());
+        // Shutdown faz flush imediato antes de encerrar os workers.
+        d1.shutdown();
+
+        let saved = fs::read_to_string(&cfg_path).unwrap();
+        assert!(saved.contains("# Custom user header"));
+        assert!(saved.contains("theme = \"dracula\" # inline theme comment"));
+        assert!(saved.contains("size = 16.0 # keep font note"));
+        let parsed = parse_editor_config_toml(&saved)
+            .config
+            .expect("persisted config must parse cleanly");
+        assert_eq!(parsed.theme, ThemePreset::Dracula);
+        assert_eq!(parsed.font_size_px, 16.0);
+        assert!(parsed.word_wrap);
+        assert!(!parsed.status_bar_visible);
+        assert!(parsed.format_on_save);
+        assert!(parsed.git_inline_blame);
+
+        // B. Criação a partir do template quando config.toml ainda não existe + flush por timer.
+        let fresh_cfg = tmp.join("nested").join("config.toml");
+        let mut d2 = make_driver(fresh_cfg.clone());
+        d2.dispatch(
+            InputEvent::Action(Action::SetTheme(ThemePreset::Nord)),
+            HostDirtyHint::CONTENT,
+        );
+        d2.process_due_timers(Instant::now() + Duration::from_secs(1), None, false);
+        d2.shutdown();
+        let fresh_text = fs::read_to_string(&fresh_cfg).unwrap();
+        let fresh_parsed = parse_editor_config_toml(&fresh_text)
+            .config
+            .expect("fresh config parses");
+        assert_eq!(fresh_parsed.theme, ThemePreset::Nord);
+
+        // C. Arquivo corrompido do usuário jamais é sobrescrito.
+        let broken_cfg = tmp.join("broken.toml");
+        let broken_src = "[editor]\ntheme =\n";
+        fs::write(&broken_cfg, broken_src).unwrap();
+        let mut d3 = make_driver(broken_cfg.clone());
+        d3.dispatch(
+            InputEvent::Action(Action::SetTheme(ThemePreset::Light)),
+            HostDirtyHint::CONTENT,
+        );
+        d3.flush_pending_config_patches();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && d3.editor().config_diagnostics().is_empty() {
+            d3.drain_worker_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !d3.editor().config_diagnostics().is_empty(),
+            "broken config should report ConfigError diagnostics"
+        );
+        d3.shutdown();
+        assert_eq!(
+            fs::read_to_string(&broken_cfg).unwrap(),
+            broken_src,
+            "syntactically broken config.toml must never be overwritten"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

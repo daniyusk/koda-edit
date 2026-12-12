@@ -13,6 +13,7 @@ use compact_str::CompactString;
 use koda_text::{BufferSnapshot, ChangeSet, PluginId, PluginMarkSpec, RevisionId, TextEditEvent};
 
 use crate::config::RecoveryMode;
+use crate::config_patch::ConfigSettingPatch;
 use crate::dialog::FileDialogRequest;
 use crate::search_protocol::{FileFingerprint, WorkspaceReplaceRequest, WorkspaceSearchRequest};
 
@@ -933,6 +934,8 @@ pub enum RuntimeEffect {
         /// Snapshot `O(1)` local atual para comparação com o arquivo em disco.
         local_snapshot: BufferSnapshot,
     },
+    /// Solicita persistência assíncrona (debounced + patch cirúrgico atômico) de uma preferência em `config.toml`.
+    PersistConfigUpdate(ConfigSettingPatch),
 }
 
 /// Efeito colateral emitido pelo núcleo headless exclusivamente para o frontend

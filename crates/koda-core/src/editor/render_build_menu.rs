@@ -167,12 +167,11 @@ impl EditorCore {
                 };
             }
             let trusted = self.session.trust_state().is_trusted();
+            let settings_open = self.workspace.active_pane_item() == Some(PaneItem::Settings);
             for (i, (id, icon)) in RAIL_FOOTER_ACTIONS.into_iter().enumerate() {
                 let active = match id {
                     ChromeButtonId::ManageTrust => trusted,
-                    ChromeButtonId::OpenSettingsMenu => {
-                        open_menu.is_some_and(|(m, _)| m == MenuId::Settings)
-                    }
+                    ChromeButtonId::OpenSettingsMenu => settings_open,
                     _ => false,
                 };
                 rail_footer_buttons[i] = ChromeControlFrame {
@@ -186,7 +185,7 @@ impl EditorCore {
             }
         }
 
-        let settings_open = open_menu.is_some_and(|(m, _)| m == MenuId::Settings);
+        let settings_open = self.workspace.active_pane_item() == Some(PaneItem::Settings);
         let mut buttons = [ChromeControlFrame::EMPTY; TOP_BAR_BUTTON_COUNT];
         for ((slot, (id, icon)), r) in buttons.iter_mut().zip(TOP_BAR_BUTTONS).zip(layout.buttons) {
             *slot = ChromeControlFrame {

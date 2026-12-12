@@ -444,8 +444,7 @@ impl EditorCore {
             self.refilter_theme_picker();
             return;
         }
-        if kind == PickerKind::Settings {
-            self.refilter_settings_picker();
+        if kind == PickerKind::GoToLine {
             return;
         }
         effects.push(
@@ -750,8 +749,7 @@ impl EditorCore {
                 self.refilter_theme_picker();
                 return;
             }
-            if kind == PickerKind::Settings {
-                self.refilter_settings_picker();
+            if kind == PickerKind::GoToLine {
                 return;
             }
             if kind == PickerKind::CommandPalette
@@ -827,8 +825,7 @@ impl EditorCore {
                         self.refilter_branch_picker();
                     } else if kind == PickerKind::Theme {
                         self.refilter_theme_picker();
-                    } else if kind == PickerKind::Settings {
-                        self.refilter_settings_picker();
+                    } else if kind == PickerKind::GoToLine {
                     } else {
                         effects.push(
                             RuntimeEffect::FilterPicker {
@@ -918,11 +915,6 @@ impl EditorCore {
                 let id = item.id.clone();
                 self.execute_action(Action::SetNamedTheme(id), measurer, effects);
             }
-            PickerKind::Settings => {
-                if let Some(action) = command_id_to_action(item.id.as_str()) {
-                    self.execute_action(action, measurer, effects);
-                }
-            }
             PickerKind::GoToLine => {}
         }
     }
@@ -959,180 +951,6 @@ impl EditorCore {
             return;
         };
         if picker.kind != PickerKind::Theme {
-            return;
-        }
-        let filtered = crate::overlay::filter_picker_items_local(
-            &candidates,
-            picker.input.text(),
-            MAX_PICKER_VISIBLE_INDICES,
-        );
-        picker.apply_results(filtered, candidates.len(), false);
-    }
-
-    pub(crate) fn refilter_settings_picker(&mut self) {
-        let cfg = self.session.config();
-        let status_on = cfg.status_bar_height_px > 0.0;
-        let candidates = vec![
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("theme.select"),
-                label: CompactString::const_new("Color Theme…"),
-                detail: Some(CompactString::const_new(cfg.theme.display_name())),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("theme.system"),
-                label: CompactString::const_new("Theme Appearance: System (Follow OS)"),
-                detail: Some(CompactString::const_new(
-                    if cfg.theme == crate::config::ThemePreset::System {
-                        "Active"
-                    } else {
-                        "Auto"
-                    },
-                )),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("theme.light"),
-                label: CompactString::const_new("Theme Appearance: Light"),
-                detail: Some(CompactString::const_new(
-                    if cfg.theme == crate::config::ThemePreset::Light {
-                        "Active"
-                    } else {
-                        "Light"
-                    },
-                )),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("theme.dark"),
-                label: CompactString::const_new("Theme Appearance: Dark"),
-                detail: Some(CompactString::const_new(
-                    if cfg.theme == crate::config::ThemePreset::Dark {
-                        "Active"
-                    } else {
-                        "Dark"
-                    },
-                )),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("editor.font_size.increase"),
-                label: CompactString::const_new("Editor: Increase Font Size (+1 px)"),
-                detail: Some(compact_str::format_compact!(
-                    "{} px",
-                    cfg.font_size_px.round() as i32
-                )),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("editor.font_size.decrease"),
-                label: CompactString::const_new("Editor: Decrease Font Size (-1 px)"),
-                detail: Some(compact_str::format_compact!(
-                    "{} px",
-                    cfg.font_size_px.round() as i32
-                )),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("editor.font_size.reset"),
-                label: CompactString::const_new("Editor: Reset Font Size (14 px)"),
-                detail: Some(compact_str::format_compact!(
-                    "{} px",
-                    cfg.font_size_px.round() as i32
-                )),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("editor.cycle_tab_size"),
-                label: CompactString::const_new("Editor: Tab Size (2 / 4 / 8)"),
-                detail: Some(compact_str::format_compact!("{} spaces", cfg.tab_size)),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("view.toggle_word_wrap"),
-                label: CompactString::const_new("Editor: Word Wrap"),
-                detail: Some(CompactString::const_new(if cfg.word_wrap {
-                    "On"
-                } else {
-                    "Off"
-                })),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("editor.toggle_format_on_save"),
-                label: CompactString::const_new("Editor: Format on Save"),
-                detail: Some(CompactString::const_new(if cfg.format_on_save {
-                    "On"
-                } else {
-                    "Off"
-                })),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("editor.toggle_cursor_blink"),
-                label: CompactString::const_new("Editor: Cursor Blink"),
-                detail: Some(CompactString::const_new(if cfg.cursor_blink {
-                    "On"
-                } else {
-                    "Off"
-                })),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("editor.toggle_smooth_scroll"),
-                label: CompactString::const_new("Editor: Smooth Scrolling"),
-                detail: Some(CompactString::const_new(if cfg.smooth_scroll {
-                    "On"
-                } else {
-                    "Off"
-                })),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("view.toggle_status_bar"),
-                label: CompactString::const_new("Workbench: Status Bar Visibility"),
-                detail: Some(CompactString::const_new(if status_on {
-                    "Shown"
-                } else {
-                    "Hidden"
-                })),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("git.toggle_inline_blame"),
-                label: CompactString::const_new("Git: Inline Blame"),
-                detail: Some(CompactString::const_new(
-                    if self.session.inline_blame_enabled() {
-                        "On"
-                    } else {
-                        "Off"
-                    },
-                )),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("file.open_config"),
-                label: CompactString::const_new("Preferences: Open Settings File (config.toml)"),
-                detail: Some(CompactString::const_new("TOML")),
-                match_indices: Vec::new(),
-            },
-            crate::overlay::PickerItem {
-                id: CompactString::const_new("workspace.manage_trust"),
-                label: CompactString::const_new("Security: Manage Workspace Trust…"),
-                detail: Some(CompactString::const_new(
-                    if self.session.trust_state().is_trusted() {
-                        "Trusted"
-                    } else {
-                        "Restricted"
-                    },
-                )),
-                match_indices: Vec::new(),
-            },
-        ];
-        let Some(picker) = self.overlays.picker_mut() else {
-            return;
-        };
-        if picker.kind != PickerKind::Settings {
             return;
         }
         let filtered = crate::overlay::filter_picker_items_local(

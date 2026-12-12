@@ -233,8 +233,7 @@ pub fn run_picker_worker(
                     | PickerKind::RecentWorkspaces
                     | PickerKind::GitBranches
                     | PickerKind::GoToLine
-                    | PickerKind::Theme
-                    | PickerKind::Settings => {
+                    | PickerKind::Theme => {
                         // Filtrados localmente em `koda-core`.
                     }
                 }

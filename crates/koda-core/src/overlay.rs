@@ -477,8 +477,6 @@ pub enum PickerKind {
     GoToLine,
     /// Seletor de tema visual (`System`, `Light`, `Dark` e presets).
     Theme,
-    /// Navegador interativo de configurações do editor.
-    Settings,
 }
 
 /// Item exibível em um [`PickerState`] com índices de destaque *fuzzy*.
@@ -1018,11 +1016,6 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         shortcut: "Ctrl+Alt+Down",
     },
     CommandSpec {
-        id: "theme.toggle",
-        label: "Theme: Toggle Dark / Light",
-        shortcut: "",
-    },
-    CommandSpec {
         id: "workspace.manage_trust",
         label: "Workspace: Manage Workspace Trust...",
         shortcut: "",
@@ -1170,7 +1163,6 @@ impl PickerState {
             PickerKind::GitBranches => "Switch to branch, or type a new branch name...",
             PickerKind::GoToLine => "Type a line[:column] number and press Enter...",
             PickerKind::Theme => "Select Color Theme (System, Light, Dark & 19+ presets)...",
-            PickerKind::Settings => "Search settings to change or toggle...",
         };
         let items = match kind {
             PickerKind::CommandPalette => Self::all_builtin_command_items(),
@@ -1180,8 +1172,7 @@ impl PickerState {
             | PickerKind::RecentWorkspaces
             | PickerKind::GitBranches
             | PickerKind::GoToLine
-            | PickerKind::Theme
-            | PickerKind::Settings => Vec::new(),
+            | PickerKind::Theme => Vec::new(),
         };
         let total_candidates = items.len();
         Self {

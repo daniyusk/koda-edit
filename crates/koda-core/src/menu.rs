@@ -1,5 +1,5 @@
 //! Menus da barra superior (`File`, `Edit`, `Selection`, `View`, `Go`, `Terminal`, `Help`)
-//! e menus ancorados/de contexto (`Source Control`, `Settings`, `Explorer`, `Workspace Trust`).
+//! e menus ancorados/de contexto (`Source Control`, `Explorer`, `Workspace Trust`).
 //!
 //! Cada entrada referencia um identificador de comando de [`crate::BUILTIN_COMMANDS`]:
 //! menus, Command Palette, atalhos e botões do chrome executam exatamente a mesma
@@ -28,8 +28,6 @@ pub enum MenuId {
     Help,
     /// Ações completas de Git dentro do painel Source Control.
     ScmActions,
-    /// Menu rápido da engrenagem `Settings` no rodapé da Activity Bar.
-    Settings,
     /// Menu de contexto do Explorador (linha ou área vazia).
     ExplorerContext,
     /// Confirmação de confiança para a pasta aberta.
@@ -60,7 +58,6 @@ impl MenuId {
             Self::Terminal => "Terminal",
             Self::Help => "Help",
             Self::ScmActions => "Source Control",
-            Self::Settings => "Settings",
             Self::ExplorerContext => "Explorer",
             Self::WorkspaceTrust => "Trust this workspace?",
         }
@@ -78,9 +75,7 @@ impl MenuId {
             Self::Go => Some(ChromeIcon::ArrowRight),
             Self::Terminal => Some(ChromeIcon::Terminal),
             Self::Help => Some(ChromeIcon::CommandPalette),
-            Self::ScmActions | Self::Settings | Self::ExplorerContext | Self::WorkspaceTrust => {
-                None
-            }
+            Self::ScmActions | Self::ExplorerContext | Self::WorkspaceTrust => None,
         }
     }
 
@@ -102,7 +97,6 @@ impl MenuId {
             Self::Terminal => TERMINAL_MENU,
             Self::Help => HELP_MENU,
             Self::ScmActions => SCM_ACTIONS_MENU,
-            Self::Settings => SETTINGS_MENU,
             Self::ExplorerContext => EXPLORER_CONTEXT_MENU,
             Self::WorkspaceTrust => WORKSPACE_TRUST_MENU,
         }
@@ -274,27 +268,6 @@ pub const SCM_ACTIONS_MENU: &[MenuEntrySpec] = &[
     item("Revert Change at Cursor", "git.revert_hunk"),
     SEP,
     item("Toggle Inline Blame", "git.toggle_inline_blame"),
-];
-
-/// Menu completo de configurações (engrenagem no topo direito e no rodapé da Activity Bar).
-pub const SETTINGS_MENU: &[MenuEntrySpec] = &[
-    item("Settings…", "settings.open"),
-    item("Color Theme… (22 presets)", "theme.select"),
-    SEP,
-    item("Theme: System (Auto)", "theme.system"),
-    item("Theme: Light", "theme.light"),
-    item("Theme: Dark", "theme.dark"),
-    SEP,
-    item("Increase Font Size", "editor.font_size.increase"),
-    item("Decrease Font Size", "editor.font_size.decrease"),
-    item("Reset Font Size", "editor.font_size.reset"),
-    item("Toggle Word Wrap", "view.toggle_word_wrap"),
-    item("Cycle Tab Size (2 / 4 / 8)", "editor.cycle_tab_size"),
-    item("Toggle Format on Save", "editor.toggle_format_on_save"),
-    SEP,
-    item("Open Settings File (config.toml)", "file.open_config"),
-    item("Command Palette…", "view.command_palette"),
-    item("Manage Workspace Trust…", "workspace.manage_trust"),
 ];
 
 const WORKSPACE_TRUST_MENU: &[MenuEntrySpec] = &[
@@ -526,7 +499,6 @@ mod tests {
             MenuId::Terminal,
             MenuId::Help,
             MenuId::ScmActions,
-            MenuId::Settings,
             MenuId::ExplorerContext,
         ] {
             for e in menu.entries().iter().filter(|e| !e.is_separator()) {

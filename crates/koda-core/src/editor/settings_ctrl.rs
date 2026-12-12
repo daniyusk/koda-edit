@@ -136,7 +136,7 @@ impl EditorCore {
         );
 
         let theme = *self.session.theme();
-        let cfg = self.session.config().clone();
+        let cfg = self.session.config_arc();
         let sys_dark = self.session.system_dark();
         let inline_blame = self.session.inline_blame_enabled();
         let hovered = self.dock.settings_page().hovered;
@@ -221,239 +221,107 @@ impl EditorCore {
         };
 
         let mut cursor_y = body_rect.y + top_pad - scroll_y;
-        let query = self.dock.settings_page().filter.text().to_owned();
-        let matches_query = |a: &str, b: &str| -> bool {
-            contains_ascii_icase(a, &query) || contains_ascii_icase(b, &query)
-        };
+        {
+            let query = self.dock.settings_page().filter.text();
+            let matches_query = |a: &str, b: &str| -> bool {
+                contains_ascii_icase(a, query) || contains_ascii_icase(b, query)
+            };
 
-        // Helper local para adicionar uma linha de configuração apenas se visível.
-        let push_setting_row = |cursor_y: &mut f32,
-                                title: &'static str,
-                                description: &'static str,
-                                value_fmt: Option<std::fmt::Arguments<'_>>,
-                                specs: &[(SettingsControlId, &'static str, bool, f32)],
-                                arena: &mut String,
-                                rows: &mut Vec<SettingsRowVisual>,
-                                hl: &mut crate::HitLayout| {
-            let rect = Rect::new(content_x, *cursor_y, max_col_w, row_h);
-            *cursor_y += row_h + row_gap;
-            if rect.bottom() < body_rect.y || rect.y > body_rect.bottom() {
-                return;
-            }
-            let value = value_fmt.map_or((0, 0), |args| put_arena_fmt(arena, args));
-            let mut buttons = [None, None, None, None];
-            let chip_h = if metrics.cell_mode {
-                1.0
-            } else {
-                (28.0 * sf).round()
-            };
-            let chip_y = rect.y + ((rect.height - chip_h) * 0.5).round();
-            let chip_gap = if metrics.cell_mode {
-                1.0
-            } else {
-                (6.0 * sf).round()
-            };
-            let mut rx = rect.right();
-            for (slot_idx, &(id, label, active, width_px)) in specs.iter().rev().enumerate() {
-                let target_slot = specs.len() - 1 - slot_idx;
-                if target_slot >= 4 {
-                    continue;
+            // Helper local para adicionar uma linha de configuração apenas se visível.
+            let push_setting_row = |cursor_y: &mut f32,
+                                    title: &'static str,
+                                    description: &'static str,
+                                    value_fmt: Option<std::fmt::Arguments<'_>>,
+                                    specs: &[(SettingsControlId, &'static str, bool, f32)],
+                                    arena: &mut String,
+                                    rows: &mut Vec<SettingsRowVisual>,
+                                    hl: &mut crate::HitLayout| {
+                let rect = Rect::new(content_x, *cursor_y, max_col_w, row_h);
+                *cursor_y += row_h + row_gap;
+                if rect.bottom() < body_rect.y || rect.y > body_rect.bottom() {
+                    return;
                 }
-                let w = if metrics.cell_mode {
-                    (label.len() as f32 + 2.0).max(4.0)
+                let value = value_fmt.map_or((0, 0), |args| put_arena_fmt(arena, args));
+                let mut buttons = [None, None, None, None];
+                let chip_h = if metrics.cell_mode {
+                    1.0
                 } else {
-                    (width_px * sf).round()
+                    (28.0 * sf).round()
                 };
-                rx -= w;
-                let crect = Rect::new(rx.max(rect.x), chip_y, w, chip_h);
-                rx -= chip_gap;
-                buttons[target_slot] = Some(SettingsChipVisual {
-                    id,
-                    rect: crect,
-                    label,
-                    active,
-                    hovered: hovered == Some(id),
-                    swatch: None,
-                });
-                if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
-                    hl.push_settings(crect, HitTarget::Settings(SettingsHit::Control(id)));
-                }
-            }
-            rows.push(SettingsRowVisual::SettingItem {
-                rect,
-                title,
-                description,
-                value,
-                buttons,
-            });
-        };
-
-        // 1. Seção Appearance.
-        let show_appearance = matches_query("Appearance", "System Light Dark Theme Mode");
-        if show_appearance {
-            let rect = Rect::new(content_x, cursor_y, max_col_w, section_h);
-            cursor_y += section_h + row_gap;
-            if rect.bottom() >= body_rect.y && rect.y <= body_rect.bottom() {
-                frame.rows.push(SettingsRowVisual::SectionHeader {
-                    rect,
-                    title: "Appearance",
-                });
-            }
-            push_setting_row(
-                &mut cursor_y,
-                "Appearance Mode",
-                "Switch between System (follows Windows/OS), Light and Dark.",
-                Some(format_args!("{}", cfg.theme.display_name())),
-                &[
-                    (
-                        SettingsControlId::ThemeModeSystem,
-                        "System",
-                        cfg.theme == ThemePreset::System,
-                        66.0,
-                    ),
-                    (
-                        SettingsControlId::ThemeModeLight,
-                        "Light",
-                        cfg.theme == ThemePreset::Light,
-                        56.0,
-                    ),
-                    (
-                        SettingsControlId::ThemeModeDark,
-                        "Dark",
-                        cfg.theme == ThemePreset::Dark,
-                        56.0,
-                    ),
-                ],
-                &mut frame.text_arena,
-                &mut frame.rows,
-                hl,
-            );
-        }
-
-        // 2. Grade de 22 presets de tema com swatches ao vivo.
-        let matching_presets_count = ThemePreset::ALL
-            .iter()
-            .filter(|&&p| {
-                matches_query("Color Theme", p.display_name())
-                    || matches_query(p.as_str(), p.category_label())
-            })
-            .count();
-        if matching_presets_count > 0 {
-            let sec_rect = Rect::new(content_x, cursor_y, max_col_w, section_h);
-            cursor_y += section_h + row_gap;
-            if sec_rect.bottom() >= body_rect.y && sec_rect.y <= body_rect.bottom() {
-                frame.rows.push(SettingsRowVisual::SectionHeader {
-                    rect: sec_rect,
-                    title: "Color Theme Presets",
-                });
-            }
-            let cols: usize = if metrics.cell_mode || max_col_w < 540.0 * sf {
-                1
-            } else if max_col_w < 780.0 * sf {
-                2
-            } else {
-                3
-            };
-            let card_gap = if metrics.cell_mode {
-                1.0
-            } else {
-                (8.0 * sf).round()
-            };
-            let card_w = ((max_col_w - card_gap * (cols.saturating_sub(1)) as f32) / cols as f32)
-                .floor()
-                .max(40.0);
-
-            let empty_card = SettingsChipVisual {
-                id: SettingsControlId::ThemePreset(ThemePreset::Dark),
-                rect: Rect::ZERO,
-                label: "",
-                active: false,
-                hovered: false,
-                swatch: None,
-            };
-            let mut row_cards = [empty_card; 3];
-            let mut col_idx = 0usize;
-
-            for &preset in ThemePreset::ALL {
-                if !(matches_query("Color Theme", preset.display_name())
-                    || matches_query(preset.as_str(), preset.category_label()))
-                {
-                    continue;
-                }
-                let cx = content_x + col_idx as f32 * (card_w + card_gap);
-                let crect = Rect::new(cx, cursor_y, card_w, card_h);
-                let pt = Theme::for_preset(preset, sys_dark);
-                let swatch = Some([
-                    pt.bg_or_fg(ThemeRole::EditorBg),
-                    pt.style(ThemeRole::TabAccent).fg,
-                    pt.style(ThemeRole::Syntax(syntax_role::KEYWORD)).fg,
-                ]);
-                let cid = SettingsControlId::ThemePreset(preset);
-                row_cards[col_idx] = SettingsChipVisual {
-                    id: cid,
-                    rect: crect,
-                    label: preset.display_name(),
-                    active: cfg.theme == preset,
-                    hovered: hovered == Some(cid),
-                    swatch,
+                let chip_y = rect.y + ((rect.height - chip_h) * 0.5).round();
+                let chip_gap = if metrics.cell_mode {
+                    1.0
+                } else {
+                    (6.0 * sf).round()
                 };
-                if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
-                    hl.push_settings(crect, HitTarget::Settings(SettingsHit::Control(cid)));
-                }
-                col_idx += 1;
-                if col_idx == cols {
-                    if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
-                        frame.rows.push(SettingsRowVisual::ThemeCardRow {
-                            count: col_idx as u8,
-                            cards: row_cards,
-                        });
+                let mut rx = rect.right();
+                for (slot_idx, &(id, label, active, width_px)) in specs.iter().rev().enumerate() {
+                    let target_slot = specs.len() - 1 - slot_idx;
+                    if target_slot >= 4 {
+                        continue;
                     }
-                    cursor_y += card_h + row_gap;
-                    col_idx = 0;
-                    row_cards = [empty_card; 3];
+                    let w = if metrics.cell_mode {
+                        (label.len() as f32 + 2.0).max(4.0)
+                    } else {
+                        (width_px * sf).round()
+                    };
+                    rx -= w;
+                    let crect = Rect::new(rx.max(rect.x), chip_y, w, chip_h);
+                    rx -= chip_gap;
+                    buttons[target_slot] = Some(SettingsChipVisual {
+                        id,
+                        rect: crect,
+                        label,
+                        active,
+                        hovered: hovered == Some(id),
+                        swatch: None,
+                    });
+                    if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
+                        hl.push_settings(crect, HitTarget::Settings(SettingsHit::Control(id)));
+                    }
                 }
-            }
-            if col_idx > 0 {
-                let crect = row_cards[0].rect;
-                if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
-                    frame.rows.push(SettingsRowVisual::ThemeCardRow {
-                        count: col_idx as u8,
-                        cards: row_cards,
+                rows.push(SettingsRowVisual::SettingItem {
+                    rect,
+                    title,
+                    description,
+                    value,
+                    buttons,
+                });
+            };
+
+            // 1. Seção Appearance.
+            let show_appearance = matches_query("Appearance", "System Light Dark Theme Mode");
+            if show_appearance {
+                let rect = Rect::new(content_x, cursor_y, max_col_w, section_h);
+                cursor_y += section_h + row_gap;
+                if rect.bottom() >= body_rect.y && rect.y <= body_rect.bottom() {
+                    frame.rows.push(SettingsRowVisual::SectionHeader {
+                        rect,
+                        title: "Appearance",
                     });
                 }
-                cursor_y += card_h + row_gap;
-            }
-        }
-
-        // 3. Seção Editor.
-        let show_font = matches_query("Font Size", "Controls the editor font size in pixels");
-        let show_tab = matches_query("Tab Size", "Number of spaces a tab is equal to");
-        let show_wrap = matches_query("Word Wrap", "Wrap long lines within the editor viewport");
-        let show_fmt = matches_query("Format on Save", "Format the document before saving");
-        let show_blink = matches_query("Cursor Blink", "Enable cursor blinking animation");
-        let show_smooth = matches_query("Smooth Scrolling", "Smooth vertical scrolling");
-        if show_font || show_tab || show_wrap || show_fmt || show_blink || show_smooth {
-            let sec_rect = Rect::new(content_x, cursor_y, max_col_w, section_h);
-            cursor_y += section_h + row_gap;
-            if sec_rect.bottom() >= body_rect.y && sec_rect.y <= body_rect.bottom() {
-                frame.rows.push(SettingsRowVisual::SectionHeader {
-                    rect: sec_rect,
-                    title: "Editor",
-                });
-            }
-            if show_font {
                 push_setting_row(
                     &mut cursor_y,
-                    "Font Size",
-                    "Controls the font size in pixels for code and UI.",
-                    Some(format_args!("{} px", cfg.font_size_px.round() as i32)),
+                    "Appearance Mode",
+                    "Switch between System (follows Windows/OS), Light and Dark.",
+                    Some(format_args!("{}", cfg.theme.display_name())),
                     &[
-                        (SettingsControlId::FontSizeDown, "−", false, 34.0),
-                        (SettingsControlId::FontSizeUp, "+", false, 34.0),
                         (
-                            SettingsControlId::FontSizeReset,
-                            "Reset",
-                            (cfg.font_size_px - 14.0).abs() < 0.25,
+                            SettingsControlId::ThemeModeSystem,
+                            "System",
+                            cfg.theme == ThemePreset::System,
+                            66.0,
+                        ),
+                        (
+                            SettingsControlId::ThemeModeLight,
+                            "Light",
+                            cfg.theme == ThemePreset::Light,
+                            56.0,
+                        ),
+                        (
+                            SettingsControlId::ThemeModeDark,
+                            "Dark",
+                            cfg.theme == ThemePreset::Dark,
                             56.0,
                         ),
                     ],
@@ -462,173 +330,310 @@ impl EditorCore {
                     hl,
                 );
             }
-            if show_tab {
-                push_setting_row(
-                    &mut cursor_y,
-                    "Tab Size",
-                    "The number of spaces a tab is equal to.",
-                    Some(format_args!("{} spaces", cfg.tab_size)),
-                    &[
-                        (SettingsControlId::TabSize(2), "2", cfg.tab_size == 2, 38.0),
-                        (SettingsControlId::TabSize(4), "4", cfg.tab_size == 4, 38.0),
-                        (SettingsControlId::TabSize(8), "8", cfg.tab_size == 8, 38.0),
-                    ],
-                    &mut frame.text_arena,
-                    &mut frame.rows,
-                    hl,
-                );
-            }
-            if show_wrap {
-                push_setting_row(
-                    &mut cursor_y,
-                    "Word Wrap",
-                    "Controls how long lines should wrap inside the viewport.",
-                    None,
-                    &[(
-                        SettingsControlId::ToggleWordWrap,
-                        if cfg.word_wrap { "On" } else { "Off" },
-                        cfg.word_wrap,
-                        56.0,
-                    )],
-                    &mut frame.text_arena,
-                    &mut frame.rows,
-                    hl,
-                );
-            }
-            if show_fmt {
-                push_setting_row(
-                    &mut cursor_y,
-                    "Format on Save",
-                    "Automatically format files when saving with Ctrl+S.",
-                    None,
-                    &[(
-                        SettingsControlId::ToggleFormatOnSave,
-                        if cfg.format_on_save { "On" } else { "Off" },
-                        cfg.format_on_save,
-                        56.0,
-                    )],
-                    &mut frame.text_arena,
-                    &mut frame.rows,
-                    hl,
-                );
-            }
-            if show_blink {
-                push_setting_row(
-                    &mut cursor_y,
-                    "Cursor Blink",
-                    "Controls whether the text cursor blinks when idle.",
-                    None,
-                    &[(
-                        SettingsControlId::ToggleCursorBlink,
-                        if cfg.cursor_blink { "On" } else { "Off" },
-                        cfg.cursor_blink,
-                        56.0,
-                    )],
-                    &mut frame.text_arena,
-                    &mut frame.rows,
-                    hl,
-                );
-            }
-            if show_smooth {
-                push_setting_row(
-                    &mut cursor_y,
-                    "Smooth Scrolling",
-                    "Interpolate mouse wheel scrolling for fluid motion.",
-                    None,
-                    &[(
-                        SettingsControlId::ToggleSmoothScroll,
-                        if cfg.smooth_scroll { "On" } else { "Off" },
-                        cfg.smooth_scroll,
-                        56.0,
-                    )],
-                    &mut frame.text_arena,
-                    &mut frame.rows,
-                    hl,
-                );
-            }
-        }
 
-        // 4. Seção Workbench & Git.
-        let show_status = matches_query("Status Bar", "Show bottom status bar");
-        let show_compact = matches_query("Compact Folders", "Auto fold single-child folders");
-        let show_blame = matches_query("Git Inline Blame", "Show inline git blame on active line");
-        let show_trust = matches_query("Workspace Trust", "Manage restricted or trusted mode");
-        if show_status || show_compact || show_blame || show_trust {
-            let sec_rect = Rect::new(content_x, cursor_y, max_col_w, section_h);
-            cursor_y += section_h + row_gap;
-            if sec_rect.bottom() >= body_rect.y && sec_rect.y <= body_rect.bottom() {
-                frame.rows.push(SettingsRowVisual::SectionHeader {
-                    rect: sec_rect,
-                    title: "Workbench & Git",
-                });
+            // 2. Grade de 22 presets de tema com swatches ao vivo.
+            let matching_presets_count = ThemePreset::ALL
+                .iter()
+                .filter(|&&p| {
+                    matches_query("Color Theme", p.display_name())
+                        || matches_query(p.as_str(), p.category_label())
+                })
+                .count();
+            if matching_presets_count > 0 {
+                let sec_rect = Rect::new(content_x, cursor_y, max_col_w, section_h);
+                cursor_y += section_h + row_gap;
+                if sec_rect.bottom() >= body_rect.y && sec_rect.y <= body_rect.bottom() {
+                    frame.rows.push(SettingsRowVisual::SectionHeader {
+                        rect: sec_rect,
+                        title: "Color Theme Presets",
+                    });
+                }
+                let cols: usize = if metrics.cell_mode || max_col_w < 540.0 * sf {
+                    1
+                } else if max_col_w < 780.0 * sf {
+                    2
+                } else {
+                    3
+                };
+                let card_gap = if metrics.cell_mode {
+                    1.0
+                } else {
+                    (8.0 * sf).round()
+                };
+                let card_w = ((max_col_w - card_gap * (cols.saturating_sub(1)) as f32)
+                    / cols as f32)
+                    .floor()
+                    .max(40.0);
+
+                let empty_card = SettingsChipVisual {
+                    id: SettingsControlId::ThemePreset(ThemePreset::Dark),
+                    rect: Rect::ZERO,
+                    label: "",
+                    active: false,
+                    hovered: false,
+                    swatch: None,
+                };
+                let mut row_cards = [empty_card; 3];
+                let mut col_idx = 0usize;
+
+                for &preset in ThemePreset::ALL {
+                    if !(matches_query("Color Theme", preset.display_name())
+                        || matches_query(preset.as_str(), preset.category_label()))
+                    {
+                        continue;
+                    }
+                    let cx = content_x + col_idx as f32 * (card_w + card_gap);
+                    let crect = Rect::new(cx, cursor_y, card_w, card_h);
+                    let pt = Theme::for_preset(preset, sys_dark);
+                    let swatch = Some([
+                        pt.bg_or_fg(ThemeRole::EditorBg),
+                        pt.style(ThemeRole::TabAccent).fg,
+                        pt.style(ThemeRole::Syntax(syntax_role::KEYWORD)).fg,
+                    ]);
+                    let cid = SettingsControlId::ThemePreset(preset);
+                    row_cards[col_idx] = SettingsChipVisual {
+                        id: cid,
+                        rect: crect,
+                        label: preset.display_name(),
+                        active: cfg.theme == preset,
+                        hovered: hovered == Some(cid),
+                        swatch,
+                    };
+                    if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
+                        hl.push_settings(crect, HitTarget::Settings(SettingsHit::Control(cid)));
+                    }
+                    col_idx += 1;
+                    if col_idx == cols {
+                        if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
+                            frame.rows.push(SettingsRowVisual::ThemeCardRow {
+                                count: col_idx as u8,
+                                cards: row_cards,
+                            });
+                        }
+                        cursor_y += card_h + row_gap;
+                        col_idx = 0;
+                        row_cards = [empty_card; 3];
+                    }
+                }
+                if col_idx > 0 {
+                    let crect = row_cards[0].rect;
+                    if crect.bottom() >= body_rect.y && crect.y <= body_rect.bottom() {
+                        frame.rows.push(SettingsRowVisual::ThemeCardRow {
+                            count: col_idx as u8,
+                            cards: row_cards,
+                        });
+                    }
+                    cursor_y += card_h + row_gap;
+                }
             }
-            if show_status {
-                let status_on = cfg.status_bar_height_px > 0.0;
-                push_setting_row(
-                    &mut cursor_y,
-                    "Status Bar Visibility",
-                    "Show or hide the bottom status bar.",
-                    None,
-                    &[(
-                        SettingsControlId::ToggleStatusBar,
-                        if status_on { "Shown" } else { "Hidden" },
-                        status_on,
-                        68.0,
-                    )],
-                    &mut frame.text_arena,
-                    &mut frame.rows,
-                    hl,
-                );
+
+            // 3. Seção Editor.
+            let show_font = matches_query("Font Size", "Controls the editor font size in pixels");
+            let show_tab = matches_query("Tab Size", "Number of spaces a tab is equal to");
+            let show_wrap =
+                matches_query("Word Wrap", "Wrap long lines within the editor viewport");
+            let show_fmt = matches_query("Format on Save", "Format the document before saving");
+            let show_blink = matches_query("Cursor Blink", "Enable cursor blinking animation");
+            let show_smooth = matches_query("Smooth Scrolling", "Smooth vertical scrolling");
+            if show_font || show_tab || show_wrap || show_fmt || show_blink || show_smooth {
+                let sec_rect = Rect::new(content_x, cursor_y, max_col_w, section_h);
+                cursor_y += section_h + row_gap;
+                if sec_rect.bottom() >= body_rect.y && sec_rect.y <= body_rect.bottom() {
+                    frame.rows.push(SettingsRowVisual::SectionHeader {
+                        rect: sec_rect,
+                        title: "Editor",
+                    });
+                }
+                if show_font {
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Font Size",
+                        "Controls the font size in pixels for code and UI.",
+                        Some(format_args!("{} px", cfg.font_size_px.round() as i32)),
+                        &[
+                            (SettingsControlId::FontSizeDown, "−", false, 34.0),
+                            (SettingsControlId::FontSizeUp, "+", false, 34.0),
+                            (
+                                SettingsControlId::FontSizeReset,
+                                "Reset",
+                                (cfg.font_size_px - 14.0).abs() < 0.25,
+                                56.0,
+                            ),
+                        ],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
+                if show_tab {
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Tab Size",
+                        "The number of spaces a tab is equal to.",
+                        Some(format_args!("{} spaces", cfg.tab_size)),
+                        &[
+                            (SettingsControlId::TabSize(2), "2", cfg.tab_size == 2, 38.0),
+                            (SettingsControlId::TabSize(4), "4", cfg.tab_size == 4, 38.0),
+                            (SettingsControlId::TabSize(8), "8", cfg.tab_size == 8, 38.0),
+                        ],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
+                if show_wrap {
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Word Wrap",
+                        "Controls how long lines should wrap inside the viewport.",
+                        None,
+                        &[(
+                            SettingsControlId::ToggleWordWrap,
+                            if cfg.word_wrap { "On" } else { "Off" },
+                            cfg.word_wrap,
+                            56.0,
+                        )],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
+                if show_fmt {
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Format on Save",
+                        "Automatically format files when saving with Ctrl+S.",
+                        None,
+                        &[(
+                            SettingsControlId::ToggleFormatOnSave,
+                            if cfg.format_on_save { "On" } else { "Off" },
+                            cfg.format_on_save,
+                            56.0,
+                        )],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
+                if show_blink {
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Cursor Blink",
+                        "Controls whether the text cursor blinks when idle.",
+                        None,
+                        &[(
+                            SettingsControlId::ToggleCursorBlink,
+                            if cfg.cursor_blink { "On" } else { "Off" },
+                            cfg.cursor_blink,
+                            56.0,
+                        )],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
+                if show_smooth {
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Smooth Scrolling",
+                        "Interpolate mouse wheel scrolling for fluid motion.",
+                        None,
+                        &[(
+                            SettingsControlId::ToggleSmoothScroll,
+                            if cfg.smooth_scroll { "On" } else { "Off" },
+                            cfg.smooth_scroll,
+                            56.0,
+                        )],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
             }
-            if show_compact {
-                push_setting_row(
-                    &mut cursor_y,
-                    "Explorer: Compact Folders",
-                    "Render single-child directories in compact form (a/b/c).",
-                    None,
-                    &[(
-                        SettingsControlId::ToggleAutoFoldDirs,
-                        if cfg.auto_fold_dirs { "On" } else { "Off" },
-                        cfg.auto_fold_dirs,
-                        56.0,
-                    )],
-                    &mut frame.text_arena,
-                    &mut frame.rows,
-                    hl,
-                );
-            }
-            if show_blame {
-                push_setting_row(
-                    &mut cursor_y,
-                    "Git: Inline Blame",
-                    "Display subtle commit author and summary on the cursor line.",
-                    None,
-                    &[(
-                        SettingsControlId::ToggleInlineBlame,
-                        if inline_blame { "On" } else { "Off" },
-                        inline_blame,
-                        56.0,
-                    )],
-                    &mut frame.text_arena,
-                    &mut frame.rows,
-                    hl,
-                );
-            }
-            if show_trust {
-                let trusted = self.session.trust_state().is_trusted();
-                push_setting_row(
-                    &mut cursor_y,
-                    "Workspace Trust",
-                    "Control whether Git writes, LSP and plugins run for this folder.",
-                    Some(format_args!(
-                        "{}",
-                        if trusted { "Trusted" } else { "Restricted" }
-                    )),
-                    &[(SettingsControlId::ManageTrust, "Manage…", trusted, 78.0)],
-                    &mut frame.text_arena,
-                    &mut frame.rows,
-                    hl,
-                );
+
+            // 4. Seção Workbench & Git.
+            let show_status = matches_query("Status Bar", "Show bottom status bar");
+            let show_compact = matches_query("Compact Folders", "Auto fold single-child folders");
+            let show_blame =
+                matches_query("Git Inline Blame", "Show inline git blame on active line");
+            let show_trust = matches_query("Workspace Trust", "Manage restricted or trusted mode");
+            if show_status || show_compact || show_blame || show_trust {
+                let sec_rect = Rect::new(content_x, cursor_y, max_col_w, section_h);
+                cursor_y += section_h + row_gap;
+                if sec_rect.bottom() >= body_rect.y && sec_rect.y <= body_rect.bottom() {
+                    frame.rows.push(SettingsRowVisual::SectionHeader {
+                        rect: sec_rect,
+                        title: "Workbench & Git",
+                    });
+                }
+                if show_status {
+                    let status_on = cfg.status_bar_height_px > 0.0;
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Status Bar Visibility",
+                        "Show or hide the bottom status bar.",
+                        None,
+                        &[(
+                            SettingsControlId::ToggleStatusBar,
+                            if status_on { "Shown" } else { "Hidden" },
+                            status_on,
+                            68.0,
+                        )],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
+                if show_compact {
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Explorer: Compact Folders",
+                        "Render single-child directories in compact form (a/b/c).",
+                        None,
+                        &[(
+                            SettingsControlId::ToggleAutoFoldDirs,
+                            if cfg.auto_fold_dirs { "On" } else { "Off" },
+                            cfg.auto_fold_dirs,
+                            56.0,
+                        )],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
+                if show_blame {
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Git: Inline Blame",
+                        "Display subtle commit author and summary on the cursor line.",
+                        None,
+                        &[(
+                            SettingsControlId::ToggleInlineBlame,
+                            if inline_blame { "On" } else { "Off" },
+                            inline_blame,
+                            56.0,
+                        )],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
+                if show_trust {
+                    let trusted = self.session.trust_state().is_trusted();
+                    push_setting_row(
+                        &mut cursor_y,
+                        "Workspace Trust",
+                        "Control whether Git writes, LSP and plugins run for this folder.",
+                        Some(format_args!(
+                            "{}",
+                            if trusted { "Trusted" } else { "Restricted" }
+                        )),
+                        &[(SettingsControlId::ManageTrust, "Manage…", trusted, 78.0)],
+                        &mut frame.text_arena,
+                        &mut frame.rows,
+                        hl,
+                    );
+                }
             }
         }
 

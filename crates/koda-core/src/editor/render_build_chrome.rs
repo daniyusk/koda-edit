@@ -97,9 +97,9 @@ fn tab_label_width(
 }
 
 impl EditorCore {
-    /// Mantém a aba ativa de `pane_id` inteiramente visível e limita a rolagem
-    /// horizontal da barra ao conteúdo real (muitas abas / janela estreita).
-    fn reveal_active_tab(
+    /// Mede cada aba de `pane_id` uma única vez (em `scratch.tab_label_widths`),
+    /// mantém a aba ativa visível e limita a rolagem horizontal da barra.
+    fn measure_and_reveal_active_tab(
         &mut self,
         metrics: &ChromeMetrics,
         pane_id: PaneId,
@@ -107,13 +107,17 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
     ) {
         let terminals = self.dock.terminals();
+        let widths = self.scratch.tab_label_widths_mut();
+        widths.clear();
         let Some(pane) = self.workspace.pane(pane_id) else {
             return;
         };
         let (mut total, mut active_x0, mut active_x1) = (0.0_f32, 0.0_f32, 0.0_f32);
         for (index, &item) in pane.tabs.iter().enumerate() {
             let label = resolve_tab_label(&self.workspace, terminals, item);
-            let w = tab_width_for(metrics, tab_label_width(metrics, &label, measurer));
+            let label_w = tab_label_width(metrics, &label, measurer);
+            widths.push(label_w);
+            let w = tab_width_for(metrics, label_w);
             if index == pane.active_tab {
                 active_x0 = total;
                 active_x1 = total + w;
@@ -139,7 +143,7 @@ impl EditorCore {
         rect: Rect,
         measurer: &dyn TextMeasurer,
     ) -> Option<TabBarFrame> {
-        self.reveal_active_tab(metrics, pane_id, rect.width, measurer);
+        self.measure_and_reveal_active_tab(metrics, pane_id, rect.width, measurer);
 
         let workspace = &self.workspace;
         let theme = self.session.theme();
@@ -172,8 +176,10 @@ impl EditorCore {
         let mut x = rect.x - pane.tab_scroll_x;
         for (index, &pane_item) in pane.tabs.iter().enumerate() {
             let label = resolve_tab_label(workspace, terminals, pane_item);
-            let slot =
-                compute_tab_slot(metrics, rect, x, tab_label_width(metrics, &label, measurer));
+            let label_w = scratch
+                .tab_label_width_at(index)
+                .unwrap_or_else(|| tab_label_width(metrics, &label, measurer));
+            let slot = compute_tab_slot(metrics, rect, x, label_w);
             let is_active = index == active_tab;
             let hover = hovered.filter(|h| h.tab_index == index);
 

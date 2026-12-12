@@ -202,7 +202,29 @@ impl EditorCore {
 
             match layout.item {
                 PaneItem::Editor(view_id) => {
-                    if let Some((mut pane_frame, primary_pt)) = self.build_pane_frame(
+                    if show_welcome {
+                        if let Some(view) = self.workspace.view(view_id) {
+                            let doc_id = view.doc_id();
+                            let theme = self.session.theme();
+                            let mut pane_frame =
+                                self.scratch
+                                    .take_pane_frame(layout.pane_id, view_id, doc_id);
+                            pane_frame.is_focused = is_focused;
+                            pane_frame.bounds = layout.rect;
+                            pane_frame.gutter_rect = Rect::ZERO;
+                            pane_frame.text_rect = layout.rect;
+                            pane_frame.background = theme.bg_or_fg(ThemeRole::EditorBg);
+                            pane_frame.gutter_bg = theme.bg_or_fg(ThemeRole::GutterBg);
+                            pane_frame.gutter_fg = theme.style(ThemeRole::GutterFg).fg;
+                            pane_frame.gutter_active_fg = theme.style(ThemeRole::GutterActiveFg).fg;
+                            pane_frame.active_line_bg = theme.bg_or_fg(ThemeRole::ActiveLineBg);
+                            pane_frame.total_logical_lines = 1;
+                            if active_view_id == Some(view_id) {
+                                active_cursor_point = Some(Point::ZERO);
+                            }
+                            out.panes.push(pane_frame);
+                        }
+                    } else if let Some((pane_frame, primary_pt)) = self.build_pane_frame(
                         &metrics,
                         layout,
                         content_rect,
@@ -212,19 +234,6 @@ impl EditorCore {
                     ) {
                         if active_view_id == Some(view_id) {
                             active_cursor_point = Some(primary_pt);
-                        }
-                        if show_welcome {
-                            pane_frame.bounds = layout.rect;
-                            pane_frame.gutter_rect = Rect::ZERO;
-                            pane_frame.text_rect = layout.rect;
-                            pane_frame.rows.clear();
-                            pane_frame.cursors.clear();
-                            pane_frame.selections.clear();
-                            pane_frame.search_matches.clear();
-                            pane_frame.diagnostic_undercurls.clear();
-                            pane_frame.git_gutter_markers.clear();
-                            pane_frame.inline_blame = None;
-                            pane_frame.scrollbar_v = None;
                         }
                         out.panes.push(pane_frame);
                     }
@@ -2106,13 +2115,15 @@ impl EditorCore {
             return tab_bar;
         }
 
-        // Garante que a aba ativa do terminal permaneça visível quando o dock for estreito.
+        // Mede as abas uma única vez (reciclando `scratch.tab_label_widths`) e garante reveal da ativa.
         let mut total_w = 0.0f32;
         let mut active_span = (0.0f32, 0.0f32);
         {
             let dock = self.dock.bottom_dock();
             let terminals = self.dock.terminals();
             let active_tab = dock.active_tab;
+            let widths = self.scratch.tab_label_widths_mut();
+            widths.clear();
             for (index, &term_id) in dock.tabs.iter().enumerate() {
                 let title_str = terminals
                     .get(term_id)
@@ -2124,6 +2135,7 @@ impl EditorCore {
                 } else {
                     measurer.fit_prefix(title_str, 0.0, f32::MAX).1
                 };
+                widths.push(label_w);
                 let w = crate::chrome_layout::tab_width_for(metrics, label_w);
                 if index == active_tab {
                     active_span = (total_w, total_w + w);
@@ -2150,11 +2162,13 @@ impl EditorCore {
                 .map(|s| s.snapshot.title.as_str())
                 .filter(|t| !t.is_empty())
                 .unwrap_or("terminal");
-            let label_w = if metrics.cell_mode {
-                title_str.chars().count() as f32 * metrics.tab_cell_w
-            } else {
-                measurer.fit_prefix(title_str, 0.0, f32::MAX).1
-            };
+            let label_w = self.scratch.tab_label_width_at(index).unwrap_or_else(|| {
+                if metrics.cell_mode {
+                    title_str.chars().count() as f32 * metrics.tab_cell_w
+                } else {
+                    measurer.fit_prefix(title_str, 0.0, f32::MAX).1
+                }
+            });
             let slot = compute_tab_slot(metrics, rect, x, label_w);
             let is_active = index == active_tab;
 

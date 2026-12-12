@@ -47,7 +47,8 @@ impl SceneBuilder {
         }
 
         let sf = self.ui_sf(chrome);
-        let (active_fg, inactive_fg) = dock_header_fg_colors(dock);
+        let active_fg = dock.header_fg;
+        let inactive_fg = dock.header_dim_fg;
         if !dock.header_rect.is_empty() {
             self.quads.push(QuadInstance::solid(
                 dock.header_rect.x,
@@ -728,25 +729,6 @@ fn cell_utf8_slice<'a>(cell: &'a ScreenCell, overflow_arena: &'a [u8]) -> &'a st
         &cell.inline_utf8[..len]
     };
     std::str::from_utf8(bytes).unwrap_or("")
-}
-
-fn dock_header_fg_colors(dock: &BottomDockFrame) -> (Rgba8, Rgba8) {
-    if let Some(ref panel) = dock.list_panel {
-        return (panel.fg, panel.dim_fg);
-    }
-    if let Some(ref term) = dock.terminal {
-        return (
-            term.default_fg,
-            Rgba8::rgba(term.default_fg.r, term.default_fg.g, term.default_fg.b, 165),
-        );
-    }
-    let bg = dock.tab_bar.background;
-    let is_dark = u16::from(bg.r) + u16::from(bg.g) + u16::from(bg.b) < 384;
-    if is_dark {
-        (Rgba8::rgb(235, 238, 245), Rgba8::rgb(148, 156, 172))
-    } else {
-        (Rgba8::rgb(30, 34, 42), Rgba8::rgb(96, 104, 118))
-    }
 }
 
 fn format_u32_stack(mut n: u32, buf: &mut [u8; 16]) -> &str {

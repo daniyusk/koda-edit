@@ -946,7 +946,8 @@ impl FrameProjector {
             if hx0 < hx1 && hy0 < hy1 {
                 let hdr_bg_rgba = blend_over(dock.tab_bar.background, clear_bg);
                 let hdr_bg = PackedColor::rgb(hdr_bg_rgba.r, hdr_bg_rgba.g, hdr_bg_rgba.b);
-                let (active_fg_rgba, inactive_fg_rgba) = dock_header_fg_colors_tui(dock);
+                let active_fg_rgba = dock.header_fg;
+                let inactive_fg_rgba = dock.header_dim_fg;
                 let hdr_fg = PackedColor::from_rgba_on(inactive_fg_rgba, hdr_bg_rgba);
                 grid.fill_rect(hx0, hy0, hx1, hy1, hdr_fg, hdr_bg);
 
@@ -2321,31 +2322,6 @@ fn str_display_width(s: &str) -> u16 {
         w = w.saturating_add(u16::from(koda_text::terminal_grapheme_width(g)));
     }
     w
-}
-
-fn dock_header_fg_colors_tui(dock: &BottomDockFrame) -> (koda_core::Rgba8, koda_core::Rgba8) {
-    if let Some(ref panel) = dock.list_panel {
-        return (panel.fg, panel.dim_fg);
-    }
-    if let Some(ref term) = dock.terminal {
-        return (
-            term.default_fg,
-            koda_core::Rgba8::rgba(term.default_fg.r, term.default_fg.g, term.default_fg.b, 165),
-        );
-    }
-    let bg = dock.tab_bar.background;
-    let is_dark = u16::from(bg.r) + u16::from(bg.g) + u16::from(bg.b) < 384;
-    if is_dark {
-        (
-            koda_core::Rgba8::rgb(235, 238, 245),
-            koda_core::Rgba8::rgb(148, 156, 172),
-        )
-    } else {
-        (
-            koda_core::Rgba8::rgb(30, 34, 42),
-            koda_core::Rgba8::rgb(96, 104, 118),
-        )
-    }
 }
 
 fn format_u32_tui(mut n: u32, buf: &mut [u8; 16]) -> &str {

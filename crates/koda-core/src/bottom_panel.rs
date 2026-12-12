@@ -158,6 +158,15 @@ impl OutputLog {
     }
 }
 
+/// Origem de uma entrada da aba `PROBLEMS` para resolução em `O(1)` das linhas visíveis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProblemSource {
+    /// Índice na lista de diagnósticos de `config.toml`.
+    Config(u32),
+    /// Identificador geracional do diagnóstico LSP na `MarkTree` do documento.
+    Lsp(koda_text::MarkId),
+}
+
 /// Destino navegável de uma linha da aba `PROBLEMS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProblemTarget {
@@ -165,6 +174,8 @@ pub struct ProblemTarget {
     pub doc_id: Option<DocumentId>,
     /// Offset em bytes UTF-8 do início do diagnóstico.
     pub offset: ByteOffset,
+    /// Origem exata para evitar revarrer documentos e `MarkTree` na emissão das linhas visíveis.
+    pub source: ProblemSource,
 }
 
 /// Estado interativo das abas `PROBLEMS` e `OUTPUT` dentro do `BottomDock`.
@@ -186,6 +197,8 @@ pub struct BottomPanelState {
     pub saved_restore_height: Option<f32>,
     /// Destinos resolvidos das linhas atualmente filtradas em `PROBLEMS`.
     pub problem_targets: Vec<ProblemTarget>,
+    /// Índices filtrados recicláveis da aba `OUTPUT` (evita dupla varredura por frame).
+    pub(crate) output_filtered_indices: Vec<usize>,
 }
 
 impl Default for BottomPanelState {
@@ -199,6 +212,7 @@ impl Default for BottomPanelState {
             hovered_row: None,
             saved_restore_height: None,
             problem_targets: Vec::new(),
+            output_filtered_indices: Vec::new(),
         }
     }
 }
@@ -208,6 +222,12 @@ impl BottomPanelState {
     #[inline]
     pub(crate) fn filter_and_targets_mut(&mut self) -> (&str, &mut Vec<ProblemTarget>) {
         (self.filter.text(), &mut self.problem_targets)
+    }
+
+    /// Acesso simultâneo ao texto do filtro e aos índices recicláveis de `OUTPUT` (split borrow).
+    #[inline]
+    pub(crate) fn filter_and_output_indices_mut(&mut self) -> (&str, &mut Vec<usize>) {
+        (self.filter.text(), &mut self.output_filtered_indices)
     }
 
     /// Move a seleção em `delta` linhas dentro de `total_rows`.

@@ -1135,6 +1135,10 @@ pub struct BottomDockFrame {
     pub panel_tabs: [crate::bottom_panel::BottomModeTabVisual; 3],
     /// Retângulo completo da faixa de cabeçalho do painel inferior.
     pub header_rect: Rect,
+    /// Cor semântica do texto/aba ativa no cabeçalho (derivada do [`crate::Theme`]).
+    pub header_fg: Rgba8,
+    /// Cor semântica do texto/ícone inativo no cabeçalho (derivada do [`crate::Theme`]).
+    pub header_dim_fg: Rgba8,
     /// Botões de ação à direita do cabeçalho (`[Plus/Clear, Maximize/Restore, Close ×]`).
     pub header_actions: [crate::chrome_frame::ChromeControlFrame; 3],
     /// Retângulo total ocupado pelo dock.

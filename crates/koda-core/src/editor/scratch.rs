@@ -30,6 +30,7 @@ pub(crate) struct FrameScratch {
     visible_matches: Vec<MatchSpan>,
     visible_diag_spans: Vec<ResolvedSpan>,
     row_fold_indices: Vec<(u32, u32)>,
+    tab_label_widths: Vec<f32>,
     pane_pool: Vec<PaneRenderFrame>,
     term_pane_pool: Vec<TermPaneRenderFrame>,
     row_pool: Vec<RenderRow>,
@@ -223,6 +224,16 @@ impl FrameScratch {
     #[inline]
     pub(crate) fn row_fold_indices_mut(&mut self) -> &mut Vec<(u32, u32)> {
         &mut self.row_fold_indices
+    }
+
+    #[inline]
+    pub(crate) fn tab_label_widths_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.tab_label_widths
+    }
+
+    #[inline]
+    pub(crate) fn tab_label_width_at(&self, index: usize) -> Option<f32> {
+        self.tab_label_widths.get(index).copied()
     }
 
     /// Split-borrow seguro para o loop de linhas de `build_pane_frame` sem expor campos privados.
@@ -702,6 +713,8 @@ impl FrameScratch {
             dock.mode_tabs = [None, None];
             dock.panel_tabs = [empty_ptab; 3];
             dock.header_rect = Rect::ZERO;
+            dock.header_fg = Rgba8::TRANSPARENT;
+            dock.header_dim_fg = Rgba8::TRANSPARENT;
             dock.header_actions = [crate::ChromeControlFrame::EMPTY; 3];
             dock.new_terminal = None;
             dock
@@ -711,6 +724,8 @@ impl FrameScratch {
                 mode_tabs: [None, None],
                 panel_tabs: [empty_ptab; 3],
                 header_rect: Rect::ZERO,
+                header_fg: Rgba8::TRANSPARENT,
+                header_dim_fg: Rgba8::TRANSPARENT,
                 header_actions: [crate::ChromeControlFrame::EMPTY; 3],
                 bounds: Rect::ZERO,
                 divider_rect: Rect::ZERO,

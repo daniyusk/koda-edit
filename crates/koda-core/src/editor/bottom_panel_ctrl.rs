@@ -9,7 +9,7 @@ use crate::action::{CoreKey, KeyStroke, Modifiers, NamedKey};
 use crate::arena::{ArenaKey, PaneId};
 use crate::bottom_panel::{
     BottomModeTabVisual, BottomPanelHit, BottomPanelListFrame, BottomPanelRowVisual, NavLocation,
-    ProblemTarget,
+    ProblemSource, ProblemTarget,
 };
 use crate::chrome_frame::ChromeControlFrame;
 use crate::chrome_ids::{ChromeButtonId, ChromeIcon};
@@ -557,6 +557,14 @@ impl EditorCore {
             }
         }
 
+        let (header_fg, header_dim_fg) = {
+            let theme = self.session.theme();
+            (
+                theme.style(ThemeRole::TabActiveFg).fg,
+                theme.style(ThemeRole::TabInactiveFg).fg,
+            )
+        };
+
         match mode {
             BottomDockMode::Terminal => {
                 let active_tid = self.dock.bottom_dock().active_term_id()?;
@@ -577,6 +585,8 @@ impl EditorCore {
                 frame.bounds = dock_rect;
                 frame.divider_rect = divider_rect;
                 frame.header_rect = header_rect;
+                frame.header_fg = header_fg;
+                frame.header_dim_fg = header_dim_fg;
                 frame.panel_tabs = panel_tabs;
                 frame.header_actions = header_actions;
                 frame.new_terminal =
@@ -598,6 +608,8 @@ impl EditorCore {
                 frame.bounds = dock_rect;
                 frame.divider_rect = divider_rect;
                 frame.header_rect = header_rect;
+                frame.header_fg = header_fg;
+                frame.header_dim_fg = header_dim_fg;
                 frame.panel_tabs = panel_tabs;
                 frame.header_actions = header_actions;
                 frame.new_terminal = None;
@@ -678,25 +690,23 @@ impl EditorCore {
         body_rect: Rect,
         lp: &mut BottomPanelListFrame,
     ) {
-        // 1. Reconstrói `problem_targets` filtrados sem alocar na heap (capacidade reciclada).
+        // 1. Passagem única `O(D)` sobre `config_diagnostics` e documentos abertos
+        //    (sem `.nth(doc_idx)` quadrático e consultando cada `MarkTree` uma única vez).
         let diag_buf = self.scratch.visible_diag_spans_mut();
         let (needle, targets) = self.dock.bottom_panel_mut().filter_and_targets_mut();
         targets.clear();
-        for cd in self.session.config_diagnostics() {
+        for (cd_i, cd) in self.session.config_diagnostics().iter().enumerate() {
             if contains_ignore_ascii_case(&cd.message, needle)
                 || contains_ignore_ascii_case("config.toml", needle)
             {
                 targets.push(ProblemTarget {
                     doc_id: None,
                     offset: ByteOffset(cd.line as usize),
+                    source: ProblemSource::Config(cd_i as u32),
                 });
             }
         }
-        let doc_count = self.workspace.documents().len();
-        for doc_idx in 0..doc_count {
-            let Some((doc_id, doc)) = self.workspace.documents().iter().nth(doc_idx) else {
-                continue;
-            };
+        for (doc_id, doc) in self.workspace.documents().iter() {
             if doc.diagnostics().is_empty() {
                 continue;
             }
@@ -718,6 +728,7 @@ impl EditorCore {
                     targets.push(ProblemTarget {
                         doc_id: Some(doc_id),
                         offset: ByteOffset(span.start),
+                        source: ProblemSource::Lsp(span.id),
                     });
                 }
             }
@@ -743,6 +754,7 @@ impl EditorCore {
             return;
         }
 
+        // 2. Emite apenas a janela visível `first..end` em `O(V_rows)` via lookup direto.
         let first = self.dock.bottom_panel().scroll_row;
         let end = (first + vis + 1).min(total);
         let sel_row = self.dock.bottom_panel().selected_row;
@@ -756,26 +768,33 @@ impl EditorCore {
         let hint_fg = theme.style(ThemeRole::DiagnosticHint).fg;
         let fg = lp.fg;
 
-        let mut cur_idx = 0usize;
-        let needle_empty = self.dock.bottom_panel().filter.text().is_empty();
-        for (cd_i, cd) in self.session.config_diagnostics().iter().enumerate() {
-            let needle = self.dock.bottom_panel().filter.text();
-            if !needle_empty
-                && !contains_ignore_ascii_case(&cd.message, needle)
-                && !contains_ignore_ascii_case("config.toml", needle)
-            {
-                continue;
+        let config_diags = self.session.config_diagnostics();
+        let targets_slice = &self.dock.bottom_panel().problem_targets[first..end];
+        let hit_layout = self.input.hit_layout_mut();
+        for (rel_idx, &target) in targets_slice.iter().enumerate() {
+            let cur_idx = first + rel_idx;
+            let vy = list_rect.y + rel_idx as f32 * row_h;
+            if vy >= list_rect.bottom() {
+                break;
             }
-            if cur_idx >= first && cur_idx < end {
-                let vy = list_rect.y + (cur_idx - first) as f32 * row_h;
-                if vy < list_rect.bottom() {
-                    let rect = Rect::new(list_rect.x, vy, list_rect.width, row_h);
+            let rect = Rect::new(list_rect.x, vy, list_rect.width, row_h);
+            let row_bg = if cur_idx == sel_row {
+                Some(sel_bg)
+            } else if hov_row == Some(cur_idx) {
+                Some(hov_bg)
+            } else {
+                None
+            };
+            match target.source {
+                ProblemSource::Config(cd_idx) => {
+                    let Some(cd) = config_diags.get(cd_idx as usize) else {
+                        continue;
+                    };
                     let primary = put(&mut lp.text_arena, &cd.message);
                     let secondary = put_fmt(
                         &mut lp.text_arena,
                         format_args!("config.toml [{}:{}]", cd.line, cd.col),
                     );
-                    let _ = cd_i;
                     lp.rows.push(BottomPanelRowVisual {
                         rect,
                         row: cur_idx as u32,
@@ -784,115 +803,71 @@ impl EditorCore {
                         primary,
                         secondary,
                         fg,
-                        bg: if cur_idx == sel_row {
-                            Some(sel_bg)
-                        } else if hov_row == Some(cur_idx) {
-                            Some(hov_bg)
-                        } else {
-                            None
-                        },
+                        bg: row_bg,
                         is_selected: cur_idx == sel_row,
                     });
-                    self.input.hit_layout_mut().push_search_panel(
+                    hit_layout.push_search_panel(
                         rect,
                         HitTarget::BottomPanel(BottomPanelHit::Row(cur_idx as u32)),
                     );
                 }
-            }
-            cur_idx += 1;
-        }
-
-        let diag_buf = self.scratch.visible_diag_spans_mut();
-        for doc_idx in 0..doc_count {
-            if cur_idx >= end {
-                break;
-            }
-            let Some((_, doc)) = self.workspace.documents().iter().nth(doc_idx) else {
-                continue;
-            };
-            if doc.diagnostics().is_empty() {
-                continue;
-            }
-            let file_name = doc
-                .path()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("[untitled]");
-            diag_buf.clear();
-            doc.marks()
-                .query_overlapping(0..doc.buffer().len(), MARK_DIAG_LAYERS_MASK, diag_buf);
-            diag_buf.sort_unstable_by_key(|s| (s.start, s.end));
-            let needle = self.dock.bottom_panel().filter.text();
-            let file_matches = needle_empty || contains_ignore_ascii_case(file_name, needle);
-            for span in diag_buf.iter() {
-                let Some(payload) = doc.diagnostics().get(span.id) else {
-                    continue;
-                };
-                if !file_matches && !contains_ignore_ascii_case(&payload.message, needle) {
-                    continue;
+                ProblemSource::Lsp(mark_id) => {
+                    let Some(doc_id) = target.doc_id else {
+                        continue;
+                    };
+                    let Some(doc) = self.workspace.document(doc_id) else {
+                        continue;
+                    };
+                    let Some(payload) = doc.diagnostics().get(mark_id) else {
+                        continue;
+                    };
+                    let file_name = doc
+                        .path()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("[untitled]");
+                    let first_line = payload.message.lines().next().unwrap_or(&payload.message);
+                    let primary = put(&mut lp.text_arena, first_line);
+                    let pt = doc
+                        .buffer()
+                        .try_estimate_point_for_byte(target.offset)
+                        .map_or(koda_text::Point::ZERO, |(p, _)| p);
+                    let secondary = match &payload.code {
+                        Some(DiagnosticCode::String(c)) => put_fmt(
+                            &mut lp.text_arena,
+                            format_args!("{c} · {file_name}:{}:{}", pt.row + 1, pt.col_byte + 1),
+                        ),
+                        Some(DiagnosticCode::Int(c)) => put_fmt(
+                            &mut lp.text_arena,
+                            format_args!("{c} · {file_name}:{}:{}", pt.row + 1, pt.col_byte + 1),
+                        ),
+                        None => put_fmt(
+                            &mut lp.text_arena,
+                            format_args!("{file_name}:{}:{}", pt.row + 1, pt.col_byte + 1),
+                        ),
+                    };
+                    let sev_fg = match payload.severity {
+                        DiagnosticSeverity::Error => err_fg,
+                        DiagnosticSeverity::Warning => warn_fg,
+                        DiagnosticSeverity::Information => info_fg,
+                        DiagnosticSeverity::Hint => hint_fg,
+                    };
+                    lp.rows.push(BottomPanelRowVisual {
+                        rect,
+                        row: cur_idx as u32,
+                        severity: Some(payload.severity),
+                        severity_fg: sev_fg,
+                        primary,
+                        secondary,
+                        fg,
+                        bg: row_bg,
+                        is_selected: cur_idx == sel_row,
+                    });
+                    hit_layout.push_search_panel(
+                        rect,
+                        HitTarget::BottomPanel(BottomPanelHit::Row(cur_idx as u32)),
+                    );
                 }
-                if cur_idx >= first && cur_idx < end {
-                    let vy = list_rect.y + (cur_idx - first) as f32 * row_h;
-                    if vy < list_rect.bottom() {
-                        let rect = Rect::new(list_rect.x, vy, list_rect.width, row_h);
-                        let first_line = payload.message.lines().next().unwrap_or(&payload.message);
-                        let primary = put(&mut lp.text_arena, first_line);
-                        let pt = doc
-                            .buffer()
-                            .try_estimate_point_for_byte(ByteOffset(span.start))
-                            .map_or(koda_text::Point::ZERO, |(p, _)| p);
-                        let secondary = match &payload.code {
-                            Some(DiagnosticCode::String(c)) => put_fmt(
-                                &mut lp.text_arena,
-                                format_args!(
-                                    "{c} · {file_name}:{}:{}",
-                                    pt.row + 1,
-                                    pt.col_byte + 1
-                                ),
-                            ),
-                            Some(DiagnosticCode::Int(c)) => put_fmt(
-                                &mut lp.text_arena,
-                                format_args!(
-                                    "{c} · {file_name}:{}:{}",
-                                    pt.row + 1,
-                                    pt.col_byte + 1
-                                ),
-                            ),
-                            None => put_fmt(
-                                &mut lp.text_arena,
-                                format_args!("{file_name}:{}:{}", pt.row + 1, pt.col_byte + 1),
-                            ),
-                        };
-                        let sev_fg = match payload.severity {
-                            DiagnosticSeverity::Error => err_fg,
-                            DiagnosticSeverity::Warning => warn_fg,
-                            DiagnosticSeverity::Information => info_fg,
-                            DiagnosticSeverity::Hint => hint_fg,
-                        };
-                        lp.rows.push(BottomPanelRowVisual {
-                            rect,
-                            row: cur_idx as u32,
-                            severity: Some(payload.severity),
-                            severity_fg: sev_fg,
-                            primary,
-                            secondary,
-                            fg,
-                            bg: if cur_idx == sel_row {
-                                Some(sel_bg)
-                            } else if hov_row == Some(cur_idx) {
-                                Some(hov_bg)
-                            } else {
-                                None
-                            },
-                            is_selected: cur_idx == sel_row,
-                        });
-                        self.input.hit_layout_mut().push_search_panel(
-                            rect,
-                            HitTarget::BottomPanel(BottomPanelHit::Row(cur_idx as u32)),
-                        );
-                    }
-                }
-                cur_idx += 1;
             }
         }
         self.populate_bottom_list_scrollbar(metrics, sb_track, total, vis, first, lp);
@@ -904,15 +879,17 @@ impl EditorCore {
         body_rect: Rect,
         lp: &mut BottomPanelListFrame,
     ) {
-        let total = {
-            let needle = self.dock.bottom_panel().filter.text();
-            self.session
-                .output_log()
-                .entries()
-                .iter()
-                .filter(|line| contains_ignore_ascii_case(line, needle))
-                .count()
-        };
+        // 1. Passagem única coletando os índices filtrados no vetor reciclável.
+        {
+            let (needle, filtered) = self.dock.bottom_panel_mut().filter_and_output_indices_mut();
+            filtered.clear();
+            for (idx, line) in self.session.output_log().entries().iter().enumerate() {
+                if contains_ignore_ascii_case(line, needle) {
+                    filtered.push(idx);
+                }
+            }
+        }
+        let total = self.dock.bottom_panel().output_filtered_indices.len();
         let (list_rect, sb_track) = compute_bottom_panel_body(metrics, body_rect, total);
         lp.list_rect = list_rect;
         let row_h = metrics.sidebar_row_h.max(1.0);
@@ -939,22 +916,19 @@ impl EditorCore {
         let sel_bg = theme.bg_or_fg(ThemeRole::SidebarSelectedBg);
         let hov_bg = theme.bg_or_fg(ThemeRole::SidebarHoverBg);
         let fg = lp.fg;
-        let needle = self.dock.bottom_panel().filter.text();
+        let entries = self.session.output_log().entries();
+        let visible_indices = &self.dock.bottom_panel().output_filtered_indices[first..end];
+        let hit_layout = self.input.hit_layout_mut();
 
-        for (idx, line) in self
-            .session
-            .output_log()
-            .entries()
-            .iter()
-            .filter(|l| contains_ignore_ascii_case(l, needle))
-            .enumerate()
-            .skip(first)
-            .take(end - first)
-        {
-            let vy = list_rect.y + (idx - first) as f32 * row_h;
+        for (rel_idx, &entry_idx) in visible_indices.iter().enumerate() {
+            let idx = first + rel_idx;
+            let vy = list_rect.y + rel_idx as f32 * row_h;
             if vy >= list_rect.bottom() {
                 break;
             }
+            let Some(line) = entries.get(entry_idx) else {
+                continue;
+            };
             let rect = Rect::new(list_rect.x, vy, list_rect.width, row_h);
             let primary = put(&mut lp.text_arena, line);
             lp.rows.push(BottomPanelRowVisual {
@@ -974,7 +948,7 @@ impl EditorCore {
                 },
                 is_selected: idx == sel_row,
             });
-            self.input.hit_layout_mut().push_search_panel(
+            hit_layout.push_search_panel(
                 rect,
                 HitTarget::BottomPanel(BottomPanelHit::Row(idx as u32)),
             );

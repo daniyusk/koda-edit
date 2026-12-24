@@ -86,7 +86,7 @@ impl EditorCore {
     ) -> TopBarFrame {
         let mut widths = [0.0f32; MenuId::BAR.len()];
         for (w, menu) in widths.iter_mut().zip(MenuId::BAR) {
-            *w = measurer.fit_prefix(menu.label(), 0.0, f32::MAX).1;
+            *w = measurer.label_width(menu.label());
         }
         let lateral = !rail.is_empty();
         let layout = compute_top_bar_layout(metrics, rect, widths);
@@ -436,16 +436,14 @@ impl EditorCore {
                 seps += 1;
                 continue;
             }
-            max_label = max_label.max(measurer.fit_prefix(it.label, 0.0, f32::MAX).1 + icon_slot);
-            max_shortcut = max_shortcut.max(measurer.fit_prefix(&it.shortcut, 0.0, f32::MAX).1);
+            max_label = max_label.max(measurer.label_width(it.label) + icon_slot);
+            max_shortcut = max_shortcut.max(measurer.label_width(&it.shortcut));
         }
         let caption_rows = 1 + crate::menu::WORKSPACE_TRUST_DESCRIPTION.len();
         if is_trust {
             max_label = crate::menu::WORKSPACE_TRUST_DESCRIPTION
                 .into_iter()
-                .fold(max_label, |w, line| {
-                    w.max(measurer.fit_prefix(line, 0.0, f32::MAX).1)
-                });
+                .fold(max_label, |w, line| w.max(measurer.label_width(line)));
             max_label += metrics.menu_pad_x * 2.0;
         }
         let mut geom = compute_menu_geometry(

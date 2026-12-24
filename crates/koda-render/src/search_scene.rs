@@ -8,6 +8,8 @@ use koda_core::{
     chrome_layout::{CONTROL_CORNER_RADIUS_PX, ChromeMetrics, compute_search_row_geometry},
 };
 
+use crate::icons::IconId;
+use crate::menu_scene::with_alpha;
 use crate::primitives::QuadInstance;
 use crate::scene::{SceneBuilder, clip_rect, compute_baseline_y};
 use crate::text::{FontStyleKey, TextSystem};
@@ -55,7 +57,8 @@ impl SceneBuilder {
             }
         }
 
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
+        let code_metrics = text.metrics();
 
         // 2. Botões e abas alternadoras de modo.
         for btn in &panel.buttons {
@@ -84,7 +87,20 @@ impl SceneBuilder {
                 if btn.is_active { 1.5 } else { 1.0 },
                 CONTROL_CORNER_RADIUS_PX,
             ));
-            let bw = text.shape_into(btn.label, FontStyleKey::default(), &mut self.shaped_scratch);
+            if btn.id == WorkspaceSearchButtonId::ToggleReplace && !chrome.cell_mode {
+                self.emit_icon(
+                    text,
+                    IconId::Replace,
+                    btn.rect.x + btn.rect.width * 0.5,
+                    btn.rect.y + btn.rect.height * 0.5,
+                    chrome.icon_size,
+                    btn.fg,
+                    btn.rect,
+                    occlude_overlays,
+                );
+                continue;
+            }
+            let bw = text.shape_into(btn.label, FontStyleKey::UI, &mut self.shaped_scratch);
             let bx = btn.rect.x + (btn.rect.width - bw).max(0.0) * 0.5;
             let by =
                 compute_baseline_y(btn.rect.y, btn.rect.height, metrics.ascent, metrics.descent);
@@ -121,7 +137,7 @@ impl SceneBuilder {
             );
             text.shape_into(
                 &panel.status_text,
-                FontStyleKey::default(),
+                FontStyleKey::UI,
                 &mut self.shaped_scratch,
             );
             self.emit_shaped_glyphs(
@@ -145,42 +161,38 @@ impl SceneBuilder {
             let Some(clipped_row) = clip_rect(row.rect, panel.list_rect) else {
                 continue;
             };
-            if let Some(bg) = row.bg {
-                self.quads.push(QuadInstance::solid(
-                    clipped_row.x,
-                    clipped_row.y,
-                    clipped_row.width,
-                    clipped_row.height,
-                    bg,
-                ));
-            }
-            if row.is_selected && panel.is_focused {
-                self.quads.push(QuadInstance::solid(
-                    clipped_row.x,
-                    clipped_row.y,
-                    (2.0 * sf).round(),
-                    clipped_row.height,
-                    panel.accent_color,
-                ));
-            }
+            let focus = (row.is_selected && panel.is_focused).then_some(panel.accent_color);
+            self.emit_list_row_bg(clipped_row, row.bg, focus, sf);
 
             let row_geom =
                 compute_search_row_geometry(chrome, panel.list_rect, row.rect, row.is_file_header);
-            let baseline_y =
-                compute_baseline_y(row.rect.y, row.rect.height, metrics.ascent, metrics.descent);
+            let row_metrics = if row.is_file_header {
+                metrics
+            } else {
+                code_metrics
+            };
+            let baseline_y = compute_baseline_y(
+                row.rect.y,
+                row.rect.height,
+                row_metrics.ascent,
+                row_metrics.descent,
+            );
 
-            // Chevron `▸`/`▾` em cabeçalhos de arquivo.
+            // Chevron em cabeçalhos de arquivo.
             if row.is_file_header && !row_geom.chevron_rect.is_empty() {
-                let glyph = if row.is_expanded { "▾" } else { "▸" };
-                let gw = text.shape_into(glyph, FontStyleKey::default(), &mut self.shaped_scratch);
-                let gx = row_geom.chevron_rect.x + ((chevron_slot_w - gw) * 0.5).max(0.0);
-                self.emit_shaped_glyphs(
-                    gx,
-                    baseline_y,
+                let icon = if row.is_expanded {
+                    IconId::ChevronDown
+                } else {
+                    IconId::ChevronRight
+                };
+                self.emit_icon(
+                    text,
+                    icon,
+                    row_geom.chevron_rect.x + chevron_slot_w * 0.5,
+                    row.rect.y + row.rect.height * 0.5,
+                    chrome.icon_size,
                     row.dim_fg,
                     clipped_row,
-                    text,
-                    subpixel_lcd,
                     occlude_overlays,
                 );
             }
@@ -192,29 +204,37 @@ impl SceneBuilder {
                     + ((row_geom.checkbox_rect.width - cb_size) * 0.5).max(0.0);
                 let cb_y = row_geom.checkbox_rect.y
                     + ((row_geom.checkbox_rect.height - cb_size) * 0.5).max(0.0);
-                let cb_fill = if row.is_checked {
+                // A marcação só decide algo ao substituir; fora disso fica neutra.
+                let replacing = panel.visible_inputs[1];
+                let mark = if replacing {
                     panel.accent_color
-                } else if row.is_indeterminate {
-                    Rgba8::rgba(
-                        panel.accent_color.r,
-                        panel.accent_color.g,
-                        panel.accent_color.b,
-                        120,
-                    )
                 } else {
-                    Rgba8::TRANSPARENT
+                    row.dim_fg
                 };
                 self.quads.push(QuadInstance::bordered(
                     [cb_x, cb_y, cb_size, cb_size],
-                    cb_fill,
-                    if row.is_checked || row.is_indeterminate {
-                        panel.accent_color
-                    } else {
-                        row.dim_fg
-                    },
+                    Rgba8::TRANSPARENT,
+                    with_alpha(row.dim_fg, 0x90),
                     1.0,
-                    2.0,
+                    3.0,
                 ));
+                if row.is_checked || row.is_indeterminate {
+                    let icon = if row.is_checked {
+                        IconId::Check
+                    } else {
+                        IconId::Minus
+                    };
+                    self.emit_icon(
+                        text,
+                        icon,
+                        cb_x + cb_size * 0.5,
+                        cb_y + cb_size * 0.5,
+                        cb_size,
+                        mark,
+                        clipped_row,
+                        occlude_overlays,
+                    );
+                }
             }
 
             let base_text = panel.row_text(row);
@@ -231,14 +251,8 @@ impl SceneBuilder {
 
             let mut pen_x = row_geom.text_x;
             if row.is_file_header {
-                let path_adv = text.shape_into(
-                    base_text,
-                    FontStyleKey {
-                        bold: true,
-                        italic: false,
-                    },
-                    &mut self.shaped_scratch,
-                );
+                let path_adv =
+                    text.shape_into(base_text, FontStyleKey::UI_BOLD, &mut self.shaped_scratch);
                 self.emit_shaped_glyphs(
                     pen_x,
                     baseline_y,
@@ -261,7 +275,7 @@ impl SceneBuilder {
                 if pen_x < row_geom.text_limit_x {
                     text.shape_into(
                         stack_buf.as_str(),
-                        FontStyleKey::default(),
+                        FontStyleKey::UI,
                         &mut self.shaped_scratch,
                     );
                     self.emit_shaped_glyphs(
@@ -330,10 +344,7 @@ impl SceneBuilder {
                     let matched = &base_text[hl_start..hl_end];
                     let m_adv = text.shape_into(
                         matched,
-                        FontStyleKey {
-                            bold: true,
-                            italic: false,
-                        },
+                        FontStyleKey::code(true),
                         &mut self.shaped_scratch,
                     );
                     if let Some(bg_hl) = clip_rect(
@@ -381,10 +392,7 @@ impl SceneBuilder {
 
                     let rep_adv = text.shape_into(
                         rep_preview,
-                        FontStyleKey {
-                            bold: true,
-                            italic: false,
-                        },
+                        FontStyleKey::code(true),
                         &mut self.shaped_scratch,
                     );
                     self.emit_shaped_glyphs(

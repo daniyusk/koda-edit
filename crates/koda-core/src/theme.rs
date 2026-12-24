@@ -7,6 +7,7 @@
 
 use bitflags::bitflags;
 
+mod contrast;
 mod presets;
 
 /// Índices canônicos `u16` para [`ThemeRole::Syntax`], alinhados 1:1 com
@@ -513,54 +514,54 @@ impl Default for Theme {
 
 impl Theme {
     /// Tema escuro padrão do `koda-edit` (identidade Koda: grafite `#17181C`, barra
-    /// lateral `#111317`, acento verde-lima `#A5E86F` e seleção azul-escuro `#1B283D`),
-    /// com paleta sintática equilibrada para Rust, TOML e JSON.
+    /// lateral `#111317` e verde-lima `#A5E86F` como único destaque; linhas selecionadas e
+    /// *hover* usam apenas cinzas neutros), com paleta sintática para Rust, TOML e JSON.
     pub const fn dark() -> Self {
         let editor_bg = Rgba8::from_hex_rgb(0x17181C);
         let editor_fg = Rgba8::from_hex_rgb(0xE6EAF0);
-        let selection_bg = Rgba8::rgba(0x3B, 0x82, 0xF6, 0x55);
-        let cursor_primary = Rgba8::from_hex_rgb(0x60A5FA);
-        let cursor_secondary = Rgba8::rgba(0x60, 0xA5, 0xFA, 0xAA);
+        let selection_bg = Rgba8::rgba(0x6B, 0x8A, 0xC4, 0x50);
+        let cursor_primary = Rgba8::from_hex_rgb(0xA5E86F);
+        let cursor_secondary = Rgba8::rgba(0xA5, 0xE8, 0x6F, 0xAA);
         let gutter_bg = editor_bg;
-        let gutter_fg = Rgba8::from_hex_rgb(0x647082);
-        let gutter_active_fg = Rgba8::from_hex_rgb(0xCBD5E1);
-        let active_line_bg = Rgba8::from_hex_rgb(0x1D1F25);
-        let pane_divider = Rgba8::from_hex_rgb(0x24272E);
+        let gutter_fg = Rgba8::from_hex_rgb(0x6F7683);
+        let gutter_active_fg = Rgba8::from_hex_rgb(0xD5D8DE);
+        let active_line_bg = Rgba8::from_hex_rgb(0x1D1E23);
+        let pane_divider = Rgba8::from_hex_rgb(0x26282E);
         let status_bg = Rgba8::from_hex_rgb(0x111317);
-        let status_fg = Rgba8::from_hex_rgb(0xA9B2C0);
-        let preedit_bg = Rgba8::from_hex_rgb(0x252B37);
+        let status_fg = Rgba8::from_hex_rgb(0xA0A5AF);
+        let preedit_bg = Rgba8::from_hex_rgb(0x2A2C34);
         let preedit_fg = Rgba8::from_hex_rgb(0xF8FAFC);
         let preedit_underline = Rgba8::from_hex_rgb(0xF59E0B);
-        let tab_indicator = Rgba8::from_hex_rgb(0x3B4454);
+        let tab_indicator = Rgba8::from_hex_rgb(0x42454E);
 
         let tab_bar_bg = Rgba8::from_hex_rgb(0x111317);
         let tab_active_bg = editor_bg;
-        let tab_active_fg = Rgba8::from_hex_rgb(0xF1F5F9);
-        let tab_inactive_fg = Rgba8::from_hex_rgb(0x7D8696);
+        let tab_active_fg = Rgba8::from_hex_rgb(0xF2F3F5);
+        let tab_inactive_fg = Rgba8::from_hex_rgb(0x9197A2);
         let tab_accent = Rgba8::from_hex_rgb(0xA5E86F);
         let sidebar_bg = Rgba8::from_hex_rgb(0x111317);
-        let sidebar_selected_bg = Rgba8::from_hex_rgb(0x1B283D);
-        let sidebar_hover_bg = Rgba8::from_hex_rgb(0x181D26);
+        let sidebar_selected_bg = Rgba8::from_hex_rgb(0x25272E);
+        let sidebar_hover_bg = Rgba8::from_hex_rgb(0x1B1D22);
         let sb_track = editor_bg;
-        let sb_thumb = Rgba8::rgba(0x94, 0xA3, 0xB8, 0x55);
-        let sb_thumb_active = Rgba8::rgba(0x94, 0xA3, 0xB8, 0xAA);
+        let sb_thumb = Rgba8::rgba(0xA0, 0xA5, 0xAF, 0x40);
+        let sb_thumb_active = Rgba8::rgba(0xA0, 0xA5, 0xAF, 0x90);
         let search_match = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x45);
         let search_cur_bg = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x88);
         let search_cur_border = Rgba8::from_hex_rgb(0xFBBF24);
-        let overlay_bg = Rgba8::from_hex_rgb(0x1C2029);
-        let overlay_border = Rgba8::from_hex_rgb(0x374151);
-        let overlay_input_bg = Rgba8::from_hex_rgb(0x12151B);
-        let overlay_item_sel = Rgba8::from_hex_rgb(0x283347);
-        let overlay_match_fg = Rgba8::from_hex_rgb(0x60A5FA);
+        let overlay_bg = Rgba8::from_hex_rgb(0x1C1D22);
+        let overlay_border = Rgba8::from_hex_rgb(0x373A42);
+        let overlay_input_bg = Rgba8::from_hex_rgb(0x131418);
+        let overlay_item_sel = Rgba8::from_hex_rgb(0x2C2E36);
+        let overlay_match_fg = Rgba8::from_hex_rgb(0xA5E86F);
         let error_fg = Rgba8::from_hex_rgb(0xF87171);
         let diag_error = Rgba8::from_hex_rgb(0xF87171);
         let diag_warning = Rgba8::from_hex_rgb(0xFBBF24);
         let diag_info = Rgba8::from_hex_rgb(0x60A5FA);
-        let diag_hint = Rgba8::from_hex_rgb(0x94A3B8);
-        let inlay_fg = Rgba8::from_hex_rgb(0x8B98AB);
-        let inlay_bg = Rgba8::rgba(0x2A, 0x31, 0x40, 0xCC);
-        let hover_code_bg = Rgba8::from_hex_rgb(0x13161D);
-        let sig_active_fg = Rgba8::from_hex_rgb(0x93C5FD);
+        let diag_hint = Rgba8::from_hex_rgb(0x9CA2AD);
+        let inlay_fg = Rgba8::from_hex_rgb(0x8D93A0);
+        let inlay_bg = Rgba8::rgba(0x2C, 0x2E, 0x36, 0xCC);
+        let hover_code_bg = Rgba8::from_hex_rgb(0x131418);
+        let sig_active_fg = Rgba8::from_hex_rgb(0xA5E86F);
 
         // Paleta sintática escura (inspirada em One Dark / Tokyo Night, alto contraste em #17181C).
         let syn_comment = Rgba8::from_hex_rgb(0x6E7B8F);
@@ -632,25 +633,25 @@ impl Theme {
                 Style::fg_bg(editor_fg, hover_code_bg),  // HoverCodeBg
                 Style::fg(sig_active_fg).with_attrs(StyleAttrs::BOLD), // SignatureActiveParamFg
                 Style::fg_bg(
-                    Rgba8::from_hex_rgb(0x94A3B8),
-                    Rgba8::rgba(0x28, 0x33, 0x47, 0xDD),
+                    Rgba8::from_hex_rgb(0xA0A5AF),
+                    Rgba8::rgba(0x2C, 0x2E, 0x36, 0xDD),
                 ), // FoldPlaceholderFg
                 Style::fg_bg(
-                    Rgba8::from_hex_rgb(0x94A3B8),
-                    Rgba8::rgba(0x28, 0x33, 0x47, 0xDD),
+                    Rgba8::from_hex_rgb(0xA0A5AF),
+                    Rgba8::rgba(0x2C, 0x2E, 0x36, 0xDD),
                 ), // FoldPlaceholderBg
-                Style::fg(Rgba8::from_hex_rgb(0x7C899E)), // FoldIndicatorFg
+                Style::fg(Rgba8::from_hex_rgb(0x868C98)), // FoldIndicatorFg
                 Style::fg(Rgba8::from_hex_rgb(0x22C55E)), // GitGutterAdded
                 Style::fg(Rgba8::from_hex_rgb(0x3B82F6)), // GitGutterModified
                 Style::fg(Rgba8::from_hex_rgb(0xEF4444)), // GitGutterDeleted
-                Style::fg(Rgba8::from_hex_rgb(0x64748B))
+                Style::fg(Rgba8::from_hex_rgb(0x6F7683))
                     .with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)), // GitInlineBlameFg
-                Style::fg_bg(Rgba8::from_hex_rgb(0xC5CDD9), sidebar_bg), // SidebarBg
-                Style::fg(Rgba8::from_hex_rgb(0xC5CDD9)), // SidebarFg
-                Style::fg_bg(Rgba8::from_hex_rgb(0xF8FAFC), sidebar_selected_bg), // SidebarSelectedBg
-                Style::fg_bg(Rgba8::from_hex_rgb(0xE2E8F0), sidebar_hover_bg),    // SidebarHoverBg
-                Style::fg(Rgba8::from_hex_rgb(0x5E6A7D)).with_attrs(StyleAttrs::DIM), // SidebarIgnoredFg
-                Style::fg(Rgba8::from_hex_rgb(0x8A94A6)).with_attrs(StyleAttrs::BOLD), // SidebarHeaderFg
+                Style::fg_bg(Rgba8::from_hex_rgb(0xC6C9D0), sidebar_bg), // SidebarBg
+                Style::fg(Rgba8::from_hex_rgb(0xC6C9D0)), // SidebarFg
+                Style::fg_bg(Rgba8::from_hex_rgb(0xF6F7F9), sidebar_selected_bg), // SidebarSelectedBg
+                Style::fg_bg(Rgba8::from_hex_rgb(0xE4E6EA), sidebar_hover_bg),    // SidebarHoverBg
+                Style::fg(Rgba8::from_hex_rgb(0x6B717C)).with_attrs(StyleAttrs::DIM), // SidebarIgnoredFg
+                Style::fg(Rgba8::from_hex_rgb(0x9197A2)).with_attrs(StyleAttrs::BOLD), // SidebarHeaderFg
                 Style::fg(Rgba8::from_hex_rgb(0x4ADE80)).with_attrs(StyleAttrs::BOLD), // GitStatusAdded
                 Style::fg(Rgba8::from_hex_rgb(0x60A5FA)).with_attrs(StyleAttrs::BOLD), // GitStatusModified
                 Style::fg(Rgba8::from_hex_rgb(0xF87171)).with_attrs(StyleAttrs::BOLD), // GitStatusDeleted
@@ -696,22 +697,22 @@ impl Theme {
         let selection_bg = Rgba8::rgba(0x25, 0x63, 0xEB, 0x38);
         let cursor_primary = Rgba8::from_hex_rgb(0x2563EB);
         let cursor_secondary = Rgba8::rgba(0x25, 0x63, 0xEB, 0x99);
-        let gutter_bg = Rgba8::from_hex_rgb(0xF1F5F9);
-        let gutter_fg = Rgba8::from_hex_rgb(0x64748B);
+        let gutter_bg = Rgba8::from_hex_rgb(0xFAFBFD);
+        let gutter_fg = Rgba8::from_hex_rgb(0x7A828E);
         let gutter_active_fg = Rgba8::from_hex_rgb(0x0F172A);
-        let active_line_bg = Rgba8::from_hex_rgb(0xEEF2F7);
-        let pane_divider = Rgba8::from_hex_rgb(0xCBD5E1);
-        let status_bg = Rgba8::from_hex_rgb(0xE2E8F0);
-        let status_fg = Rgba8::from_hex_rgb(0x1E293B);
+        let active_line_bg = Rgba8::from_hex_rgb(0xF2F4F7);
+        let pane_divider = Rgba8::from_hex_rgb(0xDDE0E6);
+        let status_bg = Rgba8::from_hex_rgb(0xF0F2F5);
+        let status_fg = Rgba8::from_hex_rgb(0x4B535F);
         let preedit_bg = Rgba8::from_hex_rgb(0xE2E8F0);
         let preedit_fg = Rgba8::from_hex_rgb(0x0F172A);
         let preedit_underline = Rgba8::from_hex_rgb(0xD97706);
         let tab_indicator = Rgba8::from_hex_rgb(0x94A3B8);
 
-        let tab_bar_bg = Rgba8::from_hex_rgb(0xE8EEF5);
+        let tab_bar_bg = Rgba8::from_hex_rgb(0xF0F2F5);
         let tab_active_bg = Rgba8::from_hex_rgb(0xFAFBFD);
         let tab_active_fg = Rgba8::from_hex_rgb(0x0F172A);
-        let tab_inactive_fg = Rgba8::from_hex_rgb(0x64748B);
+        let tab_inactive_fg = Rgba8::from_hex_rgb(0x5B6370);
         let tab_accent = Rgba8::from_hex_rgb(0x2563EB);
         let sb_track = editor_bg;
         let sb_thumb = Rgba8::rgba(0x64, 0x74, 0x8B, 0x45);
@@ -720,13 +721,13 @@ impl Theme {
         let search_cur_bg = Rgba8::rgba(0xF5, 0x9E, 0x0B, 0x88);
         let search_cur_border = Rgba8::from_hex_rgb(0xD97706);
         let overlay_bg = Rgba8::from_hex_rgb(0xFFFFFF);
-        let overlay_border = Rgba8::from_hex_rgb(0xCBD5E1);
-        let overlay_input_bg = Rgba8::from_hex_rgb(0xF1F5F9);
-        let overlay_item_sel = Rgba8::from_hex_rgb(0xDBEAFE);
-        let overlay_match_fg = Rgba8::from_hex_rgb(0x1D4ED8);
+        let overlay_border = Rgba8::from_hex_rgb(0xD3D7DE);
+        let overlay_input_bg = Rgba8::from_hex_rgb(0xF4F5F8);
+        let overlay_item_sel = Rgba8::from_hex_rgb(0xE8EBF0);
+        let overlay_match_fg = Rgba8::from_hex_rgb(0x2563EB);
         let error_fg = Rgba8::from_hex_rgb(0xDC2626);
         let diag_error = Rgba8::from_hex_rgb(0xDC2626);
-        let diag_warning = Rgba8::from_hex_rgb(0xD97706);
+        let diag_warning = Rgba8::from_hex_rgb(0xB45309);
         let diag_info = Rgba8::from_hex_rgb(0x2563EB);
         let diag_hint = Rgba8::from_hex_rgb(0x64748B);
         let inlay_fg = Rgba8::from_hex_rgb(0x64748B);
@@ -817,17 +818,17 @@ impl Theme {
                 Style::fg(Rgba8::from_hex_rgb(0xDC2626)),
                 Style::fg(Rgba8::from_hex_rgb(0x64748B))
                     .with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)),
-                Style::fg_bg(Rgba8::from_hex_rgb(0x1E293B), Rgba8::from_hex_rgb(0xF1F5F9)),
-                Style::fg(Rgba8::from_hex_rgb(0x1E293B)),
-                Style::fg_bg(Rgba8::from_hex_rgb(0x0F172A), Rgba8::from_hex_rgb(0xDBEAFE)),
-                Style::fg_bg(Rgba8::from_hex_rgb(0x0F172A), Rgba8::from_hex_rgb(0xE2E8F0)),
-                Style::fg(Rgba8::from_hex_rgb(0x94A3B8)).with_attrs(StyleAttrs::DIM),
-                Style::fg(Rgba8::from_hex_rgb(0x475569)).with_attrs(StyleAttrs::BOLD),
+                Style::fg_bg(Rgba8::from_hex_rgb(0x2B323C), Rgba8::from_hex_rgb(0xF0F2F5)),
+                Style::fg(Rgba8::from_hex_rgb(0x2B323C)),
+                Style::fg_bg(Rgba8::from_hex_rgb(0x0F172A), Rgba8::from_hex_rgb(0xDFE3E9)),
+                Style::fg_bg(Rgba8::from_hex_rgb(0x0F172A), Rgba8::from_hex_rgb(0xE7EAEF)),
+                Style::fg(Rgba8::from_hex_rgb(0x7A828E)).with_attrs(StyleAttrs::DIM),
+                Style::fg(Rgba8::from_hex_rgb(0x5B6370)).with_attrs(StyleAttrs::BOLD),
                 Style::fg(Rgba8::from_hex_rgb(0x15803D)).with_attrs(StyleAttrs::BOLD),
                 Style::fg(Rgba8::from_hex_rgb(0x1D4ED8)).with_attrs(StyleAttrs::BOLD),
                 Style::fg(Rgba8::from_hex_rgb(0xDC2626)).with_attrs(StyleAttrs::BOLD),
                 Style::fg(Rgba8::from_hex_rgb(0x16A34A)).with_attrs(StyleAttrs::BOLD),
-                Style::fg(Rgba8::from_hex_rgb(0xD97706)).with_attrs(StyleAttrs::BOLD),
+                Style::fg(Rgba8::from_hex_rgb(0xB45309)).with_attrs(StyleAttrs::BOLD),
             ],
             syntax_styles: [
                 Style::fg(editor_fg),

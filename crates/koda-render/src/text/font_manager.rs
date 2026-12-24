@@ -31,32 +31,78 @@ const FALLBACK_CACHE_CAPACITY: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FontId(pub u16);
 
-/// Chave de estilo tipográfico (negrito / itálico) derivada de [`StyleAttrs`].
+/// Famílias proporcionais do chrome, em ordem de preferência. Só faces estáticas: as
+/// variáveis (`Segoe UI Variable`) renderizariam sempre no peso padrão.
+const UI_FAMILIES: [&str; 1] = ["Segoe UI"];
+
+/// Corpo da fonte de interface em relação ao da fonte de código (`13 px` para `14 px`).
+const UI_SIZE_RATIO: f32 = 13.0 / 14.0;
+
+/// Chave de estilo tipográfico (negrito / itálico / interface) derivada de [`StyleAttrs`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FontStyleKey {
-    /// Peso negrito (`FontWeight::BOLD`).
+    /// Peso negrito (`FontWeight::BOLD`; seminegrito na fonte de interface).
     pub bold: bool,
     /// Inclinação itálica (`FontStyle::Italic`).
     pub italic: bool,
+    /// Fonte proporcional de interface; `false` usa a monoespaçada do código.
+    pub ui: bool,
 }
 
 impl FontStyleKey {
+    /// Rótulos do chrome (menus, abas, painéis, barra de status).
+    pub const UI: Self = Self {
+        bold: false,
+        italic: false,
+        ui: true,
+    };
+
+    /// Títulos e ênfases do chrome.
+    pub const UI_BOLD: Self = Self {
+        bold: true,
+        italic: false,
+        ui: true,
+    };
+
+    /// Fonte de código com peso `bold`.
+    #[inline]
+    #[must_use]
+    pub const fn code(bold: bool) -> Self {
+        Self {
+            bold,
+            italic: false,
+            ui: false,
+        }
+    }
+
+    /// Fonte de interface com peso `bold`.
+    #[inline]
+    #[must_use]
+    pub const fn ui(bold: bool) -> Self {
+        Self {
+            bold,
+            italic: false,
+            ui: true,
+        }
+    }
+
     /// Constrói uma chave de estilo a partir dos atributos semânticos do `koda-core`.
     #[inline]
     pub const fn from_style_attrs(attrs: StyleAttrs) -> Self {
         Self {
             bold: attrs.contains(StyleAttrs::BOLD),
             italic: attrs.contains(StyleAttrs::ITALIC),
+            ui: false,
         }
     }
 
     #[inline]
     fn to_fontique_attributes(self) -> Attributes {
         Attributes {
-            weight: if self.bold {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
+            weight: match (self.bold, self.ui) {
+                (true, true) => FontWeight::SEMI_BOLD,
+                (true, false) => FontWeight::BOLD,
+                (false, _) => FontWeight::NORMAL,
             },
             style: if self.italic {
                 FontStyle::Italic
@@ -163,6 +209,7 @@ pub(crate) struct LoadedFont {
     harfrust_font: harfrust::Font,
     has_color_tables: bool,
     units_per_em: u16,
+    size_ratio: f32,
 }
 
 impl core::fmt::Debug for LoadedFont {
@@ -177,7 +224,7 @@ impl core::fmt::Debug for LoadedFont {
 }
 
 impl LoadedFont {
-    fn from_blob(blob: Blob<u8>, face_index: u32) -> Option<Self> {
+    fn from_blob(blob: Blob<u8>, face_index: u32, size_ratio: f32) -> Option<Self> {
         let skrifa_ref = SkrifaFontRef::from_index(blob.data(), face_index).ok()?;
         let has_color_tables =
             skrifa_ref.colr().is_ok() || skrifa_ref.cbdt().is_ok() || skrifa_ref.sbix().is_ok();
@@ -197,6 +244,7 @@ impl LoadedFont {
             harfrust_font,
             has_color_tables,
             units_per_em,
+            size_ratio,
         })
     }
 
@@ -218,6 +266,12 @@ impl LoadedFont {
     #[inline]
     pub(crate) const fn units_per_em(&self) -> u16 {
         self.units_per_em
+    }
+
+    /// Corpo efetivo desta face para o tamanho de código configurado.
+    #[inline]
+    pub(crate) fn size_px(&self, code_font_size_px: f32) -> f32 {
+        code_font_size_px * self.size_ratio
     }
 
     /// Verifica cobertura de um codepoint (e seletor de variação opcional) no charmap da face.
@@ -249,6 +303,7 @@ struct FallbackCacheKey {
 struct FaceDedupKey {
     blob_id: u64,
     face_index: u32,
+    ui: bool,
 }
 
 /// Gerenciador *lazy* de fontes com descoberta sob demanda e fallback automático.
@@ -264,6 +319,7 @@ pub struct FontManager {
     fallback_order: VecDeque<FallbackCacheKey>,
     registered_families: Vec<fontique::FamilyId>,
     metrics: FontMetrics,
+    ui_metrics: Option<FontMetrics>,
     generation: u64,
 }
 
@@ -305,6 +361,7 @@ impl FontManager {
             fallback_order: VecDeque::new(),
             registered_families: Vec::new(),
             metrics: fallback_metrics,
+            ui_metrics: None,
             generation: 0,
         };
         manager.refresh_primary_metrics();
@@ -387,6 +444,16 @@ impl FontManager {
         self.metrics
     }
 
+    /// Métricas da fonte de interface, carregada apenas quando o chrome a solicita.
+    pub fn ui_metrics(&mut self) -> FontMetrics {
+        if let Some(metrics) = self.ui_metrics {
+            return metrics;
+        }
+        let metrics = self.measure_style(FontStyleKey::UI);
+        self.ui_metrics = Some(metrics);
+        metrics
+    }
+
     /// Geração tipográfica: muda a cada alteração de famílias, tamanho, locale ou fontes
     /// registradas, invalidando caches derivados de shaping.
     #[inline]
@@ -448,17 +515,17 @@ impl FontManager {
     }
 
     /// Constrói a tabela de avanços ASCII de 128 entradas em pixels para o fast-path $O(1)$.
-    pub fn build_ascii_advance_table(&mut self) -> [f32; 128] {
+    pub fn build_ascii_advance_table(&mut self, style: FontStyleKey) -> [f32; 128] {
         let mut table = [0.0f32; 128];
         let fallback_cell = self.metrics.cell_width;
-        let size = skrifa::instance::Size::new(self.config.font_size_px);
         let location = skrifa::instance::LocationRef::default();
 
-        let primary = self.primary_font(FontStyleKey::default());
+        let primary = self.primary_font(style);
         if let Some(font_id) = primary
             && let Some(loaded) = self.face(font_id)
             && let Some(font_ref) = loaded.skrifa_ref()
         {
+            let size = skrifa::instance::Size::new(loaded.size_px(self.config.font_size_px));
             let charmap = font_ref.charmap();
             let glyph_metrics = font_ref.glyph_metrics(size, location);
             for byte in 0x20u8..=0x7Eu8 {
@@ -510,18 +577,11 @@ impl FontManager {
         let mut chosen: Option<(Blob<u8>, u32)> = None;
         {
             let mut query = self.collection.query(&mut self.source_cache);
-            let mut families: Vec<QueryFamily<'_>> =
-                Vec::with_capacity(self.registered_families.len() + self.config.families.len() + 2);
-            for &id in &self.registered_families {
-                families.push(QueryFamily::Id(id));
-            }
-            for name in &self.config.families {
-                families.push(QueryFamily::Named(name.as_str()));
-            }
-            families.push(QueryFamily::Generic(GenericFamily::Monospace));
-            families.push(QueryFamily::Generic(GenericFamily::SansSerif));
-
-            query.set_families(families);
+            query.set_families(style_families(
+                &self.registered_families,
+                &self.config.families,
+                style,
+            ));
             query.set_attributes(style.to_fontique_attributes());
             query.matches_with(|font| {
                 chosen = Some((font.blob.clone(), font.index));
@@ -529,7 +589,7 @@ impl FontManager {
             });
         }
         let (blob, index) = chosen?;
-        self.intern_face(blob, index)
+        self.intern_face(blob, index, style.ui)
     }
 
     fn query_emoji_fallback(
@@ -579,7 +639,7 @@ impl FontManager {
         }
 
         let (blob, index) = color_candidate.or(any_candidate)?;
-        self.intern_face(blob, index)
+        self.intern_face(blob, index, style.ui)
     }
 
     fn query_fallback_for_char(
@@ -594,16 +654,8 @@ impl FontManager {
         let mut secondary: Option<(Blob<u8>, u32)> = None;
         {
             let mut query = self.collection.query(&mut self.source_cache);
-            let mut families: Vec<QueryFamily<'_>> =
-                Vec::with_capacity(self.registered_families.len() + self.config.families.len() + 3);
-            for &id in &self.registered_families {
-                families.push(QueryFamily::Id(id));
-            }
-            for name in &self.config.families {
-                families.push(QueryFamily::Named(name.as_str()));
-            }
-            families.push(QueryFamily::Generic(GenericFamily::Monospace));
-            families.push(QueryFamily::Generic(GenericFamily::SansSerif));
+            let mut families =
+                style_families(&self.registered_families, &self.config.families, style);
             families.push(QueryFamily::Generic(GenericFamily::Emoji));
 
             query.set_families(families);
@@ -630,19 +682,20 @@ impl FontManager {
         }
 
         let (blob, index) = preferred.or(secondary)?;
-        self.intern_face(blob, index)
+        self.intern_face(blob, index, style.ui)
     }
 
-    fn intern_face(&mut self, blob: Blob<u8>, face_index: u32) -> Option<FontId> {
+    fn intern_face(&mut self, blob: Blob<u8>, face_index: u32, ui: bool) -> Option<FontId> {
         let key = FaceDedupKey {
             blob_id: blob.id(),
             face_index,
+            ui,
         };
         if let Some(&existing) = self.face_dedup.get(&key) {
             return Some(existing);
         }
         let next_idx = u16::try_from(self.faces.len()).ok()?;
-        let loaded = LoadedFont::from_blob(blob, face_index)?;
+        let loaded = LoadedFont::from_blob(blob, face_index, if ui { UI_SIZE_RATIO } else { 1.0 })?;
         let id = FontId(next_idx);
         self.faces.push(loaded);
         self.face_dedup.insert(key, id);
@@ -661,20 +714,23 @@ impl FontManager {
 
     fn refresh_primary_metrics(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        let size_px = self.config.font_size_px.max(4.0);
-        let fallback = FontMetrics::fallback(size_px);
-        let Some(font_id) = self.primary_font(FontStyleKey::default()) else {
-            self.metrics = fallback;
-            return;
+        self.ui_metrics = None;
+        self.metrics = self.measure_style(FontStyleKey::default());
+    }
+
+    fn measure_style(&mut self, style: FontStyleKey) -> FontMetrics {
+        let code_size_px = self.config.font_size_px.max(4.0);
+        let fallback = FontMetrics::fallback(code_size_px);
+        let Some(font_id) = self.primary_font(style) else {
+            return fallback;
         };
         let Some(loaded) = self.face(font_id) else {
-            self.metrics = fallback;
-            return;
+            return fallback;
         };
         let Some(font_ref) = loaded.skrifa_ref() else {
-            self.metrics = fallback;
-            return;
+            return fallback;
         };
+        let size_px = loaded.size_px(code_size_px);
 
         let size = skrifa::instance::Size::new(size_px);
         let loc = skrifa::instance::LocationRef::default();
@@ -698,7 +754,7 @@ impl FontManager {
             None => (fallback.underline_offset, fallback.stroke_size),
         };
 
-        self.metrics = FontMetrics {
+        FontMetrics {
             font_size_px: size_px,
             ascent,
             descent,
@@ -707,8 +763,28 @@ impl FontManager {
             cell_width,
             underline_offset,
             stroke_size,
-        };
+        }
     }
+}
+
+/// Cadeia de famílias consultada para `style`: a de código, precedida pela proporcional
+/// do sistema quando o texto pertence à interface.
+fn style_families<'a>(
+    registered: &[fontique::FamilyId],
+    configured: &'a [String],
+    style: FontStyleKey,
+) -> Vec<QueryFamily<'a>> {
+    let mut families = Vec::with_capacity(registered.len() + configured.len() + 6);
+    if style.ui {
+        families.extend(UI_FAMILIES.map(QueryFamily::Named));
+        families.push(QueryFamily::Generic(GenericFamily::SystemUi));
+        families.push(QueryFamily::Generic(GenericFamily::SansSerif));
+    }
+    families.extend(registered.iter().map(|&id| QueryFamily::Id(id)));
+    families.extend(configured.iter().map(|name| QueryFamily::Named(name)));
+    families.push(QueryFamily::Generic(GenericFamily::Monospace));
+    families.push(QueryFamily::Generic(GenericFamily::SansSerif));
+    families
 }
 
 #[inline]

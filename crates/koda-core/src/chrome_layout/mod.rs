@@ -8,6 +8,7 @@
 //! - `koda-tui` (`FrameProjector` em `CellGrid` 24 B).
 
 pub mod bottom_panel;
+mod desktop;
 pub mod menu;
 pub mod metrics;
 pub mod overlays;
@@ -25,6 +26,7 @@ pub use bottom_panel::{
     BOTTOM_PANEL_ACTION_COUNT, BOTTOM_PANEL_MODE_TAB_COUNT, BottomPanelHeaderGeometry,
     compute_bottom_panel_body, compute_bottom_panel_header,
 };
+pub use desktop::desktop_config;
 pub use menu::{MenuGeometry, compute_menu_geometry};
 pub use metrics::{
     CONTROL_CORNER_RADIUS_PX, ChromeMetrics, GUTTER_RIGHT_PADDING_PX, OVERLAY_CORNER_RADIUS_PX,

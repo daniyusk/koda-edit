@@ -228,10 +228,12 @@ pub fn compute_card_bounds(
     let max_allowed_w = if metrics.cell_mode {
         (workspace_rect.width - metrics.hover_w_margin).max(metrics.card_min_w)
     } else {
-        (workspace_rect.width - metrics.hover_w_margin).min(max_card_w)
+        (workspace_rect.width - metrics.hover_w_margin)
+            .min(max_card_w)
+            .max(0.0)
     };
     let panel_w = ((max_chars as f32) * metrics.overlay_card_cell_w + pad * 2.0 + extra_pad)
-        .clamp(metrics.card_min_w, max_allowed_w)
+        .clamp(metrics.card_min_w.min(max_allowed_w), max_allowed_w)
         .round();
     let panel_h = if prefer_above_only {
         (pad * 2.0 + (line_count as f32) * lh).round()
@@ -327,18 +329,26 @@ pub fn compute_dirty_confirm_overlay_geometry(
         btn_widths[i] = if metrics.cell_mode {
             (label.chars().count() as f32 + 2.0).max(6.0).round()
         } else {
-            (label.chars().count() as f32 * 8.5 + 22.0)
-                .clamp(68.0, 148.0)
+            ((label.chars().count() as f32 * 8.5 + 22.0).clamp(68.0, 148.0)
+                * metrics.effective_scale)
                 .round()
         };
     }
     let btn_gap = if metrics.cell_mode { 1.0 } else { gap };
-    let total_btns_w = btn_widths.iter().sum::<f32>() + btn_gap * 3.0;
-    let max_panel_w = if metrics.cell_mode { 68.0 } else { 580.0 };
-    let req_min_w = (total_btns_w + pad * 2.0).max(metrics.file_op_panel_w.1);
+    let buttons_w = btn_widths.iter().sum::<f32>();
+    let spacing = btn_gap * 3.0 + pad * 2.0;
+    let max_panel_w = if metrics.cell_mode {
+        68.0
+    } else {
+        (580.0 * metrics.effective_scale).round()
+    };
+    let req_min_w = (buttons_w + spacing).max(metrics.file_op_panel_w.1);
     let panel_w = (workspace_rect.width - metrics.file_op_panel_w.0)
-        .clamp(req_min_w.min(workspace_rect.width), max_panel_w)
+        .clamp(req_min_w, max_panel_w.max(req_min_w))
+        .min(workspace_rect.width)
         .round();
+    // Em janelas estreitas os alvos de clique precisam continuar separados.
+    fit_button_widths(&mut btn_widths, panel_w - spacing);
     let title_gap = if metrics.cell_mode { 0.0 } else { gap * 0.5 };
     let panel_h = (pad * 2.0 + lh + title_gap + lh + gap + btn_h).round();
     if panel_h > workspace_rect.height {
@@ -379,6 +389,16 @@ pub fn compute_dirty_confirm_overlay_geometry(
         message_rect,
         buttons,
     })
+}
+
+fn fit_button_widths(widths: &mut [f32], available: f32) {
+    let total = widths.iter().sum::<f32>();
+    if total > available {
+        let ratio = available.max(0.0) / total;
+        for width in widths {
+            *width = (*width * ratio).floor();
+        }
+    }
 }
 
 /// Geometria resolvida para o modal `PathPicker` (`Open File`, `Open Folder`, `Save As`).
@@ -497,16 +517,25 @@ pub fn compute_path_picker_overlay_geometry(
     let list_y = input_box.bottom() + err_h + metrics.picker_list_gap;
 
     let btn_y = (bounds.bottom() - pad - btn_h).round();
-    let btn_gap = if metrics.cell_mode { 1.0 } else { 8.0 };
-    let hidden_w = if metrics.cell_mode { 8.0 } else { 88.0 };
-    let cancel_w = metrics.file_op_cancel_w;
+    let sf = metrics.effective_scale;
+    let btn_gap = if metrics.cell_mode {
+        1.0
+    } else {
+        (8.0 * sf).round()
+    };
+    let hidden_w = if metrics.cell_mode {
+        8.0
+    } else {
+        (88.0 * sf).round()
+    };
     let confirm_w = if metrics.cell_mode {
         (confirm_label.chars().count() as f32 + 2.0).clamp(8.0, 20.0)
     } else {
-        (confirm_label.chars().count() as f32 * 8.5 + 24.0)
-            .clamp(92.0, 170.0)
-            .round()
+        ((confirm_label.chars().count() as f32 * 8.5 + 24.0).clamp(92.0, 170.0) * sf).round()
     };
+    let mut widths = [hidden_w, metrics.file_op_cancel_w, confirm_w];
+    fit_button_widths(&mut widths, panel_w - (pad + btn_gap) * 2.0);
+    let [hidden_w, cancel_w, confirm_w] = widths;
 
     let hidden_rect = Rect::new(panel_x + pad, btn_y, hidden_w, btn_h);
     let confirm_rect = Rect::new(bounds.right() - pad - confirm_w, btn_y, confirm_w, btn_h);

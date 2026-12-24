@@ -156,7 +156,7 @@ impl TextShaper {
             return fonts.metrics().cell_width;
         };
 
-        let scale = font_size_px / f32::from(loaded.units_per_em().max(1));
+        let scale = loaded.size_px(font_size_px) / f32::from(loaded.units_per_em().max(1));
         self.hb_buffer.clear();
         self.hb_buffer.push_str(grapheme);
         self.hb_buffer.set_direction(Direction::LeftToRight);
@@ -190,7 +190,7 @@ impl TextShaper {
             return 0.0;
         };
 
-        let scale = font_size_px / f32::from(loaded.units_per_em().max(1));
+        let scale = loaded.size_px(font_size_px) / f32::from(loaded.units_per_em().max(1));
         self.hb_buffer.clear();
         self.hb_buffer.push_str(slice);
         self.hb_buffer.set_direction(Direction::LeftToRight);

@@ -380,12 +380,7 @@ impl EditorCore {
                         &[
                             (SettingsControlId::FontSizeDown, "−", false, 34.0),
                             (SettingsControlId::FontSizeUp, "+", false, 34.0),
-                            (
-                                SettingsControlId::FontSizeReset,
-                                "Reset",
-                                (cfg.font_size_px - 14.0).abs() < 0.25,
-                                56.0,
-                            ),
+                            (SettingsControlId::FontSizeReset, "Reset", false, 56.0),
                         ],
                     );
                 }

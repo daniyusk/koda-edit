@@ -16,10 +16,7 @@ use crate::scene::{
 };
 use crate::text::{FontStyleKey, TextSystem};
 
-const REGULAR: FontStyleKey = FontStyleKey {
-    bold: false,
-    italic: false,
-};
+const REGULAR: FontStyleKey = FontStyleKey::UI;
 
 impl SceneBuilder {
     /// Emite o [`BottomDockFrame`] (divisor, cabeçalho unificado e conteúdo do painel inferior).
@@ -39,7 +36,6 @@ impl SceneBuilder {
                 dock.divider_rect.height,
                 divider_color,
             ));
-            self.emit_resize_grip(dock.divider_rect, dock.tab_bar.accent_color, chrome);
         }
         if let Some(ref search_panel) = dock.search_panel {
             self.emit_workspace_search_panel(search_panel, chrome, text, subpixel_lcd, true);
@@ -67,7 +63,7 @@ impl SceneBuilder {
             ));
 
             let clip = dock.header_rect;
-            let metrics = text.metrics();
+            let metrics = text.ui_metrics();
             for tab in &dock.panel_tabs {
                 if tab.rect.is_empty() {
                     continue;
@@ -81,10 +77,7 @@ impl SceneBuilder {
                         dock.tab_bar.hover_bg,
                     ));
                 }
-                let style = FontStyleKey {
-                    bold: tab.is_active,
-                    italic: false,
-                };
+                let style = FontStyleKey::ui(tab.is_active);
                 let fg = if tab.is_active {
                     active_fg
                 } else {
@@ -187,7 +180,7 @@ impl SceneBuilder {
         }
 
         let sf = self.ui_sf(chrome);
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         if panel.rows.is_empty() && panel.empty_notice.1 > 0 && !panel.list_rect.is_empty() {
             let notice = panel.text(panel.empty_notice);
             let baseline_y = compute_baseline_y(
@@ -215,24 +208,8 @@ impl SceneBuilder {
             if row.rect.is_empty() {
                 continue;
             }
-            if let Some(bg) = row.bg {
-                self.quads.push(QuadInstance::solid(
-                    row.rect.x,
-                    row.rect.y,
-                    row.rect.width,
-                    row.rect.height,
-                    bg,
-                ));
-            }
-            if row.is_selected && panel.is_focused {
-                self.quads.push(QuadInstance::solid(
-                    row.rect.x,
-                    row.rect.y,
-                    (2.0 * sf).max(2.0),
-                    row.rect.height,
-                    panel.accent,
-                ));
-            }
+            let focus = (row.is_selected && panel.is_focused).then_some(panel.accent);
+            self.emit_list_row_bg(row.rect, row.bg, focus, sf);
             let clip = row.rect;
             let mut x = row.rect.x + pad_x;
             if let Some(severity) = row.severity {
@@ -560,6 +537,7 @@ impl SceneBuilder {
                 let style_key = FontStyleKey {
                     bold: cell.flags.contains(CellFlags::BOLD),
                     italic: cell.flags.contains(CellFlags::ITALIC),
+                    ui: false,
                 };
                 text.shape_cell_into(text_slice, style_key, &mut self.shaped_scratch);
                 let cell_x = clip.x + (c as f32) * cell_w;

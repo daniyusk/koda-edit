@@ -1155,7 +1155,7 @@ impl PickerState {
     /// Cria um [`PickerState`] inicializado para `kind`.
     pub fn new(kind: PickerKind, generation: u64) -> Self {
         let placeholder = match kind {
-            PickerKind::CommandPalette => "> Type a command...",
+            PickerKind::CommandPalette => "Type a command...",
             PickerKind::QuickOpen => "Go to file...",
             PickerKind::LspLocations => "Filter locations...",
             PickerKind::CodeActions => "Filter code actions...",

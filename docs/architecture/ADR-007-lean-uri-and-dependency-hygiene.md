@@ -62,3 +62,28 @@ A auditoria forense **AUDIT-001** identificou que o executável desktop `koda.ex
 - **Trade-offs aceitos:**
   - `koda_lsp::Uri` não executa normalização IDNA/Punycode de domínios internacionais (UTS #46), pois o protocolo LSP em `koda-edit` converte exclusivamente caminhos locais (`file://`) e preserva URIs externas (`https://`) como strings validadas opacas.
   - Em builds com `panic = "abort"`, falhas irrecuperáveis encerram o processo sem *unwinding* (reforçando o invariante existente de zero `unwrap()`/`expect()` em caminhos de entrada de usuário ou I/O).
+
+---
+
+## Emenda (2026-12): Vulkan no build padrão do Windows para GPUs AMD
+
+**Contexto.** Em uma GPU AMD Radeon integrada (Windows 11), o backend `dx12` mantém um núcleo de CPU
+ocupado com o editor parado. A thread responsável pertence ao driver (`amdxc64.dll`) e alterna
+`Sleep(0)` com `WaitForSingleObject(h, 0)` a partir do primeiro frame. O loop de eventos do Koda
+permanece bloqueado, como exige o Invariante 5 da Fase 2.
+
+| Configuração | CPU em repouso (1 núcleo) |
+|---|---|
+| `main` em `c0dd092`, `dx12`, `--release` | 99,8–100,3% |
+| Com a emenda, `vulkan` (automático), debug | 0,0% |
+| Com a emenda, `--backend dx12`, debug | 76,3% |
+
+O Radeon Anti-Lag estava ligado nessa máquina e é a causa **suspeita**, não comprovada: nenhuma
+configuração do driver foi alterada para testar.
+
+**Decisão.** `wgpu-vulkan` passa a integrar as features padrão de `koda-app`. No modo automático, o
+Vulkan é tentado primeiro só quando o monitor primário é atendido por uma GPU AMD; se falhar, vale o
+`dx12`. As demais GPUs no Windows continuam em `dx12`, e `--backend dx12|vulkan` força a escolha.
+
+**Custo aceito.** `ash` volta ao build padrão do Windows, revertendo parte do ganho de compilação
+desta ADR. `--no-default-features` continua disponível para builds sem Vulkan.

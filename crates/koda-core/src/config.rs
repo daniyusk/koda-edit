@@ -465,6 +465,9 @@ pub struct EditorConfig {
     pub font_size_px: f32,
     /// Altura de cada linha visual em pixels (derivada da fonte escalada).
     pub line_height_px: f32,
+    /// Altura natural da fonte em pixels, base dos controles do chrome e das células do
+    /// terminal (`0.0` reutiliza [`Self::line_height_px`]).
+    pub ui_line_height_px: f32,
     /// Quantidade de espaços por parada de tabulação (`[1, 16]`).
     pub tab_size: u8,
     /// Habilita quebra visual de linha (*soft-wrap*) nas views abertas.
@@ -571,6 +574,7 @@ impl Default for EditorConfig {
             font_family: CompactString::const_new(""),
             font_size_px: 14.0,
             line_height_px: 20.0,
+            ui_line_height_px: 0.0,
             tab_size: 4,
             word_wrap: false,
             theme: ThemePreset::Dark,

@@ -22,26 +22,9 @@ impl SceneBuilder {
         let Some(clip) = clip_rect(row.rect, p.list_rect) else {
             return;
         };
-        let metrics = text.metrics();
-        if let Some(bg) = row.bg {
-            self.quads.push(QuadInstance::solid(
-                clip.x,
-                clip.y,
-                clip.width,
-                clip.height,
-                bg,
-            ));
-        }
-        if row.is_selected && p.is_focused {
-            let w = (2.0 * chrome.effective_scale).round().max(1.0);
-            self.quads.push(QuadInstance::solid(
-                clip.x,
-                clip.y,
-                w,
-                clip.height,
-                p.accent,
-            ));
-        }
+        let metrics = text.ui_metrics();
+        let focus = (row.is_selected && p.is_focused).then_some(p.accent);
+        self.emit_list_row_bg(clip, row.bg, focus, self.ui_sf(chrome));
         let lanes = if row.kind == ScmRowKind::Commit {
             row.graph.width.max(row.graph.node + 1)
         } else {
@@ -148,7 +131,7 @@ impl SceneBuilder {
                     br.y,
                     br.width,
                     br.height,
-                    with_alpha(p.accent, 0x30),
+                    with_alpha(p.fg, 0x1C),
                     CONTROL_CORNER_RADIUS_PX,
                 ));
             }

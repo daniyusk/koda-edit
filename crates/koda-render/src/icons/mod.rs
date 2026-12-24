@@ -403,9 +403,7 @@ fn icon_transform(id: IconId, size: u32) -> (f32, (f32, f32)) {
     let px = size as f32;
     if id == IconId::Brand {
         let (vx, vy, vw, vh) = BRAND_VIEWBOX;
-        // Margem óptica de ~6% para equilibrar o peso da marca com os ícones de traço.
-        let inner = px * 0.88;
-        let scale = inner / vw.max(vh);
+        let scale = px / vw.max(vh);
         let ox = (px - vw * scale) * 0.5 - vx * scale;
         let oy = (px - vh * scale) * 0.5 - vy * scale;
         (scale, (ox, oy))
@@ -666,7 +664,7 @@ mod tests {
         let px = brand_icon_rgba(32);
         assert_eq!(px.len(), 32 * 32 * 4);
         assert_eq!(px[3], 0, "canto superior esquerdo transparente");
-        // A haste verde ocupa a coluna esquerda do `K`, no meio vertical.
+        // O bloco verde cobre a borda esquerda, no meio vertical.
         let row = 16 * 32 * 4;
         let opaque = (0..32).any(|x| px[row + x * 4 + 3] == 255 && px[row + x * 4 + 1] > 150);
         assert!(opaque);

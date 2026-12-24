@@ -118,7 +118,9 @@ pub fn compute_top_bar_layout(
     let brand_w = (32.0 * sf).max(h * 0.85).round();
     let brand = Rect::new(rect.x + (pad * 0.5).round(), rect.y, brand_w, h);
 
-    let item_h = (h - (8.0 * sf).round()).clamp(0.0, h);
+    let item_h = (h - (8.0 * sf).round())
+        .min((28.0 * sf).round())
+        .clamp(0.0, h);
     let y = rect.y + ((h - item_h) * 0.5).round();
     let btn_w = (28.0 * sf).round().max(22.0);
     let btn_gap = (4.0 * sf).round();

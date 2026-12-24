@@ -86,7 +86,7 @@ fn tab_label_width(
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     if !metrics.cell_mode {
-        return measurer.fit_prefix(&label.title, 0.0, f32::MAX).1;
+        return measurer.label_width(&label.title);
     }
     let dirty_suffix = if metrics.tab_dirty_in_close_slot {
         0
@@ -270,7 +270,7 @@ impl EditorCore {
             self.scratch.return_tooltip(tip);
             return;
         };
-        let (_, text_w) = measurer.fit_prefix(&tip.text, 0.0, f32::MAX);
+        let text_w = measurer.label_width(&tip.text);
         let theme = self.session.theme();
         tip.bounds = compute_tooltip_bounds(metrics, anchor, text_w, viewport);
         tip.bg = theme.bg_or_fg(ThemeRole::OverlayBg);
@@ -328,7 +328,7 @@ fn sidebar_tooltip_text(
         row.git_badge.is_some(),
     );
     let avail = (geom.label_limit_x - geom.label_x).max(0.0);
-    let (_, label_w) = measurer.fit_prefix(&row.label, 0.0, f32::MAX);
+    let label_w = measurer.label_width(&row.label);
     if label_w <= avail {
         return None;
     }

@@ -50,7 +50,7 @@ impl SceneBuilder {
                 true,
             );
         }
-        let m = text.metrics();
+        let m = text.ui_metrics();
         let header = |r: Rect| compute_baseline_y(r.y, r.height, m.ascent, m.descent);
         if !w.start_header.is_empty()
             && let Some(sh) = clip_rect(w.start_header, w.area)
@@ -112,7 +112,7 @@ impl SceneBuilder {
                 lx,
                 header(r),
                 (r.right() - pad - sc_w - pad - lx).max(0.0),
-                w.link_fg,
+                w.fg,
                 cr,
                 subpixel_lcd,
                 true,
@@ -165,7 +165,7 @@ impl SceneBuilder {
                 lx,
                 by,
                 (r.right() - pad - lx).max(0.0),
-                w.link_fg,
+                w.fg,
                 cr,
                 subpixel_lcd,
                 true,

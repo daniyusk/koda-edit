@@ -20,7 +20,7 @@ impl SceneBuilder {
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         for b in &p.buttons {
             self.emit_scm_button(p, b, chrome, text, subpixel_lcd);
         }
@@ -80,7 +80,7 @@ impl SceneBuilder {
         subpixel_lcd: bool,
     ) {
         let r = b.rect;
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         let primary = matches!(b.id, ScmButtonId::Commit | ScmButtonId::TrustWorkspace);
         let is_tab = matches!(b.id, ScmButtonId::ViewChanges | ScmButtonId::ViewHistory);
         let (bg, border, fg) = if !b.enabled {
@@ -91,7 +91,7 @@ impl SceneBuilder {
             (p.background, p.accent, p.fg)
         } else {
             let bg = if b.is_hovered {
-                with_alpha(p.accent, 0x30)
+                with_alpha(p.fg, 0x1C)
             } else {
                 p.button_bg
             };
@@ -104,7 +104,7 @@ impl SceneBuilder {
                     r.y,
                     r.width,
                     r.height,
-                    with_alpha(p.accent, 0x20),
+                    with_alpha(p.fg, 0x14),
                     CONTROL_CORNER_RADIUS_PX,
                 ));
             }
@@ -174,7 +174,7 @@ impl SceneBuilder {
 
     fn emit_scm_notice(&mut self, p: &ScmPanelFrame, text: &mut TextSystem, subpixel_lcd: bool) {
         let r = p.notice_rect;
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         let fg = if p.notice_is_error {
             p.error_fg
         } else {

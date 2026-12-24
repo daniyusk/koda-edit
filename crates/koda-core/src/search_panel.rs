@@ -247,7 +247,7 @@ impl WorkspaceSearchState {
             workspace_root: None,
             location: WorkspaceSearchLocation::Sidebar,
             active_field: SearchPanelField::Query,
-            query: MiniInput::new("Search workspace..."),
+            query: MiniInput::new("Search..."),
             replace: MiniInput::new("Replace in workspace..."),
             include_glob: MiniInput::new("Include (e.g. *.rs)"),
             exclude_glob: MiniInput::new("Exclude (e.g. target/*)"),

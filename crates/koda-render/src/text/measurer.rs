@@ -32,6 +32,8 @@ struct HitCluster {
 struct UnicodeMeasureCache {
     fonts: SharedFontManager,
     shaper: TextShaper,
+    /// Avanços ASCII da fonte de interface, resolvidos na primeira medição de rótulo.
+    ui_advances: Option<[f32; 128]>,
     entries: HashMap<String, f32>,
     order: VecDeque<String>,
     shaped_scratch: Vec<ShapedGlyph>,
@@ -57,6 +59,7 @@ impl UnicodeMeasureCache {
         Self {
             fonts,
             shaper: TextShaper::new(),
+            ui_advances: None,
             entries: HashMap::with_capacity(256),
             order: VecDeque::with_capacity(256),
             shaped_scratch: Vec::with_capacity(128),
@@ -88,6 +91,23 @@ impl UnicodeMeasureCache {
         self.entries.insert(key.clone(), width);
         self.order.push_back(key);
         width
+    }
+
+    fn label_width(&mut self, label: &str, font_size_px: f32) -> f32 {
+        let mut fonts = self.fonts.borrow_mut();
+        if label.is_ascii() {
+            let advances = self
+                .ui_advances
+                .get_or_insert_with(|| fonts.build_ascii_advance_table(FontStyleKey::UI));
+            return label.bytes().map(|b| advances[usize::from(b)]).sum();
+        }
+        self.shaper.shape_into(
+            label,
+            FontStyleKey::UI,
+            font_size_px,
+            &mut fonts,
+            &mut self.shaped_scratch,
+        )
     }
 
     /// Executa hit-testing em um segmento sem `\t` via shaping `harfrust` + busca
@@ -232,7 +252,7 @@ impl FontTextMeasurer {
         let (ascii_advances, metrics, tab_size, font_size_px, has_loaded_font) = {
             let mut fm = fonts.borrow_mut();
             (
-                fm.build_ascii_advance_table(),
+                fm.build_ascii_advance_table(FontStyleKey::default()),
                 fm.metrics(),
                 fm.config().tab_size.max(1),
                 fm.font_size_px(),
@@ -311,13 +331,14 @@ impl FontTextMeasurer {
         let (ascii_advances, metrics, tab_size, font_size_px, has_loaded_font) = {
             let mut fm = cache.fonts.borrow_mut();
             (
-                fm.build_ascii_advance_table(),
+                fm.build_ascii_advance_table(FontStyleKey::default()),
                 fm.metrics(),
                 fm.config().tab_size.max(1),
                 fm.font_size_px(),
                 fm.loaded_face_count() > 0,
             )
         };
+        cache.ui_advances = None;
         cache.entries.clear();
         cache.order.clear();
 
@@ -366,6 +387,12 @@ impl TextMeasurer for FontTextMeasurer {
         self.unicode_cache
             .borrow_mut()
             .measure(grapheme, self.font_size_px)
+    }
+
+    fn label_width(&self, label: &str) -> f32 {
+        self.unicode_cache
+            .borrow_mut()
+            .label_width(label, self.font_size_px)
     }
 
     fn fit_prefix(&self, text: &str, start_x: f32, max_width: f32) -> (usize, f32) {
@@ -631,6 +658,33 @@ fn is_grapheme_extend(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O layout reserva `label_width` (soma de avanços) e o pintor molda o texto com
+    /// *kerning*, que em geral o encolhe. Reservar menos do que se pinta truncaria com `…`
+    /// um rótulo dimensionado para caber.
+    #[test]
+    fn label_width_reserves_enough_for_the_shaped_ui_text() {
+        let labels = koda_core::menu::WORKSPACE_TRUST_DESCRIPTION
+            .into_iter()
+            .chain(koda_core::menu::MenuId::BAR.map(koda_core::menu::MenuId::label))
+            .chain(["Ctrl+Shift+P", "AVATAR Type To"]);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut text = crate::text::TextSystem::new(FontConfig {
+                font_size_px: 14.0 * scale,
+                ..FontConfig::default()
+            });
+            let measurer = FontTextMeasurer::from_shared_fonts(text.shared_fonts());
+            let mut shaped = Vec::new();
+            for label in labels.clone() {
+                let painted = text.shape_into(label, FontStyleKey::UI, &mut shaped);
+                let reserved = measurer.label_width(label);
+                assert!(
+                    painted <= reserved + 0.5,
+                    "{label:?} em {scale}x: reservado {reserved}, pintado {painted}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn ascii_fast_path_and_unicode_lru_cache_work_deterministically() {

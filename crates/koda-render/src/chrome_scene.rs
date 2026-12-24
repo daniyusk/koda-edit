@@ -22,8 +22,6 @@ use crate::scene::{
 use crate::text::{FontStyleKey, TextSystem};
 
 /// Reticências usadas no truncamento de rótulos.
-const ELLIPSIS: &str = "\u{2026}";
-
 /// Aplica opacidade relativa (`0..=255`) a uma cor.
 #[inline]
 const fn with_alpha(c: Rgba8, alpha: u8) -> Rgba8 {
@@ -31,10 +29,7 @@ const fn with_alpha(c: Rgba8, alpha: u8) -> Rgba8 {
 }
 
 /// Estilo tipográfico regular.
-const REGULAR: FontStyleKey = FontStyleKey {
-    bold: false,
-    italic: false,
-};
+const REGULAR: FontStyleKey = FontStyleKey::UI;
 
 /// Escala física efetiva do chrome (`>= 1.0`).
 #[inline]
@@ -85,62 +80,6 @@ impl SceneBuilder {
         }
     }
 
-    /// Emite `label` a partir de `x` limitado a `max_w`, truncando com `…` quando
-    /// necessário. Retorna a largura efetivamente ocupada.
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn emit_text_fit(
-        &mut self,
-        text: &mut TextSystem,
-        label: &str,
-        style: FontStyleKey,
-        x: f32,
-        baseline_y: f32,
-        max_w: f32,
-        color: Rgba8,
-        clip: Rect,
-        subpixel_lcd: bool,
-        occlude: bool,
-    ) -> f32 {
-        if max_w <= 1.0 || label.is_empty() {
-            return 0.0;
-        }
-        let full_w = text.shape_into(label, style, &mut self.shaped_scratch);
-        let eff_clip = clip_rect(Rect::new(x, clip.y, max_w, clip.height), clip);
-        let Some(eff_clip) = eff_clip else {
-            return 0.0;
-        };
-        if full_w <= max_w + 0.01 {
-            self.emit_shaped_glyphs(x, baseline_y, color, eff_clip, text, subpixel_lcd, occlude);
-            return full_w;
-        }
-        let ell_w = text.shape_into(ELLIPSIS, style, &mut self.ellipsis_scratch);
-        let budget = (max_w - ell_w).max(0.0);
-        let mut kept_w = 0.0;
-        let mut keep = 0;
-        for g in &self.shaped_scratch {
-            if kept_w + g.x_advance > budget {
-                break;
-            }
-            kept_w += g.x_advance;
-            keep += 1;
-        }
-        self.shaped_scratch.truncate(keep);
-        self.emit_shaped_glyphs(x, baseline_y, color, eff_clip, text, subpixel_lcd, occlude);
-        self.shaped_scratch.clear();
-        self.shaped_scratch
-            .extend_from_slice(&self.ellipsis_scratch);
-        self.emit_shaped_glyphs(
-            x + kept_w,
-            baseline_y,
-            color,
-            eff_clip,
-            text,
-            subpixel_lcd,
-            occlude,
-        );
-        (kept_w + ell_w).min(max_w)
-    }
-
     // ------------------------------------------------------------------
     // Abas
     // ------------------------------------------------------------------
@@ -173,7 +112,7 @@ impl SceneBuilder {
             bar.border_color,
         ));
 
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         let baseline_y =
             compute_baseline_y(bar.rect.y, bar.rect.height, metrics.ascent, metrics.descent);
         let accent_h = (2.0 * sf).round().max(2.0);
@@ -295,7 +234,7 @@ impl SceneBuilder {
                 close_clip.y,
                 close_clip.width,
                 close_clip.height,
-                Rgba8::rgba(0xFF, 0xFF, 0xFF, 0x1A),
+                with_alpha(tab.fg, 0x24),
                 (4.0 * sf).round(),
             ));
         }
@@ -347,10 +286,7 @@ impl SceneBuilder {
             if tab.is_modified {
                 self.scratch_left.push_str(" •");
             }
-            let style = FontStyleKey {
-                bold: tab.is_active,
-                italic: false,
-            };
+            let style = FontStyleKey::ui(tab.is_active);
             text.shape_into(&self.scratch_left, style, &mut self.shaped_scratch);
             self.emit_shaped_glyphs(
                 tab.rect.x + chrome.tab_label_inset_x,
@@ -378,7 +314,7 @@ impl SceneBuilder {
         if rect.is_empty() || chrome.icon_size <= 0.0 {
             return;
         }
-        let size = (chrome.icon_size * 1.125).round();
+        let size = (chrome.icon_size * 1.25).round();
         self.emit_icon(
             text,
             IconId::Brand,
@@ -437,7 +373,7 @@ impl SceneBuilder {
             return;
         }
         let sf = ui_scale(chrome, self.scale_factor);
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         let icon = match tab.id {
             WorkspaceSearchButtonId::SwitchToExplorer => Some(IconId::Files),
             WorkspaceSearchButtonId::SwitchToSearch => Some(IconId::Search),
@@ -516,7 +452,7 @@ impl SceneBuilder {
             } else {
                 self.emit_sidebar_header(sidebar, chrome, text, subpixel_lcd);
             }
-            self.emit_sidebar_divider(sidebar, chrome);
+            self.emit_sidebar_divider(sidebar);
             return;
         }
 
@@ -536,7 +472,7 @@ impl SceneBuilder {
                 sidebar.divider_color,
             ));
         }
-        self.emit_sidebar_divider(sidebar, chrome);
+        self.emit_sidebar_divider(sidebar);
         self.emit_sidebar_header(sidebar, chrome, text, subpixel_lcd);
         if let Some(ref scm) = sidebar.scm_panel {
             self.emit_scm_panel(scm, chrome, text, subpixel_lcd);
@@ -579,7 +515,7 @@ impl SceneBuilder {
         }
     }
 
-    fn emit_sidebar_divider(&mut self, sidebar: &SidebarFrame, chrome: &ChromeMetrics) {
+    fn emit_sidebar_divider(&mut self, sidebar: &SidebarFrame) {
         if !sidebar.divider_rect.is_empty() {
             // Divisória fina de 1 px centrada na faixa de arraste.
             let d = sidebar.divider_rect;
@@ -591,7 +527,6 @@ impl SceneBuilder {
                 d.height,
                 sidebar.divider_color,
             ));
-            self.emit_resize_grip(d, sidebar.header_fg, chrome);
         }
     }
 
@@ -606,7 +541,7 @@ impl SceneBuilder {
         if header.is_empty() {
             return;
         }
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         if chrome.cell_mode || sidebar.mode_tabs[0].is_none() {
             // Cabeçalho legado: título do workspace + botão `Search` à direita.
             let pad_x = chrome.sidebar_pad_x;
@@ -735,7 +670,7 @@ impl SceneBuilder {
             }
         }
 
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         let baseline_y =
             compute_baseline_y(row.rect.y, row.rect.height, metrics.ascent, metrics.descent);
         let cy = row.rect.y + row.rect.height * 0.5;
@@ -825,6 +760,7 @@ impl SceneBuilder {
             self.emit_fuzzy_highlighted_label_occluded(
                 &row.label,
                 &row.match_indices,
+                true,
                 geom.label_x,
                 baseline_y,
                 row.fg,
@@ -836,8 +772,8 @@ impl SceneBuilder {
             );
         } else {
             let style = FontStyleKey {
-                bold: false,
                 italic: row.is_symlink,
+                ..REGULAR
             };
             self.emit_text_fit(
                 text,
@@ -878,8 +814,11 @@ impl SceneBuilder {
         self.quads
             .push(QuadInstance::solid(r.x, r.y, r.width, 1.0, divider_color));
 
-        let style_key = FontStyleKey::from_style_attrs(status.style.attrs);
-        let metrics = text.metrics();
+        let style_key = FontStyleKey {
+            ui: true,
+            ..FontStyleKey::from_style_attrs(status.style.attrs)
+        };
+        let metrics = text.ui_metrics();
         let baseline_y = compute_baseline_y(r.y, r.height, metrics.ascent, metrics.descent);
         let sf = ui_scale(chrome, self.scale_factor);
         let icon = chrome.status_icon_size;
@@ -1171,7 +1110,7 @@ impl SceneBuilder {
             1.0,
             CONTROL_CORNER_RADIUS_PX,
         ));
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         let by = compute_baseline_y(b.y, b.height, metrics.ascent, metrics.descent);
         let pad = ((b.width - text.shape_into(&tip.text, REGULAR, &mut self.shaped_scratch)) * 0.5)
             .max(0.0);

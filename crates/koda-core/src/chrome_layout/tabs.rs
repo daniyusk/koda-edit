@@ -260,7 +260,14 @@ pub fn compute_pane_sub_rects(
         };
 
     let digits = total_logical_lines.max(1).ilog10().saturating_add(1).max(3);
-    let desired_gutter = (digits as f32) * metrics.cell_w + metrics.gutter_padding * 2.0;
+    // Desktop: `margem → números → folga → coluna de fold`, e o código começa logo após a
+    // coluna de fold. Células: `padding` simétrico do TUI.
+    let trailing = if metrics.cell_mode {
+        metrics.gutter_padding
+    } else {
+        metrics.gutter_number_gap() + metrics.gutter_fold_col_max_w
+    };
+    let desired_gutter = (digits as f32) * metrics.cell_w + metrics.gutter_padding + trailing;
     let gutter_w = desired_gutter.min(body_w * 0.4).floor();
     let gutter_rect = Rect::new(
         content_rect.x,

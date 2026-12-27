@@ -19,7 +19,7 @@ pub mod shaper;
 use core::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
-use koda_core::Rgba8;
+use koda_core::{Rect, Rgba8};
 
 use crate::backend::{RenderError, SurfaceBackend};
 use crate::primitives::GlyphAtlasKind;
@@ -150,6 +150,22 @@ impl TextSystem {
         self.fonts.borrow().metrics()
     }
 
+    /// Métricas da fonte proporcional de interface (carregada no primeiro uso).
+    #[inline]
+    pub fn ui_metrics(&self) -> FontMetrics {
+        self.fonts.borrow_mut().ui_metrics()
+    }
+
+    /// Baseline que centraliza uma linha de texto em `r` pelas métricas da fonte usada.
+    pub(crate) fn baseline_in(&self, r: Rect, ui: bool) -> f32 {
+        let m = if ui {
+            self.ui_metrics()
+        } else {
+            self.metrics()
+        };
+        crate::scene::compute_baseline_y(r.y, r.height, m.ascent, m.descent)
+    }
+
     /// Tamanho da fonte atual em pixels.
     #[inline]
     pub fn font_size_px(&self) -> f32 {
@@ -192,7 +208,7 @@ impl TextSystem {
             self.shape_into(text, style, out);
             return;
         };
-        if !byte.is_ascii() {
+        if !byte.is_ascii() || style.ui {
             self.shape_into(text, style, out);
             return;
         }
@@ -227,10 +243,10 @@ impl TextSystem {
         foreground: Rgba8,
     ) -> Option<CachedGlyph> {
         let fonts = self.fonts.borrow();
-        let font_size_px = fonts.font_size_px();
+        let loaded = fonts.face(font_id)?;
+        let font_size_px = loaded.size_px(fonts.font_size_px());
         let size_q4 = GlyphKey::quantize_size(font_size_px);
         let (subpixel_bin, subpixel_x) = GlyphKey::quantize_subpixel_x(subpixel_x_pos);
-        let loaded = fonts.face(font_id)?;
 
         let expected_kind = if loaded.has_color_tables() {
             // Verifica primeiro cache colorido para faces com tabelas COLR/CBDT/sbix.
@@ -322,13 +338,7 @@ mod tests {
         let mut text = TextSystem::new(FontConfig::default());
         let mut full: Vec<ShapedGlyph> = Vec::new();
         let mut cell: Vec<ShapedGlyph> = Vec::new();
-        for style in [
-            FontStyleKey::default(),
-            FontStyleKey {
-                bold: true,
-                italic: false,
-            },
-        ] {
+        for style in [FontStyleKey::default(), FontStyleKey::code(true)] {
             for s in ["a", "W", "~", "é"] {
                 text.shape_into(s, style, &mut full);
                 // 1ª chamada popula o cache; 2ª é servida por ele.

@@ -20,7 +20,7 @@ path = "src/bin/koda_cli.rs"
 workspace = true
 
 [features]
-default = ["dogfood-langs", "wasm-plugins", "desktop-trash"]
+default = ["dogfood-langs", "wasm-plugins", "desktop-trash", "wgpu-vulkan"]
 dogfood-langs = [
     "koda-runtime/dogfood-langs",
     "koda-syntax/lang-rust",

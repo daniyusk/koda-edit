@@ -48,26 +48,6 @@ const INITIAL_WINDOW_WIDTH: f64 = 1280.0;
 /// Altura inicial da janela em pixels lógicos.
 const INITIAL_WINDOW_HEIGHT: f64 = 800.0;
 
-/// Altura base da barra de status em pixels lógicos.
-const BASE_STATUS_BAR_HEIGHT_PX: f32 = 24.0;
-/// Altura base da barra superior (menus, Quick Open e ações frequentes).
-const BASE_TOP_BAR_HEIGHT_PX: f32 = 46.0;
-
-/// Altura base da barra de abas em pixels lógicos.
-const BASE_TAB_BAR_HEIGHT_PX: f32 = 30.0;
-
-/// Largura base da scrollbar vertical em pixels lógicos.
-const BASE_SCROLLBAR_WIDTH_PX: f32 = 10.0;
-
-/// Margem horizontal base da calha de números de linha em pixels lógicos.
-const BASE_GUTTER_PADDING_PX: f32 = 10.0;
-
-/// Espessura base dos divisores BSP em pixels lógicos.
-const BASE_PANE_DIVIDER_PX: f32 = 2.0;
-
-/// Largura base do cursor em pixels lógicos.
-const BASE_CURSOR_WIDTH_PX: f32 = 2.0;
-
 /// Tempo de pausa do ponteiro do mouse (*hover dwell*) antes de disparar `textDocument/hover`.
 const HOVER_DWELL_DURATION: Duration = Duration::from_millis(450);
 
@@ -248,22 +228,11 @@ impl DesktopHost {
         self.text_system.reconfigure(font_config);
         self.measurer.refresh_from_shared_fonts();
 
-        let line_height = self.text_system.metrics().line_height.max(12.0 * sf);
-        let mut scaled = (*base).clone();
-        scaled.line_height_px = line_height;
-        scaled.status_bar_height_px = if base.status_bar_visible {
-            (BASE_STATUS_BAR_HEIGHT_PX * sf).round()
-        } else {
-            0.0
-        };
-        scaled.top_bar_height_px = (BASE_TOP_BAR_HEIGHT_PX * sf).round();
-        scaled.tab_bar_height_px = (BASE_TAB_BAR_HEIGHT_PX * sf).round();
-        scaled.scrollbar_width_px = (BASE_SCROLLBAR_WIDTH_PX * sf).round().max(6.0);
-        scaled.gutter_padding_px = (BASE_GUTTER_PADDING_PX * sf).round();
-        scaled.pane_divider_px = (BASE_PANE_DIVIDER_PX * sf).round().max(1.0);
-        scaled.cursor_width_px = (BASE_CURSOR_WIDTH_PX * sf).round().max(1.0);
-        scaled.ui_scale_factor = sf;
-
+        let scaled = koda_core::chrome_layout::desktop_config(
+            &base,
+            sf,
+            self.text_system.metrics().line_height,
+        );
         editor.apply_config(Arc::new(scaled));
         self.dirty |= DirtyFlags::all();
     }
@@ -446,9 +415,11 @@ impl KodaApp {
         let text_system = TextSystem::new(font_config);
         let measurer = FontTextMeasurer::from_shared_fonts(text_system.shared_fonts());
         let mut editor = EditorCore::new();
-        let config = editor.config_mut();
-        config.line_height_px = text_system.metrics().line_height.max(12.0);
-        config.top_bar_height_px = BASE_TOP_BAR_HEIGHT_PX;
+        *editor.config_mut() = koda_core::chrome_layout::desktop_config(
+            &base_config,
+            1.0,
+            text_system.metrics().line_height,
+        );
 
         let workers =
             WorkerHub::start_with_ports(wake.clone(), crate::ports::desktop_runtime_ports());

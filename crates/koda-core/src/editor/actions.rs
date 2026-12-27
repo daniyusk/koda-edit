@@ -1008,8 +1008,11 @@ impl EditorCore {
             Action::FontSizeReset => {
                 self.mutate_config_and_notify(
                     |c| {
+                        // Sem mudança de fonte o host mantém as métricas físicas atuais.
+                        if (c.font_size_px - 14.0).abs() > 0.01 {
+                            c.line_height_px = 20.0;
+                        }
                         c.font_size_px = 14.0;
-                        c.line_height_px = 20.0;
                     },
                     effects,
                 );

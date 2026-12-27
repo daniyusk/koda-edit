@@ -5,7 +5,7 @@
 use koda_core::{ChromeMetrics, Rect, SettingsChipVisual, SettingsPageFrame, SettingsRowVisual};
 
 use crate::icons::IconId;
-use crate::menu_scene::{BOLD, REGULAR};
+use crate::menu_scene::{BOLD, REGULAR, with_alpha};
 use crate::primitives::QuadInstance;
 use crate::scene::{SceneBuilder, clip_rect, compute_baseline_y};
 use crate::text::TextSystem;
@@ -42,7 +42,7 @@ impl SceneBuilder {
                 border_h,
                 page.border_color,
             ));
-            let metrics = text.metrics();
+            let metrics = text.ui_metrics();
             let title_x = if page.filter.box_rect.is_empty() {
                 page.header_rect.x + 24.0 * sf
             } else {
@@ -84,7 +84,7 @@ impl SceneBuilder {
         }
 
         // 2. Corpo rolável recortado a `page.body_rect`.
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         for row in &page.rows {
             match row {
                 SettingsRowVisual::SectionHeader { rect, title } => {
@@ -100,7 +100,7 @@ impl SceneBuilder {
                         rect.x,
                         by,
                         rect.width,
-                        page.accent,
+                        page.fg,
                         clip,
                         subpixel_lcd,
                         true,
@@ -176,7 +176,7 @@ impl SceneBuilder {
                             top_r.x + drawn + 10.0 * sf,
                             by_top,
                             (top_r.width - drawn - 10.0 * sf).max(0.0),
-                            page.accent,
+                            page.dim_fg,
                             clip,
                             subpixel_lcd,
                             true,
@@ -255,7 +255,7 @@ impl SceneBuilder {
         } else {
             page.surface_bg
         };
-        let border = if chip.active || chip.hovered || chip.focused {
+        let border = if chip.active || chip.focused {
             page.accent
         } else {
             page.border_color
@@ -274,9 +274,9 @@ impl SceneBuilder {
         let fg = if chip.active || chip.hovered || chip.focused {
             page.fg
         } else {
-            page.dim_fg
+            with_alpha(page.fg, 0xC8)
         };
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         let w = text.shape_into(chip.label, REGULAR, &mut self.shaped_scratch);
         let tx = (chip.rect.x + (chip.rect.width - w) * 0.5).max(chip.rect.x + 4.0 * sf);
         let by = compute_baseline_y(
@@ -323,7 +323,7 @@ impl SceneBuilder {
         let border = if card.active || card.focused {
             page.accent
         } else if card.hovered {
-            page.fg
+            page.dim_fg
         } else {
             page.border_color
         };
@@ -363,7 +363,7 @@ impl SceneBuilder {
 
         let check_w = if card.active { 18.0 * sf } else { 0.0 };
         let label_w = (card.rect.right() - pad - check_w - x).max(0.0);
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         let by = compute_baseline_y(
             card.rect.y,
             card.rect.height,
@@ -380,7 +380,7 @@ impl SceneBuilder {
             if card.active || card.hovered {
                 page.fg
             } else {
-                page.dim_fg
+                with_alpha(page.fg, 0xC8)
             },
             clip,
             subpixel_lcd,

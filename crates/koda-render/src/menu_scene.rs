@@ -5,18 +5,13 @@ use koda_core::render_frame::Rect;
 use koda_core::{ChromeControlFrame, ChromeMetrics, MenuOverlayFrame, Rgba8, TopBarFrame};
 
 use crate::icons::IconId;
+use crate::label::Align;
 use crate::primitives::QuadInstance;
 use crate::scene::{SceneBuilder, clip_rect, compute_baseline_y};
 use crate::text::{FontStyleKey, TextSystem};
 
-pub(crate) const REGULAR: FontStyleKey = FontStyleKey {
-    bold: false,
-    italic: false,
-};
-pub(crate) const BOLD: FontStyleKey = FontStyleKey {
-    bold: true,
-    italic: false,
-};
+pub(crate) const REGULAR: FontStyleKey = FontStyleKey::UI;
+pub(crate) const BOLD: FontStyleKey = FontStyleKey::UI_BOLD;
 
 /// Paleta de um botão de ícone do chrome.
 #[derive(Clone, Copy)]
@@ -54,11 +49,16 @@ impl SceneBuilder {
         subpixel_lcd: bool,
         occlude: bool,
     ) {
-        let m = text.metrics();
-        let w = text.shape_into(label, style, &mut self.shaped_scratch);
-        let x = (r.x + (r.width - w) * 0.5).max(r.x).round();
-        let by = compute_baseline_y(r.y, r.height, m.ascent, m.descent);
-        self.emit_shaped_glyphs(x, by, color, r, text, subpixel_lcd, occlude);
+        self.emit_label(
+            text,
+            label,
+            style,
+            r,
+            Align::Center,
+            color,
+            subpixel_lcd,
+            occlude,
+        );
     }
 
     /// Emite `label` alinhado à direita em `right`, dentro de `row`.
@@ -73,22 +73,17 @@ impl SceneBuilder {
         subpixel_lcd: bool,
         occlude: bool,
     ) -> f32 {
-        if label.is_empty() {
-            return 0.0;
-        }
-        let m = text.metrics();
-        let w = text.shape_into(label, REGULAR, &mut self.shaped_scratch);
-        let by = compute_baseline_y(row.y, row.height, m.ascent, m.descent);
-        self.emit_shaped_glyphs(
-            (right - w).round(),
-            by,
-            color,
-            row,
+        let r = Rect::new(row.x, row.y, right - row.x, row.height);
+        self.emit_label(
             text,
+            label,
+            REGULAR,
+            r,
+            Align::Right,
+            color,
             subpixel_lcd,
             occlude,
-        );
-        w
+        )
     }
 
     fn emit_control_bg(&mut self, c: &ChromeControlFrame, hover: Rgba8, active: Rgba8, r: f32) {
@@ -176,10 +171,20 @@ impl SceneBuilder {
                 if c.rect.is_empty() {
                     continue;
                 }
-                self.emit_control_bg(c, bar.hover_bg, bar.active_bg, radius);
+                // O escudo informa um estado, não um painel aberto: "confiável" não usa
+                // o fundo de seleção; só o modo restrito chama atenção (âmbar).
+                let is_trust = c.id == koda_core::ChromeButtonId::ManageTrust;
+                let active_bg = match (is_trust, c.hovered) {
+                    (false, _) => bar.active_bg,
+                    (true, true) => bar.hover_bg,
+                    (true, false) => Rgba8::TRANSPARENT,
+                };
+                self.emit_control_bg(c, bar.hover_bg, active_bg, radius);
                 if let Some(icon) = c.icon {
-                    let fg = if c.id == koda_core::ChromeButtonId::ManageTrust && !c.active {
+                    let fg = if is_trust && !c.active {
                         bar.warning_fg
+                    } else if is_trust && !c.hovered {
+                        bar.dim_fg
                     } else if c.active || c.hovered {
                         bar.fg
                     } else {
@@ -201,7 +206,7 @@ impl SceneBuilder {
 
         // Menus do topo limpos (estilo IBM Bob / VS Code): sem cápsula e sem liquid glass.
         let menu_icon = (14.0 * sf).round();
-        let metrics = text.metrics();
+        let metrics = text.ui_metrics();
         for c in &bar.menus {
             let koda_core::ChromeButtonId::Menu(menu) = c.id else {
                 continue;
@@ -337,25 +342,30 @@ impl SceneBuilder {
         }
     }
 
-    pub(crate) fn emit_resize_grip(&mut self, divider: Rect, color: Rgba8, chrome: &ChromeMetrics) {
-        let sf = self.ui_sf(chrome);
-        let width = (2.0 * sf).round().max(2.0);
-        let length = (30.0 * sf).round();
-        let vertical = divider.height > divider.width;
-        let (w, h) = if vertical {
-            (width, length.min(divider.height))
-        } else {
-            (length.min(divider.width), width)
-        };
-        if w > 0.0 && h > 0.0 {
-            self.quads.push(QuadInstance::rounded(
-                (divider.x + (divider.width - w) * 0.5).round(),
-                (divider.y + (divider.height - h) * 0.5).round(),
-                w,
-                h,
-                with_alpha(color, 167),
-                width * 0.5,
-            ));
+    /// Fundo arredondado de uma linha de lista; `focus` contorna a seleção do painel
+    /// com foco de teclado.
+    pub(crate) fn emit_list_row_bg(
+        &mut self,
+        clip: Rect,
+        bg: Option<Rgba8>,
+        focus: Option<Rgba8>,
+        sf: f32,
+    ) {
+        let inset = (4.0 * sf).round();
+        let radius = (4.0 * sf).round();
+        let r = [
+            clip.x + inset,
+            clip.y,
+            (clip.width - inset * 2.0).max(0.0),
+            clip.height,
+        ];
+        if let Some(border) = focus {
+            let fill = bg.unwrap_or(Rgba8::TRANSPARENT);
+            self.quads
+                .push(QuadInstance::bordered(r, fill, border, 1.0, radius));
+        } else if let Some(bg) = bg {
+            self.quads
+                .push(QuadInstance::rounded(r[0], r[1], r[2], r[3], bg, radius));
         }
     }
 
@@ -443,7 +453,7 @@ impl SceneBuilder {
                 .enumerate()
             {
                 if let Some(clip) = clip_rect(line, inner) {
-                    let m = text.metrics();
+                    let m = text.ui_metrics();
                     let by = compute_baseline_y(line.y, line.height, m.ascent, m.descent);
                     self.emit_text_fit(
                         text,
@@ -462,7 +472,7 @@ impl SceneBuilder {
             }
         }
         let inset = (4.0 * sf).round();
-        let m = text.metrics();
+        let m = text.ui_metrics();
         for it in &menu.items {
             let r = it.rect;
             let Some(ir) = clip_rect(r, inner) else {
@@ -496,24 +506,6 @@ impl SceneBuilder {
                         sr.height,
                         menu.selected_bg,
                         (4.0 * sf).round(),
-                    ));
-                }
-                // Indicador de foco por forma (barra lateral), além da cor.
-                let bar_w = (2.0 * sf).round().max(2.0);
-                let bar = Rect::new(
-                    r.x + inset,
-                    r.y + inset,
-                    bar_w,
-                    (r.height - inset * 2.0).max(1.0),
-                );
-                if let Some(br) = clip_rect(bar, inner) {
-                    self.quads.push(QuadInstance::rounded(
-                        br.x,
-                        br.y,
-                        br.width,
-                        br.height,
-                        menu.accent,
-                        bar_w * 0.5,
                     ));
                 }
             } else if it.hovered {

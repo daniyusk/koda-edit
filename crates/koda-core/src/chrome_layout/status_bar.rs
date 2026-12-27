@@ -58,11 +58,15 @@ pub fn write_status_bar_extras(status: &StatusBarFrame, out: &mut String) {
         }
     }
     if !status.diagnostic_counts.is_empty() {
-        let _ = write!(
-            left_out,
-            "  E:{} W:{}",
-            status.diagnostic_counts.errors, status.diagnostic_counts.warnings
-        );
+        let c = &status.diagnostic_counts;
+        for (n, one, many) in [
+            (c.errors, "error", "errors"),
+            (c.warnings, "warning", "warnings"),
+        ] {
+            if n > 0 {
+                let _ = write!(left_out, "  {n} {}", if n == 1 { one } else { many });
+            }
+        }
     }
     if let Some(ref lsp) = status.lsp_status
         && !lsp.is_empty()

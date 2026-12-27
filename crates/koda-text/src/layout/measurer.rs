@@ -31,6 +31,13 @@ pub trait TextMeasurer {
     /// encaixando o cursor na metade da largura do glifo.
     fn hit_test_x(&self, text: &str, start_x: f32, target_x: f32) -> usize;
 
+    /// Mede um rótulo curto de interface (menus, abas, botões), que o frontend pode
+    /// desenhar com fonte diferente da do documento. Por padrão usa a mesma fonte.
+    #[inline]
+    fn label_width(&self, label: &str) -> f32 {
+        self.fit_prefix(label, 0.0, f32::INFINITY).1
+    }
+
     /// Largura nominal de uma célula ASCII média, utilizada como heurística ao
     /// converter `scroll_x` diretamente para um [`crate::ByteOffset`] alvo em
     /// linhas gigantes no modo sem quebra de linha.
@@ -60,6 +67,11 @@ impl<T: TextMeasurer + ?Sized> TextMeasurer for &T {
     #[inline]
     fn hit_test_x(&self, text: &str, start_x: f32, target_x: f32) -> usize {
         (**self).hit_test_x(text, start_x, target_x)
+    }
+
+    #[inline]
+    fn label_width(&self, label: &str) -> f32 {
+        (**self).label_width(label)
     }
 
     #[inline]

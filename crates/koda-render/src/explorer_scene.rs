@@ -9,10 +9,7 @@ use crate::primitives::QuadInstance;
 use crate::scene::SceneBuilder;
 use crate::text::{FontStyleKey, TextSystem};
 
-const REGULAR: FontStyleKey = FontStyleKey {
-    bold: false,
-    italic: false,
-};
+const REGULAR: FontStyleKey = FontStyleKey::UI;
 
 impl SceneBuilder {
     /// Botões de ícone do cabeçalho do Explorador e o botão `Open Folder`.
@@ -76,8 +73,8 @@ impl SceneBuilder {
             crate::scene::compute_baseline_y(
                 r.y,
                 r.height,
-                text.metrics().ascent,
-                text.metrics().descent,
+                text.ui_metrics().ascent,
+                text.ui_metrics().descent,
             ),
             label_rect.width,
             sb.header_fg,

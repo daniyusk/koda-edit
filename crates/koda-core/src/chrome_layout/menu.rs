@@ -38,8 +38,8 @@ pub fn compute_menu_geometry(
     };
     let w = (pad_x * 2.0 + max_label_w + shortcut_block)
         .max(metrics.menu_min_w)
-        .min(viewport.width)
-        .round();
+        .ceil()
+        .min(viewport.width);
     let content_h = items as f32 * metrics.menu_item_h + separators as f32 * metrics.menu_sep_h;
     let h = (content_h + pad_y * 2.0).min(viewport.height).round();
 
@@ -72,5 +72,14 @@ mod tests {
         assert!(g.bounds.right() <= 800.0);
         assert!(g.bounds.bottom() <= 600.0);
         assert!(g.bounds.width >= m.menu_min_w.min(800.0));
+    }
+
+    #[test]
+    fn fractional_label_width_is_never_rounded_down() {
+        let m = ChromeMetrics::default();
+        let vp = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let label_w = m.menu_min_w + 50.3;
+        let g = compute_menu_geometry(&m, (0.0, 0.0), vp, 3, 0, label_w, 0.0);
+        assert!(g.bounds.width - m.menu_pad_x * 2.0 >= label_w);
     }
 }

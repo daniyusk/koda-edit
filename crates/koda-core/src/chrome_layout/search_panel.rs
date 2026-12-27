@@ -81,7 +81,7 @@ pub fn compute_workspace_search_chrome(
     let icon_btn = (metrics.icon_size * 1.625).round();
     let close_w = if metrics.cell_mode { 3.0 } else { icon_btn };
     let dock_w = if metrics.cell_mode { 6.0 } else { icon_btn };
-    let rep_toggle_w = if metrics.cell_mode { 4.0 } else { btn_w * 1.4 };
+    let rep_toggle_w = if metrics.cell_mode { 4.0 } else { btn_w };
     let rep_all_w = if metrics.cell_mode {
         5.0
     } else {
@@ -230,10 +230,25 @@ pub fn compute_workspace_search_chrome(
         && include_rect.is_none()
         && cur_y + input_h + metrics.sidebar_row_h + min_list_reserve <= bounds.bottom()
         && inner_w > gap_x + 8.0
+        && (metrics.cell_mode || inner_w >= metrics.tab_cell_w * 44.0)
     {
         let fw = ((inner_w - gap_x) * 0.5).max(4.0);
         include_rect = Some(Rect::new(inner_x, cur_y, fw, input_h));
         exclude_rect = Some(Rect::new(inner_x + fw + gap_x, cur_y, fw, input_h));
+        cur_y += input_h + gap_y;
+    }
+
+    // Sidebar em pixels: um filtro por linha, para as dicas caberem inteiras.
+    if show_filters
+        && !metrics.cell_mode
+        && include_rect.is_none()
+        && cur_y + (input_h + gap_y) * 2.0 + metrics.sidebar_row_h + min_list_reserve
+            <= bounds.bottom()
+        && inner_w > gap_x + 8.0
+    {
+        include_rect = Some(Rect::new(inner_x, cur_y, inner_w, input_h));
+        cur_y += input_h + gap_y;
+        exclude_rect = Some(Rect::new(inner_x, cur_y, inner_w, input_h));
         cur_y += input_h + gap_y;
     }
 

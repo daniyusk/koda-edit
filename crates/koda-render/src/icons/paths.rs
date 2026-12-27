@@ -230,23 +230,25 @@ pub(crate) const DIRTY_DOT: &[Layer] = &[f(
     "M4.75 8 A3.25 3.25 0 1 0 11.25 8 A3.25 3.25 0 1 0 4.75 8 Z",
 )];
 
-/// Caixa de visualização `(x, y, w, h)` do logotipo `K` (coordenadas do SVG oficial).
-pub(crate) const BRAND_VIEWBOX: (f32, f32, f32, f32) = (456.0, 434.0, 387.0, 402.0);
+/// Caixa de visualização `(x, y, w, h)` da marca (mesma grade de `packaging/icons/koda.svg`).
+pub(crate) const BRAND_VIEWBOX: (f32, f32, f32, f32) = (0.0, 0.0, 64.0, 64.0);
 
-/// Marca `K` do Koda: diagonal inferior, dobra, diagonal superior e haste.
+/// Marca do Koda: um `K` formado pelo cursor de texto (`|`) e pelo sinal de código (`<`).
+///
+/// O bloco leva o próprio fundo, então o contraste não depende do tema. Haste e topo caem em
+/// múltiplos de 4 unidades, isto é, em pixels inteiros a 16 px.
 pub(crate) const BRAND: &[Layer] = &[
     c(
-        "M670 595 L831 771 C839 780 843 789 843 799 C843 818 828 834 807 834 H744 C726 834 711 825 700 813 L590 694 Z",
+        "M0 15 Q0 0 15 0 L49 0 Q64 0 64 15 L64 49 Q64 64 49 64 L15 64 Q0 64 0 49 Z",
         0xA3E76D,
     ),
-    c("M689 615 L706 636 L604 710 L594 699 Z", 0x71B543),
     c(
-        "M553 581 L686 457 C701 443 719 434 742 434 H807 C827 434 843 448 843 467 C843 477 840 484 833 492 L554 739 Z",
-        0xA5E86F,
+        "M12 13.2 Q12 12 13.2 12 L18.8 12 Q20 12 20 13.2 L20 50.8 Q20 52 18.8 52 L13.2 52 Q12 52 12 50.8 Z",
+        0x111317,
     ),
     c(
-        "M499 434 H513 A43 43 0 0 1 556 477 V793 A43 43 0 0 1 513 836 H499 A43 43 0 0 1 456 793 V477 A43 43 0 0 1 499 434 Z",
-        0x6DB53C,
+        "M24.85 32.85 Q24 32 24.85 31.15 L43.15 12.85 Q44 12 45.2 12 L53.8 12 Q55 12 54.15 12.85 L35.85 31.15 Q35 32 35.85 32.85 L54.15 51.15 Q55 52 53.8 52 L45.2 52 Q44 52 43.15 51.15 Z",
+        0x111317,
     ),
 ];
 

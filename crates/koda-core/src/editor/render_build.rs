@@ -1217,6 +1217,7 @@ impl EditorCore {
         let active_border = theme.style(ThemeRole::TabAccent).fg;
         let input_bg = theme.bg_or_fg(ThemeRole::OverlayInputBg);
         let sel_bg = theme.bg_or_fg(ThemeRole::OverlayItemSelectedBg);
+        let sel_fg = theme.style(ThemeRole::OverlayItemSelectedBg).fg;
         let fg = theme.style(ThemeRole::EditorFg).fg;
         let match_fg = theme.style(ThemeRole::OverlayMatchFg).fg;
         let detail_fg = theme.style(ThemeRole::TabInactiveFg).fg;
@@ -1279,7 +1280,7 @@ impl EditorCore {
                 item,
                 is_selected,
                 sel_bg,
-                fg,
+                if is_selected { sel_fg } else { fg },
                 match_fg,
                 detail_fg,
             );
@@ -1716,9 +1717,7 @@ impl EditorCore {
         }
 
         sb.scrollbar_v = sb_geom.scrollbar_track.map(|track_rect| {
-            let thumb_h = ((f64::from(list_h) / content_h.max(1.0)) * f64::from(list_h))
-                .clamp(f64::from(metrics.sidebar_min_thumb), f64::from(list_h))
-                .round() as f32;
+            let thumb_h = metrics.list_thumb_height(list_h, content_h);
             let frac = file_tree.scroll_fraction(row_h) as f32;
             let thumb_y = track_rect.y + frac * (list_h - thumb_h).max(0.0);
             let thumb_rect = Rect::new(
@@ -1907,8 +1906,8 @@ impl EditorCore {
                 .clamp(8.0, 22.0)
                 .round()
         } else {
-            ((confirm_label.len() as f32) * 8.5 + 24.0)
-                .clamp(96.0, 180.0)
+            (((confirm_label.len() as f32) * 8.5 + 24.0).clamp(96.0, 180.0)
+                * metrics.effective_scale)
                 .round()
         };
         let confirm_rect = Rect::new(bounds.right() - pad - confirm_w, cursor_y, confirm_w, btn_h);
@@ -2134,7 +2133,7 @@ impl EditorCore {
                 let label_w = if metrics.cell_mode {
                     title_str.chars().count() as f32 * metrics.tab_cell_w
                 } else {
-                    measurer.fit_prefix(title_str, 0.0, f32::MAX).1
+                    measurer.label_width(title_str)
                 };
                 widths.push(label_w);
                 let w = crate::chrome_layout::tab_width_for(metrics, label_w);
@@ -2168,7 +2167,7 @@ impl EditorCore {
                 if metrics.cell_mode {
                     title_str.chars().count() as f32 * metrics.tab_cell_w
                 } else {
-                    measurer.fit_prefix(title_str, 0.0, f32::MAX).1
+                    measurer.label_width(title_str)
                 }
             });
             let slot = compute_tab_slot(metrics, rect, x, label_w);
@@ -2339,6 +2338,7 @@ impl EditorCore {
         let bg = theme.bg_or_fg(ThemeRole::OverlayBg);
         let border = theme.style(ThemeRole::OverlayBorder).fg;
         let sel_bg = theme.bg_or_fg(ThemeRole::OverlayItemSelectedBg);
+        let sel_fg = theme.style(ThemeRole::OverlayItemSelectedBg).fg;
         let fg = theme.style(ThemeRole::EditorFg).fg;
         let match_fg = theme.style(ThemeRole::OverlayMatchFg).fg;
         let badge_fg = theme.style(ThemeRole::TabAccent).fg;
@@ -2382,7 +2382,7 @@ impl EditorCore {
                 match_indices: filtered.match_indices.clone(),
                 is_selected,
                 bg: is_selected.then_some(sel_bg),
-                fg,
+                fg: if is_selected { sel_fg } else { fg },
                 match_fg,
                 badge_fg,
                 detail_fg,

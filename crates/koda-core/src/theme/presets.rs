@@ -2,7 +2,11 @@
 
 use crate::config::ThemePreset;
 
+use super::contrast::{mix, readable_on};
 use super::{Rgba8, Style, StyleAttrs, Theme};
+
+/// Extremos usados para reforçar texto pouco contrastado: branco (escuros) e preto (claros).
+const STRONG: [Rgba8; 2] = [Rgba8::rgb(0xFF, 0xFF, 0xFF), Rgba8::rgb(0x00, 0x00, 0x00)];
 
 #[derive(Clone, Copy)]
 struct ThemePalette {
@@ -493,13 +497,25 @@ impl Theme {
         let search_match = Rgba8::rgba(warning.r, warning.g, warning.b, 0x40);
         let search_cur_bg = Rgba8::rgba(warning.r, warning.g, warning.b, 0x85);
         let inlay_bg = Rgba8::rgba(active_line_bg.r, active_line_bg.g, active_line_bg.b, 0xCC);
-        let hover_bg = active_line_bg;
-        let selected_bg = Rgba8::rgba(
-            accent.r,
-            accent.g,
-            accent.b,
-            if p.is_light { 0x26 } else { 0x33 },
+        // Seleção e *hover* são neutros (superfície + um pouco do texto): o acento do preset
+        // fica reservado a foco, aba ativa e ação primária.
+        let hover_bg = mix(surface_bg, editor_fg, 0x0E);
+        let selected_bg = mix(surface_bg, editor_fg, 0x1C);
+        let overlay_sel_bg = mix(overlay_bg, editor_fg, 0x1C);
+        // `dim_fg` original segue no gutter e na sintaxe; textos do chrome usam `ui_fg`.
+        let strongest = STRONG[p.is_light as usize];
+        let dimmest_surface = if p.is_light {
+            surface_bg
+        } else {
+            overlay_input_bg
+        };
+        let ui_fg = readable_on(
+            dimmest_surface,
+            dim_fg,
+            readable_on(dimmest_surface, editor_fg, strongest),
         );
+        let sidebar_fg = readable_on(selected_bg, editor_fg, strongest);
+        let item_fg = readable_on(overlay_sel_bg, editor_fg, strongest);
 
         Self {
             styles: [
@@ -513,16 +529,16 @@ impl Theme {
                 Style::fg_bg(editor_fg, editor_bg).with_attrs(StyleAttrs::BOLD),
                 Style::fg_bg(editor_fg, active_line_bg),
                 Style::fg_bg(border, border),
-                Style::fg_bg(dim_fg, surface_bg),
-                Style::fg_bg(dim_fg, surface_bg),
+                Style::fg_bg(ui_fg, surface_bg),
+                Style::fg_bg(ui_fg, surface_bg),
                 Style::fg_bg(editor_fg, active_line_bg),
                 Style::fg_bg(editor_fg, active_line_bg).with_attrs(StyleAttrs::UNDERLINE),
                 Style::fg(warning),
                 Style::fg(dim_fg).with_attrs(StyleAttrs::DIM),
-                Style::fg_bg(dim_fg, surface_bg),
+                Style::fg_bg(ui_fg, surface_bg),
                 Style::fg_bg(editor_fg, editor_bg),
                 Style::fg_bg(editor_fg, editor_bg),
-                Style::fg_bg(dim_fg, surface_bg),
+                Style::fg_bg(ui_fg, surface_bg),
                 Style::fg(accent),
                 Style::fg_bg(editor_bg, editor_bg),
                 Style::fg_bg(sb_thumb, sb_thumb),
@@ -533,7 +549,7 @@ impl Theme {
                 Style::fg_bg(editor_fg, overlay_bg),
                 Style::fg(border),
                 Style::fg_bg(editor_fg, overlay_input_bg),
-                Style::fg_bg(editor_fg, selected_bg),
+                Style::fg_bg(item_fg, overlay_sel_bg),
                 Style::fg(accent).with_attrs(StyleAttrs::BOLD),
                 Style::fg(error),
                 Style::fg(error),
@@ -551,12 +567,12 @@ impl Theme {
                 Style::fg(info),
                 Style::fg(error),
                 Style::fg(dim_fg).with_attrs(StyleAttrs::ITALIC.union(StyleAttrs::DIM)),
-                Style::fg_bg(editor_fg, surface_bg),
-                Style::fg(editor_fg),
-                Style::fg_bg(editor_fg, selected_bg),
-                Style::fg_bg(editor_fg, hover_bg),
+                Style::fg_bg(sidebar_fg, surface_bg),
+                Style::fg(sidebar_fg),
+                Style::fg_bg(sidebar_fg, selected_bg),
+                Style::fg_bg(sidebar_fg, hover_bg),
                 Style::fg(dim_fg).with_attrs(StyleAttrs::DIM),
-                Style::fg(dim_fg).with_attrs(StyleAttrs::BOLD),
+                Style::fg(ui_fg).with_attrs(StyleAttrs::BOLD),
                 Style::fg(string).with_attrs(StyleAttrs::BOLD),
                 Style::fg(info).with_attrs(StyleAttrs::BOLD),
                 Style::fg(error).with_attrs(StyleAttrs::BOLD),

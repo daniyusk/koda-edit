@@ -13,12 +13,13 @@ use winit::window::Window;
 /// Escolha de backend gráfico selecionada via CLI `--backend` ou variável `KODA_BACKEND`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum RenderBackendChoice {
-    /// Padrão nativo da plataforma (`DX12` tunado no Windows, `Metal` no macOS, `Vulkan` no Linux).
+    /// Padrão nativo da plataforma (`DX12` tunado no Windows, `Metal` no macOS, `Vulkan` no
+    /// Linux e em GPUs AMD no Windows).
     #[default]
     Auto,
     /// Força `wgpu` DX12.
     Dx12,
-    /// Força `wgpu` Vulkan (no Windows requer `--features wgpu-vulkan`).
+    /// Força `wgpu` Vulkan (no Windows requer a feature `wgpu-vulkan`, ligada por padrão).
     Vulkan,
     /// Renderização 2D pura em CPU (`SoftwareCanvas` + Win32 GDI `StretchDIBits`),
     /// sem carregar DLLs de driver GPU (`amdxc64`, `d3d12core`, `d3dcompiler_47`, `vulkan-1`).
@@ -73,14 +74,9 @@ impl ActiveSurfaceBackend {
         scale_factor: f32,
     ) -> Result<Self, RenderError> {
         match choice {
-            RenderBackendChoice::Auto => WgpuBackend::new_with_preference(
-                window,
-                width,
-                height,
-                scale_factor,
-                GpuBackendPreference::Auto,
-            )
-            .map(Self::Wgpu),
+            RenderBackendChoice::Auto => {
+                Self::new_auto(window, width, height, scale_factor).map(Self::Wgpu)
+            }
             RenderBackendChoice::Dx12 => WgpuBackend::new_with_preference(
                 window,
                 width,
@@ -111,6 +107,29 @@ impl ActiveSurfaceBackend {
                 }
             }
         }
+    }
+
+    /// Escolha automática: `DX12` / `Metal` / `Vulkan` conforme a plataforma, exceto em GPUs
+    /// AMD no Windows, onde `Vulkan` é tentado antes do `DX12`.
+    ///
+    /// Medido em uma Radeon integrada: após o primeiro frame, uma thread do driver DX12 da AMD
+    /// (`amdxc64.dll`) fica em `Sleep(0)` + `WaitForSingleObject(0)` e ocupa um núcleo inteiro
+    /// com o editor parado. O mesmo frame em Vulkan deixa a CPU em 0% (emenda do ADR-007).
+    fn new_auto(
+        window: Arc<Window>,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> Result<WgpuBackend, RenderError> {
+        let init = |window, preference| {
+            WgpuBackend::new_with_preference(window, width, height, scale_factor, preference)
+        };
+        #[cfg(all(target_os = "windows", feature = "wgpu-vulkan"))]
+        if crate::platform::display_gpu::primary_display_is_amd() {
+            return init(Arc::clone(&window), GpuBackendPreference::Vulkan)
+                .or_else(|_| init(window, GpuBackendPreference::Dx12));
+        }
+        init(window, GpuBackendPreference::Auto)
     }
 
     /// Nome curto do backend ativo para telemetria local `--metrics`.

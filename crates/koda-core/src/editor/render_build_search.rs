@@ -391,13 +391,7 @@ impl EditorCore {
 
         panel.scrollbar_v = geom.scrollbar_track.map(|track_rect| {
             let content_h = (total_rows as f64) * f64::from(row_h);
-            let thumb_h = ((f64::from(list_rect.height) / content_h.max(1.0))
-                * f64::from(list_rect.height))
-            .clamp(
-                f64::from(metrics.sidebar_min_thumb),
-                f64::from(list_rect.height),
-            )
-            .round() as f32;
+            let thumb_h = metrics.list_thumb_height(list_rect.height, content_h);
             let frac = ws.scroll_fraction(row_h) as f32;
             let thumb_y = track_rect.y + frac * (list_rect.height - thumb_h).max(0.0);
             let thumb_rect = Rect::new(

@@ -743,6 +743,18 @@ impl<H: UiHost> SessionDriver<H> {
             RuntimeEffect::CloseSyntax { doc_id } => {
                 self.workers.submit(WorkerJob::CloseSyntax { doc_id });
             }
+            RuntimeEffect::ListExtensions { reload } => {
+                self.workers.submit(WorkerJob::ListExtensions {
+                    workspace_root: self.workspace_root.clone(),
+                    reload,
+                });
+            }
+            RuntimeEffect::InstallExtension { folder } => {
+                self.workers.submit(WorkerJob::InstallExtension {
+                    workspace_root: self.workspace_root.clone(),
+                    folder,
+                });
+            }
             RuntimeEffect::TrustWorkspace => {
                 if !self.workspace_root.as_os_str().is_empty() {
                     self.workers.submit(WorkerJob::TrustWorkspace {
@@ -1724,6 +1736,8 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         },
         RuntimeEffect::StartWorkspaceSearch(_)
         | RuntimeEffect::CloseSyntax { .. }
+        | RuntimeEffect::ListExtensions { .. }
+        | RuntimeEffect::InstallExtension { .. }
         | RuntimeEffect::TrustWorkspace
         | RuntimeEffect::UntrustWorkspace
         | RuntimeEffect::FormatBuffer { .. }
@@ -1961,6 +1975,9 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
         ),
         WorkerEvent::GitHeadUpdated { head } => (InputEvent::GitHeadUpdated { head }, content),
         WorkerEvent::Scm(resp) => (InputEvent::Scm(resp), content),
+        WorkerEvent::ExtensionsListed { items, notice } => {
+            (InputEvent::ExtensionsListed { items, notice }, content)
+        }
         WorkerEvent::GitStatusUpdated {
             head,
             file_masks,

@@ -4,6 +4,29 @@ Um editor de texto e código open-source, extremamente leve, modular e *privacy-
 
 ---
 
+## Agents no desktop
+
+Abra **AI** na barra lateral ou use **Ctrl+Shift+I**. O [guia de Koda Agents](docs/AGENTS-IA.md) explica como configurar um modelo local ou uma API, anexar contexto e revisar mudanças. A abertura do editor não inicia inferência nem baixa pesos.
+
+## Personalização
+
+Tudo abaixo muda na tela de configurações (engrenagem) e vale na hora, sem reiniciar. As mesmas opções ficam no `config.toml`:
+
+```toml
+[editor]
+language = "auto"        # "auto" segue o sistema, ou "pt-BR" / "en"
+
+[tabs]
+width = "fit"            # "fit" ou "fixed"
+close_button = "hover"   # "hover", "always" ou "hidden"
+highlight = "top"        # "top", "bottom" ou "none"
+icons = true
+compact = false
+```
+
+- **Barra lateral:** arraste a borda para mudar a largura. Puxar até quase o fim fecha a barra, e o mesmo arraste a reabre. Dois cliques na borda voltam ao tamanho padrão.
+- **Extensões (Ctrl+Shift+X):** lista os pacotes instalados e avisa quais programas externos faltam. O botão **+** instala uma pasta local que tenha `plugin.toml`. O Koda não acessa loja online e não executa extensões do VS Code.
+
 ## Linha de Base Validada
 
 - **Peak Working Set:** **11,86 MiB** sobre **30 milhões de linhas (`915,53 MiB`)**;

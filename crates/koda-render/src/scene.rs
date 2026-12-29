@@ -49,6 +49,7 @@ pub struct SceneBuilder {
     pub(crate) ellipsis_scratch: Vec<ShapedGlyph>,
     pub(crate) cursor_visible: bool,
     pub(crate) scale_factor: f32,
+    pub(crate) welcome_motion: Option<(f32, [f32; 8])>,
 }
 
 impl Default for SceneBuilder {
@@ -70,6 +71,7 @@ impl SceneBuilder {
             ellipsis_scratch: Vec::with_capacity(4),
             cursor_visible: true,
             scale_factor: 1.0,
+            welcome_motion: None,
         }
     }
 
@@ -151,7 +153,13 @@ impl SceneBuilder {
             self.emit_settings_page(page, &frame.chrome, text, subpixel_lcd);
         }
         if let Some(ref welcome) = frame.welcome {
-            self.emit_welcome(welcome, &frame.chrome, text, subpixel_lcd);
+            self.emit_welcome(
+                welcome,
+                &frame.chrome,
+                frame.clear_color,
+                text,
+                subpixel_lcd,
+            );
         }
 
         // 2. Barras de abas por folha BSP.
@@ -177,6 +185,12 @@ impl SceneBuilder {
             }
         }
 
+        if let Some(line) = frame.divider_highlight {
+            let r = line.rect;
+            self.quads
+                .push(QuadInstance::solid(r.x, r.y, r.width, r.height, line.color));
+        }
+
         // 4. Barra de status inferior.
         if let Some(ref status) = frame.status_bar {
             self.emit_status_bar(
@@ -191,6 +205,7 @@ impl SceneBuilder {
         // 4b. Barra superior (menus e ações frequentes).
         if let Some(ref bar) = frame.top_bar {
             self.emit_top_bar(bar, &frame.chrome, text, subpixel_lcd);
+            self.emit_agent_launcher(bar, text, subpixel_lcd);
         }
 
         // 5. Overlays flutuantes (Find/Replace, Picker, Completion, Hover, SignatureHelp, Rename, FileOpPrompt).
@@ -835,6 +850,30 @@ impl SceneBuilder {
         subpixel_lcd: bool,
         occlude_by_overlays: bool,
     ) {
+        self.emit_scaled_glyphs(
+            origin_x,
+            baseline_y,
+            color,
+            clip,
+            text,
+            subpixel_lcd,
+            occlude_by_overlays,
+            1.0,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn emit_scaled_glyphs(
+        &mut self,
+        origin_x: f32,
+        baseline_y: f32,
+        color: Rgba8,
+        clip: Rect,
+        text: &mut TextSystem,
+        subpixel_lcd: bool,
+        occlude_by_overlays: bool,
+        scale: f32,
+    ) {
         if clip.is_empty() || self.shaped_scratch.is_empty() {
             return;
         }
@@ -844,17 +883,22 @@ impl SceneBuilder {
 
         for i in 0..self.shaped_scratch.len() {
             let sg = self.shaped_scratch[i];
-            let gx = pen_x + sg.x_offset;
-            let gy = baseline - sg.y_offset;
-            pen_x += sg.x_advance;
+            let gx = pen_x + sg.x_offset * scale;
+            let gy = baseline - sg.y_offset * scale;
+            pen_x += sg.x_advance * scale;
 
-            if gx + sg.x_advance + 64.0 < clip.x || gx - 64.0 > clip.right() {
+            if gx + sg.x_advance * scale + 64.0 < clip.x || gx - 64.0 > clip.right() {
                 continue;
             }
 
-            let Some(cached) =
-                text.get_or_rasterize_glyph(sg.font_id, sg.glyph_id, gx, subpixel_lcd, color)
-            else {
+            let Some(cached) = text.get_or_rasterize_scaled_glyph(
+                sg.font_id,
+                sg.glyph_id,
+                gx,
+                subpixel_lcd,
+                color,
+                scale,
+            ) else {
                 continue;
             };
 

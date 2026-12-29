@@ -8,6 +8,8 @@ use compact_str::{CompactString, format_compact};
 use toml_spanner::Arena;
 
 use crate::config::{ConfigDiagnostic, ThemePreset, parse_editor_config_toml, span_to_line_col};
+use crate::i18n::Lang;
+use crate::tab_style::{TabClose, TabHighlight, TabWidth};
 
 /// Atualização individual de uma preferência persistível em `config.toml`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,6 +28,18 @@ pub enum ConfigSettingPatch {
     CursorBlink(bool),
     /// `[editor] smooth_scroll = <bool>`
     SmoothScroll(bool),
+    /// `[editor] language = "auto" | "<tag>"`
+    Language(Option<Lang>),
+    /// `[tabs] width = "<name>"`
+    TabWidth(TabWidth),
+    /// `[tabs] close_button = "<name>"`
+    TabClose(TabClose),
+    /// `[tabs] highlight = "<name>"`
+    TabHighlight(TabHighlight),
+    /// `[tabs] icons = <bool>`
+    TabIcons(bool),
+    /// `[tabs] compact = <bool>`
+    TabCompact(bool),
     /// `[editor] status_bar = <bool>`
     StatusBarVisible(bool),
     /// `[explorer] auto_fold_dirs = <bool>`
@@ -47,6 +61,12 @@ impl ConfigSettingPatch {
             Self::FormatOnSave(_) => ("format", "on_save"),
             Self::CursorBlink(_) => ("editor", "cursor_blink"),
             Self::SmoothScroll(_) => ("editor", "smooth_scroll"),
+            Self::Language(_) => ("editor", "language"),
+            Self::TabWidth(_) => ("tabs", "width"),
+            Self::TabClose(_) => ("tabs", "close_button"),
+            Self::TabHighlight(_) => ("tabs", "highlight"),
+            Self::TabIcons(_) => ("tabs", "icons"),
+            Self::TabCompact(_) => ("tabs", "compact"),
             Self::StatusBarVisible(_) => ("editor", "status_bar"),
             Self::AutoFoldDirs(_) => ("explorer", "auto_fold_dirs"),
             Self::GitInlineBlame(_) => ("git", "inline_blame"),
@@ -67,11 +87,17 @@ impl ConfigSettingPatch {
                 }
             }
             Self::TabSize(n) => format_compact!("{}", n.clamp(1, 16)),
+            Self::Language(lang) => format_compact!("\"{}\"", lang.map_or("auto", Lang::tag)),
+            Self::TabWidth(v) => format_compact!("\"{}\"", v.as_str()),
+            Self::TabClose(v) => format_compact!("\"{}\"", v.as_str()),
+            Self::TabHighlight(v) => format_compact!("\"{}\"", v.as_str()),
             Self::WordWrap(b)
             | Self::FormatOnSave(b)
             | Self::CursorBlink(b)
             | Self::SmoothScroll(b)
             | Self::StatusBarVisible(b)
+            | Self::TabIcons(b)
+            | Self::TabCompact(b)
             | Self::AutoFoldDirs(b)
             | Self::GitInlineBlame(b) => CompactString::const_new(if b { "true" } else { "false" }),
         }

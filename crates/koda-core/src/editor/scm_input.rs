@@ -124,7 +124,7 @@ impl EditorCore {
                     let suffix = if truncated { " (truncated)" } else { "" };
                     let title = compact_str::format_compact!("{name} ({}){suffix}", kind.label());
                     let text = if text.is_empty() {
-                        String::from("No differences.\n")
+                        String::from(crate::i18n::tr("No differences.\n"))
                     } else {
                         text
                     };

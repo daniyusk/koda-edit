@@ -6,6 +6,7 @@
 //! [`crate::RuntimeEffect::ListDirectoryForPicker`], and two-stage fuzzy
 //! filtering via [`frizbee`] inside an embedded [`PickerState`].
 
+use crate::i18n::tr_static;
 use std::fmt::Write as _;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
@@ -78,7 +79,9 @@ impl PathPickerState {
         let mut picker = PickerState::new(PickerKind::QuickOpen, req_id);
         let placeholder = match purpose {
             PathPickerPurpose::OpenFile { .. } => "Enter file path or filter...",
-            PathPickerPurpose::OpenFolder => "Enter folder path or filter...",
+            PathPickerPurpose::OpenFolder | PathPickerPurpose::InstallExtension => {
+                "Enter folder path or filter..."
+            }
             PathPickerPurpose::SaveAs { .. } => "Enter destination file path...",
         };
         let mut initial_text = format_dir_with_sep(&initial_dir);
@@ -102,16 +105,20 @@ impl PathPickerState {
 
         let (title, confirm_label) = match purpose {
             PathPickerPurpose::OpenFile { .. } => (
-                CompactString::const_new("Open File"),
-                CompactString::const_new("Open"),
+                CompactString::const_new(tr_static("Open File")),
+                CompactString::const_new(tr_static("Open")),
             ),
             PathPickerPurpose::OpenFolder => (
-                CompactString::const_new("Open Folder"),
-                CompactString::const_new("Open Folder"),
+                CompactString::const_new(tr_static("Open Folder")),
+                CompactString::const_new(tr_static("Open Folder")),
+            ),
+            PathPickerPurpose::InstallExtension => (
+                CompactString::const_new(tr_static("Install Extension from Folder")),
+                CompactString::const_new(tr_static("Install")),
             ),
             PathPickerPurpose::SaveAs { .. } => (
-                CompactString::const_new("Save As"),
-                CompactString::const_new("Save"),
+                CompactString::const_new(tr_static("Save As")),
+                CompactString::const_new(tr_static("Save")),
             ),
         };
 
@@ -181,7 +188,10 @@ impl PathPickerState {
     /// Rebuilds unfiltered display items from [`Self::raw_entries`] according to purpose & `show_hidden`.
     pub fn rebuild_candidates(&mut self) {
         self.candidate_items.clear();
-        let folder_only = matches!(self.purpose, PathPickerPurpose::OpenFolder);
+        let folder_only = matches!(
+            self.purpose,
+            PathPickerPurpose::OpenFolder | PathPickerPurpose::InstallExtension
+        );
 
         if folder_only {
             self.candidate_items.push(PickerItem {
@@ -389,9 +399,9 @@ impl PathPickerState {
                         self.listed_dir.join(filter),
                     ]));
                 }
-                Err(CompactString::const_new("Select a file to open"))
+                Err(CompactString::const_new(tr_static("Select a file to open")))
             }
-            PathPickerPurpose::OpenFolder => {
+            PathPickerPurpose::OpenFolder | PathPickerPurpose::InstallExtension => {
                 if from_button || selected_id.as_deref() == Some(PATH_PICKER_CURRENT_DIR_ID) {
                     return Ok(PathPickerConfirmAction::Accept(vec![
                         self.listed_dir.clone(),
@@ -420,7 +430,9 @@ impl PathPickerState {
                     {
                         return Ok(PathPickerConfirmAction::NavigateDir(entry.path.clone()));
                     }
-                    return Err(CompactString::const_new("Enter a destination file name"));
+                    return Err(CompactString::const_new(tr_static(
+                        "Enter a destination file name",
+                    )));
                 }
                 Ok(PathPickerConfirmAction::Accept(vec![
                     self.listed_dir.join(filter.trim()),

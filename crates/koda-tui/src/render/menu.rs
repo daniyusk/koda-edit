@@ -32,8 +32,8 @@ pub(crate) fn project_menu(
         let title_fg = PackedColor::from_rgba_on(menu.fg, panel_bg);
         let desc_fg = PackedColor::from_rgba_on(menu.dim_fg, panel_bg);
         let text_x = inner_x0.saturating_add(1);
-        for (i, line) in core::iter::once(menu.menu.label())
-            .chain(koda_core::menu::WORKSPACE_TRUST_DESCRIPTION)
+        for (i, line) in core::iter::once(menu.menu.title())
+            .chain(koda_core::menu::WORKSPACE_TRUST_DESCRIPTION.map(koda_core::i18n::tr_static))
             .enumerate()
         {
             let y = inner_y0.saturating_add(i as u16);

@@ -1,0 +1,16 @@
+[package]
+name = "koda-agent-ui"
+description = "Pure presentation state and responsive hit testing for Koda Agents."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+koda-core = { path = "../koda-core" }
+unicode-width = "0.2"

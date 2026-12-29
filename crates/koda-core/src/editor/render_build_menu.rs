@@ -1,6 +1,7 @@
 //! Construção dos quadros da barra superior, Activity Bar, tela inicial e menu aberto,
 //! com registro das regiões de hit-testing correspondentes (0 alocações/frame).
 
+use crate::i18n::{tr, tr_static};
 use compact_str::CompactString;
 use koda_text::TextMeasurer;
 
@@ -42,6 +43,7 @@ const RAIL_TOP_PANELS: [(ChromeButtonId, ChromeIcon); RAIL_TOP_BUTTON_COUNT] = [
     (ChromeButtonId::WorkspaceSearch, ChromeIcon::Search),
     (ChromeButtonId::ShowSourceControl, ChromeIcon::SourceControl),
     (ChromeButtonId::ShowProblems, ChromeIcon::Problems),
+    (ChromeButtonId::ShowExtensions, ChromeIcon::Extensions),
 ];
 
 const RAIL_FOOTER_ACTIONS: [(ChromeButtonId, ChromeIcon); RAIL_FOOTER_BUTTON_COUNT] = [
@@ -86,7 +88,7 @@ impl EditorCore {
     ) -> TopBarFrame {
         let mut widths = [0.0f32; MenuId::BAR.len()];
         for (w, menu) in widths.iter_mut().zip(MenuId::BAR) {
-            *w = measurer.label_width(menu.label());
+            *w = measurer.label_width(menu.title());
         }
         let lateral = !rail.is_empty();
         let layout = compute_top_bar_layout(metrics, rect, widths);
@@ -151,6 +153,9 @@ impl EditorCore {
                     }
                     ChromeButtonId::ShowSourceControl => {
                         sidebar_on && sidebar.mode == SidebarMode::Git
+                    }
+                    ChromeButtonId::ShowExtensions => {
+                        sidebar_on && sidebar.mode == SidebarMode::Extensions
                     }
                     ChromeButtonId::ShowProblems => {
                         bottom_on && bottom.mode == BottomDockMode::Problems
@@ -248,7 +253,7 @@ impl EditorCore {
             quick_open,
             quick_open_title,
             quick_open_title_len,
-            quick_open_label: "Search files by name",
+            quick_open_label: tr_static("Search files by name"),
             quick_open_hint: QUICK_OPEN_HINT,
             buttons,
             bg: theme.bg_or_fg(ThemeRole::TabBarBg),
@@ -310,7 +315,7 @@ impl EditorCore {
             };
             if let Some(slot) = w.actions.get_mut(i) {
                 slot.control = control;
-                slot.label = label;
+                slot.label = tr_static(label);
             } else {
                 let shortcut = id
                     .command_id()
@@ -321,7 +326,7 @@ impl EditorCore {
                     .unwrap_or_default();
                 w.actions.push(WelcomeActionFrame {
                     control,
-                    label,
+                    label: tr_static(label),
                     shortcut,
                 });
             }
@@ -386,14 +391,13 @@ impl EditorCore {
         w.logo = layout.logo;
         w.title = layout.title;
         w.subtitle = layout.subtitle;
-        w.start_header = layout.start_header;
         w.recent_header = if idx > 0 {
             layout.recent_header
         } else {
             Rect::default()
         };
         w.fg = theme.style(ThemeRole::EditorFg).fg;
-        w.dim_fg = theme.style(ThemeRole::GutterFg).fg;
+        w.dim_fg = theme.style(ThemeRole::TabInactiveFg).fg;
         w.link_fg = theme.style(ThemeRole::TabAccent).fg;
         w.hover_bg = theme.bg_or_fg(ThemeRole::SidebarHoverBg);
         out.welcome = Some(w);
@@ -436,14 +440,14 @@ impl EditorCore {
                 seps += 1;
                 continue;
             }
-            max_label = max_label.max(measurer.label_width(it.label) + icon_slot);
+            max_label = max_label.max(measurer.label_width(tr(it.label)) + icon_slot);
             max_shortcut = max_shortcut.max(measurer.label_width(&it.shortcut));
         }
         let caption_rows = 1 + crate::menu::WORKSPACE_TRUST_DESCRIPTION.len();
         if is_trust {
             max_label = crate::menu::WORKSPACE_TRUST_DESCRIPTION
                 .into_iter()
-                .fold(max_label, |w, line| w.max(measurer.label_width(line)));
+                .fold(max_label, |w, line| w.max(measurer.label_width(tr(line))));
             max_label += metrics.menu_pad_x * 2.0;
         }
         let mut geom = compute_menu_geometry(
@@ -480,7 +484,7 @@ impl EditorCore {
             let icon = crate::menu::menu_icon(it.command);
             if let Some(slot) = overlay.items.get_mut(i) {
                 slot.rect = rect;
-                slot.label = it.label;
+                slot.label = tr_static(it.label);
                 if slot.shortcut != it.shortcut {
                     slot.shortcut.clear();
                     slot.shortcut.push_str(&it.shortcut);
@@ -493,7 +497,7 @@ impl EditorCore {
             } else {
                 overlay.items.push(MenuItemFrame {
                     rect,
-                    label: it.label,
+                    label: tr_static(it.label),
                     shortcut: it.shortcut.clone(),
                     enabled: it.enabled,
                     selected,

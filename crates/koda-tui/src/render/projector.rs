@@ -259,6 +259,10 @@ impl FrameProjector {
             self.project_scm_panel(scm, chrome, grid, out);
             return;
         }
+        if let Some(panel) = &sidebar.extensions_panel {
+            self.project_extensions_panel(panel, grid, out);
+            return;
+        }
 
         if let Some(filter) = &sidebar.filter_input {
             self.project_mini_input(filter, sidebar.background, grid, out);

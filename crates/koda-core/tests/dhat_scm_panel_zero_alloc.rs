@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use koda_core::FileIconKind;
+use koda_core::extensions_panel::{ExtensionItem, ExtensionSource, ExtensionsCommand};
 use koda_core::{
     Action, EditorCore, GitHeadInfo, InputEvent, RenderFrame, ScmCommitRow, ScmEntryKind,
     ScmFileEntry, ScmGraphCells, ScmRequest, ScmResponse, ScmStatusSnapshot, TrustState,
@@ -80,9 +82,8 @@ fn assert_steady(core: &mut EditorCore, m: &MonospaceMeasurer, vp: (f32, f32), w
         frame
             .sidebar
             .as_ref()
-            .and_then(|s| s.scm_panel.as_ref())
-            .is_some(),
-        "{what}: Git panel must be projected"
+            .is_some_and(|s| s.scm_panel.is_some() || s.extensions_panel.is_some()),
+        "{what}: panel must be projected"
     );
     let before = dhat::HeapStats::get();
     for _ in 0..30 {
@@ -92,7 +93,7 @@ fn assert_steady(core: &mut EditorCore, m: &MonospaceMeasurer, vp: (f32, f32), w
     assert_eq!(
         after.total_blocks - before.total_blocks,
         0,
-        "{what}: Git panel frame must not allocate in steady state"
+        "{what}: panel frame must not allocate in steady state"
     );
 }
 
@@ -122,6 +123,31 @@ fn git_panel_changes_and_history_render_without_heap_allocations() {
     core.dispatch(history(generation), &m);
     assert_eq!(core.scm_panel().history.len(), 100);
     assert_steady(&mut core, &m, (1280.0, 800.0), "history");
+
+    let items = (0..60)
+        .map(|i| ExtensionItem {
+            id: format!("pack-{i}").into(),
+            name: format!("A language pack with a long name {i}").into(),
+            version: "0.1.0".into(),
+            provides: "language-server · formatter".into(),
+            missing: "".into(),
+            error: "".into(),
+            icon: FileIconKind::File,
+            source: ExtensionSource::BuiltIn,
+            manifest: "/ext/plugin.toml".into(),
+        })
+        .collect();
+    let show = Action::Extensions(ExtensionsCommand::Show);
+    core.dispatch(InputEvent::Action(show), &m);
+    core.dispatch(
+        InputEvent::ExtensionsListed {
+            items,
+            notice: None,
+        },
+        &m,
+    );
+    assert_steady(&mut core, &m, (1280.0, 800.0), "extensions");
+    core.dispatch(InputEvent::Action(Action::Scm(ScmCommand::ShowHistory)), &m);
 
     // Modo célula (TUI): mesma projeção com grafo em células.
     core.config_mut().line_height_px = 1.0;

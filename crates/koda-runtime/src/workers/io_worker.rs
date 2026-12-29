@@ -15,6 +15,7 @@ use koda_text::{IndexingNotifier, OpenConfig, TextBuffer};
 
 use crate::CoalescedWaker;
 
+use super::extensions_job;
 use super::external_diff_worker::{
     handle_check_external_modifications, handle_compute_external_diff, handle_reload_with_diff,
 };
@@ -129,6 +130,17 @@ pub(super) fn run_io_worker(
             }
             WorkerJob::EvaluateWorkspaceTrust { workspace_root } => {
                 evaluate_trust_and_emit(&workspace_root, &event_tx, &wake);
+            }
+            WorkerJob::ListExtensions {
+                workspace_root,
+                reload,
+            } => list_extensions(&workspace_root, reload, None, &event_tx, &wake),
+            WorkerJob::InstallExtension {
+                workspace_root,
+                folder,
+            } => {
+                let notice = extensions_job::install(&folder);
+                list_extensions(&workspace_root, true, Some(notice), &event_tx, &wake);
             }
             WorkerJob::TrustWorkspace { workspace_root } => {
                 let store = WorkspaceTrustStore::new();
@@ -253,6 +265,23 @@ fn map_trust_state(state: WorkspaceTrustState) -> TrustState {
         WorkspaceTrustState::Trusted => TrustState::Trusted,
         WorkspaceTrustState::StaleConfig => TrustState::StaleConfig,
     }
+}
+
+fn list_extensions(
+    workspace_root: &Path,
+    reload: bool,
+    notice: Option<CompactString>,
+    event_tx: &Sender<WorkerEvent>,
+    wake: &CoalescedWaker,
+) {
+    if reload && !workspace_root.as_os_str().is_empty() {
+        evaluate_trust_and_emit(workspace_root, event_tx, wake);
+    }
+    let _ = event_tx.send(WorkerEvent::ExtensionsListed {
+        items: extensions_job::list(workspace_root),
+        notice,
+    });
+    wake.wake();
 }
 
 pub(super) fn evaluate_trust_and_emit(

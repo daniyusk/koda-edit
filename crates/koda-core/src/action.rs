@@ -396,6 +396,8 @@ pub enum Action {
     OpenMenu(crate::menu::MenuId),
     /// Comando do painel Git (*source control*).
     Scm(crate::scm_panel::ScmCommand),
+    /// Comando da tela de extensões.
+    Extensions(crate::extensions_panel::ExtensionsCommand),
     /// Mostra o Explorador na barra lateral e foca a árvore.
     ShowExplorer,
     /// Recarrega do disco todas as pastas expandidas do Explorador.

@@ -252,12 +252,23 @@ pub struct TabItemVisual {
     pub is_hovered: bool,
     /// Indica se o ponteiro está exatamente sobre o botão `×` desta aba.
     pub is_close_hovered: bool,
+    /// Mostra o botão `×` nesta aba.
+    pub show_close: bool,
     /// Tipo de ícone do arquivo/terminal exibido antes do título.
     pub icon: FileIconKind,
     /// Cor de fundo da aba.
     pub bg: Rgba8,
     /// Cor do texto da aba.
     pub fg: Rgba8,
+}
+
+/// Linha de destaque sobre um divisor redimensionável.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DividerHighlight {
+    /// Retângulo da linha.
+    pub rect: Rect,
+    /// Cor da linha.
+    pub color: Rgba8,
 }
 
 /// Barra de abas projetada no topo de um painel BSP folha.
@@ -812,6 +823,8 @@ pub struct SidebarFrame {
     pub search_panel: Option<WorkspaceSearchPanelFrame>,
     /// Painel Git quando `mode == SidebarMode::Git`.
     pub scm_panel: Option<crate::scm_frame::ScmPanelFrame>,
+    /// Extensões quando `mode == SidebarMode::Extensions`.
+    pub extensions_panel: Option<crate::extensions_panel::ExtensionsPanelFrame>,
     /// Retângulo total da barra lateral.
     pub bounds: Rect,
     /// Retângulo do cabeçalho superior (nome do workspace).
@@ -1174,6 +1187,8 @@ pub struct RenderFrame {
     pub bottom_dock: Option<BottomDockFrame>,
     /// Retângulos dos divisores BSP entre painéis divididos.
     pub dividers: Vec<Rect>,
+    /// Destaque do divisor sob o ponteiro ou em arraste (desktop).
+    pub divider_highlight: Option<DividerHighlight>,
     /// Barras de abas por painel BSP folha.
     pub tab_bars: Vec<TabBarFrame>,
     /// Painéis folha de edição visíveis com suas linhas, destaques de busca, seleções, cursores e scrollbar.

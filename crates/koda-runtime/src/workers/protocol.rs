@@ -256,6 +256,20 @@ pub enum WorkerJob {
         /// Diretório raiz do workspace aberto.
         workspace_root: PathBuf,
     },
+    /// Lista as extensões instaladas; com `reload`, reaplica o catálogo.
+    ListExtensions {
+        /// Raiz do workspace aberto (vazia sem pasta).
+        workspace_root: PathBuf,
+        /// Reaplica temas, linguagens e formatters.
+        reload: bool,
+    },
+    /// Instala a extensão de uma pasta local e lista de novo.
+    InstallExtension {
+        /// Raiz do workspace aberto (vazia sem pasta).
+        workspace_root: PathBuf,
+        /// Pasta com `plugin.toml`.
+        folder: PathBuf,
+    },
     /// Executa `:workspace-trust` gravando `<sha256>.toml` fora do repositório e recarregando extensões.
     TrustWorkspace {
         /// Diretório raiz do workspace a aprovar.
@@ -926,6 +940,13 @@ pub enum WorkerEvent {
         response_message: Option<CompactString>,
         /// Erro recuperável reportado pelo runtime ou `CapabilityGuard`.
         error: Option<CompactString>,
+    },
+    /// Extensões instaladas.
+    ExtensionsListed {
+        /// Itens encontrados.
+        items: Vec<koda_core::extensions_panel::ExtensionItem>,
+        /// Resultado de uma instalação.
+        notice: Option<CompactString>,
     },
     /// Atualização passiva de `.git/HEAD` (funciona mesmo em `Restricted`).
     GitHeadUpdated {

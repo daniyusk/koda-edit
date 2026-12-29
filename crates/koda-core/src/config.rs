@@ -8,6 +8,8 @@
 //! diagnósticos com `(line, col)` 1-based e só produz uma nova
 //! `Arc<EditorConfig>` quando não há erros críticos.
 
+use crate::i18n::Lang;
+use crate::tab_style::{TabClose, TabHighlight, TabStyle, TabWidth};
 use std::sync::Arc;
 
 use compact_str::CompactString;
@@ -493,6 +495,10 @@ pub struct EditorConfig {
     pub top_bar_height_px: f32,
     /// Altura da barra de abas no topo de cada painel BSP (`0.0` oculta).
     pub tab_bar_height_px: f32,
+    /// Aparência das abas do editor (`[tabs]`).
+    pub tabs: TabStyle,
+    /// Idioma da interface (`[editor] language`); `None` segue o sistema operacional.
+    pub language: Option<Lang>,
     /// Largura da barra de rolagem vertical em pixels (`0.0` oculta).
     pub scrollbar_width_px: f32,
     /// Espessura em pixels dos divisores entre painéis BSP.
@@ -586,6 +592,8 @@ impl Default for EditorConfig {
             status_bar_height_px: 24.0,
             top_bar_height_px: 0.0,
             tab_bar_height_px: 30.0,
+            tabs: TabStyle::new(),
+            language: None,
             scrollbar_width_px: 10.0,
             pane_divider_px: 2.0,
             cursor_width_px: 2.0,
@@ -628,7 +636,14 @@ pub const fn default_config_toml_template() -> &'static str {
         "cursor_blink = true\n",
         "smooth_scroll = true\n",
         "status_bar = true\n",
+        "language = \"auto\"       # \"auto\" | \"en\" | \"pt-BR\"\n",
         "clipboard_os_max_bytes = 134217728 # 128 MiB\n\n",
+        "[tabs]\n",
+        "width = \"fit\"           # \"fit\" | \"fixed\"\n",
+        "close_button = \"hover\"  # \"hover\" | \"always\" | \"hidden\"\n",
+        "highlight = \"top\"       # \"top\" | \"bottom\" | \"none\"\n",
+        "icons = true\n",
+        "compact = false\n\n",
         "[font]\n",
         "family = \"\"             # e.g. \"JetBrains Mono\", \"Cascadia Mono\"\n",
         "size = 14.0             # 8.0..=72.0\n\n",
@@ -711,6 +726,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [editor]",
+                    &mut diagnostics,
+                ),
+            },
+            "tabs" => match item.as_table() {
+                Some(table) => parse_tabs_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [tabs]",
                     &mut diagnostics,
                 ),
             },
@@ -839,6 +863,57 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
     }
 }
 
+fn parse_tabs_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    let tabs = &mut cfg.tabs;
+    for (key, item) in table {
+        let text = item.as_str();
+        let error = match key.name {
+            "width" => match text.and_then(TabWidth::from_config_str) {
+                Some(v) => {
+                    tabs.width = v;
+                    continue;
+                }
+                None => "tabs.width must be \"fit\" or \"fixed\"",
+            },
+            "close_button" => match text.and_then(TabClose::from_config_str) {
+                Some(v) => {
+                    tabs.close = v;
+                    continue;
+                }
+                None => "tabs.close_button must be \"hover\", \"always\" or \"hidden\"",
+            },
+            "highlight" => match text.and_then(TabHighlight::from_config_str) {
+                Some(v) => {
+                    tabs.highlight = v;
+                    continue;
+                }
+                None => "tabs.highlight must be \"top\", \"bottom\" or \"none\"",
+            },
+            "icons" => match item.as_bool() {
+                Some(v) => {
+                    tabs.icons = v;
+                    continue;
+                }
+                None => "tabs.icons must be a boolean",
+            },
+            "compact" => match item.as_bool() {
+                Some(v) => {
+                    tabs.compact = v;
+                    continue;
+                }
+                None => "tabs.compact must be a boolean",
+            },
+            _ => continue,
+        };
+        push_diag(source, item.span(), error, diagnostics);
+    }
+}
+
 fn parse_editor_section(
     source: &str,
     table: &Table<'_>,
@@ -905,6 +980,16 @@ fn parse_editor_section(
                     source,
                     item.span(),
                     "editor.smooth_scroll must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "language" => match item.as_str() {
+                Some("auto") => cfg.language = None,
+                Some(tag) if Lang::from_tag(tag).is_some() => cfg.language = Lang::from_tag(tag),
+                _ => push_diag(
+                    source,
+                    item.span(),
+                    "editor.language must be \"auto\", \"en\" or \"pt-BR\"",
                     diagnostics,
                 ),
             },

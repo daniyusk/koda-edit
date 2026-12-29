@@ -679,6 +679,16 @@ pub enum RuntimeEffect {
     GitRefreshWorkspaceStatus,
     /// Operação do painel Git (status, stage, commit, branches, diff, histórico).
     Scm(crate::scm::ScmRequest),
+    /// Lista as extensões instaladas.
+    ListExtensions {
+        /// Também recarrega o que elas fornecem (temas, linguagens, formatters).
+        reload: bool,
+    },
+    /// Copia uma extensão de uma pasta local para as extensões do usuário.
+    InstallExtension {
+        /// Pasta com `plugin.toml`.
+        folder: PathBuf,
+    },
     /// Solicita ao worker OS (`koda-filetree-worker`) ler apenas os filhos imediatos de `path`
     /// classificando ignorados via `IncrementalIgnore` e verificando ciclos `(dev, ino)`.
     FileTreeReadDir {

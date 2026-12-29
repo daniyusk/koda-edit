@@ -18,7 +18,7 @@ use compact_str::CompactString;
 use crossbeam_channel::{Receiver, Sender};
 use frizbee::{Config as FrizbeeConfig, Matcher};
 use ignore::WalkBuilder;
-use koda_core::{BUILTIN_COMMANDS, PickerItem, PickerKind};
+use koda_core::{BUILTIN_COMMANDS, PickerItem, PickerKind, PickerState};
 
 use crate::CoalescedWaker;
 use crate::workers::WorkerEvent;
@@ -118,6 +118,30 @@ fn normalize_frizbee_indices(folded: &str, raw_indices: &[u32]) -> Vec<u32> {
     chars_out
 }
 
+/// Comandos no idioma atual e o texto usado na busca, que aceita também o nome em inglês.
+fn command_catalog(extra: &[PickerItem]) -> (Vec<PickerItem>, Vec<String>) {
+    let mut items = PickerState::all_builtin_command_items();
+    let mut folded: Vec<String> = items
+        .iter()
+        .zip(BUILTIN_COMMANDS)
+        .map(|(item, spec)| {
+            let mut text = fold_pt_br(&item.label);
+            if item.label != spec.label {
+                text.push(' ');
+                text.push_str(&fold_pt_br(spec.label));
+            }
+            text
+        })
+        .collect();
+    for item in extra {
+        if !items.iter().any(|c| c.id == item.id) {
+            folded.push(fold_pt_br(&item.label));
+            items.push(item.clone());
+        }
+    }
+    (items, folded)
+}
+
 /// Loop principal da thread dedicada `koda-picker-worker`.
 pub fn run_picker_worker(
     rx: Receiver<PickerJob>,
@@ -129,21 +153,10 @@ pub fn run_picker_worker(
     let index = Arc::new(Mutex::new(WorkspaceIndex::default()));
     let cancel_walk = Arc::new(AtomicBool::new(false));
 
-    // Pré-normaliza o catálogo embutido da Command Palette uma única vez,
-    // acrescido dinamicamente por comandos declarativos de extensões.
-    let mut all_commands: Vec<PickerItem> = BUILTIN_COMMANDS
-        .iter()
-        .map(|c| PickerItem {
-            id: CompactString::const_new(c.id),
-            label: CompactString::const_new(c.label),
-            detail: (!c.shortcut.is_empty()).then(|| CompactString::const_new(c.shortcut)),
-            match_indices: Vec::new(),
-        })
-        .collect();
-    let mut cmd_folded: Vec<String> = all_commands
-        .iter()
-        .map(|c| fold_pt_br(c.label.as_str()))
-        .collect();
+    // Catálogo da Command Palette no idioma atual, mais comandos de extensões.
+    let mut extra_commands: Vec<PickerItem> = Vec::new();
+    let mut commands_lang = koda_core::i18n::lang();
+    let (mut all_commands, mut cmd_folded) = command_catalog(&extra_commands);
 
     let mut last_quick_open: Option<(u64, String, usize)> = None;
 
@@ -171,16 +184,8 @@ pub fn run_picker_worker(
                 }
             }
             PickerJob::SetExtraCommands(extra) => {
-                all_commands.truncate(BUILTIN_COMMANDS.len());
-                for item in extra {
-                    if !all_commands.iter().any(|c| c.id == item.id) {
-                        all_commands.push(item);
-                    }
-                }
-                cmd_folded = all_commands
-                    .iter()
-                    .map(|c| fold_pt_br(c.label.as_str()))
-                    .collect();
+                extra_commands = extra;
+                (all_commands, cmd_folded) = command_catalog(&extra_commands);
             }
             PickerJob::IndexUpdated => {
                 if let Some((generation, ref query, max_visible)) = last_quick_open
@@ -201,6 +206,11 @@ pub fn run_picker_worker(
                 match kind {
                     PickerKind::CommandPalette => {
                         last_quick_open = None;
+                        let lang = koda_core::i18n::lang();
+                        if lang != commands_lang {
+                            commands_lang = lang;
+                            (all_commands, cmd_folded) = command_catalog(&extra_commands);
+                        }
                         let items = filter_command_palette_items(
                             &all_commands,
                             &cmd_folded,
@@ -454,6 +464,9 @@ pub fn filter_command_palette_items(
             let orig_idx = *top_indices.get(m.index as usize)?;
             let mut item = commands.get(orig_idx)?.clone();
             item.match_indices = normalize_frizbee_indices(&cmd_folded[orig_idx], &m.indices);
+            // O texto buscado inclui o nome em inglês depois do rótulo visível.
+            let visible = item.label.chars().count() as u32;
+            item.match_indices.retain(|&i| i < visible);
             Some(item)
         })
         .collect()

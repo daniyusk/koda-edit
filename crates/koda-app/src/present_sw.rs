@@ -121,7 +121,8 @@ impl ActiveSurfaceBackend {
         scale_factor: f32,
     ) -> Result<Self, RenderError> {
         #[cfg(all(target_os = "windows", feature = "wgpu-vulkan"))]
-        let (is_amd, vulkan_enabled) = (crate::platform::display_gpu::primary_display_is_amd(), true);
+        let (is_amd, vulkan_enabled) =
+            (crate::platform::display_gpu::primary_display_is_amd(), true);
         #[cfg(not(all(target_os = "windows", feature = "wgpu-vulkan")))]
         let (is_amd, vulkan_enabled) = (false, false);
 

@@ -157,3 +157,35 @@ fn review_before_connect_reject_retry_then_stream_into_the_panel() {
             .is_some_and(|s| s.active)
     );
 }
+
+#[test]
+fn catalog_load_aborts_immediately_when_cancelled() {
+    let cancel = Arc::new(AtomicBool::new(true));
+    let start = Instant::now();
+    let err = catalog::load(PathBuf::new(), false, catalog::Update::Load, cancel)
+        .err()
+        .expect("cancelled catalog load must return Err");
+    assert!(err.contains("Cancelled"), "unexpected error: {err}");
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "cancelled catalog::load took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn panel_shutdown_cancels_loading_and_clears_core_immediately() {
+    let wake = CoalescedWaker::new(Arc::new(Wake));
+    let mut panel = Panel::new(wake);
+    panel.core = Some(Agent::spawn(|| {}));
+    panel.view.busy = true;
+    panel.view.busy_storage = true;
+    let storage_flag = Arc::clone(&panel.storage_cancel);
+    let cancel_flag = Arc::clone(&panel.cancel);
+    panel.shutdown();
+    assert!(storage_flag.load(Ordering::Acquire));
+    assert!(cancel_flag.load(Ordering::Acquire));
+    assert!(panel.core.is_none());
+    assert!(!panel.view.busy);
+    assert!(!panel.view.busy_storage);
+}

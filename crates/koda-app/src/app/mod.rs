@@ -675,7 +675,11 @@ impl KodaApp {
                 self.agents
                     .view
                     .sample_motion(Instant::now(), animate, interval);
-                koda_render::prepare_agents_view(&mut self.agents.view, frame, &mut host.text_system);
+                koda_render::prepare_agents_view(
+                    &mut self.agents.view,
+                    frame,
+                    &mut host.text_system,
+                );
                 let result = self.scene.render_agents(
                     &self.agents.view,
                     &mut self.agent_feedback,
@@ -896,11 +900,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
             WindowEvent::Focused(focused) => {
                 if focused {
-                    let is_sw = self.backend.as_ref().is_some_and(ActiveSurfaceBackend::is_software);
-                    let allow = self.session.host().base_config.animations_allowed(
-                        is_sw,
-                        crate::platform::animations_enabled(),
-                    );
+                    let is_sw = self
+                        .backend
+                        .as_ref()
+                        .is_some_and(ActiveSurfaceBackend::is_software);
+                    let allow = self
+                        .session
+                        .host()
+                        .base_config
+                        .animations_allowed(is_sw, crate::platform::animations_enabled());
                     self.welcome_motion.set_enabled(allow);
                 }
                 let host = self.session.host_mut();

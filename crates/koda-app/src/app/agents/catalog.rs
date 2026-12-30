@@ -60,17 +60,28 @@ pub(super) enum Update {
     Download(Download, u64),
 }
 
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err("Cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
 pub(super) fn load(
     root: PathBuf,
     trusted: bool,
     op: Update,
     cancel: Arc<AtomicBool>,
 ) -> Result<Catalog, String> {
+    check_cancelled(&cancel)?;
     let data = koda_runtime::default_koda_data_dir();
     let registry = Registry::load(&data.join("models.toml"))?;
+    check_cancelled(&cancel)?;
     let cache = data.join("models");
     let storage = Storage::new(cache.clone(), registry.max_disk_bytes);
     let hw = Hardware::detect();
+    check_cancelled(&cancel)?;
     let message = match op {
         Update::Load => String::new(),
         Update::Clear(limit) if limit == registry.max_disk_bytes => format!(
@@ -103,13 +114,16 @@ pub(super) fn load(
         }
         _ => return Err("The registry changed. Refresh before continuing.".into()),
     };
+    check_cancelled(&cancel)?;
     let inventory = storage.scan()?;
     let mut items = Vec::new();
     if trusted {
-        let tools = Toolbox::new(root).with_cancel(cancel);
+        check_cancelled(&cancel)?;
+        let tools = Toolbox::new(root).with_cancel(Arc::clone(&cancel));
         items = tools.entries("").unwrap_or_default();
         let mut i = 0;
         while i < items.len() && items.len() < 2048 && i < 128 {
+            check_cancelled(&cancel)?;
             let folder = &items[i];
             if let Some(dir) = folder.strip_suffix('/')
                 && dir.matches('/').count() < 4
@@ -124,6 +138,7 @@ pub(super) fn load(
     let mut reachable = Vec::new();
     let mut seen_urls = Vec::new();
     for m in &registry.models {
+        check_cancelled(&cancel)?;
         if m.local && !seen_urls.iter().any(|u| u == &m.base_url) {
             seen_urls.push(m.base_url.clone());
             if probe_loopback(&m.base_url) {

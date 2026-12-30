@@ -1,3 +1,7 @@
+use std::sync::atomic::AtomicBool;
+
+use sha2::{Digest, Sha256};
+
 use super::*;
 
 const FIRST: &[u8] = b"GGUF-synthetic-local-test-payload-one";

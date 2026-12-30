@@ -262,9 +262,11 @@ fn schemas_declare_every_property_required() {
 
 #[test]
 fn git_diff_command_includes_all_agents_md_hardening_flags() {
-    let (program, args) =
-        process::allowed_command(&call("run_command", json!({"program":"git","args":["diff","--stat"]})))
-            .expect("git diff --stat allowlisted");
+    let (program, args) = process::allowed_command(&call(
+        "run_command",
+        json!({"program":"git","args":["diff","--stat"]}),
+    ))
+    .expect("git diff --stat allowlisted");
     assert_eq!(program, "git");
     let joined = args.join(" ");
     for required in [

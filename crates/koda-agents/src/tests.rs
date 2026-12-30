@@ -59,6 +59,14 @@ fn read_body(socket: &mut TcpStream) -> Value {
     serde_json::from_slice(&buf).unwrap()
 }
 
+/// O modelo local só para de gerar quando a conexão é fechada de fato.
+fn hung_up(socket: &mut TcpStream) -> bool {
+    match socket.read(&mut [0; 1]) {
+        Ok(length) => length == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+    }
+}
+
 fn socket() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -180,6 +188,7 @@ fn stop_interrupts_a_pending_stream_without_waiting_for_the_socket() {
         let body = read_body(&mut socket);
         assert!(body.get("tools").is_none());
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"Live\"}}}}]}}\n\n").unwrap();
+        assert!(hung_up(&mut socket));
         rx.recv_timeout(Duration::from_secs(12)).unwrap();
     });
     let mut agent = Agent::spawn(|| {});
@@ -189,4 +198,59 @@ fn stop_interrupts_a_pending_stream_without_waiting_for_the_socket() {
     assert_eq!(next(&mut agent), AgentEvent::Done);
     tx.send(()).unwrap();
     handle.join().unwrap();
+}
+
+#[test]
+fn stop_before_the_first_byte_closes_the_request_and_frees_the_next_turn() {
+    let (listener, url) = socket();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        read_body(&mut socket);
+        tx.send(()).unwrap();
+        assert!(hung_up(&mut socket));
+        let (mut socket, _) = listener.accept().unwrap();
+        read_body(&mut socket);
+        write!(
+            socket,
+            "HTTP/1.1 503 Busy\r\nContent-Length: 6\r\n\r\nsecret"
+        )
+        .unwrap();
+    });
+    let mut agent = Agent::spawn(|| {});
+    agent.start(request(url.clone(), Mode::Ask)).unwrap();
+    rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    let start = Instant::now();
+    agent.stop();
+    assert_eq!(next(&mut agent), AgentEvent::Done);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    agent.start(request(url, Mode::Ask)).unwrap();
+    assert_eq!(
+        next(&mut agent),
+        AgentEvent::Error("Model request failed (HTTP 503).".into())
+    );
+    assert_eq!(next(&mut agent), AgentEvent::Done);
+    handle.join().unwrap();
+}
+
+#[test]
+fn endpoints_never_mix_local_models_and_cloud_credentials() {
+    for (url, local, key) in [
+        ("https://api.example.com/v1", true, None),
+        ("http://api.example.com/v1", false, None),
+        ("https://localhost/v1", false, Some("KODA_TEST_KEY")),
+        ("http://127.0.0.1:1/v1", true, Some("KODA_TEST_KEY")),
+        ("https://user@api.example.com/v1", false, None),
+        ("https://api.example.com/v1?k=v", false, None),
+    ] {
+        let mut agent = Agent::spawn(|| {});
+        let mut req = request(url.into(), Mode::Ask);
+        req.model.local = local;
+        req.model.key_env = key.map(Into::into);
+        agent.start(req).unwrap();
+        let AgentEvent::Error(error) = next(&mut agent) else {
+            panic!("{url} accepted");
+        };
+        assert!(error.starts_with("Use a loopback endpoint"), "{error}");
+    }
 }

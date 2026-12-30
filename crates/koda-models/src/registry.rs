@@ -4,6 +4,7 @@ use std::path::Path;
 
 use toml_spanner::{Arena, Item, Table};
 
+use crate::http::HttpUrl;
 use crate::{Download, Hardware};
 
 const DEFAULT_MODELS: &str = include_str!("../../../config/models.toml");
@@ -179,18 +180,11 @@ impl Model {
         let local = flag("local")?;
         let model = string("model")?;
         let base_url = string("base_url")?.trim_end_matches('/').to_owned();
-        let url = reqwest::Url::parse(&base_url).map_err(|_| "Invalid base_url")?;
-        let host = url.host_str().ok_or("No hostname")?;
-        let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
+        let url = HttpUrl::parse(&base_url).ok_or("Invalid base_url")?;
+        if url.has_query()
             || !url.path().ends_with("/v1")
-            || local != loopback
-            || !(url.scheme() == "https" || local && url.scheme() == "http")
-            || base_url.contains(['@', '\\'])
-            || base_url.chars().any(char::is_whitespace)
+            || local != url.is_loopback()
+            || !(url.is_https() || local)
         {
             return Err("Use a local loopback URL or an HTTPS API ending in /v1".into());
         }

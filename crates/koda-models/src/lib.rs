@@ -2,6 +2,7 @@
 //! O núcleo do editor não depende deste crate.
 
 mod hardware;
+pub mod http;
 mod registry;
 mod storage;
 

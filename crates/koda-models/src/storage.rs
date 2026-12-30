@@ -7,8 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use reqwest::Url;
 use sha2::{Digest, Sha256};
+
+use crate::http::{Connection, HttpUrl, Limits, Reply};
+
+const DOWNLOAD: Limits = Limits {
+    connect: Duration::from_secs(10),
+    idle: Duration::from_secs(60),
+    total: Duration::from_secs(1800),
+};
+const MAX_REDIRECTS: usize = 5;
 
 /// Metadados de um peso, sem manter o arquivo aberto.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,16 +68,31 @@ fn digest(s: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn allowed_host(url: &Url) -> bool {
-    url.scheme() == "https"
+fn allowed_host(url: &HttpUrl) -> bool {
+    let host = url.host().to_ascii_lowercase();
+    url.is_https()
         && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some_and(|host| {
-            host == "huggingface.co"
-                || host.ends_with(".huggingface.co")
-                || host.ends_with(".hf.co")
-        })
+        && (host == "huggingface.co"
+            || host.ends_with(".huggingface.co")
+            || host.ends_with(".hf.co"))
+}
+
+/// Cada salto passa pela mesma lista de hosts antes de abrir a conexão.
+fn fetch(start: &str) -> Result<Reply, String> {
+    let mut url = HttpUrl::parse(start).ok_or("Invalid GGUF URL")?;
+    for _ in 0..=MAX_REDIRECTS {
+        if !allowed_host(&url) {
+            break;
+        }
+        let reply = Connection::new(url.clone(), DOWNLOAD, true)
+            .and_then(|connection| connection.get())
+            .map_err(|_| "GGUF connection failed")?;
+        let Some(location) = reply.location() else {
+            return Ok(reply);
+        };
+        url = url.join(location).ok_or("Invalid GGUF redirect")?;
+    }
+    Err("GGUF redirect not allowed".into())
 }
 
 fn valid_name(s: &str) -> bool {
@@ -82,15 +105,14 @@ fn valid_name(s: &str) -> bool {
 
 impl Download {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        let url = Url::parse(&self.url).map_err(|_| "Invalid GGUF URL")?;
+        let url = HttpUrl::parse(&self.url).ok_or("Invalid GGUF URL")?;
         let parts: Vec<_> = url.path().split('/').collect();
         if !valid_name(&self.name)
             || !digest(&self.sha256)
             || self.bytes < 24
             || !allowed_host(&url)
-            || url.host_str() != Some("huggingface.co")
-            || url.query().is_some()
-            || url.fragment().is_some()
+            || url.host() != "huggingface.co"
+            || url.has_query()
             || parts.len() < 6
             || parts[3] != "resolve"
             || parts[1..].contains(&"")
@@ -377,7 +399,7 @@ impl Storage {
     }
 
     /// Fluxo HTTPS sem credenciais, com deduplicação por SHA-256. O cliente bloqueante
-    /// exige uma thread dedicada ou `spawn_blocking`, nunca o executor da interface.
+    /// exige uma thread dedicada, nunca a da interface.
     pub fn download(
         &self,
         spec: &Download,
@@ -409,29 +431,11 @@ impl Storage {
             );
         }
         cancelled(cancel)?;
-        let client = reqwest::blocking::Client::builder()
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(1800))
-            .redirect(reqwest::redirect::Policy::custom(|a| {
-                if allowed_host(a.url()) && a.previous().len() < 6 {
-                    a.follow()
-                } else {
-                    a.stop()
-                }
-            }))
-            .build()
-            .map_err(|_| "Cannot build download client")?;
-        let response = client
-            .get(&spec.url)
-            .send()
-            .map_err(|_| "GGUF connection failed")?;
-        if response.status() != reqwest::StatusCode::OK
-            || response.content_length().is_some_and(|n| n != spec.bytes)
-        {
+        let reply = fetch(&spec.url)?;
+        if reply.status() != 200 || reply.length().is_some_and(|n| n != spec.bytes) {
             return Err("GGUF response status or size mismatch".into());
         }
-        self.install(spec, response, cancel, progress)
+        self.install(spec, reply.into_reader(), cancel, progress)
     }
 
     fn install(

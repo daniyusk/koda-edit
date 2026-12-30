@@ -24,30 +24,21 @@ fn enabled(req: &Request, name: &str, mcp: bool) -> bool {
 }
 
 fn toolbox(root: PathBuf, out: &Output<'_>) -> Toolbox {
-    Toolbox::new(root).with_cancel(out.ticket.cancel.clone())
-}
-
-async fn blocking<T: Send + 'static>(
-    op: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    tokio::task::spawn_blocking(op)
-        .await
-        .map_err(|_| "Tool worker unavailable.")?
+    Toolbox::new(root).with_cancel(out.stop.flag())
 }
 
 impl AgentState {
-    pub(super) async fn run(
+    pub(super) fn run(
         &mut self,
         req: Request,
         provider: &impl ModelProvider,
         out: &Output<'_>,
     ) -> Result<(), String> {
         self.scope(&req);
-        if out.ticket.stopped() {
+        if out.stop.requested() {
             return Ok(());
         }
-        out.send(AgentEvent::Status("Preparing context".into()))
-            .await?;
+        out.send(AgentEvent::Status("Preparing context".into()))?;
         let mcp = std::env::var_os("KODA_MCP_SERVER")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute());
@@ -74,7 +65,7 @@ impl AgentState {
         }
         let mut remaining = MAX_CALLS;
         for step in 0..MAX_STEPS {
-            if out.ticket.stopped() {
+            if out.stop.requested() {
                 return Ok(());
             }
             if body.to_string().len() > budget {
@@ -87,14 +78,12 @@ impl AgentState {
             } else {
                 "Generating"
             };
-            out.send(AgentEvent::Status(status.into())).await?;
-            let response = tokio::select! {
-                biased;
-                _ = out.ticket.cancelled() => return Ok(()),
-                result = provider.complete(&req.model,&body, |s| out.send(AgentEvent::Delta(s))) => result?,
-            };
+            out.send(AgentEvent::Status(status.into()))?;
+            let response = provider.complete(&req.model, &body, out.stop, |text| {
+                out.send(AgentEvent::Delta(text))
+            })?;
             if response.calls.is_empty() {
-                if !out.ticket.stopped() {
+                if !out.stop.requested() {
                     self.remember(&req.prompt, &response.answer);
                 }
                 return Ok(());
@@ -118,16 +107,15 @@ impl AgentState {
                 .ok_or("Invalid message history.")?;
             messages.push(json!({"role":"assistant","content":response.answer,"tool_calls":calls}));
             for tool in response.calls {
-                if out.ticket.stopped() {
+                if out.stop.requested() {
                     return Ok(());
                 }
-                let result = self.perform(&req, tool.call, mcp.as_ref(), out).await?;
-                if out.ticket.stopped() {
+                let result = self.perform(&req, tool.call, mcp.as_ref(), out)?;
+                if out.stop.requested() {
                     return Ok(());
                 }
                 let Some(result) = result else {
-                    out.send(AgentEvent::Status("Request rejected".into()))
-                        .await?;
+                    out.send(AgentEvent::Status("Request rejected".into()))?;
                     return Ok(());
                 };
                 messages.push(json!({"role":"tool","tool_call_id":tool.id,"content":prefix(&result,12 * 1024)}));
@@ -136,7 +124,7 @@ impl AgentState {
         Err("Agent step budget reached.".into())
     }
 
-    async fn perform(
+    fn perform(
         &mut self,
         req: &Request,
         call: ToolCall,
@@ -154,17 +142,17 @@ impl AgentState {
         if !req.model.local {
             question.push_str(" · Send the result to the cloud model?");
         }
-        if !out.approve(AgentEvent::Approval(question)).await? {
+        if !out.approve(AgentEvent::Approval(question))? {
             return Ok(None);
         }
-        out.send(AgentEvent::Tool(description)).await?;
-        if out.ticket.stopped() {
+        out.send(AgentEvent::Tool(description))?;
+        if out.stop.requested() {
             return Ok(None);
         }
         let mut tools = toolbox(req.root.clone(), out);
         if call.name == "edit_file" {
-            let proposal = blocking(move || tools.propose(&call)).await?;
-            if out.ticket.stopped() {
+            let proposal = tools.propose(&call)?;
+            if out.stop.requested() {
                 return Ok(None);
             }
             let path = proposal.path().to_owned();
@@ -172,29 +160,24 @@ impl AgentState {
                 path: path.clone(),
                 diff: proposal.diff().to_owned(),
             };
-            if !out.approve(review).await? {
+            if !out.approve(review)? {
                 return Ok(None);
             }
             let mut edits = toolbox(req.root.clone(), out);
-            self.undo = Some(
-                blocking(move || {
-                    edits.apply(&proposal)?;
-                    Ok(proposal)
-                })
-                .await?,
-            );
-            out.send(AgentEvent::Applied(path)).await?;
+            edits.apply(&proposal)?;
+            self.undo = Some(proposal);
+            out.send(AgentEvent::Applied(path))?;
             Ok(Some("Edit applied.".into()))
         } else {
             if call.name == "mcp" {
                 tools = tools.with_mcp(mcp.ok_or("MCP server unavailable.")?.clone(), Vec::new());
             }
-            blocking(move || tools.execute(&call)).await.map(Some)
+            tools.execute(&call).map(Some)
         }
     }
 
-    pub(super) async fn revert(&mut self, out: &Output<'_>) -> Result<(), String> {
-        if out.ticket.stopped() {
+    pub(super) fn revert(&mut self, out: &Output<'_>) -> Result<(), String> {
+        if out.stop.requested() {
             return Ok(());
         }
         let root = self
@@ -203,8 +186,8 @@ impl AgentState {
         let mut tools = toolbox(root, out);
         let proposal: Proposal = self.undo.as_ref().ok_or("No edit to revert.")?.clone();
         let path = proposal.path().to_owned();
-        blocking(move || tools.revert(&proposal)).await?;
+        tools.revert(&proposal)?;
         self.undo = None;
-        out.send(AgentEvent::Reverted(path)).await
+        out.send(AgentEvent::Reverted(path))
     }
 }

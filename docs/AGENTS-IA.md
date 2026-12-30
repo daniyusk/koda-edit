@@ -33,7 +33,7 @@ Esta é a primeira versão funcional da aba. Clique no ícone do Koda na barra l
 | --- | --- |
 | [koda-models](../crates/koda-models/src/lib.rs) | Registro, roteamento, detecção de hardware e armazenamento, independentes da janela |
 | [koda-agent-tools](../crates/koda-agent-tools/src/lib.rs) | `ToolCall`, esquemas, validação de argumentos, arquivos, processos e MCP |
-| [koda-agents](../crates/koda-agents/src/lib.rs) | `Request`, `Mode`, `AgentEvent` e a porta para a thread Tokio. Depende de models e tools |
+| [koda-agents](../crates/koda-agents/src/lib.rs) | `Request`, `Mode`, `AgentEvent` e a porta para a thread do agente. Depende de models e tools |
 | [koda-agent-ui](../crates/koda-agent-ui/src/lib.rs) | `View`, `Action`, texto, seleção, áreas clicáveis e quebra de linhas, sem executor ou GPU |
 | [koda-render](../crates/koda-render/src/agent_scene.rs) | Composição das abas, [conversa](../crates/koda-render/src/agent_scene/conversation.rs) e [Models](../crates/koda-render/src/agent_scene/models.rs) sobre o backend do editor |
 | [koda-app](../crates/koda-app/src/app/agents.rs) | `Panel` liga winit, confiança da sessão, tarefas e apresentação |
@@ -81,8 +81,8 @@ tools = true
 ## 3. Fluxo entre backend e frontend
 
 1. [Entrada](../crates/koda-app/src/app/agents/input.rs) traduz eventos de janela em ações. [Catálogo](../crates/koda-app/src/app/agents/catalog.rs) lê a configuração, hardware, inventário e sugestões em segundo plano. A abertura do editor não carrega pesos.
-2. [Turno](../crates/koda-app/src/app/agents/turn.rs) captura o contexto autorizado e monta o pedido fora da thread gráfica. A primeira submissão efetiva cria [Agent](../crates/koda-agents/src/actor.rs) em uma thread própria. O runtime Tokio usa uma thread de execução e até três de trabalho bloqueante.
-3. Dois [canais mpsc limitados](https://docs.rs/tokio/latest/tokio/sync/mpsc/index.html) aceitam dois trabalhos e 64 eventos. Produtores podem esperar por espaço. A UI usa `try_recv`, processa até 32 eventos por ciclo com alvo de 1,4 ms e solicita novo despertar se necessário. Cada decisão pendente tem um `oneshot` próprio.
+2. [Turno](../crates/koda-app/src/app/agents/turn.rs) captura o contexto autorizado e monta o pedido fora da thread gráfica. A primeira submissão efetiva cria [Agent](../crates/koda-agents/src/actor.rs) em uma thread própria. Não há runtime assíncrono: essa thread executa as ferramentas, e cada pedido ao modelo usa uma [thread de rede](../crates/koda-agents/src/provider.rs) que termina com a resposta. Parar fecha o socket, portanto o servidor local também deixa de gerar.
+3. Dois [canais limitados](https://docs.rs/crossbeam-channel/latest/crossbeam_channel/) aceitam dois trabalhos e 64 eventos. Produtores podem esperar por espaço. A UI usa `try_recv`, processa até 32 eventos por ciclo com alvo de 1,4 ms e solicita novo despertar se necessário. Cada decisão pendente tem um canal de uso único. O transporte é o [ureq](https://docs.rs/ureq), com TLS do sistema: Schannel no Windows e rustls com as CAs do sistema no Linux e no macOS, onde certificados instalados só nas Chaves não são lidos. `SSL_CERT_FILE` indica outro conjunto.
 4. [Orquestração](../crates/koda-agents/src/orchestration.rs) reúne contexto, pede plano ou resposta, valida e executa ferramentas autorizadas, observa resultados e emite texto ou diff. Os limites são seis rodadas e oito chamadas por turno. O cliente agrega texto SSE em lotes de cerca de 24 ms ou 2 KiB. `Stop` sinaliza o cancelamento da requisição e das ferramentas. Ele não desfaz efeitos de uma operação já concluída.
 5. [AgentState](../crates/koda-agents/src/history.rs) conserva até seis turnos recentes em `Arc<str>` e um resumo extrativo de até 1.536 bytes. Trocar de workspace, confiança, endpoint ou modelo separa o histórico enviado. O uso de tokens e a velocidade exibidos são aproximações por caracteres. O limite real depende do tokenizer do modelo.
 

@@ -8,12 +8,14 @@ mod actor;
 mod history;
 mod orchestration;
 mod provider;
+mod stop;
 mod stream;
 
 pub use actor::Agent;
 pub use history::AgentState;
 pub use koda_agent_tools::ToolCall;
 pub use provider::{Completion, ModelProvider, OpenAiCompatible, RequestedTool};
+pub use stop::Stop;
 
 use std::path::PathBuf;
 

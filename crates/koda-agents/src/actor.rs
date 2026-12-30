@@ -1,32 +1,14 @@
 //! A fila de saída é limitada. Só o produtor pode esperar por espaço.
-//! Cada permissão possui seu próprio oneshot, sem "sim" reaproveitável.
+//! Cada permissão possui seu próprio canal de uso único, sem "sim" reaproveitável.
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::{Notify, mpsc, oneshot};
+use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
 
+use crate::stop::{Stop, Stopper, stop_pair};
 use crate::{AgentEvent, AgentState, OpenAiCompatible, Request};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
-
-#[derive(Default)]
-pub(super) struct Ticket {
-    pub cancel: Arc<AtomicBool>,
-    signal: Notify,
-}
-
-impl Ticket {
-    pub fn stopped(&self) -> bool {
-        self.cancel.load(Ordering::Acquire)
-    }
-
-    pub async fn cancelled(&self) {
-        if !self.stopped() {
-            self.signal.notified().await;
-        }
-    }
-}
 
 enum Action {
     Start(Box<Request>),
@@ -35,7 +17,7 @@ enum Action {
 
 struct Job {
     action: Action,
-    ticket: Arc<Ticket>,
+    stop: Stop,
     id: u64,
     epoch: u64,
 }
@@ -43,45 +25,39 @@ struct Job {
 struct Envelope {
     id: u64,
     event: AgentEvent,
-    reply: Option<oneshot::Sender<bool>>,
+    reply: Option<Sender<bool>>,
 }
 
 pub(super) struct Output<'a> {
     id: u64,
-    pub ticket: &'a Ticket,
-    events: &'a mpsc::Sender<Envelope>,
+    pub stop: &'a Stop,
+    events: &'a Sender<Envelope>,
     wake: &'a Wake,
 }
 
 impl Output<'_> {
-    async fn publish(
-        &self,
-        event: AgentEvent,
-        reply: Option<oneshot::Sender<bool>>,
-    ) -> Result<(), String> {
+    fn publish(&self, event: AgentEvent, reply: Option<Sender<bool>>) -> Result<(), String> {
         self.events
             .send(Envelope {
                 id: self.id,
                 event,
                 reply,
             })
-            .await
             .map_err(|_| "Agent view closed.")?;
         (self.wake)();
         Ok(())
     }
 
-    pub async fn send(&self, event: AgentEvent) -> Result<(), String> {
-        self.publish(event, None).await
+    pub fn send(&self, event: AgentEvent) -> Result<(), String> {
+        self.publish(event, None)
     }
 
-    pub async fn approve(&self, event: AgentEvent) -> Result<bool, String> {
-        let (tx, rx) = oneshot::channel();
-        self.publish(event, Some(tx)).await?;
-        tokio::select! {
-            biased;
-            _ = self.ticket.cancelled() => Ok(false),
-            result = rx => Ok(result.unwrap_or(false) && !self.ticket.stopped()),
+    pub fn approve(&self, event: AgentEvent) -> Result<bool, String> {
+        let (tx, rx) = bounded(1);
+        self.publish(event, Some(tx))?;
+        select_biased! {
+            recv(self.stop.signal()) -> _ => Ok(false),
+            recv(rx) -> answer => Ok(answer.unwrap_or(false) && !self.stop.requested()),
         }
     }
 }
@@ -89,10 +65,10 @@ impl Output<'_> {
 /// Porta da UI. Cada instância atende uma conversa e permite um único turno ativo.
 /// O host deve chamar reset ao perder a confiança ou trocar o workspace.
 pub struct Agent {
-    tx: mpsc::Sender<Option<Job>>,
-    events: mpsc::Receiver<Envelope>,
-    active: RefCell<Option<Arc<Ticket>>>,
-    reply: RefCell<Option<oneshot::Sender<bool>>>,
+    tx: Sender<Option<Job>>,
+    events: Receiver<Envelope>,
+    active: RefCell<Option<Stopper>>,
+    reply: RefCell<Option<Sender<bool>>>,
     last: Cell<Option<u64>>,
     epoch: Cell<u64>,
 }
@@ -108,21 +84,12 @@ impl std::fmt::Debug for Agent {
 impl Agent {
     /// Cria uma thread dedicada. O callback apenas acorda o loop de eventos.
     pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> Self {
-        let (tx, rx) = mpsc::channel(2);
-        let (events_tx, events) = mpsc::channel(64);
+        let (tx, rx) = bounded(2);
+        let (events_tx, events) = bounded(64);
         // Em caso de falha de criação, o receiver fecha e start devolve um erro.
         let _ = std::thread::Builder::new()
             .name("koda-agents".into())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .max_blocking_threads(3)
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(serve(rx, events_tx, Arc::new(wake)));
-            });
+            .spawn(move || serve(&rx, &events_tx, &(Arc::new(wake) as Wake)));
         Self {
             tx,
             events,
@@ -137,16 +104,16 @@ impl Agent {
         if self.active.borrow().is_some() {
             return Err("Wait for the previous turn to finish.".into());
         }
-        let ticket = Arc::new(Ticket::default());
+        let (stopper, stop) = stop_pair();
         self.tx
             .try_send(Some(Job {
                 action,
-                ticket: ticket.clone(),
+                stop,
                 id,
                 epoch: self.epoch.get(),
             }))
             .map_err(|_| "Agent worker unavailable.")?;
-        self.active.replace(Some(ticket));
+        self.active.replace(Some(stopper));
         self.last.set(Some(id));
         Ok(())
     }
@@ -175,9 +142,8 @@ impl Agent {
 
     /// Interrompe a geração e revoga imediatamente a autorização pendente.
     pub fn stop(&self) {
-        if let Some(ticket) = self.active.borrow().as_ref() {
-            ticket.cancel.store(true, Ordering::Release);
-            ticket.signal.notify_one();
+        if let Some(stopper) = self.active.borrow_mut().as_mut() {
+            stopper.stop();
         }
         self.reply.take();
     }
@@ -197,7 +163,7 @@ impl Agent {
             if event == AgentEvent::Done {
                 self.active.take();
                 self.reply.take();
-            } else if self.active.borrow().as_ref().is_some_and(|t| t.stopped())
+            } else if self.active.borrow().as_ref().is_some_and(Stopper::stopped)
                 && (self.last.get().is_none()
                     || !matches!(event, AgentEvent::Applied(_) | AgentEvent::Reverted(_)))
             {
@@ -218,15 +184,10 @@ impl Drop for Agent {
     }
 }
 
-async fn serve(
-    mut commands: mpsc::Receiver<Option<Job>>,
-    events: mpsc::Sender<Envelope>,
-    wake: Wake,
-) {
+fn serve(commands: &Receiver<Option<Job>>, events: &Sender<Envelope>, wake: &Wake) {
     let mut state = AgentState::default();
     let mut epoch = 0;
-    let provider = OpenAiCompatible::new();
-    while let Some(job) = commands.recv().await {
+    while let Ok(job) = commands.recv() {
         let Some(job) = job else {
             state = AgentState::default();
             continue;
@@ -237,23 +198,20 @@ async fn serve(
         }
         let out = Output {
             id: job.id,
-            ticket: &job.ticket,
-            events: &events,
-            wake: &wake,
+            stop: &job.stop,
+            events,
+            wake,
         };
         let result = match job.action {
-            Action::Start(req) => match &provider {
-                Ok(client) => state.run(*req, client, &out).await,
-                Err(e) => Err(e.clone()),
-            },
-            Action::Revert => state.revert(&out).await,
+            Action::Start(req) => state.run(*req, &OpenAiCompatible, &out),
+            Action::Revert => state.revert(&out),
         };
         if let Err(err) = result
-            && !job.ticket.stopped()
+            && !job.stop.requested()
         {
-            let _ = out.send(AgentEvent::Error(err)).await;
+            let _ = out.send(AgentEvent::Error(err));
         }
-        if out.send(AgentEvent::Done).await.is_err() {
+        if out.send(AgentEvent::Done).is_err() {
             break;
         }
     }

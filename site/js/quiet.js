@@ -39,7 +39,7 @@
     probe.scale(3 / cw, 3 / ch);
     probe.font = `${style.fontWeight} ${size}px Anybody`;
     probe.letterSpacing = style.letterSpacing;
-    const rise = probe.measureText('K').fontBoundingBoxAscent;
+    const rise = probe.measureText('K').fontBoundingBoxAscent || size * .8;
     for (const span of heading.querySelectorAll('span')) probe.fillText(span.textContent, span.offsetLeft, heading.offsetTop + span.offsetTop - top + rise);
     const { data } = probe.getImageData(0, 0, cols * 3, rows * 3);
     const dpr = Math.min(2, devicePixelRatio || 1);

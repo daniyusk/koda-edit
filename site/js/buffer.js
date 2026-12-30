@@ -17,7 +17,7 @@
       '}',
     ].join('\n')],
     ['Cargo.toml', ['[package]', 'name = "demo-app"', 'version = "0.1.0"', 'edition = "2024"', '', '[dependencies]'].join('\n')],
-    ['README.md', Koda.lang === 'pt' ? ['# demo-app', '', 'Projeto de exemplo desta página.', 'Mude o que quiser: nada sai do seu navegador.'] : ['# demo-app', '', 'Sample project for this page.', 'Change anything: nothing leaves your browser.'].join('\n')],
+    ['README.md', Koda.L('# demo-app\n\nProjeto de exemplo desta página.\nMude o que quiser: nada sai do seu navegador.', '# demo-app\n\nSample project for this page.\nChange anything: nothing leaves your browser.')],
   ];
 
   function create(name, text) {

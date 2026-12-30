@@ -2,7 +2,7 @@
 (() => {
   const { $, $$, el, icon, seen, run, clamp, still, L, t, buffer: B } = Koda;
   const root = $('#koda');
-  const docs = new Map(B.FILES.map(([name, text]) => [name, B.create(name, text)]));
+  const docs = new Map(B.FILES.map(([name, text]) => [name, B.create(name, t(text))]));
   const short = name => name.split('/').at(-1);
   let tabs = ['src/config.rs', 'src/main.rs'];
   let active = tabs[0];
@@ -61,6 +61,17 @@
     drawTabs();
     editor.open(docs.get(name));
   }
+  Koda.onLang(() => {
+    // Só traduzir o arquivo de exemplo enquanto não houver histórico de edição.
+    for (const [name, source] of B.FILES) {
+      const doc = docs.get(name);
+      if (doc.base === t(source) || doc.past.length || doc.next.length) continue;
+      doc.text = doc.saved = doc.base = t(source);
+      doc.cursors = [{ a: 0, h: 0 }];
+    }
+    drawTabs();
+    editor.draw();
+  });
   function close(name) {
     const at = tabs.indexOf(name);
     tabs = tabs.filter(tab => tab !== name);
@@ -235,7 +246,7 @@
     wide: () => innerWidth > 900,
     onTouch: call => touched.add(call),
     inset: () => parseFloat(getComputedStyle(hostNode).getPropertyValue('--gutter')) || 58,
-    change() { const lines = docs.get('src/config.rs').text.split('\n'); const at = bug(); return { lines, at, next: repair(lines[at]) }; },
+    change() { const lines = docs.get('src/config.rs').text.split('\n'); const at = bug(); return at < 0 ? null : { lines, at, next: repair(lines[at]) }; },
     look(on = true) {
       if (on === false) return void editor.mark(-1);
       if (active !== 'src/config.rs') open('src/config.rs');
@@ -243,13 +254,15 @@
       editor.mark(line);
       return editor.row(line);
     },
-    fix() {
-      const { lines, at, next } = Koda.work.change();
-      if (at < 0) return;
+    fix(proposal) {
+      const current = Koda.work.change();
+      if (!current || current.at !== proposal.at || current.lines[current.at] !== proposal.lines[proposal.at]) return false;
+      const { lines, at, next } = current;
       agentEdit = { was: lines[at], now: next };
       swap(docs.get('src/config.rs'), at, next);
       open('src/config.rs');
       editor.flash(at);
+      return true;
     },
     canUndo: () => Boolean(agentEdit) && docs.get('src/config.rs').text.split('\n').includes(agentEdit.now),
     unfix() {

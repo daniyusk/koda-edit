@@ -36,6 +36,7 @@
 @media (max-width:759px){
   .tune-say{font-size:clamp(20px,6.7vw,44px);padding-top:84px}.say-line{display:grid;gap:.12em}
   .mini-tree{min-width:0;padding:16px 6px;font-size:14px}.mini-tree>*{padding:5px 8px}.mini-tree .deep{margin-left:8px}.mini-tree em{display:none}
+  .mini-toml{right:6px;bottom:8px;white-space:nowrap;font-size:11px;padding:6px}
   .mini-tabs>div{gap:7px;padding:0 10px}.mini-tabs b{display:none}.w-fixed .mini-tabs>div{width:112px}
 }
 @media (prefers-reduced-motion:reduce){

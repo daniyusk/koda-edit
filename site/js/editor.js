@@ -141,10 +141,12 @@
       return B.offset(doc, Math.floor(((event.clientY - rect.top) / scale - PAD) / LINE), Math.round(((event.clientX - rect.left) / scale - gutter) / cw));
     };
     let anchor = null;
+    let touchPending = false;
     page.addEventListener('pointerdown', event => {
       if (event.button) return;
       on.touch?.();
-      if (event.pointerType === 'touch') return;
+      touchPending = event.pointerType === 'touch';
+      if (touchPending) return;
       event.preventDefault();
       input.focus({ preventScroll: true });
       const at = spot(event);
@@ -158,7 +160,9 @@
     page.addEventListener('pointermove', event => { if (anchor === null) return; doc.cursors = [{ a: anchor, h: spot(event) }]; draw(); });
     for (const name of ['pointerup', 'pointercancel']) page.addEventListener(name, () => { anchor = null; });
     page.addEventListener('click', event => {
-      if (event.pointerType !== 'touch') return;
+      // Alguns navegadores enviam MouseEvent no clique após um toque.
+      if (!touchPending) return;
+      touchPending = false;
       const at = spot(event);
       doc.cursors = [{ a: at, h: at }];
       input.focus({ preventScroll: true });

@@ -15,10 +15,12 @@ pub(super) struct Draft {
 }
 
 impl Paint<'_> {
-    /// Wrap the draft and return the height it asks for.
+    /// Wrap the draft reusing `SceneBuilder::agent_draft_rows` (0 allocs in steady state)
+    /// and return the height it asks for.
     pub(super) fn measure_draft(&mut self, v: &View, w: f32, max: f32) -> (Draft, f32) {
         let limit = (w - PAD * 2.) * self.s;
-        let mut rows = Vec::with_capacity(4);
+        let mut rows = core::mem::take(&mut self.scene.agent_draft_rows);
+        rows.clear();
         let mut start = 0;
         for line in v.draft.split('\n') {
             self.wrap_draft_line(line, start, limit, &mut rows);
@@ -32,6 +34,11 @@ impl Paint<'_> {
             .max(COMPOSER_MIN)
             .max(content + chrome);
         (Draft { rows, chips }, wanted.min(max))
+    }
+
+    /// Return the scratch `rows` vector back to `SceneBuilder` for next-frame reuse.
+    pub(super) fn recycle_draft(&mut self, draft: Draft) {
+        self.scene.agent_draft_rows = draft.rows;
     }
 
     fn wrap_draft_line(

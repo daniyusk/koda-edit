@@ -84,6 +84,15 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    /// Libera apenas arrastes transitórios em `CloseRequested`; o teardown efetivo
+    /// acontece em [`Self::shutdown`] quando a saída for confirmada (evitando abortar
+    /// turnos se o usuário cancelar o fechamento de abas sujas).
+    pub(super) fn handle_close_requested(&mut self) -> bool {
+        self.view.active_drag = None;
+        self.view.selecting = false;
+        false
+    }
+
     /// Cancela imediatamente consultas de catálogo, threads pendentes e conexões ativas
     /// antes do encerramento do loop de eventos desktop.
     pub(super) fn shutdown(&mut self) {

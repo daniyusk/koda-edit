@@ -189,3 +189,13 @@ fn panel_shutdown_cancels_loading_and_clears_core_immediately() {
     assert!(!panel.view.busy);
     assert!(!panel.view.busy_storage);
 }
+
+#[test]
+fn close_requested_preserves_open_agents_panel_until_exit_confirmed() {
+    let mut p = panel();
+    p.view.open = true;
+    p.view.busy = true;
+    assert!(!p.handle_close_requested());
+    assert!(p.view.open);
+    assert!(p.view.busy);
+}

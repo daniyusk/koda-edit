@@ -167,10 +167,7 @@ impl KodaApp {
         let mut keyboard = false;
         match event {
             WindowEvent::CloseRequested => {
-                self.agents.view.open = false;
-                self.agents.view.active_drag = None;
-                self.agents.stop();
-                return false;
+                return self.agents.handle_close_requested();
             }
             WindowEvent::Focused(false) => {
                 let v = &mut self.agents.view;

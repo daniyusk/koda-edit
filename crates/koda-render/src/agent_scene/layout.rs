@@ -96,6 +96,7 @@ impl Paint<'_> {
             );
         }
         self.composer(v, &draft, comp);
+        self.recycle_draft(draft);
         self.handles(v, shown, comp);
 
         self.occlude = false;
@@ -235,8 +236,14 @@ impl Paint<'_> {
     fn greeting(&mut self, v: &View, comp: [f32; 4], room: bool) {
         let [x, y, w, h] = comp;
         if room {
-            let title = tr("What should we work on in {}?").replace("{}", workspace_name(self.bar));
+            let mut title = core::mem::take(&mut self.scene.scratch_left);
+            format_greeting_into(
+                tr("What should we work on in {}?"),
+                workspace_name(self.bar),
+                &mut title,
+            );
             self.heading(self.rect(x + 2., y - 54., w - 4., 34.), &title, 1.7);
+            self.scene.scratch_left = title;
         }
         // The same place shows why a message could not be sent.
         let text = if v.notice.is_empty() || v.manager {
@@ -352,5 +359,33 @@ impl Paint<'_> {
             }
         }
         40.
+    }
+}
+
+/// Formata `template` substituindo `{}` por `workspace` dentro do buffer reutilizável `out`.
+fn format_greeting_into(template: &str, workspace: &str, out: &mut String) {
+    out.clear();
+    if let Some((prefix, suffix)) = template.split_once("{}") {
+        out.push_str(prefix);
+        out.push_str(workspace);
+        out.push_str(suffix);
+    } else {
+        out.push_str(template);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_greeting_into;
+
+    #[test]
+    fn format_greeting_into_reuses_buffer_without_heap_realloc() {
+        let mut buf = String::with_capacity(128);
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+        format_greeting_into("What should we work on in {}?", "koda-edit", &mut buf);
+        assert_eq!(buf, "What should we work on in koda-edit?");
+        assert_eq!(buf.as_ptr(), ptr);
+        assert_eq!(buf.capacity(), cap);
     }
 }

@@ -77,9 +77,12 @@ fn allowed_host(url: &HttpUrl) -> bool {
 }
 
 /// Cada salto passa pela mesma lista de hosts antes de abrir a conexão.
-fn fetch(start: &str) -> Result<Reply, String> {
+fn fetch(start: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<Reply, String> {
     let mut url = HttpUrl::parse(start).ok_or("Invalid GGUF URL")?;
     for _ in 0..=MAX_REDIRECTS {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
         if !allowed_host(&url) {
             break;
         }

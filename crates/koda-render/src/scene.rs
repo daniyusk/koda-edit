@@ -52,6 +52,8 @@ pub struct SceneBuilder {
     pub(crate) welcome_motion: Option<(f32, [f32; 8])>,
     #[cfg(feature = "agents")]
     pub(crate) agent_heights_scratch: Vec<f32>,
+    #[cfg(feature = "agents")]
+    pub(crate) agent_draft_rows: Vec<core::ops::Range<usize>>,
 }
 
 impl Default for SceneBuilder {
@@ -76,6 +78,8 @@ impl SceneBuilder {
             welcome_motion: None,
             #[cfg(feature = "agents")]
             agent_heights_scratch: Vec::with_capacity(64),
+            #[cfg(feature = "agents")]
+            agent_draft_rows: Vec::with_capacity(16),
         }
     }
 

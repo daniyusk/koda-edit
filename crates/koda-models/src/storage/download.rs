@@ -9,6 +9,35 @@ use sha2::{Digest, Sha256};
 
 use super::{CachedModel, Download, Storage, err, fetch, regular};
 
+/// Tabela fixa de backoff (ms) em conflitos transitórios de rename Win32 (`os error 5/32`, ADR-013).
+pub(super) const WIN_RENAME_RETRY_BACKOFF_MS: [u64; 4] = [10, 20, 30, 40];
+
+/// Classifica erros Win32 transitórios (`ERROR_ACCESS_DENIED = 5`, `ERROR_SHARING_VIOLATION = 32`).
+pub(super) const fn is_retryable_win_rename_code(code: Option<i32>) -> bool {
+    matches!(code, Some(5 | 32))
+}
+
+fn rename_with_windows_backoff(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = match fs::rename(from, to) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    #[cfg(windows)]
+    {
+        for delay_ms in WIN_RENAME_RETRY_BACKOFF_MS {
+            if !is_retryable_win_rename_code(last_err.raw_os_error()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = err,
+            }
+        }
+    }
+    Err(last_err)
+}
+
 impl Storage {
     /// Fluxo HTTPS sem credenciais, com deduplicação por SHA-256. O cliente bloqueante
     /// exige uma thread dedicada, nunca a da interface.
@@ -43,7 +72,7 @@ impl Storage {
             );
         }
         cancelled(cancel)?;
-        let reply = fetch(&spec.url)?;
+        let reply = fetch(&spec.url, cancel)?;
         if reply.status() != 200 || reply.length().is_some_and(|n| n != spec.bytes) {
             return Err("GGUF response status or size mismatch".into());
         }
@@ -66,14 +95,14 @@ impl Storage {
         let mut output = File::create_new(&part).map_err(err)?;
         let result = (|| {
             copy_checked(stream, &mut output, spec, cancel, &mut progress)?;
-            output.sync_all().map_err(err)?;
+            output.sync_data().map_err(err)?;
             drop(output);
             cancelled(cancel)?;
             if !regular(&receipt) {
                 let mut f = File::create_new(&receipt).map_err(err)?;
                 let data = serde_json::json!({"owner":"koda-gguf-v1","sha256":spec.sha256,"bytes":spec.bytes,"name":spec.name});
                 f.write_all(data.to_string().as_bytes()).map_err(err)?;
-                f.sync_all().map_err(err)?;
+                f.sync_data().map_err(err)?;
             } else {
                 let mut f = File::options()
                     .read(true)
@@ -91,7 +120,7 @@ impl Storage {
                 }
                 f.set_modified(SystemTime::now()).map_err(err)?;
             }
-            fs::rename(&part, &path).map_err(err)?;
+            rename_with_windows_backoff(&part, &path).map_err(err)?;
             Ok(CachedModel {
                 name: spec.name.clone(),
                 path,

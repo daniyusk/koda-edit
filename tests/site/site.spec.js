@@ -223,3 +223,30 @@ test('pinned title clears both the fixed header and the editor', async ({ page }
     expect(copy.x + copy.width < editor.x || copy.y + copy.height < editor.y).toBe(true);
   }
 });
+
+test('the wide sidebar, equal tabs, code and settings fit in the pinned preview', async ({ page }) => {
+  await visit(page);
+  for (const [width, height] of [[1680, 760], [1280, 720], [768, 1024], [844, 390], [390, 844], [320, 568]]) {
+    await page.setViewportSize({ width, height });
+    await scrollScene(page, '#jeito', .8);
+    await expect(page.locator('.mini')).toHaveClass(/h-bottom w-fixed bare/);
+    await expect(page.locator('.mini-tree strong')).toHaveText('Explorer');
+    await expect(page.locator('.mini-toml')).toHaveText('language = "en"');
+    await expect(page.locator('.mini')).toBeInViewport({ ratio: .999 });
+    const code = page.locator('.mini-code:visible');
+    if (width >= 1280) await expect(code.locator('.ln')).toHaveCount(15);
+    await expect(code.locator('.ln:visible').last()).toHaveText('}');
+    await expect.poll(() => page.locator('.mini').evaluate(mini => {
+      const footer = mini.querySelector('.mini-status').getBoundingClientRect();
+      const rows = mini.querySelectorAll('.mini-code .ln, .mini-tabs > div, .mini-tree > *');
+      return [...rows].filter(row => row.offsetWidth && (
+        row.scrollWidth > row.clientWidth + 1 ||
+        row.getBoundingClientRect().bottom > footer.top + 1
+      )).map(row => row.textContent);
+    }), { message: 'Clipped preview content at ' + width }).toEqual([]);
+    const copy = await page.locator('.tune-say').boundingBox();
+    const menu = await page.locator('.nav').boundingBox();
+    expect(copy.y + await page.locator('.tune-say').evaluate(node => parseFloat(getComputedStyle(node).paddingTop)))
+      .toBeGreaterThan(menu.y + menu.height);
+  }
+});

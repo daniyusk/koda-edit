@@ -2,7 +2,7 @@
 (() => {
   const { $, $$, el, icon, paint: color, FILE, still, clamp, range, easeOut, easeInOut, scene, fade, L, t } = Koda;
   const pin = $('.tune-pin');
-  const small = () => innerWidth < 760;
+  const small = () => mini.clientWidth < 660;
   const home = () => (Koda.lang === 'pt' ? 'pt-BR' : 'en');
   const set = { language: home(), side: 'slim', width: 'fit', highlight: 'top', icons: true };
   const WORDS = {
@@ -41,9 +41,22 @@
   const tree = el('div', { class: 'mini-tree' });
   const side = el('div', { class: 'mini-side' }, tree);
   const grip = el('div', { class: 'grip', role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': L('Largura da barra lateral', 'Sidebar width'), 'aria-valuemin': 0, 'aria-valuemax': 460 });
-  const code = el('div', { class: 'mini-code', 'aria-hidden': 'true' }, ...FILE.map((text, i) => el('div', { class: 'ln', 'data-n': i + 1 }, color(text, el('code')))));
+  // A versão estreita mantém as linhas de Rust legíveis sem cortar funções.
+  const compact = [
+    ...FILE.slice(2, 6), '',
+    'impl Config {',
+    '    pub fn width(',
+    '        &self,',
+    '    ) -> u8 {',
+    '        self.tab_width',
+    '    }',
+    '}',
+  ];
+  const code = lines => el('div', { class: 'mini-code', 'aria-hidden': 'true' },
+    ...lines.map((text, i) => el('div', { class: 'ln', 'data-n': i + 1 }, color(text, el('code')))));
   const toml = el('code', { class: 'mini-toml', 'aria-label': L('Linha gravada no config.toml', 'Line saved to config.toml') });
-  const mini = el('div', { class: 'mini' }, side, grip, el('div', { class: 'mini-main' }, tabs, toml, code));
+  const status = el('div', { class: 'mini-status' }, el('span', {}, 'config.toml'), toml);
+  const mini = el('div', { class: 'mini' }, side, grip, el('div', { class: 'mini-main' }, tabs, code(FILE), code(compact)), status);
   pin.append(phrase, mini);
 
   function render() {
@@ -87,11 +100,17 @@
   }
 
   // Barra lateral: segue o dedo, fecha perto do fim e reabre pelo mesmo arraste.
-  const size = value => (small() ? { slim: 118, wide: 184 } : { slim: 236, wide: 400 })[value];
+  const size = value => {
+    const available = mini.clientWidth;
+    if (small()) return value === 'wide' ? clamp(available * .36, 110, 184) : clamp(available * .24, 90, 118);
+    return value === 'wide' ? Math.min(400, available * .32) : clamp(available * .21, 154, 236);
+  };
   let width = size('slim');
   function resize(next, smooth) {
     const shut = small() ? 60 : 110;
-    width = next < shut ? 0 : clamp(next, shut + 30, Math.min(460, mini.clientWidth * .6));
+    const limit = Math.min(460, mini.clientWidth * .6, mini.clientWidth - 182);
+    width = next < shut ? 0 : clamp(next, shut, limit);
+    grip.setAttribute('aria-valuemax', Math.round(limit));
     side.classList.toggle('glide', Boolean(smooth) && !still);
     side.style.width = `${width}px`;
     grip.setAttribute('aria-valuenow', Math.round(width));
@@ -141,6 +160,6 @@
 
   Koda.onLang(() => { set.language = steps[4].on ? other() : home(); toml.textContent = `language = "${set.language}"`; render(); });
   render();
-  addEventListener('resize', () => resize(size(set.side)));
+  new ResizeObserver(() => resize(size(set.side))).observe(mini);
   resize(width);
 })();

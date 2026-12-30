@@ -8,6 +8,38 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
+/// Flags globais de endurecimento Git exigidas por `AGENTS.md` §7 (Invariante 1).
+const HARDENED_GIT_GLOBAL_FLAGS: &[&str] = &[
+    "--no-optional-locks",
+    "--no-pager",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    },
+    "-c",
+    "diff.autoRefreshIndex=false",
+    "-c",
+    "safe.bareRepository=explicit",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "hook.post-index-change.enabled=false",
+    "-c",
+    "diff.external=",
+];
+
+fn hardened_git_args(subcommand_args: &[&str]) -> Vec<String> {
+    HARDENED_GIT_GLOBAL_FLAGS
+        .iter()
+        .chain(subcommand_args.iter())
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
 pub(super) fn allowed_command(call: &ToolCall) -> Result<(String, Vec<String>), String> {
     call.keys(&["program", "args"])?;
     let program = call.field("program")?;
@@ -22,12 +54,16 @@ pub(super) fn allowed_command(call: &ToolCall) -> Result<(String, Vec<String>), 
         .map(|v| v.as_str().ok_or("Expected string arguments"))
         .collect::<Result<Vec<_>, _>>()?;
     match (program, args.as_slice()) {
-        ("cargo", ["check" | "test"])
-        | ("cargo", ["fmt", "--check"])
-        | ("git", ["status", "--short"])
-        | ("git", ["diff", "--stat"]) => Ok((
+        ("cargo", ["check" | "test"]) | ("cargo", ["fmt", "--check"]) => Ok((
             program.to_owned(),
             args.into_iter().map(str::to_owned).collect(),
+        )),
+        ("git", ["status", "--short"]) => {
+            Ok(("git".to_owned(), hardened_git_args(&["status", "--short"])))
+        }
+        ("git", ["diff", "--stat"]) => Ok((
+            "git".to_owned(),
+            hardened_git_args(&["diff", "--no-ext-diff", "--no-textconv", "--stat"]),
         )),
         _ => Err("Command is not allowlisted".into()),
     }

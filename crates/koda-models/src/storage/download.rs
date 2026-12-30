@@ -10,32 +10,26 @@ use sha2::{Digest, Sha256};
 use super::{CachedModel, Download, Storage, err, fetch, regular};
 
 /// Tabela fixa de backoff (ms) em conflitos transitórios de rename Win32 (`os error 5/32`, ADR-013).
+#[cfg(any(windows, test))]
 pub(super) const WIN_RENAME_RETRY_BACKOFF_MS: [u64; 4] = [10, 20, 30, 40];
 
 /// Classifica erros Win32 transitórios (`ERROR_ACCESS_DENIED = 5`, `ERROR_SHARING_VIOLATION = 32`).
+#[cfg(any(windows, test))]
 pub(super) const fn is_retryable_win_rename_code(code: Option<i32>) -> bool {
     matches!(code, Some(5 | 32))
 }
 
 fn rename_with_windows_backoff(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut last_err = match fs::rename(from, to) {
-        Ok(()) => return Ok(()),
-        Err(err) => err,
-    };
     #[cfg(windows)]
-    {
-        for delay_ms in WIN_RENAME_RETRY_BACKOFF_MS {
-            if !is_retryable_win_rename_code(last_err.raw_os_error()) {
-                break;
+    for delay_ms in WIN_RENAME_RETRY_BACKOFF_MS {
+        match fs::rename(from, to) {
+            Err(err) if is_retryable_win_rename_code(err.raw_os_error()) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            match fs::rename(from, to) {
-                Ok(()) => return Ok(()),
-                Err(err) => last_err = err,
-            }
+            result => return result,
         }
     }
-    Err(last_err)
+    fs::rename(from, to)
 }
 
 impl Storage {

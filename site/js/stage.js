@@ -5,6 +5,7 @@
   const pin = $('.stage-pin');
   const canvas = $('.stage-canvas');
   const hero = $('.hero');
+  const mark = $('.stage-mark');
   const words = $$('.hero [data-wide]');
   const beats = $$('.beat');
   const shell = $('.shell');
@@ -30,14 +31,18 @@
     if (!field) return;
     field.resize(box.w, box.h);
     const narrow = box.w < 760;
-    state.scale = narrow ? Math.min(box.w * .33, box.h * .19) : Math.min(box.h * .37, box.w * .23);
-    state.x = narrow ? box.w * .5 : box.w * .715;
-    state.y = narrow ? box.h * .3 : box.h * .5;
+    const stacked = narrow && box.h > 540;
+    const content = Math.min(box.w, 1360);
+    const space = box.h - hero.offsetHeight - 120;
+    state.scale = stacked ? Math.min(box.w * .32, Math.max(40, space * .4)) : Math.min((box.h - 105) * .4, content * .16);
+    state.x = stacked ? box.w * .5 : box.w * .5 + content * .275;
+    state.y = stacked ? 80 + space * .5 : (box.h + 68) * .5;
     const base = pin.getBoundingClientRect();
     const letters = [];
     $$('.ln code', code).forEach((row, line) => {
       const rect = row.getBoundingClientRect();
       const width = rect.width / Math.max(1, row.textContent.length);
+      if (rect.bottom > code.getBoundingClientRect().bottom) return;
       let col = 0;
       for (const [kind, text] of rust(FILE[line])) {
         for (const char of text) {
@@ -57,7 +62,7 @@
   };
 
   // No celular, a palavra larga para antes da borda.
-  const fit = wide => (box.w < 760 ? Math.min(wide, 92) : wide);
+  const fit = wide => clamp(wide, 74, box.w < 760 ? 92 : 112);
   // Cada quadro só muda transform, opacity e a largura da fonte do título.
   function title(p) {
     const gone = range(p, .03, .13);
@@ -68,7 +73,7 @@
     words.forEach(word => {
       const [from, wide, out] = word.dataset.wide.split(' ').map(Number);
       const to = fit(wide);
-      word.style.fontStretch = `${lerp(lerp(from, to, enter), out, easeInOut(range(p, 0, .12))).toFixed(1)}%`;
+      word.style.fontStretch = `${lerp(lerp(fit(from), to, enter), fit(out), easeInOut(range(p, 0, .12))).toFixed(1)}%`;
     });
   }
 
@@ -81,6 +86,7 @@
       beat.style.transform = `translate3d(0,${(p < (a + b) / 2 ? 1 - on : on - 1) * 26}px,0)`;
       beat.style.visibility = on ? 'visible' : 'hidden';
     });
+    if (!field) mark.style.opacity = 1 - range(p, .03, .15);
     const frame = range(p, .66, .8);
     shell.style.opacity = frame;
     code.style.opacity = field ? range(p, .925, .96) : frame;
@@ -110,11 +116,13 @@
   }
   const wake = () => { if (visible && !still) run(paintFrame); };
 
+  Koda.onLang(place);
   if (still) {
     intro = 1;
     const once = () => { place(); words.forEach(word => { word.style.fontStretch = `${fit(Number(word.dataset.wide.split(' ')[1]))}%`; }); Object.assign(state, { p1: 0, tx: -.42, ty: 0 }); field?.draw(state); };
     document.fonts.ready.then(once);
     addEventListener('resize', once);
+    Koda.onLang(once);
     return;
   }
   document.fonts.ready.then(() => { place(); read(); progress = aim.p; if (progress > .05) intro = 1; });

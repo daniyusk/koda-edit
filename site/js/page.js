@@ -7,7 +7,7 @@
     text: L('Editor de código nativo e aberto, feito em Rust. Abre 30 milhões de linhas e tem agentes que só mexem no que você aprovar.', 'A native, open-source code editor written in Rust. It opens 30 million lines, and its agents only touch what you approve.'),
   };
   Koda.onLang(() => { document.title = t(META.title); $('meta[name=description]').content = t(META.text); });
-  $('#idioma').onclick = () => { Koda.setLang(Koda.lang === 'pt' ? 'en' : 'pt'); };
+
 
   // Títulos abrem a largura das letras conforme sobem na tela, e fecham na volta.
   const titles = $$('.big[data-open]');
@@ -39,7 +39,9 @@
     pill.style.transform = `translateX(${link.offsetLeft}px)`;
   }
   $$('main > section').forEach(section => seen(section, on => { if (on) mark(section.id); }, { rootMargin: '-45% 0px -54% 0px' }));
-  Koda.onLang(() => mark());
+  const refreshMark = () => mark();
+  Koda.onLang(refreshMark);
+  new ResizeObserver(refreshMark).observe($('.nav nav'));
 
   // Seletores: a marca desliza até a opção escolhida.
   $$('.seg').forEach(group => {

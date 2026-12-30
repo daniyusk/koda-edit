@@ -33,13 +33,16 @@
   <symbol id="i-list" viewBox="0 0 16 16"><path d="M6.5 4h7M6.5 8h7M6.5 12h7M2.5 4l.8.8L4.8 3.2M2.5 8l.8.8 1.5-1.6M2.5 12l.8.8 1.5-1.6"/></symbol>
   <symbol id="i-undo" viewBox="0 0 16 16"><path d="M5.5 3 2.8 5.7l2.7 2.7M3 5.7h6.2a3.6 3.6 0 0 1 0 7.2H6"/></symbol>
   <symbol id="i-copy" viewBox="0 0 16 16"><path d="M5.5 5.5h7.7v7.7H5.5zM10.5 5.5V2.8H2.8v7.7h2.7"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4.2" ry="9.5"/><path d="M2.5 12h19M4 7.2h16M4 16.8h16"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
   <symbol id="i-tree" viewBox="0 0 16 16"><path d="M2.4 4.2V12.6H13.6V5.2H7.6L6.2 3.4H2.4Z"/></symbol>
   <symbol id="i-find" viewBox="0 0 16 16"><path d="M11.2 7a4.2 4.2 0 1 1-8.4 0 4.2 4.2 0 0 1 8.4 0ZM10 10l3.4 3.4"/></symbol>
 </svg>
 
 <header class="nav">
   <a class="brand" href="#topo" aria-label="Koda, início" data-en-label="Koda, home"><svg class="i-mark" aria-hidden="true"><use href="#i-k"/></svg><span>Koda</span></a>
-  <nav aria-label="Seções" data-en-label="Sections">
+  <button class="nav-toggle" type="button" aria-label="Menu" aria-expanded="false" aria-controls="sections"><svg class="i" aria-hidden="true"><use href="#i-menu"/></svg></button>
+  <nav id="sections" aria-label="Seções" data-en-label="Sections">
     <i class="nav-pill" aria-hidden="true"></i>
     <a href="#experimente" data-en="Try it">Experimente</a>
     <a href="#velocidade" data-en="Speed">Velocidade</a>
@@ -47,7 +50,15 @@
     <a href="#jeito" data-en="Your way">Do seu jeito</a>
   </nav>
   <div class="nav-end">
-    <button type="button" class="lang" id="idioma" aria-label="Mudar o site para inglês" data-en-label="Switch the site to Portuguese"><span lang="pt">PT</span><span lang="en">EN</span></button>
+    <div class="language">
+      <button type="button" class="lang" id="idioma" aria-label="Escolher idioma" data-en-label="Choose language" aria-expanded="false" aria-controls="languages">
+        <svg class="i globe" aria-hidden="true"><use href="#i-globe"/></svg><span>PT</span><svg class="i chevron" aria-hidden="true"><use href="#i-down"/></svg>
+      </button>
+      <div id="languages" role="group" aria-label="Idioma" data-en-label="Language" hidden>
+        <button type="button" lang="pt-BR" data-lang="pt" aria-pressed="true">Português<svg class="i" aria-hidden="true"><use href="#i-check"/></svg></button>
+        <button type="button" lang="en" data-lang="en" aria-pressed="false">English<svg class="i" aria-hidden="true"><use href="#i-check"/></svg></button>
+      </div>
+    </div>
     <a class="btn lime sm" href="#instalar" data-en="Build">Compilar</a>
   </div>
 </header>
@@ -71,12 +82,14 @@
     <div class="beats">
       <div class="beat"><h2 data-en="A 915 MiB file.">Um arquivo de 915 MiB.</h2><p data-en="Koda reads only the part on your screen.">O Koda lê só o pedaço que aparece na tela.</p></div>
       <div class="beat"><h2 data-en="Every letter goes to the graphics card.">Cada letra vai para a placa de vídeo.</h2><p data-en="Two calls per frame: one for shapes, one for text.">São duas chamadas por quadro: uma para as formas, outra para o texto.</p></div>
-      <div class="beat side"><h2 data-en="You stop,&lt;br&gt;it stops.">Você para,<br>ele para.</h2><p data-en="The screen redraws only when something changes.">A tela só é redesenhada quando algo muda.</p></div>
     </div>
-    <div class="shell" role="img" aria-label="Arquivo config.rs aberto no editor" data-en-label="config.rs open in the editor">
-      <div class="shell-tabs"><span class="tab on"><svg class="i"><use href="#i-file"/></svg>config.rs</span><span class="tab">main.rs</span></div>
-      <div class="shell-code" aria-hidden="true"></div>
-      <div class="shell-foot"><span>main</span><span>Rust</span><span>UTF-8</span></div>
+    <div class="stage-end wrap">
+      <div class="beat stage-copy"><h2 data-en="You stop,&lt;br&gt;it stops.">Você para,<br>ele para.</h2><p data-en="The screen redraws only when something changes.">A tela só é redesenhada quando algo muda.</p></div>
+      <div class="shell" role="img" aria-label="Arquivo config.rs aberto no editor" data-en-label="config.rs open in the editor">
+        <div class="shell-tabs"><span class="tab on"><svg class="i"><use href="#i-file"/></svg>config.rs</span><span class="tab">main.rs</span></div>
+        <div class="shell-code" aria-hidden="true"></div>
+        <div class="shell-foot"><span>main</span><span>Rust</span><span>UTF-8</span></div>
+      </div>
     </div>
   </div>
 </section>
@@ -174,6 +187,7 @@
 <script src="js/privacy.js"></script>
 <script src="js/tune.js"></script>
 <script src="js/quiet.js"></script>
+<script src="js/navigation.js"></script>
 <script src="js/page.js"></script>
 </body>
 </html>

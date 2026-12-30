@@ -14,7 +14,7 @@
 
 /* Com ou sem janela: duas telas inteiras no mesmo lugar */
 .versus{position:absolute;inset:0;overflow:hidden;user-select:none;visibility:hidden}
-.side{position:absolute;inset:0;display:flex;flex-direction:column}
+.versus>.side{position:absolute;inset:0;display:flex;flex-direction:column}
 .win{background:var(--white);color:var(--black)}.tui{background:#000}
 .v-break{display:none}
 .v-title{position:absolute;left:0;right:0;top:clamp(84px,12svh,122px);padding-inline:max(var(--pad),calc((100vw - 1360px)/2 + var(--pad)));white-space:nowrap;font:800 min(8.1vw,17svh,146px)/1 Anybody,sans-serif;letter-spacing:-.035em;scroll-margin-top:120px}

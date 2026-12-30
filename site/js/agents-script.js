@@ -52,12 +52,16 @@
       await s.step('file', DONE, 'src/config.rs');
       s.look();
       await s.say(L(`O problema está na linha ${s.line}. O \`unwrap()\` derruba o programa quando o arquivo não existe. \`load\` já promete um \`io::Result\`, então basta **devolver o erro** para quem chamou.`, `The problem is on line ${s.line}. \`unwrap()\` stops the program when the file is missing. \`load\` already promises an \`io::Result\`, so it can just **return the error** to the caller.`));
-      s.diff();
+      const changed = () => {
+        s.rest();
+        return s.say(L('O arquivo mudou. Peça uma nova revisão.', 'The file changed. Ask for a new review.'));
+      };
+      if (!s.diff()) return changed();
       if (!await s.ask(L('Gravar em src/config.rs?', 'Write to src/config.rs?'), L('1 linha entra, 1 linha sai.', '1 line in, 1 line out.'), L('Aplicar', 'Apply'), L('Descartar', 'Discard'))) {
         s.rest();
         return s.say(L('Certo, nada foi gravado. O arquivo continua como estava.', 'Okay, nothing was written. The file is as it was.'));
       }
-      await s.apply();
+      if (!await s.apply()) return changed();
       await s.say(L('Pronto. Quem chama `load` agora recebe o erro e decide o que fazer.', 'Done. Callers of `load` now get the error and decide what to do.'));
       return s.offer([[RUN_TESTS, () => s.send(PROMPTS.test, 'agent')], [L('Desfazer', 'Undo'), () => s.undo()]]);
     },

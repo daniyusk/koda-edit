@@ -74,6 +74,7 @@
   }
 
   function actor(turn) {
+    let proposal;
     const again = mode => submit(state.last, mode);
     return {
       get fixed() { return work.bug() < 0; },
@@ -125,10 +126,13 @@
         });
       },
       diff() {
-        const { lines, at, next } = work.change();
+        proposal = work.change();
+        if (!proposal) return false;
+        const { lines, at, next } = proposal;
         const cut = Math.min(...[lines[at], next].map(line => line.match(/^ */)[0].length));
         const row = (kind, text) => el('div', { class: `d ${kind}` }, el('b', { 'aria-hidden': 'true' }, kind === 'add' ? '+' : '−'), paint(text.slice(cut), el('code')));
         put(el('figure', { class: 'diff' }, el('figcaption', {}, 'src/config.rs', el('span', {}, '+1 −1')), row('del', lines[at]), row('add', next)));
+        return true;
       },
       // Em tela larga, o comando roda no terminal da janela. No celular, aparece no chat.
       async terminal(command) {
@@ -142,16 +146,16 @@
         await wait(turn, 300);
         return output;
       },
-      async apply() { await land(); },
+      apply: () => land(turn, proposal),
     };
   }
 
   // A linha aprovada sai do diff e pousa no arquivo aberto.
-  async function land() {
+  async function land(turn, proposal) {
     const source = $$('.d.add code', log).at(-1);
     const target = work.look();
-    if (!target) return;
-    if (still || !source || !work.wide()) return void work.fix();
+    if (!target) return false;
+    if (still || !source || !work.wide()) return work.fix(proposal);
     const a = source.getBoundingClientRect();
     const b = target.getBoundingClientRect();
     const home = work.root.getBoundingClientRect();
@@ -166,9 +170,12 @@
       { transform: `translate(${dx * .5}px,${dy * .5 - 46}px) scale(1.08)`, offset: .5 },
       { transform: `translate(${dx}px,${dy}px)` },
     ], { duration: 680, easing: 'cubic-bezier(.65,0,.2,1)' });
-    setTimeout(work.fix, 620);
+    turn.cancel = () => flight.cancel();
     await flight.finished.catch(() => {});
+    turn.cancel = null;
     flying.remove();
+    if (turn.stopped) throw STOP;
+    return work.fix(proposal);
   }
 
   function undo() {

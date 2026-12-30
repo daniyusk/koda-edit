@@ -16,6 +16,7 @@
 .versus{position:absolute;inset:0;overflow:hidden;user-select:none;visibility:hidden}
 .side{position:absolute;inset:0;display:flex;flex-direction:column}
 .win{background:var(--white);color:var(--black)}.tui{background:#000}
+.v-break{display:none}
 .v-title{position:absolute;left:0;right:0;top:clamp(84px,12svh,122px);padding-inline:max(var(--pad),calc((100vw - 1360px)/2 + var(--pad)));white-space:nowrap;font:800 min(8.1vw,17svh,146px)/1 Anybody,sans-serif;letter-spacing:-.035em;scroll-margin-top:120px}
 .v-cells{position:absolute;left:0;width:100%}
 .v-lead{position:absolute;top:calc(clamp(84px,12svh,122px) + min(8.1vw,17svh,146px)*1.22);width:23em;max-width:42vw;text-wrap:balance;font-size:clamp(16px,1.5vw,22px);line-height:1.4}
@@ -46,8 +47,10 @@
 @media (max-width:860px){
   .install{grid-template-columns:minmax(0,1fr)}
   .quiet-low>*{min-width:0}.quiet-low .btn{white-space:normal}.quiet-text h2 br{display:none}.quiet-text h2{font-size:clamp(28px,8.6vw,64px);text-wrap:balance}
-  .v-title{font-size:min(14.4vw,84px)}.v-title span:last-child{display:block}
-  .v-lead{top:calc(clamp(84px,12svh,122px) + min(14.4vw,84px)*2.3);max-width:44vw}
+  .v-title{font-size:min(14.4vw,84px)}html[lang=en] .v-title span:last-child{display:block}
+  html[lang=pt-BR] .v-title{font-size:min(13vw,84px)}
+  .v-break{display:block}
+  .v-lead{top:calc(clamp(84px,12svh,122px) + min(14.4vw,84px)*2.3);max-width:calc(50vw - var(--pad) - 10px)}
   .v-pane{top:calc(clamp(84px,12svh,122px) + min(14.4vw,84px)*2.3 + 136px)}
   .v-code .ln{padding-left:2.7em}.v-code .ln::before{width:1.7em}.win .v-tab span,.tui .v-tab{padding:0 14px}
 }

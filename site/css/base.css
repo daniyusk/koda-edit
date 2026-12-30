@@ -74,6 +74,10 @@ main{position:relative;z-index:1}
   .nav nav{display:none}
   .split{grid-template-columns:1fr}
 }
+@media (max-width:380px){
+  .nav{gap:4px;padding-left:10px}.brand{gap:3px;font-size:17px}.nav-end{gap:4px}
+  .nav .btn.sm{padding-inline:10px;font-size:14px}.lang{padding:0 2px}
+}
 @media (prefers-reduced-motion:reduce){
   html{scroll-behavior:auto}
   #instalar{margin-top:0}

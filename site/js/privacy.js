@@ -25,7 +25,26 @@
   const doors = [el('i', { class: 'p-door' }), el('i', { class: 'p-door' })];
   const flood = el('div', { class: 'p-flood', 'aria-hidden': 'true' });
   pin.append(pc, inside, outside, code, local, cloud, ...doors, review, card, el('div', { class: 'p-titles' }, first, second), flood);
-  if (still) return;
+  // Telas baixas e movimento reduzido usam a mesma confirmação, sem prender a rolagem.
+  const compact = matchMedia('(max-height: 620px)');
+  let approved = false;
+  const staticView = () => still || compact.matches;
+  function reset() {
+    approved = false;
+    pin.classList.remove('sent');
+    send.textContent = Koda.t(L('Enviar', 'Send'));
+  }
+  function confirmStatic() {
+    if (approved) return reset();
+    approved = true;
+    pin.classList.add('sent');
+    send.textContent = Koda.t(L('Repetir', 'Replay'));
+  }
+  if (still) {
+    send.onclick = confirmStatic;
+    Koda.onLang(reset);
+    return;
+  }
 
   let g = {};
   function measure() {
@@ -34,6 +53,7 @@
     const wide = W >= 760;
     const cw = card.offsetWidth;
     const ch = card.offsetHeight;
+    review.style.width = `${cw}px`;
     const box = wide ? { t: H * .33, r: W * .36, b: H * .07, l: W * .035 } : { t: 0, r: 12, b: 0, l: 12 };
     // A caixa começa abaixo do título e reserva altura para a carta e a revisão.
     const under = second.offsetTop + second.offsetHeight + 16;
@@ -51,10 +71,10 @@
     inside.style.left = `${box.l + 24}px`;
     inside.style.top = `${box.t + 18}px`;
     if (wide) put(outside, [wall + 28, box.t + 18]); else put(outside, [24, wall + 12]);
+    code.style.maxHeight = `${Math.max(0, H - box.b - box.t - 90)}px`;
     code.style.left = `${box.l}px`;
     code.style.top = `${mid + 14}px`;
     code.style.width = `${Math.max(0, wall - box.l - cw - 34)}px`;
-    review.style.width = `${cw}px`;
     put(review, [g.stop[0] - cw / 2, g.stop[1] + ch / 2 + 10]);
     doors.forEach((door, i) => {
       const long = (wide ? ch : cw) / 2 + 12;
@@ -74,7 +94,11 @@
     const t = easeInOut(range(p, .855, .92));
     return [between(g.far, g.wide ? g.home : g.stop, t), 1 - range(p, .855, .88), 1];
   }
-  function paint(p) {
+  function paint(scroll) {
+    if (staticView()) return;
+    if (scroll < .55) approved = false;
+    // Sem confirmação, a revisão fica na tela até a transição para a próxima seção.
+    const p = approved ? scroll : Math.min(scroll, .67);
     const { box } = g;
     const out = easeInOut(range(p, .36, .5));
     pc.style.clipPath = `inset(${box.t * out}px ${box.r * out}px ${box.b * out}px ${box.l * out}px round ${26 * out}px)`;
@@ -105,13 +129,32 @@
     });
     const ask = fade(review, p, [.565, .62, .7, .74], -14);
     review.style.clipPath = `inset(0 0 ${(1 - ask) * 100}% 0 round 18px)`;
-    const wash = easeInOut(range(p, .925, 1));
+    const wash = easeInOut(range(scroll, .925, 1));
+    review.inert = wash > 0 || ask < .9;
     flood.style.visibility = wash ? 'visible' : 'hidden';
     flood.style.clipPath = `circle(${wash * Math.hypot(g.W, g.H)}px at ${x}px ${y}px)`;
   }
   const play = scene(section, paint);
-  send.onclick = () => play.seek(.915);
-  const again = () => { measure(); play.wake(); };
+  send.onclick = () => {
+    if (staticView()) return confirmStatic();
+    approved = true;
+    play.seek(.915);
+    play.wake();
+  };
+  function again() {
+    if (staticView()) return;
+    measure();
+    play.wake();
+  }
+  compact.addEventListener('change', () => {
+    reset();
+    review.inert = false;
+    for (const node of [pc, inside, outside, code, local, cloud, ...doors, review, card, asks, tells, first, second, flood]) {
+      node.removeAttribute('style');
+    }
+    again();
+  });
+  Koda.onLang(() => { if (staticView()) reset(); });
   new ResizeObserver(again).observe(pin);
   document.fonts.ready.then(again);
   Koda.onLang(again);

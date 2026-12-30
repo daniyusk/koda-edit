@@ -4,6 +4,7 @@
 
 use koda_text::TextMeasurer;
 
+use crate::ConfigSettingPatch;
 use crate::action::{Action, CoreKey, KeyStroke, Modifiers, NamedKey};
 use crate::config::ThemePreset;
 use crate::effect::CoreEffect;
@@ -71,6 +72,17 @@ impl EditorCore {
         }
     }
 
+    /// Aplica a preferência agora e grava em `config.toml`.
+    fn save_setting(
+        &mut self,
+        patch: ConfigSettingPatch,
+        apply: impl FnOnce(&mut crate::EditorConfig),
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        self.mutate_config_and_notify(apply, effects);
+        effects.push(crate::effect::RuntimeEffect::PersistConfigUpdate(patch).into());
+    }
+
     pub(crate) fn activate_settings_control(
         &mut self,
         id: SettingsControlId,
@@ -103,13 +115,7 @@ impl EditorCore {
                 self.execute_action(Action::FontSizeReset, measurer, effects);
             }
             SettingsControlId::TabSize(n) => {
-                self.mutate_config_and_notify(|c| c.tab_size = n, effects);
-                effects.push(
-                    crate::effect::RuntimeEffect::PersistConfigUpdate(
-                        crate::ConfigSettingPatch::TabSize(n),
-                    )
-                    .into(),
-                );
+                self.save_setting(ConfigSettingPatch::TabSize(n), |c| c.tab_size = n, effects);
             }
             SettingsControlId::ToggleWordWrap => {
                 self.execute_action(Action::ToggleWordWrap, measurer, effects);
@@ -131,12 +137,50 @@ impl EditorCore {
             }
             SettingsControlId::ToggleAutoFoldDirs => {
                 let next = !self.session.config().auto_fold_dirs;
-                self.mutate_config_and_notify(|c| c.auto_fold_dirs = next, effects);
-                effects.push(
-                    crate::effect::RuntimeEffect::PersistConfigUpdate(
-                        crate::ConfigSettingPatch::AutoFoldDirs(next),
-                    )
-                    .into(),
+                self.save_setting(
+                    ConfigSettingPatch::AutoFoldDirs(next),
+                    |c| c.auto_fold_dirs = next,
+                    effects,
+                );
+            }
+            SettingsControlId::Language(lang) => self.save_setting(
+                ConfigSettingPatch::Language(lang),
+                |c| c.language = lang,
+                effects,
+            ),
+            SettingsControlId::TabWidth(v) => {
+                self.save_setting(
+                    ConfigSettingPatch::TabWidth(v),
+                    |c| c.tabs.width = v,
+                    effects,
+                );
+            }
+            SettingsControlId::TabClose(v) => {
+                self.save_setting(
+                    ConfigSettingPatch::TabClose(v),
+                    |c| c.tabs.close = v,
+                    effects,
+                );
+            }
+            SettingsControlId::TabHighlight(v) => self.save_setting(
+                ConfigSettingPatch::TabHighlight(v),
+                |c| c.tabs.highlight = v,
+                effects,
+            ),
+            SettingsControlId::ToggleTabIcons => {
+                let v = !self.session.config().tabs.icons;
+                self.save_setting(
+                    ConfigSettingPatch::TabIcons(v),
+                    |c| c.tabs.icons = v,
+                    effects,
+                );
+            }
+            SettingsControlId::ToggleTabCompact => {
+                let v = !self.session.config().tabs.compact;
+                self.save_setting(
+                    ConfigSettingPatch::TabCompact(v),
+                    |c| c.tabs.compact = v,
+                    effects,
                 );
             }
             SettingsControlId::OpenConfigToml => {

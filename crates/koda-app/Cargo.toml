@@ -34,6 +34,12 @@ stdio-msgpack = ["koda-runtime/stdio-msgpack", "koda-plugin/stdio-msgpack"]
 script-luau = ["koda-plugin/script-luau"]
 
 [dependencies]
+koda-agents = { path = "../koda-agents" }
+koda-models = { path = "../koda-models" }
+koda-agent-ui = { path = "../koda-agent-ui" }
+koda-agent-tools = { path = "../koda-agent-tools" }
+crossbeam-channel.workspace = true
+serde_json.workspace = true
 bitflags = { workspace = true }
 compact_str = { workspace = true }
 koda-core = { path = "../koda-core" }

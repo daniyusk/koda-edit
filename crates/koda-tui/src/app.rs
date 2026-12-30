@@ -69,6 +69,7 @@ impl TuiHost {
         cfg: Arc<EditorConfig>,
         dispatch_reload: bool,
     ) -> Vec<CoreEffect> {
+        koda_runtime::locale::update_language(&self.base_config, &cfg);
         self.base_config = Arc::clone(&cfg);
         self.measurer = MonospaceMeasurer::terminal(cfg.tab_size);
         let tui = cfg.tui;

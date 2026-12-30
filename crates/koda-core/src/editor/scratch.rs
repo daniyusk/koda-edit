@@ -7,6 +7,7 @@
 use koda_text::{DisplayPoint, MatchSpan, ResolvedSpan, SelectionRange};
 
 use crate::arena::{DocumentId, PaneId, TermId, ViewId};
+use crate::extensions_panel::ExtensionsPanelFrame;
 use crate::hit_test::OverlayButtonId;
 use crate::layout::{BottomDockMode, SidebarMode};
 use crate::overlay::PickerKind;
@@ -51,12 +52,14 @@ pub(crate) struct FrameScratch {
     settings_pool: Vec<crate::settings_page::SettingsPageFrame>,
     search_panel_pool: Vec<WorkspaceSearchPanelFrame>,
     scm_panel_pool: Option<crate::scm_frame::ScmPanelFrame>,
+    extensions_pool: Option<ExtensionsPanelFrame>,
 }
 
 impl FrameScratch {
     /// Recicla os vetores e spans de `frame` nos pools internos preservando capacidades.
     pub(crate) fn recycle_render_frame(&mut self, frame: &mut RenderFrame) {
         frame.dividers.clear();
+        frame.divider_highlight = None;
         frame.top_bar = None;
         if let Some(welcome) = frame.welcome.take() {
             self.welcome_pool = Some(welcome);
@@ -98,6 +101,9 @@ impl FrameScratch {
             }
             if let Some(scm) = sb.scm_panel.take() {
                 self.scm_panel_pool = Some(scm);
+            }
+            if let Some(panel) = sb.extensions_panel.take() {
+                self.extensions_pool = Some(panel);
             }
             while let Some(mut row) = sb.rows.pop() {
                 row.match_indices.clear();
@@ -463,6 +469,29 @@ impl FrameScratch {
     }
 
     /// Painel Git reciclado (capacidades preservadas entre frames).
+    pub(crate) fn take_extensions_panel(&mut self) -> ExtensionsPanelFrame {
+        if let Some(mut p) = self.extensions_pool.take() {
+            p.arena.clear();
+            p.rows.clear();
+            p.notice.clear();
+            p.scrollbar = None;
+            return p;
+        }
+        ExtensionsPanelFrame {
+            arena: String::with_capacity(1024),
+            filter: empty_mini_input(),
+            list_rect: Rect::ZERO,
+            rows: Vec::with_capacity(32),
+            notice: compact_str::CompactString::default(),
+            notice_rect: Rect::ZERO,
+            scrollbar: None,
+            background: Rgba8::TRANSPARENT,
+            fg: Rgba8::TRANSPARENT,
+            dim_fg: Rgba8::TRANSPARENT,
+            warning_fg: Rgba8::TRANSPARENT,
+        }
+    }
+
     pub(crate) fn take_scm_panel(&mut self) -> crate::scm_frame::ScmPanelFrame {
         if let Some(mut p) = self.scm_panel_pool.take() {
             p.text_arena.clear();
@@ -572,6 +601,7 @@ impl FrameScratch {
         if let Some(mut sb) = self.sidebar_pool.take() {
             sb.search_panel = None;
             sb.scm_panel = None;
+            sb.extensions_panel = None;
             sb.mode_tabs = [None; crate::chrome_layout::SIDEBAR_MODE_TAB_COUNT];
             sb.rows.clear();
             sb.scrollbar_v = None;
@@ -585,6 +615,7 @@ impl FrameScratch {
                 mode_tabs: [None; crate::chrome_layout::SIDEBAR_MODE_TAB_COUNT],
                 search_panel: None,
                 scm_panel: None,
+                extensions_panel: None,
                 bounds: Rect::ZERO,
                 header_rect: Rect::ZERO,
                 header_title: compact_str::CompactString::default(),

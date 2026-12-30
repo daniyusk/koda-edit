@@ -84,6 +84,8 @@ pub enum PathPickerPurpose {
     },
     /// Open a selected folder as the workspace root.
     OpenFolder,
+    /// Install the extension in a selected folder.
+    InstallExtension,
     /// Choose a save destination for `doc_id`.
     SaveAs {
         /// Target document to save.

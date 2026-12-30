@@ -1,0 +1,30 @@
+[package]
+name = "koda-models"
+description = "Lazy model registry, local hardware, shared weights and verified GGUF cache for Koda Agents."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+same-file = "1"
+serde_json = { workspace = true }
+sha2 = "0.10"
+toml-spanner = { workspace = true }
+
+# HTTP bloqueante. A API de transporte do ureq não segue semver, daí o `~`.
+[target.'cfg(not(windows))'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+ureq = { version = "~3.6.1", default-features = false, features = ["rustls-no-provider"] }
+
+# No Windows, o TLS e a validação de certificados são do próprio sistema.
+[target.'cfg(windows)'.dependencies]
+schannel = "0.1.31"
+ureq = { version = "~3.6.1", default-features = false }
+windows = { version = "0.62.2", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }

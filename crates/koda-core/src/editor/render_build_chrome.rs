@@ -4,6 +4,7 @@
 //! [`crate::chrome_layout`], itens reciclados de [`super::scratch::FrameScratch`] e
 //! zero alocações por frame em regime estacionário.
 
+use crate::i18n::{tr_chars, tr_static};
 use std::borrow::Cow;
 
 use compact_str::CompactString;
@@ -19,6 +20,7 @@ use crate::hit_test::{HitTarget, WorkspaceSearchButtonId};
 use crate::render_frame::{
     Rect, RenderFrame, TabBarFrame, TabItemVisual, WorkspaceSearchButtonVisual,
 };
+use crate::tab_style::TabClose;
 use crate::terminal::TerminalSessionState;
 use crate::theme::{Rgba8, Theme, ThemeRole};
 use crate::workspace::{PaneItem, Workspace};
@@ -69,7 +71,7 @@ fn resolve_tab_label<'a>(
             is_modified: false,
         },
         PaneItem::Settings => TabLabel {
-            title: Cow::Borrowed("Settings"),
+            title: Cow::Borrowed(tr_static("Settings")),
             icon: FileIconKind::Settings,
             is_modified: false,
         },
@@ -193,7 +195,15 @@ impl EditorCore {
                     },
                 );
             }
-            if let Some(vis_close) = slot.clipped_close {
+            let show_close = match metrics.tabs.close {
+                _ if metrics.cell_mode => true,
+                TabClose::Hover => is_active || hover.is_some(),
+                TabClose::Always => true,
+                TabClose::Hidden => false,
+            };
+            if let Some(vis_close) = slot.clipped_close
+                && (show_close || metrics.tabs.close != TabClose::Hidden)
+            {
                 hit_layout.push_tab(
                     vis_close,
                     HitTarget::TabClose {
@@ -213,6 +223,7 @@ impl EditorCore {
                 is_active,
                 is_hovered: false,
                 is_close_hovered: false,
+                show_close: false,
                 icon: FileIconKind::File,
                 bg: Rgba8::TRANSPARENT,
                 fg: Rgba8::TRANSPARENT,
@@ -227,6 +238,7 @@ impl EditorCore {
             item.is_active = is_active;
             item.is_hovered = hover.is_some();
             item.is_close_hovered = hover.is_some_and(|h| h.on_close);
+            item.show_close = show_close;
             item.icon = label.icon;
             item.bg = if is_active {
                 active_bg
@@ -385,7 +397,7 @@ pub(super) fn build_sidebar_header_tabs(
     let visual = |id, rect, label, is_active: bool| WorkspaceSearchButtonVisual {
         id,
         rect,
-        label,
+        label: tr_static(label),
         is_active,
         bg: if is_active {
             theme.bg_or_fg(ThemeRole::SidebarBg)
@@ -425,16 +437,13 @@ pub(super) fn build_sidebar_header_tabs(
         let search = fits(1.0)
             .then(|| cell_btn(1.0, WorkspaceSearchButtonId::SwitchToSearch, SEARCH, false));
         let git = fits(2.0).then(|| {
-            let id = if active == SidebarMode::Git {
+            let hides_files = matches!(active, SidebarMode::Git | SidebarMode::Extensions);
+            let id = if hides_files {
                 WorkspaceSearchButtonId::SwitchToExplorer
             } else {
                 WorkspaceSearchButtonId::SwitchToGit
             };
-            let label = if active == SidebarMode::Git {
-                FILES
-            } else {
-                GIT
-            };
+            let label = if hides_files { FILES } else { GIT };
             cell_btn(2.0, id, label, false)
         });
         return SidebarHeaderTabs {
@@ -448,7 +457,7 @@ pub(super) fn build_sidebar_header_tabs(
         metrics,
         header_rect,
         right_limit_x,
-        [FILES.len(), SEARCH.len(), GIT.len()],
+        [tr_chars(FILES), tr_chars(SEARCH), tr_chars(GIT)],
     );
     let tab = |i: usize, id, label, active| {
         let r = slots.mode_tab_rects[i];

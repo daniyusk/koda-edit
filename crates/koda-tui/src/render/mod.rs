@@ -5,6 +5,7 @@ pub mod boxes;
 pub mod cell_grid;
 pub mod color;
 pub mod diff;
+mod extensions_panel;
 pub(crate) mod menu;
 pub mod projector;
 pub mod scm_panel;

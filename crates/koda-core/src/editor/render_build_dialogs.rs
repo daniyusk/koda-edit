@@ -1,6 +1,7 @@
 //! Construção zero-alloc dos quadros visuais e hit-targets de
 //! [`OverlayKind::DirtyConfirm`] e [`OverlayKind::PathPicker`].
 
+use crate::i18n::tr_static;
 use compact_str::CompactString;
 use koda_text::TextMeasurer;
 
@@ -24,7 +25,7 @@ impl EditorCore {
         workspace_rect: Rect,
     ) -> Option<OverlayFrame> {
         let dc = self.overlays.dirty_confirm()?;
-        let button_labels = DirtyConfirmChoice::ALL.map(DirtyConfirmChoice::label);
+        let button_labels = DirtyConfirmChoice::ALL.map(|c| tr_static(c.label()));
         let geom = compute_dirty_confirm_overlay_geometry(metrics, workspace_rect, button_labels)?;
 
         let theme = self.session.theme();
@@ -70,7 +71,7 @@ impl EditorCore {
             frame.buttons[i] = OverlayButtonVisual {
                 id,
                 rect,
-                label: CompactString::const_new(choice.label()),
+                label: CompactString::const_new(tr_static(choice.label())),
                 is_active,
                 bg: if is_active { selected_bg } else { btn_bg },
                 border_color: if is_active {
@@ -191,11 +192,11 @@ impl EditorCore {
         }
 
         let hidden_label = if metrics.cell_mode {
-            CompactString::const_new("Hidden")
+            CompactString::const_new(tr_static("Hidden"))
         } else if pp.show_hidden {
-            CompactString::const_new("Hide .*")
+            CompactString::const_new(tr_static("Hide .*"))
         } else {
-            CompactString::const_new("Show .*")
+            CompactString::const_new(tr_static("Show .*"))
         };
         let specs = [
             (
@@ -210,7 +211,7 @@ impl EditorCore {
             ),
             (
                 OverlayButtonId::PathPickerCancel,
-                CompactString::const_new("Cancel"),
+                CompactString::const_new(tr_static("Cancel")),
                 false,
             ),
         ];

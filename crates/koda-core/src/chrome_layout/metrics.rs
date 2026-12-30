@@ -128,6 +128,8 @@ pub struct ChromeMetrics {
     pub tab_icon_w: f32,
     /// Espaço entre o ícone e o título da aba (`0.0` em célula).
     pub tab_icon_gap: f32,
+    /// Preferências de aparência das abas.
+    pub tabs: crate::tab_style::TabStyle,
     /// `true` quando o indicador de alterações pendentes ocupa o slot do botão `×`
     /// (largura da aba estável); `false` mantém o sufixo textual ` •` do modo célula.
     pub tab_dirty_in_close_slot: bool,
@@ -420,8 +422,17 @@ impl ChromeMetrics {
 
             icon_size: if cell_mode { 0.0 } else { (16.0 * sf).round() },
             status_icon_size: if cell_mode { 0.0 } else { (14.0 * sf).round() },
-            tab_icon_w: if cell_mode { 0.0 } else { (16.0 * sf).round() },
-            tab_icon_gap: if cell_mode { 0.0 } else { (6.0 * sf).round() },
+            tab_icon_w: if cell_mode || !config.tabs.icons {
+                0.0
+            } else {
+                (16.0 * sf).round()
+            },
+            tab_icon_gap: if cell_mode || !config.tabs.icons {
+                0.0
+            } else {
+                (6.0 * sf).round()
+            },
+            tabs: config.tabs,
             tab_dirty_in_close_slot: !cell_mode,
             status_bar_item_gap: if cell_mode { 2.0 } else { (16.0 * sf).round() },
             status_bar_item_gap_min: if cell_mode { 1.0 } else { (8.0 * sf).round() },

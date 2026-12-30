@@ -6,6 +6,7 @@
 //! - [`io_worker`]: abertura/reload/save em streaming e notificações *push* do `BackgroundIndexer`.
 //! - [`watcher_worker`]: `notify 9.0.0` no diretório pai com debounce explícito.
 
+mod extensions_job;
 mod external_diff_worker;
 mod file_tree_worker;
 pub(crate) use crate::fingerprint;

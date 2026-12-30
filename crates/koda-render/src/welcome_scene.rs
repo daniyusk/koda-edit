@@ -1,117 +1,182 @@
 //! Emissão da tela inicial (marca, ações primárias e workspaces recentes) nos mesmos
 //! 2 draw calls instanciados.
 
+use koda_core::i18n::tr;
 use koda_core::render_frame::Rect;
-use koda_core::{ChromeIcon, ChromeMetrics, Rgba8, WelcomeFrame};
+use koda_core::{ChromeIcon, ChromeMetrics, Rgba8, WelcomeFrame, blend_over};
 
 use crate::icons::IconId;
-use crate::menu_scene::{BOLD, REGULAR};
+use crate::menu_scene::{BOLD, REGULAR, with_alpha};
 use crate::primitives::QuadInstance;
 use crate::scene::{SceneBuilder, clip_rect, compute_baseline_y};
 use crate::text::TextSystem;
 
 impl SceneBuilder {
-    /// Tela inicial: marca, título, ações primárias e workspaces recentes.
+    /// Progresso da entrada e dos realces. Sem relógio de animação, exibe o estado final.
+    pub fn set_welcome_motion(&mut self, reveal: f32, hover: [f32; 8]) {
+        self.welcome_motion = Some((reveal.clamp(0.0, 1.0), hover.map(|v| v.clamp(0.0, 1.0))));
+    }
+
+    fn welcome_hover(&self, index: usize, hovered: bool) -> f32 {
+        self.welcome_motion
+            .and_then(|(_, values)| values.get(index).copied())
+            .unwrap_or(f32::from(hovered))
+    }
+
+    fn emit_welcome_brand(&mut self, w: &WelcomeFrame, text: &mut TextSystem, lcd: bool) {
+        let r = w.logo;
+        if r.is_empty() {
+            return;
+        }
+        let reveal = self.welcome_motion.map_or(1.0, |(v, _)| v);
+        let cx = r.x + r.width * 0.5;
+        let cy = r.y + r.height * 0.5;
+        let white = Rgba8::rgba(255, 255, 255, 255);
+        let base = if reveal >= 1.0 {
+            IconId::Brand
+        } else {
+            IconId::BrandCursor
+        };
+        self.emit_icon(text, base, cx, cy, r.height, white, w.area, true);
+        // Revela o sinal a partir do vértice. Só o recorte muda, o atlas mantém dois ícones.
+        if reveal > 0.1 && reveal < 1.0 {
+            let t = 1.0 - ((1.0 - reveal) / 0.9).powi(3);
+            let h = (r.height * 0.34 * t).round();
+            let mask = Rect::new(r.x + 0.35 * r.width, cy - h, r.width * 0.54, 2.0 * h);
+            if let Some(clip) = clip_rect(mask, w.area) {
+                self.emit_icon(text, IconId::Brand, cx, cy, r.height, white, clip, true);
+            }
+        }
+        if let Some(title) = clip_rect(w.title, w.area) {
+            let width = text.shape_into("Koda", BOLD, &mut self.shaped_scratch);
+            let m = text.ui_metrics();
+            let scale = (title.width / width.max(1.0))
+                .min(title.height * 0.9 / (m.ascent + m.descent).max(1.0));
+            let by = compute_baseline_y(title.y, title.height, m.ascent * scale, m.descent * scale);
+            self.emit_scaled_glyphs(title.x, by, w.fg, title, text, lcd, true, scale);
+        }
+        if let Some(sr) = clip_rect(w.subtitle, w.area) {
+            self.emit_label_centered(
+                text,
+                tr("Open a folder or file to start editing"),
+                REGULAR,
+                sr,
+                w.dim_fg,
+                lcd,
+                true,
+            );
+        }
+    }
+
+    /// Tela inicial com marca, ações primárias e workspaces recentes.
     pub(crate) fn emit_welcome(
         &mut self,
         w: &WelcomeFrame,
         chrome: &ChromeMetrics,
+        background: Rgba8,
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
-        let sf = self.ui_sf(chrome);
-        if !w.logo.is_empty() {
-            self.emit_icon(
-                text,
-                IconId::Brand,
-                w.logo.x + w.logo.width * 0.5,
-                w.logo.y + w.logo.height * 0.5,
-                w.logo.height,
-                Rgba8::rgba(255, 255, 255, 255),
-                w.area,
-                true,
-            );
-        }
-        if !w.title.is_empty()
-            && let Some(tr) = clip_rect(w.title, w.area)
-        {
-            self.emit_label_centered(text, "Koda", BOLD, tr, w.fg, subpixel_lcd, true);
-        }
-        if !w.subtitle.is_empty()
-            && let Some(sr) = clip_rect(w.subtitle, w.area)
-        {
-            self.emit_label_centered(
-                text,
-                "Open a folder or a file to start editing",
-                REGULAR,
-                sr,
-                w.dim_fg,
-                subpixel_lcd,
-                true,
-            );
-        }
+        self.emit_welcome_brand(w, text, subpixel_lcd);
+        let sf = chrome.effective_scale;
         let m = text.ui_metrics();
         let header = |r: Rect| compute_baseline_y(r.y, r.height, m.ascent, m.descent);
-        if !w.start_header.is_empty()
-            && let Some(sh) = clip_rect(w.start_header, w.area)
-        {
-            let by = header(w.start_header);
-            self.emit_text_fit(
-                text,
-                "Start",
-                BOLD,
-                w.start_header.x,
-                by,
-                w.start_header.width,
-                w.dim_fg,
-                sh,
-                subpixel_lcd,
-                true,
-            );
-        }
-        let radius = (5.0 * sf).round();
-        let icon = chrome.icon_size.max(12.0);
-        let gap = chrome.status_bar_icon_gap.max(6.0);
-        for a in &w.actions {
+        let radius = (8.0 * sf).round();
+        let icon = chrome.icon_size.max(18.0 * sf);
+        let gap = (12.0 * sf).round();
+        let pad = (14.0 * sf).round();
+        for (i, a) in w.actions.iter().enumerate() {
             let r = a.control.rect;
             let Some(cr) = clip_rect(r, w.area) else {
                 continue;
             };
-            if a.control.hovered {
+            let hover = self.welcome_hover(i, a.control.hovered);
+            let cy = r.y + r.height * 0.5;
+            let primary = i == 0;
+            // Resolva as tintas sobre o editor em sRGB. O blend linear da GPU clareia
+            // demais os fundos translúcidos no tema escuro em relação ao modo software.
+            let tint = |color, alpha| blend_over(with_alpha(color, alpha), background);
+            if primary {
+                self.quads.push(QuadInstance::bordered(
+                    [cr.x, cr.y, cr.width, cr.height],
+                    tint(w.link_fg, (28.0 + hover * 24.0) as u8),
+                    tint(w.link_fg, (86.0 + hover * 64.0) as u8),
+                    sf.round().max(1.0),
+                    radius,
+                ));
+            } else if hover > 0.0 {
                 self.quads.push(QuadInstance::rounded(
-                    cr.x, cr.y, cr.width, cr.height, w.hover_bg, radius,
+                    cr.x,
+                    cr.y,
+                    cr.width,
+                    cr.height,
+                    with_alpha(w.hover_bg, (hover * 255.0) as u8),
+                    radius,
                 ));
             }
-            let pad = (8.0 * sf).round();
             if let Some(ic) = a.control.icon {
                 self.emit_icon(
                     text,
                     IconId::for_chrome(ic),
                     r.x + pad + icon * 0.5,
-                    r.y + r.height * 0.5,
+                    cy,
+                    icon,
+                    if primary { w.link_fg } else { w.dim_fg },
+                    cr,
+                    true,
+                );
+            }
+            let lx = r.x + pad + icon + gap;
+            let mut right = r.right() - pad;
+            let style = if primary { BOLD } else { REGULAR };
+            let label_w = text.shape_into(a.label, style, &mut self.shaped_scratch);
+            let spare = right - lx - label_w - gap;
+            if !a.shortcut.is_empty() {
+                let key_w = text
+                    .shape_into(&a.shortcut, REGULAR, &mut self.shaped_scratch)
+                    .ceil()
+                    + pad;
+                let key_h = (m.ascent + m.descent + 6.0 * sf).ceil();
+                if spare >= key_w && key_h < cr.height {
+                    let key = Rect::new(right - key_w, (cy - key_h * 0.5).round(), key_w, key_h);
+                    self.quads.push(QuadInstance::bordered(
+                        [key.x, key.y, key.width, key.height],
+                        tint(w.fg, 9),
+                        tint(w.fg, 34),
+                        sf.round().max(1.0),
+                        5.0 * sf,
+                    ));
+                    self.emit_label_centered(
+                        text,
+                        &a.shortcut,
+                        REGULAR,
+                        key,
+                        w.dim_fg,
+                        subpixel_lcd,
+                        true,
+                    );
+                    right = key.x - gap;
+                }
+            } else if primary && spare >= icon + 4.0 * sf {
+                self.emit_icon(
+                    text,
+                    IconId::ArrowRight,
+                    right - icon * 0.5 - (1.0 - hover) * 3.0 * sf,
+                    cy,
                     icon,
                     w.link_fg,
                     cr,
                     true,
                 );
+                right -= icon + gap;
             }
-            let sc_w = self.emit_label_right(
-                text,
-                &a.shortcut,
-                r.right() - pad,
-                cr,
-                w.dim_fg,
-                subpixel_lcd,
-                true,
-            );
-            let lx = r.x + pad + icon + gap;
             self.emit_text_fit(
                 text,
                 a.label,
-                REGULAR,
+                style,
                 lx,
                 header(r),
-                (r.right() - pad - sc_w - pad - lx).max(0.0),
+                (right - lx).max(0.0),
                 w.fg,
                 cr,
                 subpixel_lcd,
@@ -122,30 +187,46 @@ impl SceneBuilder {
             return;
         }
         if let Some(rh) = clip_rect(w.recent_header, w.area) {
-            self.emit_text_fit(
+            let label_w = self.emit_text_fit(
                 text,
-                "Recent",
+                tr("Recent"),
                 BOLD,
-                w.recent_header.x,
+                w.recent_header.x + pad,
                 header(w.recent_header),
-                w.recent_header.width,
+                w.recent_header.width - pad * 2.0,
                 w.dim_fg,
                 rh,
                 subpixel_lcd,
                 true,
             );
+            let x = rh.x + pad + label_w + gap;
+            if x < rh.right() - pad {
+                self.quads.push(QuadInstance::rounded(
+                    x,
+                    (rh.y + rh.height * 0.5).round(),
+                    rh.right() - pad - x,
+                    sf.round().max(1.0),
+                    with_alpha(w.fg, 35),
+                    0.0,
+                ));
+            }
         }
-        for rec in &w.recents {
+        for (i, rec) in w.recents.iter().enumerate() {
             let r = rec.control.rect;
             let Some(cr) = clip_rect(r, w.area) else {
                 continue;
             };
-            if rec.control.hovered {
+            let hover = self.welcome_hover(WelcomeFrame::ACTIONS + i, rec.control.hovered);
+            if hover > 0.0 {
                 self.quads.push(QuadInstance::rounded(
-                    cr.x, cr.y, cr.width, cr.height, w.hover_bg, radius,
+                    cr.x,
+                    cr.y,
+                    cr.width,
+                    cr.height,
+                    with_alpha(w.hover_bg, (hover * 255.0) as u8),
+                    radius,
                 ));
             }
-            let pad = (8.0 * sf).round();
             self.emit_icon(
                 text,
                 IconId::for_chrome(ChromeIcon::Recent),

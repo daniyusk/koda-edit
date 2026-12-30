@@ -206,8 +206,6 @@ pub struct WelcomeFrame {
     pub title: Rect,
     /// Linha do subtítulo.
     pub subtitle: Rect,
-    /// Cabeçalho `Start`.
-    pub start_header: Rect,
     /// Ações primárias.
     pub actions: Vec<WelcomeActionFrame>,
     /// Cabeçalho `Recent` (largura `0.0` sem recentes).

@@ -16,6 +16,7 @@ default = []
 wgpu-vulkan = ["wgpu/vulkan"]
 
 [dependencies]
+koda-agent-ui = { path = "../koda-agent-ui" }
 koda-core = { path = "../koda-core" }
 koda-text = { path = "../koda-text" }
 raw-window-handle = "0.6"

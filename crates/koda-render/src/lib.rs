@@ -12,9 +12,11 @@
 
 #![forbid(unsafe_code)]
 
+mod agent_scene;
 pub mod backend;
 pub mod chrome_scene;
 pub mod explorer_scene;
+mod extensions_scene;
 pub mod icons;
 mod label;
 pub mod menu_scene;

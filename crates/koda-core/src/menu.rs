@@ -63,6 +63,12 @@ impl MenuId {
         }
     }
 
+    /// Título no idioma da interface.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        crate::i18n::tr_static(self.label())
+    }
+
     /// Ícone opcional quando a barra superior entra em modo ultra-compacto sem rótulos.
     #[must_use]
     pub const fn bar_icon(self) -> Option<crate::chrome_ids::ChromeIcon> {
@@ -186,6 +192,7 @@ pub const VIEW_MENU: &[MenuEntrySpec] = &[
     item("Explorer", "view.explorer"),
     item("Search", "search.workspace_find"),
     item("Source Control", "git.show_panel"),
+    item("Extensions", "view.extensions"),
     item("Problems", "panel.problems"),
     item("Output", "panel.output"),
     item("Terminal", "terminal.toggle"),
@@ -333,6 +340,7 @@ pub fn menu_icon(command: &str) -> Option<crate::chrome_ids::ChromeIcon> {
         "view.command_palette" => I::CommandPalette,
         "view.explorer" => I::Files,
         "git.show_panel" | "git.show_changes" => I::SourceControl,
+        "view.extensions" => I::Extensions,
         "panel.problems" => I::Problems,
         "panel.output" => I::Output,
         "panel.toggle" => I::PanelBottom,

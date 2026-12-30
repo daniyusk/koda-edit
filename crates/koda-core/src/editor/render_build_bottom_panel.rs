@@ -2,6 +2,7 @@
 //! (`PROBLEMS`, `OUTPUT`, `TERMINAL`, `SEARCH`). A população das listas
 //! (`PROBLEMS`/`OUTPUT`) reside em [`super::render_build_bottom_list`].
 
+use crate::i18n::tr_static;
 use koda_text::TextMeasurer;
 
 use crate::arena::{ArenaKey, PaneId};
@@ -81,7 +82,7 @@ impl EditorCore {
             *slot = BottomModeTabVisual {
                 mode: m,
                 rect: r,
-                label,
+                label: tr_static(label),
                 badge_count: badge,
                 is_active: mode == m,
                 is_hovered: !r.is_empty() && hovered_mode_tab == Some(m),

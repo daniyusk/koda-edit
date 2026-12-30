@@ -5,12 +5,14 @@
 //! uma única vez por tamanho em [`crate::icons`]); textos longos são truncados com
 //! reticências sobre o *shaping* já existente, sem buffers novos por frame.
 
+use koda_core::tab_style::TabHighlight;
 use koda_core::{
     FileIconKind, Rect, Rgba8, SidebarFrame, StatusBarFrame, TabBarFrame, TabItemVisual,
     TooltipFrame, TrustState, WorkspaceSearchButtonId, WorkspaceSearchButtonVisual,
     chrome_layout::{
         CONTROL_CORNER_RADIUS_PX, ChromeMetrics, STATUS_SEGMENT_COUNT, StatusSegment,
-        compute_sidebar_row_geometry, compute_status_bar_layout, write_status_bar_extras,
+        compute_sidebar_row_geometry, compute_status_bar_layout, write_cursor_position,
+        write_status_bar_extras,
     },
 };
 
@@ -130,7 +132,7 @@ impl SceneBuilder {
                     tab.bg,
                 ));
             }
-            if tab.is_active {
+            if tab.is_active && chrome.tabs.highlight != TabHighlight::None {
                 let accent = if bar.is_focused {
                     bar.accent_color
                 } else {
@@ -138,7 +140,11 @@ impl SceneBuilder {
                 };
                 self.quads.push(QuadInstance::solid(
                     clipped_tab.x,
-                    clipped_tab.y,
+                    if chrome.tabs.highlight == TabHighlight::Bottom {
+                        clipped_tab.bottom() - accent_h
+                    } else {
+                        clipped_tab.y
+                    },
                     clipped_tab.width,
                     accent_h,
                     accent,
@@ -167,7 +173,7 @@ impl SceneBuilder {
                 ));
             }
 
-            if chrome.cell_mode || chrome.tab_icon_w <= 0.0 {
+            if chrome.cell_mode {
                 self.emit_tab_label_legacy(tab, chrome, bar.rect, baseline_y, text, subpixel_lcd);
                 continue;
             }
@@ -196,16 +202,18 @@ impl SceneBuilder {
         } else {
             with_alpha(file_icon_tint(tab.icon), 0xB4)
         };
-        self.emit_icon(
-            text,
-            IconId::for_file(tab.icon),
-            icon_x + chrome.tab_icon_w * 0.5,
-            cy,
-            chrome.icon_size,
-            icon_tint,
-            clip,
-            true,
-        );
+        if chrome.tab_icon_w > 0.0 {
+            self.emit_icon(
+                text,
+                IconId::for_file(tab.icon),
+                icon_x + chrome.tab_icon_w * 0.5,
+                cy,
+                chrome.icon_size,
+                icon_tint,
+                clip,
+                true,
+            );
+        }
 
         let label_x = icon_x + chrome.tab_icon_w + chrome.tab_icon_gap;
         let label_limit = tab.close_rect.x - chrome.tab_close_gap;
@@ -239,7 +247,7 @@ impl SceneBuilder {
             ));
         }
         let glyph_size = (chrome.icon_size * 0.875).round();
-        if tab.is_modified && !tab.is_hovered {
+        if tab.is_modified && !(tab.is_hovered && tab.show_close) {
             self.emit_icon(
                 text,
                 IconId::DirtyDot,
@@ -250,7 +258,7 @@ impl SceneBuilder {
                 close_clip,
                 true,
             );
-        } else if tab.is_active || tab.is_hovered {
+        } else if tab.show_close {
             self.emit_icon(
                 text,
                 IconId::Close,
@@ -476,6 +484,11 @@ impl SceneBuilder {
         self.emit_sidebar_header(sidebar, chrome, text, subpixel_lcd);
         if let Some(ref scm) = sidebar.scm_panel {
             self.emit_scm_panel(scm, chrome, text, subpixel_lcd);
+            return;
+        }
+        if let Some(ref panel) = sidebar.extensions_panel {
+            self.emit_sidebar_controls(sidebar, chrome, text, subpixel_lcd);
+            self.emit_extensions_panel(panel, chrome, text, subpixel_lcd);
             return;
         }
         self.emit_sidebar_controls(sidebar, chrome, text, subpixel_lcd);
@@ -830,7 +843,7 @@ impl SceneBuilder {
         let trust_pad = (6.0 * sf).round();
 
         // Textos dos segmentos (sem alocações: fatias do frame + 2 buffers reciclados).
-        let trust_label = status.trust_state.status_label().unwrap_or("");
+        let trust_label = koda_core::i18n::tr(status.trust_state.status_label().unwrap_or(""));
         let branch = status
             .git_branch
             .as_deref()
@@ -843,17 +856,7 @@ impl SceneBuilder {
         }
         let extras_start = self.scratch_left.len() - self.scratch_left.trim_start().len();
         self.scratch_right.clear();
-        {
-            use core::fmt::Write as _;
-            let _ = write!(
-                self.scratch_right,
-                "Ln {}, Col {}",
-                status.cursor_line, status.cursor_col
-            );
-            if status.cursor_count > 1 {
-                let _ = write!(self.scratch_right, " ({} cursors)", status.cursor_count);
-            }
-        }
+        write_cursor_position(status, &mut self.scratch_right);
         let dirty_w = if status.is_modified {
             (icon * 0.75).round() + chrome.status_bar_icon_gap
         } else {

@@ -158,10 +158,6 @@ impl ActiveSurfaceBackend {
     }
 
     /// Indica se o backend ativo renderiza em software (CPU), sem aceleração GPU.
-    #[expect(
-        dead_code,
-        reason = "consumido pela política de animações reduzidas na etapa seguinte"
-    )]
     #[must_use]
     pub(crate) fn is_software(&self) -> bool {
         match self {

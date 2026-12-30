@@ -13,7 +13,7 @@ use crate::arena::{DocumentId, PaneId, ViewId};
 use crate::effect::{CoreEffect, HostEffect};
 use crate::file_tree::NodeId;
 use crate::hit_test::{
-    ClickTracker, DragState, HitLayout, HitTarget, OverlayButtonId, SelectionGranularity,
+    ClickTracker, DividerId, DragState, HitLayout, HitTarget, OverlayButtonId, SelectionGranularity,
 };
 use crate::input::ImeEvent;
 use crate::keymap::{
@@ -45,6 +45,8 @@ pub(crate) struct InputController {
     last_pointer_px: (f32, f32),
     last_scroll_applied: (f32, f64),
     hovered_tab: Option<HoveredTab>,
+    hovered_divider: Option<DividerId>,
+    last_divider_press: Option<(DividerId, u64, (f32, f32))>,
     hovered_chrome: Option<crate::chrome_ids::ChromeButtonId>,
     hovered_chrome_tooltip: CompactString,
     hovered_chrome_tooltip_dirty: bool,
@@ -83,6 +85,8 @@ impl InputController {
             last_pointer_px: (-1.0, -1.0),
             last_scroll_applied: (0.0, 0.0),
             hovered_tab: None,
+            hovered_divider: None,
+            last_divider_press: None,
             hovered_chrome: None,
             hovered_chrome_tooltip: CompactString::default(),
             hovered_chrome_tooltip_dirty: false,
@@ -197,6 +201,36 @@ impl InputController {
         self.last_pointer_px = pos;
     }
 
+    /// Divisor sob o ponteiro.
+    #[inline]
+    pub(crate) const fn hovered_divider(&self) -> Option<DividerId> {
+        self.hovered_divider
+    }
+
+    #[inline]
+    pub(crate) fn set_hovered_divider(&mut self, id: Option<DividerId>) {
+        self.hovered_divider = id;
+    }
+
+    /// Registra um clique no divisor `id`; retorna `true` no segundo clique seguido no mesmo
+    /// lugar (soltar um arrasto e pegar o divisor de novo não conta).
+    pub(crate) fn divider_pressed(
+        &mut self,
+        id: DividerId,
+        now_ms: u64,
+        within_ms: u64,
+        (x, y): (f32, f32),
+    ) -> bool {
+        let double = self.last_divider_press.is_some_and(|(last, at, (px, py))| {
+            last == id
+                && now_ms.saturating_sub(at) <= within_ms
+                && (x - px).abs() <= 4.0
+                && (y - py).abs() <= 4.0
+        });
+        self.last_divider_press = (!double).then_some((id, now_ms, (x, y)));
+        double
+    }
+
     /// Aba atualmente sob o ponteiro.
     #[inline]
     pub(crate) const fn hovered_tab(&self) -> Option<HoveredTab> {
@@ -241,7 +275,8 @@ impl InputController {
         let Some(id) = self.hovered_chrome else {
             return;
         };
-        self.hovered_chrome_tooltip.push_str(id.accessible_name());
+        self.hovered_chrome_tooltip
+            .push_str(crate::i18n::tr(id.accessible_name()));
         if let Some(sc) = id
             .command_id()
             .and_then(super::actions::command_id_to_action)
@@ -435,6 +470,10 @@ impl EditorCore {
         if self.handle_scm_pointer_target(target, x, y, mods, measurer, effects) {
             return;
         }
+        let extend = mods.contains(Modifiers::SHIFT);
+        if self.handle_extensions_pointer(target, (x, y), extend, measurer, effects) {
+            return;
+        }
         if self.handle_bottom_panel_pointer_target(target, x, y, mods, measurer, effects) {
             return;
         }
@@ -592,11 +631,9 @@ impl EditorCore {
                 self.input.reset_clicks();
                 self.close_active_overlay(effects);
             }
-            HitTarget::SidebarDivider { workspace_bounds } => {
-                self.input.reset_clicks();
-                self.input
-                    .set_drag_state(Some(DragState::SidebarDivider { workspace_bounds }));
-            }
+            HitTarget::SidebarDivider { .. }
+            | HitTarget::BottomDockDivider { .. }
+            | HitTarget::PaneDivider { .. } => self.press_divider(target, x, y, timestamp_ms),
             HitTarget::SidebarScrollbarThumb {
                 track_rect,
                 thumb_rect,
@@ -647,11 +684,6 @@ impl EditorCore {
                 self.overlays.close_modal();
                 self.input.set_mode(EditorMode::Normal);
                 self.input.set_focus(FocusTarget::Sidebar);
-            }
-            HitTarget::BottomDockDivider { area_bounds } => {
-                self.input.reset_clicks();
-                self.input
-                    .set_drag_state(Some(DragState::BottomDockDivider { area_bounds }));
             }
             HitTarget::BottomDockTabClose { tab_index } => {
                 self.input.reset_clicks();
@@ -709,26 +741,7 @@ impl EditorCore {
                 );
             }
             HitTarget::TabClose { pane_id, tab_index } => {
-                self.input.reset_clicks();
-                let is_terminal = self
-                    .workspace
-                    .pane(pane_id)
-                    .and_then(|p| p.tabs.get(tab_index).copied())
-                    .and_then(PaneItem::term_id)
-                    .is_some();
-                if is_terminal {
-                    if let Some(PaneItem::Terminal(tid)) =
-                        self.workspace.close_tab_item(pane_id, tab_index)
-                    {
-                        self.close_terminal(tid, effects);
-                    }
-                    self.sync_focus_to_active_pane_item();
-                    if self.find.is_open() {
-                        self.trigger_find_search(effects);
-                    }
-                } else {
-                    self.request_close_tab_in_pane(pane_id, tab_index, effects);
-                }
+                self.close_tab_from_pointer(pane_id, tab_index, effects);
             }
             HitTarget::TabItem {
                 pane_id, tab_index, ..
@@ -776,18 +789,6 @@ impl EditorCore {
                 self.input.reset_clicks();
                 self.workspace.set_active_pane(pane_id);
                 self.handle_conflict_banner_action(doc_id, action, effects);
-            }
-            HitTarget::PaneDivider {
-                node_id,
-                axis,
-                split_bounds,
-            } => {
-                self.input.reset_clicks();
-                self.input.set_drag_state(Some(DragState::PaneDivider {
-                    node_id,
-                    axis,
-                    split_bounds,
-                }));
             }
             HitTarget::ScrollbarThumb {
                 pane_id,
@@ -989,6 +990,7 @@ impl EditorCore {
                 self.handle_settings_pointer_down(hit, x, y, mods, measurer, effects);
             }
             HitTarget::Scm(_)
+            | HitTarget::Extensions(_)
             | HitTarget::BottomPanel(_)
             | HitTarget::WorkspaceSearchArea
             | HitTarget::WorkspaceSearchInput { .. }
@@ -1011,14 +1013,11 @@ impl EditorCore {
         };
 
         match drag {
-            DragState::SidebarDivider { workspace_bounds } => {
-                let scale =
-                    crate::chrome_layout::ChromeMetrics::from_config(self.session.config(), 1.0)
-                        .effective_scale;
-                self.dock
-                    .sidebar_dock_mut()
-                    .resize_from_pointer_x_in_bounds(x, workspace_bounds, scale);
-            }
+            DragState::SidebarDivider {
+                workspace_bounds,
+                grab,
+                start_width,
+            } => self.drag_sidebar(x, workspace_bounds, grab, start_width),
             DragState::SidebarScrollbarThumb {
                 track_rect,
                 thumb_height,
@@ -1047,19 +1046,24 @@ impl EditorCore {
                 node_id,
                 axis,
                 split_bounds,
+                grab,
             } => {
                 let ratio = match axis {
-                    SplitAxis::Horizontal => (x - split_bounds.x) / split_bounds.width.max(1.0),
-                    SplitAxis::Vertical => (y - split_bounds.y) / split_bounds.height.max(1.0),
+                    SplitAxis::Horizontal => {
+                        (x - grab - split_bounds.x) / split_bounds.width.max(1.0)
+                    }
+                    SplitAxis::Vertical => {
+                        (y - grab - split_bounds.y) / split_bounds.height.max(1.0)
+                    }
                 };
                 self.workspace.set_split_ratio(node_id, ratio);
             }
-            DragState::BottomDockDivider { area_bounds } => {
+            DragState::BottomDockDivider { area_bounds, grab } => {
                 let metrics =
                     crate::chrome_layout::ChromeMetrics::from_config(self.session.config(), 1.0);
                 self.dock.bottom_panel_mut().saved_restore_height = None;
                 self.dock.bottom_dock_mut().resize_from_pointer_y_in_bounds(
-                    y,
+                    y - grab,
                     area_bounds,
                     metrics.effective_scale,
                 );
@@ -1213,6 +1217,54 @@ impl EditorCore {
                     auto_scroll_active: outside,
                 }));
             }
+        }
+    }
+
+    fn close_tab_from_pointer(
+        &mut self,
+        pane_id: crate::arena::PaneId,
+        tab_index: usize,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        self.input.reset_clicks();
+        let is_terminal = self
+            .workspace
+            .pane(pane_id)
+            .and_then(|p| p.tabs.get(tab_index).copied())
+            .and_then(PaneItem::term_id)
+            .is_some();
+        if is_terminal {
+            if let Some(PaneItem::Terminal(tid)) = self.workspace.close_tab_item(pane_id, tab_index)
+            {
+                self.close_terminal(tid, effects);
+            }
+            self.sync_focus_to_active_pane_item();
+            if self.find.is_open() {
+                self.trigger_find_search(effects);
+            }
+        } else {
+            self.request_close_tab_in_pane(pane_id, tab_index, effects);
+        }
+    }
+
+    /// Fecha a aba sob o ponteiro (botão do meio), sem precisar do botão `×`.
+    pub(crate) fn handle_middle_click(&mut self, x: f32, y: f32, effects: &mut Vec<CoreEffect>) {
+        match self.input.hit_layout().hit_test(x, y) {
+            Some(
+                HitTarget::TabItem {
+                    pane_id, tab_index, ..
+                }
+                | HitTarget::TabClose { pane_id, tab_index },
+            ) => self.close_tab_from_pointer(pane_id, tab_index, effects),
+            Some(
+                HitTarget::BottomDockTabItem { tab_index, .. }
+                | HitTarget::BottomDockTabClose { tab_index },
+            ) => {
+                if let Some(tid) = self.dock.bottom_dock().tabs.get(tab_index).copied() {
+                    self.close_terminal(tid, effects);
+                }
+            }
+            _ => {}
         }
     }
 

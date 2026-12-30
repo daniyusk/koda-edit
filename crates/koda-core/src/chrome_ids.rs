@@ -105,6 +105,8 @@ pub enum ChromeIcon {
     Problems,
     /// Saída de logs / aba `Output`.
     Output,
+    /// Extensões instaladas.
+    Extensions,
     /// Menu de mais ações (`⋯`).
     More,
     /// Maximizar altura do painel inferior.
@@ -154,6 +156,12 @@ pub enum ChromeButtonId {
     ShowExplorer,
     /// Alternar para o painel de Git.
     ShowSourceControl,
+    /// Mostrar as extensões instaladas.
+    ShowExtensions,
+    /// Listar as extensões de novo.
+    RefreshExtensions,
+    /// Instalar uma extensão a partir de uma pasta.
+    InstallExtension,
     /// Busca global no workspace.
     WorkspaceSearch,
     /// Abrir/alternar a aba `Problems` no painel inferior.
@@ -203,6 +211,9 @@ impl ChromeButtonId {
             Self::QuickOpen => "Go to File",
             Self::ShowExplorer => "Explorer",
             Self::ShowSourceControl => "Source Control",
+            Self::ShowExtensions => "Extensions",
+            Self::RefreshExtensions => "Refresh Extensions",
+            Self::InstallExtension => "Install Extension from Folder",
             Self::WorkspaceSearch => "Search",
             Self::ShowProblems => "Problems",
             Self::ManageTrust => "Manage Workspace Trust",
@@ -241,6 +252,9 @@ impl ChromeButtonId {
             Self::QuickOpen => "file.quick_open",
             Self::ShowExplorer => "view.explorer",
             Self::ShowSourceControl => "git.show_panel",
+            Self::ShowExtensions => "view.extensions",
+            Self::RefreshExtensions => "extensions.refresh",
+            Self::InstallExtension => "extensions.install",
             Self::WorkspaceSearch => "search.workspace_find",
             Self::ShowProblems => "panel.problems",
             Self::ManageTrust => "workspace.manage_trust",

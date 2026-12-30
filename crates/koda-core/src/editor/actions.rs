@@ -1,6 +1,7 @@
 //! Sub-controlador de sessão/configuração/Git/formatação ([`SessionMeta`]) e
 //! execução de [`Action`]s de edição, movimento, clipboard, dobras, Git e plugins.
 
+use crate::i18n::tr_fill;
 use core::ops::Range;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use crate::effect::{
     CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, HostEffect,
     InlineRanges, RuntimeEffect,
 };
+use crate::extensions_panel::ExtensionsCommand;
 use crate::git::{GIT_DIFF_DEBOUNCE_MS, GitHeadInfo, GitStatusIndex};
 use crate::keymap::FocusTarget;
 use crate::lsp::{LspSyncStatus, detect_lsp_language_id};
@@ -854,6 +856,7 @@ impl EditorCore {
             Action::OpenMenu(menu) => self.open_bar_menu(menu, measurer),
             Action::ShowExplorer => self.show_explorer(),
             Action::Scm(cmd) => self.execute_scm_command(cmd, effects),
+            Action::Extensions(cmd) => self.execute_extensions_command(cmd, effects),
             Action::ExplorerRefresh => self.handle_file_tree_rescan_expanded(effects),
             Action::ExplorerCollapseAll => self.collapse_all_explorer_dirs(effects),
             Action::QuitRequested => self.request_close_app(effects),
@@ -1091,7 +1094,7 @@ impl EditorCore {
                     self.execute_action(Action::SetTheme(preset), measurer, effects);
                 } else if !self.session.select_theme(&name) {
                     self.session
-                        .set_status_notice(CompactString::new(format!("Theme '{name}' not found")));
+                        .set_status_notice(tr_fill("Theme '{}' not found", &[&name]));
                 }
             }
             Action::OpenConfig => effects.push(HostEffect::OpenConfigFile.into()),
@@ -1464,6 +1467,8 @@ impl EditorCore {
             {
                 self.dock.file_tree_mut().rebuild_filtered_rows();
             }
+        } else if self.extensions_has_focus() {
+            self.paste_into_extensions_filter(text);
         } else if self.input.focus() == FocusTarget::Scm {
             if self.scm_has_focus() && self.dock.scm().input_focused {
                 self.dock.scm_mut().commit_input.insert_str(text);
@@ -3201,6 +3206,9 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "edit.paste" => Action::Paste,
         "view.command_palette" => Action::OpenCommandPalette,
         "view.explorer" => Action::ShowExplorer,
+        "view.extensions" => Action::Extensions(ExtensionsCommand::Show),
+        "extensions.install" => Action::Extensions(ExtensionsCommand::Install),
+        "extensions.refresh" => Action::Extensions(ExtensionsCommand::Refresh),
         "git.show_panel" => Action::Scm(crate::scm_panel::ScmCommand::ShowPanel),
         "git.show_changes" => Action::Scm(crate::scm_panel::ScmCommand::ShowChanges),
         "git.refresh" => Action::Scm(crate::scm_panel::ScmCommand::Refresh),

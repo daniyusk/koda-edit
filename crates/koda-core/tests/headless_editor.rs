@@ -2569,7 +2569,7 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
     assert_eq!(frame.panes.len(), 2);
     assert_eq!(frame.panes[0].bounds.x, 241.0);
 
-    // 2. Arrasta o divisor de 1 px (x=240.5) para 900.0 (clamp em 520.0) e para 40.0 (clamp em 160.0).
+    // 2. Arrasta o divisor de 1 px (x=240.5) para 900.0 (clamp em 520.0) e para 120.0 (clamp em 160.0).
     core.dispatch(
         InputEvent::PointerDown {
             x: 240.5,
@@ -2581,7 +2581,7 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
     );
     core.dispatch(InputEvent::PointerDrag { x: 900.0, y: 200.0 }, &measurer);
     assert_eq!(core.sidebar_dock().width_logical_px, SIDEBAR_MAX_WIDTH_PX);
-    core.dispatch(InputEvent::PointerDrag { x: 40.0, y: 200.0 }, &measurer);
+    core.dispatch(InputEvent::PointerDrag { x: 120.0, y: 200.0 }, &measurer);
     assert_eq!(core.sidebar_dock().width_logical_px, SIDEBAR_MIN_WIDTH_PX);
     core.dispatch(InputEvent::PointerUp { x: 40.0, y: 200.0 }, &measurer);
 

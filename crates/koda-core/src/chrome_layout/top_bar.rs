@@ -14,7 +14,7 @@ pub const TOP_BAR_NAV_COUNT: usize = 2;
 pub const TOP_BAR_BUTTON_COUNT: usize = 4;
 
 /// Quantidade de botões de modo no topo da Activity Bar lateral esquerda.
-pub const RAIL_TOP_BUTTON_COUNT: usize = 4;
+pub const RAIL_TOP_BUTTON_COUNT: usize = 5;
 
 /// Quantidade de botões fixados no rodapé da Activity Bar lateral esquerda (`Trust`, `Settings`).
 pub const RAIL_FOOTER_BUTTON_COUNT: usize = 2;

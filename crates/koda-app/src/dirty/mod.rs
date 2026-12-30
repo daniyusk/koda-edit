@@ -41,10 +41,19 @@ bitflags! {
         const RESIZE    = 1 << 4;
         /// Apenas a visibilidade do cursor mudou. O layout e o conteúdo podem ser reutilizados.
         const BLINK     = 1 << 5;
+        /// Apenas a animação da tela inicial mudou, sem invalidar o layout ou o IME.
+        const WELCOME   = 1 << 6;
+        /// A aba Agents apresenta informações novas sem alterar o documento.
+        const AGENTS    = 1 << 7;
     }
 }
 
 impl DirtyFlags {
+    /// Só mudanças visuais podem usar o último quadro sem reconstruir o hit-test.
+    pub fn can_reuse_frame(self) -> bool {
+        !self.is_empty() && (Self::BLINK | Self::WELCOME | Self::AGENTS).contains(self)
+    }
+
     /// Indica se alguma invalidação exige recalcular a área âncora do IME no SO.
     #[inline]
     pub const fn needs_ime_update(self) -> bool {
@@ -251,6 +260,17 @@ impl CursorBlinkState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_ticks_reuse_the_frame_without_masking_new_input() {
+        let ticks = DirtyFlags::BLINK | DirtyFlags::WELCOME | DirtyFlags::AGENTS;
+        assert!(ticks.can_reuse_frame());
+        assert!(!ticks.needs_ime_update());
+        assert!(DirtyFlags::WELCOME.can_reuse_frame());
+        assert!(!(ticks | DirtyFlags::CONTENT).can_reuse_frame());
+        assert!(!(ticks | DirtyFlags::LAYOUT).can_reuse_frame());
+        assert!(!DirtyFlags::empty().can_reuse_frame());
+    }
 
     #[test]
     fn dirty_flags_accumulate_and_report_ime_updates() {

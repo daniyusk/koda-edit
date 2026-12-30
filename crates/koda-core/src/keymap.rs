@@ -64,6 +64,8 @@ pub enum FocusTarget {
     Sidebar,
     /// Painel de controle de versão Git (*Source Control*) na barra lateral.
     Scm,
+    /// Lista de extensões instaladas na barra lateral.
+    Extensions,
     /// Painel de busca e substituição global no workspace (`Ctrl+Shift+F` / `Ctrl+Shift+H`).
     WorkspaceSearch,
     /// Abas `PROBLEMS` / `OUTPUT` do painel inferior (`BottomDock`).
@@ -118,6 +120,7 @@ impl FocusTarget {
             Self::Scm => 7,
             Self::BottomPanel => 8,
             Self::Settings => 9,
+            Self::Extensions => 10,
         }
     }
 }
@@ -617,6 +620,10 @@ impl KeyResolver {
         r.bind(
             KeyStroke::char('g', ctrl_shift),
             Action::Scm(crate::scm_panel::ScmCommand::ShowPanel),
+        );
+        r.bind(
+            KeyStroke::char('x', ctrl_shift),
+            Action::Extensions(crate::extensions_panel::ExtensionsCommand::Show),
         );
         r.bind(
             KeyStroke::named(NamedKey::F(10), none),

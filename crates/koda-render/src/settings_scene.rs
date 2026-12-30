@@ -46,7 +46,7 @@ impl SceneBuilder {
             let title_x = if page.filter.box_rect.is_empty() {
                 page.header_rect.x + 24.0 * sf
             } else {
-                (page.filter.box_rect.x - 106.0 * sf).max(page.header_rect.x + 12.0 * sf)
+                (page.filter.box_rect.x - 122.0 * sf).max(page.header_rect.x + 12.0 * sf)
             };
             let title_w = (page.filter.box_rect.x - title_x - 8.0 * sf).max(0.0);
             if title_w > 12.0 * sf {
@@ -58,7 +58,7 @@ impl SceneBuilder {
                 );
                 self.emit_text_fit(
                     text,
-                    "Settings",
+                    koda_core::i18n::tr("Settings"),
                     BOLD,
                     title_x,
                     by,

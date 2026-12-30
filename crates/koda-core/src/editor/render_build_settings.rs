@@ -12,10 +12,12 @@ use crate::chrome_layout::{
 };
 use crate::config::ThemePreset;
 use crate::hit_test::HitTarget;
+use crate::i18n::{Lang, tr, tr_static};
 use crate::render_frame::{Rect, ScrollbarVisual};
 use crate::settings_page::{
     SettingsChipVisual, SettingsControlId, SettingsHit, SettingsPageFrame, SettingsRowVisual,
 };
+use crate::tab_style::{TabClose, TabHighlight, TabWidth};
 use crate::theme::{Theme, ThemeRole, syntax_role};
 
 use super::EditorCore;
@@ -45,6 +47,11 @@ fn put_arena_fmt(arena: &mut String, args: std::fmt::Arguments<'_>) -> (u32, u32
     (start, arena.len() as u32 - start)
 }
 
+/// Horizontal padding inside a chip, in logical pixels.
+const CHIP_PAD_PX: f32 = 11.0;
+/// Narrowest chip, in logical pixels.
+const CHIP_MIN_PX: f32 = 34.0;
+
 struct SettingsBuildCtx<'a> {
     metrics: &'a ChromeMetrics,
     geom: SettingsPageGeometry,
@@ -55,6 +62,8 @@ struct SettingsBuildCtx<'a> {
     arena: &'a mut String,
     rows: &'a mut Vec<SettingsRowVisual>,
     nav_controls: &'a mut Vec<(SettingsControlId, f32, f32)>,
+    measurer: &'a dyn TextMeasurer,
+    section: Option<&'static str>,
     hl: &'a mut crate::HitLayout,
 }
 
@@ -68,19 +77,47 @@ impl SettingsBuildCtx<'_> {
         );
         *cursor_y += self.geom.section_h + self.geom.row_gap;
         if rect.bottom() >= self.geom.body_rect.y && rect.y <= self.geom.body_rect.bottom() {
-            self.rows
-                .push(SettingsRowVisual::SectionHeader { rect, title });
+            self.rows.push(SettingsRowVisual::SectionHeader {
+                rect,
+                title: tr_static(title),
+            });
         }
     }
 
-    fn push_setting_row(
+    /// Starts a section. Its header is only drawn if a row matches the search.
+    fn begin(&mut self, section: &'static str) {
+        self.section = Some(section);
+    }
+
+    fn toggle(
+        &mut self,
+        cursor_y: &mut f32,
+        title: &'static str,
+        description: &'static str,
+        id: SettingsControlId,
+        on: bool,
+    ) {
+        let label = if on { "On" } else { "Off" };
+        self.row(cursor_y, title, description, None, &[(id, label, on)]);
+    }
+
+    fn row(
         &mut self,
         cursor_y: &mut f32,
         title: &'static str,
         description: &'static str,
         value_fmt: Option<std::fmt::Arguments<'_>>,
-        specs: &[(SettingsControlId, &'static str, bool, f32)],
+        specs: &[(SettingsControlId, &'static str, bool)],
     ) {
+        // A pessoa pode buscar no idioma da interface ou pelo nome original.
+        let original = matches_query(self.query, title, description);
+        let (title, description) = (tr_static(title), tr_static(description));
+        if !original && !matches_query(self.query, title, description) {
+            return;
+        }
+        if let Some(section) = self.section.take() {
+            self.push_section_header(cursor_y, section);
+        }
         let rect = Rect::new(
             self.geom.content_x,
             *cursor_y,
@@ -89,7 +126,7 @@ impl SettingsBuildCtx<'_> {
         );
         let content_top = rect.y + self.scroll_y - self.geom.body_rect.y;
         let content_bottom = content_top + self.geom.row_h;
-        for &(id, _, _, _) in specs.iter().take(4) {
+        for &(id, _, _) in specs.iter().take(4) {
             self.nav_controls.push((id, content_top, content_bottom));
         }
         *cursor_y += self.geom.row_h + self.geom.row_gap;
@@ -104,15 +141,18 @@ impl SettingsBuildCtx<'_> {
             rect.y + ((rect.height - self.geom.chip_h) * 0.5).round()
         };
         let mut rx = rect.right();
-        for (slot_idx, &(id, label, active, width_px)) in specs.iter().rev().enumerate() {
+        for (slot_idx, &(id, label, active)) in specs.iter().rev().enumerate() {
             let target_slot = specs.len() - 1 - slot_idx;
             if target_slot >= 4 {
                 continue;
             }
+            let label = tr_static(label);
             let w = if self.metrics.cell_mode {
                 (label.chars().count() as f32 + 2.0).max(3.0)
             } else {
-                (width_px * self.geom.scale).round()
+                (self.measurer.label_width(label) + CHIP_PAD_PX * 2.0 * self.geom.scale)
+                    .max(CHIP_MIN_PX * self.geom.scale)
+                    .ceil()
             };
             rx -= w;
             let crect = Rect::new(rx.max(rect.x), chip_y, w, self.geom.chip_h);
@@ -142,7 +182,7 @@ impl SettingsBuildCtx<'_> {
 
     fn push_theme_grid(&mut self, cursor_y: &mut f32, active_theme: ThemePreset, sys_dark: bool) {
         let matching = ThemePreset::ALL.iter().any(|&p| {
-            matches_query(self.query, "Color Theme", p.display_name())
+            matches_query(self.query, "Color Theme Presets", p.display_name())
                 || matches_query(self.query, p.as_str(), p.category_label())
         });
         if !matching {
@@ -163,7 +203,7 @@ impl SettingsBuildCtx<'_> {
         let mut col_idx = 0usize;
 
         for &preset in ThemePreset::ALL {
-            if !(matches_query(self.query, "Color Theme", preset.display_name())
+            if !(matches_query(self.query, "Color Theme Presets", preset.display_name())
                 || matches_query(self.query, preset.as_str(), preset.category_label()))
             {
                 continue;
@@ -183,7 +223,7 @@ impl SettingsBuildCtx<'_> {
             row_cards[col_idx] = SettingsChipVisual {
                 id: cid,
                 rect: crect,
-                label: preset.display_name(),
+                label: tr_static(preset.display_name()),
                 active: active_theme == preset,
                 hovered: self.hovered == Some(cid),
                 focused: self.focused_ctrl == Some(cid),
@@ -263,7 +303,7 @@ impl EditorCore {
         frame.open_config_btn = SettingsChipVisual {
             id: SettingsControlId::OpenConfigToml,
             rect: geom.open_btn_rect,
-            label: "Open config.toml",
+            label: tr_static("Open config.toml"),
             active: false,
             hovered: hovered == Some(SettingsControlId::OpenConfigToml),
             focused: focused_ctrl == Some(SettingsControlId::OpenConfigToml),
@@ -310,225 +350,204 @@ impl EditorCore {
                 arena: &mut frame.text_arena,
                 rows: &mut frame.rows,
                 nav_controls,
+                measurer,
+                section: None,
                 hl,
             };
 
-            if matches_query(ctx.query, "Appearance", "System Light Dark Theme Mode") {
-                ctx.push_section_header(&mut cursor_y, "Appearance");
-                ctx.push_setting_row(
-                    &mut cursor_y,
-                    "Appearance Mode",
-                    "Switch between System (follows Windows/OS), Light and Dark.",
-                    Some(format_args!("{}", cfg.theme.display_name())),
-                    &[
-                        (
-                            SettingsControlId::ThemeModeSystem,
-                            "System",
-                            cfg.theme == ThemePreset::System,
-                            66.0,
-                        ),
-                        (
-                            SettingsControlId::ThemeModeLight,
-                            "Light",
-                            cfg.theme == ThemePreset::Light,
-                            56.0,
-                        ),
-                        (
-                            SettingsControlId::ThemeModeDark,
-                            "Dark",
-                            cfg.theme == ThemePreset::Dark,
-                            56.0,
-                        ),
-                    ],
-                );
-            }
+            let y = &mut cursor_y;
+            ctx.begin("Appearance");
+            ctx.row(
+                y,
+                "Appearance Mode",
+                "Switch between System (follows Windows/OS), Light and Dark.",
+                Some(format_args!("{}", tr(cfg.theme.display_name()))),
+                &[
+                    (
+                        SettingsControlId::ThemeModeSystem,
+                        "System",
+                        cfg.theme == ThemePreset::System,
+                    ),
+                    (
+                        SettingsControlId::ThemeModeLight,
+                        "Light",
+                        cfg.theme == ThemePreset::Light,
+                    ),
+                    (
+                        SettingsControlId::ThemeModeDark,
+                        "Dark",
+                        cfg.theme == ThemePreset::Dark,
+                    ),
+                ],
+            );
+            let language = |l: Option<Lang>| {
+                (
+                    SettingsControlId::Language(l),
+                    l.map_or("System", Lang::native_name),
+                    cfg.language == l,
+                )
+            };
+            ctx.row(
+                y,
+                "Language",
+                "Language of menus, panels and messages. Changes right away.",
+                None,
+                &[
+                    language(None),
+                    language(Some(Lang::En)),
+                    language(Some(Lang::PtBr)),
+                ],
+            );
 
-            ctx.push_theme_grid(&mut cursor_y, cfg.theme, sys_dark);
+            ctx.begin("Tabs");
+            let tabs = cfg.tabs;
+            let width = |v, label| (SettingsControlId::TabWidth(v), label, tabs.width == v);
+            ctx.row(
+                y,
+                "Tab Width",
+                "Follow the file name, or give every tab the same width.",
+                None,
+                &[
+                    width(TabWidth::Fit, "Fit to name"),
+                    width(TabWidth::Fixed, "Equal"),
+                ],
+            );
+            let close = |v, label| (SettingsControlId::TabClose(v), label, tabs.close == v);
+            ctx.row(
+                y,
+                "Close Button",
+                "When hidden, close a tab with the middle mouse button or Ctrl+W.",
+                None,
+                &[
+                    close(TabClose::Hover, "On hover"),
+                    close(TabClose::Always, "Always"),
+                    close(TabClose::Hidden, "Hidden"),
+                ],
+            );
+            let line = |v, label| {
+                (
+                    SettingsControlId::TabHighlight(v),
+                    label,
+                    tabs.highlight == v,
+                )
+            };
+            ctx.row(
+                y,
+                "Active Tab Line",
+                "Where the line that marks the active tab is drawn.",
+                None,
+                &[
+                    line(TabHighlight::Top, "Top"),
+                    line(TabHighlight::Bottom, "Bottom"),
+                    line(TabHighlight::None, "None"),
+                ],
+            );
+            ctx.toggle(
+                y,
+                "Tab Icons",
+                "Show the file type icon before the name.",
+                SettingsControlId::ToggleTabIcons,
+                tabs.icons,
+            );
+            ctx.toggle(
+                y,
+                "Compact Tabs",
+                "Use a lower tab bar and leave more room for code.",
+                SettingsControlId::ToggleTabCompact,
+                tabs.compact,
+            );
 
-            let show_font = matches_query(
-                ctx.query,
+            ctx.push_theme_grid(y, cfg.theme, sys_dark);
+
+            ctx.begin("Editor");
+            ctx.row(
+                y,
                 "Font Size",
-                "Controls the editor font size in pixels",
+                "Controls the font size in pixels for code and UI.",
+                Some(format_args!("{} px", cfg.font_size_px.round() as i32)),
+                &[
+                    (SettingsControlId::FontSizeDown, "−", false),
+                    (SettingsControlId::FontSizeUp, "+", false),
+                    (SettingsControlId::FontSizeReset, "Reset", false),
+                ],
             );
-            let show_tab =
-                matches_query(ctx.query, "Tab Size", "Number of spaces a tab is equal to");
-            let show_wrap = matches_query(
-                ctx.query,
+            ctx.row(
+                y,
+                "Tab Size",
+                "The number of spaces a tab is equal to.",
+                Some(format_args!("{} {}", cfg.tab_size, tr("spaces"))),
+                &[
+                    (SettingsControlId::TabSize(2), "2", cfg.tab_size == 2),
+                    (SettingsControlId::TabSize(4), "4", cfg.tab_size == 4),
+                    (SettingsControlId::TabSize(8), "8", cfg.tab_size == 8),
+                ],
+            );
+            ctx.toggle(
+                y,
                 "Word Wrap",
-                "Wrap long lines within the editor viewport",
+                "Controls how long lines should wrap inside the viewport.",
+                SettingsControlId::ToggleWordWrap,
+                cfg.word_wrap,
             );
-            let show_fmt = matches_query(
-                ctx.query,
+            ctx.toggle(
+                y,
                 "Format on Save",
-                "Format the document before saving",
+                "Automatically format files when saving with Ctrl+S.",
+                SettingsControlId::ToggleFormatOnSave,
+                cfg.format_on_save,
             );
-            let show_blink = matches_query(
-                ctx.query,
+            ctx.toggle(
+                y,
                 "Cursor Blink",
-                "Enable cursor blinking animation",
+                "Controls whether the text cursor blinks when idle.",
+                SettingsControlId::ToggleCursorBlink,
+                cfg.cursor_blink,
             );
-            let show_smooth =
-                matches_query(ctx.query, "Smooth Scrolling", "Smooth vertical scrolling");
-            if show_font || show_tab || show_wrap || show_fmt || show_blink || show_smooth {
-                ctx.push_section_header(&mut cursor_y, "Editor");
-                if show_font {
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Font Size",
-                        "Controls the font size in pixels for code and UI.",
-                        Some(format_args!("{} px", cfg.font_size_px.round() as i32)),
-                        &[
-                            (SettingsControlId::FontSizeDown, "−", false, 34.0),
-                            (SettingsControlId::FontSizeUp, "+", false, 34.0),
-                            (SettingsControlId::FontSizeReset, "Reset", false, 56.0),
-                        ],
-                    );
-                }
-                if show_tab {
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Tab Size",
-                        "The number of spaces a tab is equal to.",
-                        Some(format_args!("{} spaces", cfg.tab_size)),
-                        &[
-                            (SettingsControlId::TabSize(2), "2", cfg.tab_size == 2, 38.0),
-                            (SettingsControlId::TabSize(4), "4", cfg.tab_size == 4, 38.0),
-                            (SettingsControlId::TabSize(8), "8", cfg.tab_size == 8, 38.0),
-                        ],
-                    );
-                }
-                if show_wrap {
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Word Wrap",
-                        "Controls how long lines should wrap inside the viewport.",
-                        None,
-                        &[(
-                            SettingsControlId::ToggleWordWrap,
-                            if cfg.word_wrap { "On" } else { "Off" },
-                            cfg.word_wrap,
-                            56.0,
-                        )],
-                    );
-                }
-                if show_fmt {
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Format on Save",
-                        "Automatically format files when saving with Ctrl+S.",
-                        None,
-                        &[(
-                            SettingsControlId::ToggleFormatOnSave,
-                            if cfg.format_on_save { "On" } else { "Off" },
-                            cfg.format_on_save,
-                            56.0,
-                        )],
-                    );
-                }
-                if show_blink {
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Cursor Blink",
-                        "Controls whether the text cursor blinks when idle.",
-                        None,
-                        &[(
-                            SettingsControlId::ToggleCursorBlink,
-                            if cfg.cursor_blink { "On" } else { "Off" },
-                            cfg.cursor_blink,
-                            56.0,
-                        )],
-                    );
-                }
-                if show_smooth {
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Smooth Scrolling",
-                        "Interpolate mouse wheel scrolling for fluid motion.",
-                        None,
-                        &[(
-                            SettingsControlId::ToggleSmoothScroll,
-                            if cfg.smooth_scroll { "On" } else { "Off" },
-                            cfg.smooth_scroll,
-                            56.0,
-                        )],
-                    );
-                }
-            }
+            ctx.toggle(
+                y,
+                "Smooth Scrolling",
+                "Interpolate mouse wheel scrolling for fluid motion.",
+                SettingsControlId::ToggleSmoothScroll,
+                cfg.smooth_scroll,
+            );
 
-            let show_status = matches_query(ctx.query, "Status Bar", "Show bottom status bar");
-            let show_compact = matches_query(
-                ctx.query,
-                "Compact Folders",
-                "Auto fold single-child folders",
+            ctx.begin("Workbench & Git");
+            let status_on = cfg.status_bar_visible && cfg.status_bar_height_px > 0.0;
+            ctx.row(
+                y,
+                "Status Bar Visibility",
+                "Show or hide the bottom status bar.",
+                None,
+                &[(
+                    SettingsControlId::ToggleStatusBar,
+                    if status_on { "Shown" } else { "Hidden" },
+                    status_on,
+                )],
             );
-            let show_blame = matches_query(
-                ctx.query,
-                "Git Inline Blame",
-                "Show inline git blame on active line",
+            ctx.toggle(
+                y,
+                "Explorer: Compact Folders",
+                "Render single-child directories in compact form (a/b/c).",
+                SettingsControlId::ToggleAutoFoldDirs,
+                cfg.auto_fold_dirs,
             );
-            let show_trust = matches_query(
-                ctx.query,
+            ctx.toggle(
+                y,
+                "Git: Inline Blame",
+                "Display subtle commit author and summary on the cursor line.",
+                SettingsControlId::ToggleInlineBlame,
+                inline_blame,
+            );
+            ctx.row(
+                y,
                 "Workspace Trust",
-                "Manage restricted or trusted mode",
+                "Control whether Git writes, LSP and plugins run for this folder.",
+                Some(format_args!(
+                    "{}",
+                    tr(if trusted { "Trusted" } else { "Restricted" })
+                )),
+                &[(SettingsControlId::ManageTrust, "Manage…", trusted)],
             );
-            if show_status || show_compact || show_blame || show_trust {
-                ctx.push_section_header(&mut cursor_y, "Workbench & Git");
-                if show_status {
-                    let status_on = cfg.status_bar_visible && cfg.status_bar_height_px > 0.0;
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Status Bar Visibility",
-                        "Show or hide the bottom status bar.",
-                        None,
-                        &[(
-                            SettingsControlId::ToggleStatusBar,
-                            if status_on { "Shown" } else { "Hidden" },
-                            status_on,
-                            68.0,
-                        )],
-                    );
-                }
-                if show_compact {
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Explorer: Compact Folders",
-                        "Render single-child directories in compact form (a/b/c).",
-                        None,
-                        &[(
-                            SettingsControlId::ToggleAutoFoldDirs,
-                            if cfg.auto_fold_dirs { "On" } else { "Off" },
-                            cfg.auto_fold_dirs,
-                            56.0,
-                        )],
-                    );
-                }
-                if show_blame {
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Git: Inline Blame",
-                        "Display subtle commit author and summary on the cursor line.",
-                        None,
-                        &[(
-                            SettingsControlId::ToggleInlineBlame,
-                            if inline_blame { "On" } else { "Off" },
-                            inline_blame,
-                            56.0,
-                        )],
-                    );
-                }
-                if show_trust {
-                    ctx.push_setting_row(
-                        &mut cursor_y,
-                        "Workspace Trust",
-                        "Control whether Git writes, LSP and plugins run for this folder.",
-                        Some(format_args!(
-                            "{}",
-                            if trusted { "Trusted" } else { "Restricted" }
-                        )),
-                        &[(SettingsControlId::ManageTrust, "Manage…", trusted, 78.0)],
-                    );
-                }
-            }
         }
 
         let content_height = (cursor_y + scroll_y - geom.body_rect.y + geom.top_pad).max(0.0);

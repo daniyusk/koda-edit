@@ -98,6 +98,13 @@ pub enum InputEvent {
         /// Coordenada vertical em pixels.
         y: f32,
     },
+    /// Clique com o botão do meio em `(x, y)`: fecha a aba sob o ponteiro.
+    MiddleClick {
+        /// Coordenada horizontal em pixels.
+        x: f32,
+        /// Coordenada vertical em pixels.
+        y: f32,
+    },
     /// Liberação do botão primário do mouse, encerrando qualquer arraste/auto-scroll ativo.
     PointerUp {
         /// Coordenada horizontal em pixels.
@@ -447,6 +454,13 @@ pub enum InputEvent {
     },
     /// Resposta do worker Git a um [`crate::ScmRequest`].
     Scm(crate::scm::ScmResponse),
+    /// Extensões instaladas, listadas pelo host.
+    ExtensionsListed {
+        /// Itens encontrados.
+        items: Vec<crate::extensions_panel::ExtensionItem>,
+        /// Resultado de uma instalação, para a barra de status.
+        notice: Option<CompactString>,
+    },
     /// Resultado de `git status --porcelain=v2 -z` com máscaras propagadas para diretórios ancestrais.
     GitStatusUpdated {
         /// Branch/HEAD reportado nos cabeçalhos do status.

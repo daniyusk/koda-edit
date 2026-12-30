@@ -62,6 +62,7 @@ where
 
 fn main() -> ExitCode {
     let process_start = Instant::now();
+    koda_runtime::locale::apply_language(&koda_core::EditorConfig::default());
     let stdin_is_tty = stdin_effectively_terminal();
 
     let plan = match parse_desktop_args(std::env::args_os().skip(1), stdin_is_tty) {

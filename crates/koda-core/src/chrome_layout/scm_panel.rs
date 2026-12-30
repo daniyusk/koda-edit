@@ -12,6 +12,7 @@
 //! └───────────────────────────────────────────────┘
 //! ```
 
+use crate::i18n::tr_chars;
 use crate::render_frame::Rect;
 
 use super::ChromeMetrics;
@@ -105,8 +106,8 @@ pub fn compute_scm_panel_chrome(
         |r: Rect| r.x >= left - 0.5 && r.right() <= right + 0.5 && r.bottom() <= bounds.bottom();
 
     // Toolbar: abas à esquerda, Refresh e branch à direita (sem sobreposição em sidebars estreitas).
-    let tab_cw = btn_w(metrics, 7);
-    let tab_hw = btn_w(metrics, 7);
+    let tab_cw = btn_w(metrics, tr_chars("Changes"));
+    let tab_hw = btn_w(metrics, tr_chars("History"));
     g.changes_tab = Rect::new(left, y, tab_cw, ctrl_h);
     g.history_tab = Rect::new(left + tab_cw + gap, y, tab_hw, ctrl_h);
     for r in [&mut g.changes_tab, &mut g.history_tab] {
@@ -155,7 +156,7 @@ pub fn compute_scm_panel_chrome(
     y += ctrl_h + gap;
 
     if history {
-        let file_w = btn_w(metrics, 4);
+        let file_w = btn_w(metrics, tr_chars("File"));
         let branch_f_w = btn_w(metrics, 7);
         let clear_w = btn_w(metrics, 1);
         g.filter_clear_btn = Rect::new(right - clear_w, y, clear_w, ctrl_h);
@@ -194,7 +195,7 @@ pub fn compute_scm_panel_chrome(
             g.input_rect = input_cand;
         }
         y += input_h + gap;
-        let stage_w = btn_w(metrics, 9);
+        let stage_w = btn_w(metrics, tr_chars("Stage All"));
         g.stage_all_btn = Rect::new(right - stage_w, y, stage_w, ctrl_h);
         if !fits(g.stage_all_btn) || g.stage_all_btn.x - gap - left < btn_w(metrics, 6) {
             g.stage_all_btn = Rect::ZERO;

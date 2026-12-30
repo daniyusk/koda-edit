@@ -11,6 +11,8 @@
 //! - Realiza hot-reload atômico de `Arc<EditorConfig>` vigiando o diretório pai
 //!   de `config.toml` com debounce de 200 ms.
 
+mod welcome_motion;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +36,7 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{CursorIcon, ImePurpose, Window, WindowAttributes, WindowId};
 
+use self::welcome_motion::WelcomeMotion;
 use crate::clipboard::SystemClipboard;
 use crate::dirty::{CursorBlinkState, DirtyFlags, WakeUp};
 use crate::input::{
@@ -239,6 +242,7 @@ impl DesktopHost {
 
     fn update_base_config(&mut self, config: Arc<EditorConfig>) {
         let theme_changed = self.base_config.theme != config.theme;
+        koda_runtime::locale::update_language(&self.base_config, &config);
         self.base_config = config;
         if theme_changed {
             self.sync_window_theme();
@@ -329,7 +333,8 @@ impl UiHost for DesktopHost {
 
     fn on_config_applied(&mut self, editor: &mut EditorCore, config: Arc<EditorConfig>) {
         let font_changed = (self.base_config.font_size_px - config.font_size_px).abs() > 0.01
-            || self.base_config.tab_size != config.tab_size;
+            || self.base_config.tab_size != config.tab_size
+            || self.base_config.tabs.compact != config.tabs.compact;
         if font_changed {
             self.apply_scaled_config(editor, config);
         } else {
@@ -382,6 +387,7 @@ pub struct KodaApp {
     app_start: Instant,
     blink: CursorBlinkState,
     scroller: SmoothScroller,
+    welcome_motion: WelcomeMotion,
     modifiers: Modifiers,
     cursor_pos_px: (f32, f32),
     left_button_down: bool,
@@ -502,6 +508,10 @@ impl KodaApp {
             app_start: opts.process_start,
             blink: CursorBlinkState::new(now),
             scroller: SmoothScroller::default(),
+            welcome_motion: WelcomeMotion::new(base_config.animations_allowed(
+                opts.backend_choice == RenderBackendChoice::Software,
+                crate::platform::animations_enabled(),
+            )),
             modifiers: Modifiers::empty(),
             cursor_pos_px: (0.0, 0.0),
             left_button_down: false,
@@ -608,21 +618,29 @@ impl KodaApp {
             return;
         };
 
+        let is_sw = backend.is_software();
+        if self.session.host().base_config.reduced_motion || is_sw {
+            self.welcome_motion.set_enabled(false);
+        }
+
         let render_result = {
             let viewport = (self.viewport_px.0 as f32, self.viewport_px.1 as f32);
-            let (frame, host) = if dirty == DirtyFlags::BLINK
-                && self.session.render_frame().viewport_px == viewport
-            {
-                self.session.cached_render_frame_and_host_mut()
-            } else {
-                self.session.build_render_frame_and_host_mut(viewport)
-            };
+            let (frame, host) =
+                if dirty.can_reuse_frame() && self.session.render_frame().viewport_px == viewport {
+                    self.session.cached_render_frame_and_host_mut()
+                } else {
+                    self.session.build_render_frame_and_host_mut(viewport)
+                };
+            if let Some((reveal, hover)) = self.welcome_motion.sample(frame, Instant::now()) {
+                self.scene.set_welcome_motion(reveal, hover);
+            }
             self.scene
                 .render_to_backend(frame, &mut host.text_system, backend)
         };
 
         match render_result {
             Ok(()) => {
+                self.welcome_motion.presented(Instant::now());
                 let (host, editor) = self.session.host_and_editor_mut();
                 host.metrics.on_frame_presented(backend, editor);
             }
@@ -648,6 +666,7 @@ impl KodaApp {
     fn handle_resize(&mut self, width: u32, height: u32) {
         self.viewport_px = (width, height);
         if width == 0 || height == 0 {
+            self.welcome_motion.cancel();
             return;
         }
         let scale = self.session.host().scale_factor;
@@ -713,8 +732,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             && mhz > 0
         {
             let frame_ns = (1_000_000_000_000u64 / u64::from(mhz)).max(4_000_000);
-            self.scroller
-                .set_frame_interval(Duration::from_nanos(frame_ns));
+            let interval = Duration::from_nanos(frame_ns);
+            self.scroller.set_frame_interval(interval);
+            self.welcome_motion.set_frame_interval(interval);
         }
 
         let size = window.inner_size();
@@ -732,6 +752,11 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             self.session.host().scale_factor,
         ) {
             Ok(backend) => {
+                let allow_anim = self.session.host().base_config.animations_allowed(
+                    backend.is_software(),
+                    crate::platform::animations_enabled(),
+                );
+                self.welcome_motion.set_enabled(allow_anim);
                 self.backend = Some(backend);
             }
             Err(err) => {
@@ -788,6 +813,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     self.blink.set_occluded(occluded, now);
                     if occluded {
                         self.scroller.cancel();
+                        self.welcome_motion.cancel();
                         host.redraw_in_flight = false;
                     } else {
                         host.dirty |= DirtyFlags::RESIZE | DirtyFlags::CONTENT;
@@ -798,6 +824,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 }
             }
             WindowEvent::Focused(focused) => {
+                if focused {
+                    let is_sw = self.backend.as_ref().is_some_and(ActiveSurfaceBackend::is_software);
+                    let allow = self.session.host().base_config.animations_allowed(
+                        is_sw,
+                        crate::platform::animations_enabled(),
+                    );
+                    self.welcome_motion.set_enabled(allow);
+                }
                 let host = self.session.host_mut();
                 host.focused = focused;
                 host.dialogs.on_win32_focus_or_resize();
@@ -930,6 +964,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                                 | koda_core::scm_frame::ScmHit::Row(_)
                                 | koda_core::scm_frame::ScmHit::RowAction(_),
                             ))
+                            | Some(HitTarget::Extensions(
+                                koda_core::extensions_panel::ExtensionsHit::Row(_),
+                            ))
                             | Some(HitTarget::BottomPanel(
                                 koda_core::BottomPanelHit::ModeTab(_)
                                 | koda_core::BottomPanelHit::Row(_),
@@ -964,7 +1001,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
 
                     let prev_hover = self.session.editor().file_tree().hovered_row();
                     let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
+                    let prev_ext_hover = self.session.editor().extensions_panel().hovered;
                     let prev_tab_hover = self.session.editor().hovered_tab();
+                    let prev_divider = self.session.editor().hovered_divider();
                     let prev_chrome_hover = self.session.editor().hovered_chrome();
                     let prev_scm_hover = (
                         self.session.editor().scm_panel().hovered_row,
@@ -993,6 +1032,10 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                             HitTarget::Chrome(_)
                                 | HitTarget::MenuItem(_)
                                 | HitTarget::Scm(_)
+                                | HitTarget::Extensions(_)
+                                | HitTarget::SidebarDivider { .. }
+                                | HitTarget::PaneDivider { .. }
+                                | HitTarget::BottomDockDivider { .. }
                                 | HitTarget::BottomPanel(_)
                                 | HitTarget::Settings(_)
                         )
@@ -1016,7 +1059,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         || in_chrome_or_menu
                         || prev_hover.is_some()
                         || prev_ws_hover.is_some()
+                        || prev_ext_hover.is_some()
                         || prev_tab_hover.is_some()
+                        || prev_divider.is_some()
                         || prev_chrome_hover.is_some()
                         || prev_scm_hover.0.is_some()
                         || prev_scm_hover.1.is_some()
@@ -1043,7 +1088,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         );
                         if ed.file_tree().hovered_row() != prev_hover
                             || ed.workspace_search().hovered_row() != prev_ws_hover
+                            || ed.extensions_panel().hovered != prev_ext_hover
                             || ed.hovered_tab() != prev_tab_hover
+                            || ed.hovered_divider() != prev_divider
                             || ed.hovered_chrome() != prev_chrome_hover
                             || scm_hover_now != prev_scm_hover
                             || ed.active_menu_selected() != prev_menu_sel
@@ -1070,7 +1117,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     self.pending_layout_drag = None;
                     let prev_hover = self.session.editor().file_tree().hovered_row();
                     let prev_ws_hover = self.session.editor().workspace_search().hovered_row();
+                    let prev_ext_hover = self.session.editor().extensions_panel().hovered;
                     let prev_tab_hover = self.session.editor().hovered_tab();
+                    let prev_divider = self.session.editor().hovered_divider();
                     let prev_chrome_hover = self.session.editor().hovered_chrome();
                     let prev_scm_hover = (
                         self.session.editor().scm_panel().hovered_row,
@@ -1085,7 +1134,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     let prev_settings_hover = self.session.editor().settings_page().hovered;
                     if prev_hover.is_some()
                         || prev_ws_hover.is_some()
+                        || prev_ext_hover.is_some()
                         || prev_tab_hover.is_some()
+                        || prev_divider.is_some()
                         || prev_chrome_hover.is_some()
                         || prev_scm_hover.0.is_some()
                         || prev_scm_hover.1.is_some()
@@ -1107,7 +1158,9 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         );
                         if ed.file_tree().hovered_row() != prev_hover
                             || ed.workspace_search().hovered_row() != prev_ws_hover
+                            || ed.extensions_panel().hovered != prev_ext_hover
                             || ed.hovered_tab() != prev_tab_hover
+                            || ed.hovered_divider() != prev_divider
                             || ed.hovered_chrome() != prev_chrome_hover
                             || scm_hover_now != prev_scm_hover
                             || ed.active_menu_hovered() != prev_menu_hover
@@ -1124,6 +1177,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                     self.session.cancel_hover_dwell();
                     self.dispatch_core_event(
                         InputEvent::ContextMenu {
+                            x: self.cursor_pos_px.0,
+                            y: self.cursor_pos_px.1,
+                        },
+                        DirtyFlags::CONTENT | DirtyFlags::LAYOUT,
+                    );
+                }
+                if button == MouseButton::Middle && state == ElementState::Pressed {
+                    self.dispatch_core_event(
+                        InputEvent::MiddleClick {
                             x: self.cursor_pos_px.0,
                             y: self.cursor_pos_px.1,
                         },
@@ -1246,11 +1308,28 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
         }
 
-        // Avança máquina de piscar do cursor somente quando habilitada, focada e ativa.
+        // A tela inicial cobre o editor. Não acordar para piscar um cursor invisível.
+        let frame = self.session.render_frame();
+        let welcome_idle = frame.welcome.is_some()
+            && matches!(
+                self.session.editor().focus(),
+                koda_core::FocusTarget::Editor
+                    | koda_core::FocusTarget::StatusBar
+                    | koda_core::FocusTarget::Overlay
+            )
+            && frame
+                .overlays
+                .iter()
+                .all(|o| matches!(o, koda_core::OverlayFrame::Menu(_)));
+        let blink_enabled = self.session.host().base_config.cursor_blink && !welcome_idle;
+        let welcome_due = self.welcome_motion.next_deadline();
         {
             let host = self.session.host_mut();
-            if host.base_config.cursor_blink && self.blink.advance(now) {
+            if blink_enabled && self.blink.advance(now) {
                 host.dirty |= DirtyFlags::BLINK;
+            }
+            if welcome_due.is_some_and(|due| due <= now) {
+                host.dirty |= DirtyFlags::WELCOME;
             }
         }
 
@@ -1280,16 +1359,12 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         }
 
         let scroll_due = self.scroller.next_deadline(now);
-        let blink_due = self
-            .session
-            .host()
-            .base_config
-            .cursor_blink
-            .then(|| self.blink.next_deadline())
-            .flatten();
+        let blink_due = blink_enabled.then(|| self.blink.next_deadline()).flatten();
+        // O próximo prazo nasce durante a renderização. Não aguardar um prazo já vencido.
+        let welcome_due = welcome_due.filter(|_| !self.session.host().redraw_in_flight);
         let shared_due = self.session.next_shared_deadline();
 
-        let next_due = [scroll_due, blink_due, shared_due]
+        let next_due = [scroll_due, blink_due, shared_due, welcome_due]
             .into_iter()
             .flatten()
             .min();

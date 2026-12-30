@@ -4,13 +4,11 @@
 .pulse{position:absolute;inset:0;width:100%;height:100%;visibility:hidden;pointer-events:none}
 .waving .pulse{visibility:visible}.waving .beam{opacity:0}
 .quiet-text{position:absolute;inset:0;padding-inline:max(var(--pad),calc((100vw - 1360px)/2 + var(--pad)));display:grid;grid-template:1fr 1fr/minmax(0,1fr)}
-.quiet-text h2{align-self:end;padding-bottom:clamp(34px,7vh,72px);font:780 clamp(37px,min(6.6vw,12vh),112px)/.96 Anybody,sans-serif;letter-spacing:-.03em}
-.quiet-low{padding-top:clamp(30px,6vh,64px);display:flex;flex-wrap:wrap;justify-content:space-between;align-items:start;gap:24px 60px}
+.quiet-text h2{align-self:end;padding-bottom:clamp(44px,9svh,100px);font:780 clamp(34px,min(6.6vw,11svh),108px)/.96 Anybody,sans-serif;letter-spacing:-.03em}
+.quiet-low{padding-top:clamp(44px,9svh,100px)}
 .quiet-low .lead{max-width:27em}
 .quiet-low strong{display:block;font:780 clamp(37px,min(6.6vw,12vh),112px)/1 Anybody,sans-serif;letter-spacing:-.03em;color:var(--lime);margin-bottom:10px}
-.quiet-low .btn{background:var(--black)}.quiet-low .btn:disabled{opacity:.6;cursor:default}
-.ping{display:grid;gap:12px;justify-items:start}.ping-note{color:#c6ccc6;min-height:1.5em}
-@media (hover:hover){.quiet-low .btn:hover{background:var(--white)}}
+
 
 /* Com ou sem janela: duas telas inteiras no mesmo lugar */
 .versus{position:absolute;inset:0;overflow:hidden;user-select:none;visibility:hidden}
@@ -46,13 +44,19 @@
 .install .note code{font-size:14px;overflow-wrap:anywhere}
 @media (max-width:860px){
   .install{grid-template-columns:minmax(0,1fr)}
-  .quiet-low>*{min-width:0}.quiet-low .btn{white-space:normal}.quiet-text h2 br{display:none}.quiet-text h2{font-size:clamp(28px,8.6vw,64px);text-wrap:balance}
+  .quiet-text h2 br{display:none}.quiet-text h2{font-size:clamp(28px,8.6vw,64px);text-wrap:balance}
   .v-title{font-size:min(14.4vw,84px)}html[lang=en] .v-title span:last-child{display:block}
   html[lang=pt-BR] .v-title{font-size:min(13vw,84px)}
   .v-break{display:block}
   .v-lead{top:calc(clamp(84px,12svh,122px) + min(14.4vw,84px)*2.3);max-width:calc(50vw - var(--pad) - 10px)}
   .v-pane{top:calc(clamp(84px,12svh,122px) + min(14.4vw,84px)*2.3 + 136px)}
   .v-code .ln{padding-left:2.7em}.v-code .ln::before{width:1.7em}.win .v-tab span,.tui .v-tab{padding:0 14px}
+}
+@media (max-height:559px) and (prefers-reduced-motion:no-preference){
+  .quiet-pin{min-height:0}
+  .quiet-text h2,.quiet-low strong{font-size:min(5vw,9svh)}
+  .quiet-text h2{padding-bottom:9svh}
+  .quiet-low{padding-top:9svh}.quiet-low .lead{font-size:15px;max-width:40em}
 }
 @media (prefers-reduced-motion:reduce){
   .quiet{height:auto}.quiet-pin{position:relative;height:auto;overflow:visible;padding:100px 0}

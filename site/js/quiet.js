@@ -86,20 +86,26 @@
   input.addEventListener('input', () => { goal = Number(input.value); if (still) { at = goal; split(); } else run(spring); });
   split();
 
-  // Tráfego: só há onda quando alguém pede.
-  const button = $('#ping');
-  const note = $('.ping-note');
+  // A posição da onda depende apenas da rolagem, inclusive no caminho de volta.
   let size = { w: 0, h: 0 };
-  let burst = 0;
-  const say = pair => { note.textContent = ''; note.append(document.createTextNode(Koda.t(pair))); note.firstChild.pair = pair; };
-  function wave(time) {
+  function wave(p) {
+    const progress = range(p, .225, .445);
+    const active = progress > 0 && progress < 1;
+    pin.classList.toggle('waving', active);
+    if (!active) return;
+
     const { w, h } = size;
-    ctx.clearRect(0, 0, w, h);
+    const center = w * lerp(.96, .04, progress);
+    const spread = clamp(w * .16, 96, 320);
+    const amplitude = Math.min(84, h * .078) * Math.sin(Math.PI * progress) ** 2;
+    const phase = progress * Math.PI * 6;
+    ctx.clearRect(0, h * .4, w, h * .2);
     ctx.beginPath();
-    const center = w * 1.2 - time * w * 1.6;
-    for (let x = 0; x <= w; x += 2) {
-      const near = Math.exp(-Math.pow((x - center) / (w * .1), 2));
-      const y = h / 2 + near * h * .4 * Math.sin(x * .07 + time * 9) * Math.sin(x * .021);
+    for (let x = 0; x <= w; x++) {
+      const distance = (x - center) / spread;
+      const envelope = Math.exp(-distance * distance * 1.4);
+      const signal = Math.sin(distance * 17 + phase) * .7 + Math.sin(distance * 29 + phase) * .3;
+      const y = h / 2 + amplitude * envelope * signal;
       if (x) ctx.lineTo(x, y); else ctx.moveTo(x, y);
     }
     ctx.lineWidth = 5;
@@ -107,23 +113,6 @@
     ctx.strokeStyle = '#a3e76d';
     ctx.stroke();
   }
-  const finish = () => { burst = 0; pin.classList.remove('waving'); button.disabled = false; };
-  const surge = (now) => {
-    if (!burst) return false;
-    if (burst === 1) burst = now;
-    const time = (now - burst) / 2400;
-    if (time >= 1) { finish(); say(L('Pronto. Voltou a zero.', 'Done. Back to zero.')); return false; }
-    wave(time);
-    return true;
-  };
-  button.onclick = () => {
-    button.disabled = true;
-    say(L('Você pediu, então há tráfego.', 'You asked, so there is traffic.'));
-    if (still) return void setTimeout(() => { button.disabled = false; say(L('Pronto. Voltou a zero.', 'Done. Back to zero.')); }, 1500);
-    burst = 1;
-    pin.classList.add('waving');
-    run(surge);
-  };
 
   let swept = 50;
   function paint(p, end) {
@@ -136,7 +125,7 @@
     beam.style.transform = `rotate(${90 * turn}deg) scale(${long},${thin})`;
     beam.style.visibility = open > 0 ? 'hidden' : '';
     fade(words, p, [.13, .2, .42, .47], 0);
-    if (burst && p > .42) finish();
+    wave(p);
     root.style.visibility = open > 0 ? 'visible' : 'hidden';
     root.style.clipPath = open < 1 ? `inset(0 ${50 - open * 50}% 0 ${50 - open * 50}%)` : '';
     bar.firstChild.style.scale = open;

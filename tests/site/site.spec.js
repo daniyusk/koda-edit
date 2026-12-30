@@ -250,3 +250,48 @@ test('the wide sidebar, equal tabs, code and settings fit in the pinned preview'
       .toBeGreaterThan(menu.y + menu.height);
   }
 });
+
+test('scroll draws the pulse and retraces it without a button', async ({ page }) => {
+  await visit(page, 'en');
+  await expect(page.locator('.quiet-text button')).toHaveCount(0);
+  const pulse = page.locator('.pulse');
+  const beam = page.locator('.beam');
+  const move = progress => scrollScene(page, '#silencio', progress, 1);
+  const centerAmplitude = () => pulse.evaluate(canvas => {
+    const { width, height } = canvas;
+    const x = Math.floor(width * .45);
+    const y = Math.floor(height * .4);
+    const w = Math.floor(width * .1);
+    const pixels = canvas.getContext('2d').getImageData(x, y, w, Math.floor(height * .2));
+    let peak = 0;
+    for (let i = 3; i < pixels.data.length; i += 4) {
+      if (pixels.data[i] > 128) peak = Math.max(peak, Math.abs(y + Math.floor(i / (4 * w)) - height / 2));
+    }
+    return peak / height;
+  });
+
+  await move(.21);
+  await expect(page.locator('.quiet-text')).toHaveCSS('opacity', '1');
+  await expect(pulse).toBeHidden();
+  await expect(beam).toHaveCSS('opacity', '1');
+  await move(.335);
+  await expect(pulse).toBeVisible();
+  await expect.poll(centerAmplitude).toBeGreaterThan(.05);
+  await move(.455);
+  await expect(pulse).toBeHidden();
+  await move(.335);
+  await expect(pulse).toBeVisible();
+  await expect.poll(centerAmplitude).toBeGreaterThan(.05);
+  await move(.21);
+  await expect(pulse).toBeHidden();
+  await expect(beam).toHaveCSS('opacity', '1');
+});
+
+test('reduced motion keeps a static traffic divider', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await visit(page);
+  await expect(page.locator('.quiet-text')).toContainText('Sem telemetria');
+  await expect(page.locator('.quiet-low')).toHaveCSS('border-top-width', '5px');
+  await expect(page.locator('.pulse')).toBeHidden();
+  await expect(page.locator('.quiet-text button')).toHaveCount(0);
+});

@@ -4,6 +4,7 @@
 //! `rename_prompt`, `file_op_prompt`) por um enum fechado [`ModalOverlay`], eliminando
 //! estados impossíveis e clones por frame via *split borrows*.
 
+use crate::i18n::{tr, tr_static};
 use std::path::PathBuf;
 
 use compact_str::CompactString;
@@ -935,9 +936,9 @@ impl EditorCore {
                     preset.category_label()
                 };
                 let detail = if preset == active {
-                    compact_str::format_compact!("{cat} · Active")
+                    compact_str::format_compact!("{} · {}", tr(cat), tr("Active"))
                 } else {
-                    CompactString::const_new(cat)
+                    CompactString::const_new(tr_static(cat))
                 };
                 crate::overlay::PickerItem {
                     id: CompactString::const_new(preset.as_str()),

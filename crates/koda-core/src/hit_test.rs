@@ -93,6 +93,8 @@ pub enum WorkspaceSearchButtonId {
 pub enum HitTarget {
     /// Alvo dentro do painel Git.
     Scm(crate::scm_frame::ScmHit),
+    /// Alvo dentro da lista de extensões.
+    Extensions(crate::extensions_panel::ExtensionsHit),
     /// Alvo dentro das abas `PROBLEMS` / `OUTPUT` ou cabeçalho de modos do painel inferior.
     BottomPanel(crate::bottom_panel::BottomPanelHit),
     /// Alvo dentro da página nativa de Configurações (`PaneItem::Settings`).
@@ -792,6 +794,15 @@ impl HitLayout {
         }
     }
 
+    /// Área de clique do divisor `id` no último frame.
+    #[must_use]
+    pub fn divider_rect(&self, id: DividerId) -> Option<Rect> {
+        self.divider_regions
+            .iter()
+            .find(|r| DividerId::of(&r.target) == Some(id))
+            .map(|r| r.rect)
+    }
+
     /// Registra uma região da barra de abas.
     pub fn push_tab(&mut self, rect: Rect, target: HitTarget) {
         if !rect.is_empty() {
@@ -1066,6 +1077,41 @@ pub enum SelectionGranularity {
     Line,
 }
 
+/// Divisor redimensionável da janela.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DividerId {
+    /// Borda da barra lateral.
+    Sidebar,
+    /// Borda superior do painel inferior.
+    BottomDock,
+    /// Divisor entre dois painéis do editor.
+    Pane(BspNodeId),
+}
+
+impl DividerId {
+    /// Divisor atingido por um clique ou hover.
+    #[must_use]
+    pub const fn of(hit: &HitTarget) -> Option<Self> {
+        match hit {
+            HitTarget::SidebarDivider { .. } => Some(Self::Sidebar),
+            HitTarget::BottomDockDivider { .. } => Some(Self::BottomDock),
+            HitTarget::PaneDivider { node_id, .. } => Some(Self::Pane(*node_id)),
+            _ => None,
+        }
+    }
+
+    /// Divisor sendo arrastado.
+    #[must_use]
+    pub const fn of_drag(drag: &DragState) -> Option<Self> {
+        match drag {
+            DragState::SidebarDivider { .. } => Some(Self::Sidebar),
+            DragState::BottomDockDivider { .. } => Some(Self::BottomDock),
+            DragState::PaneDivider { node_id, .. } => Some(Self::Pane(*node_id)),
+            _ => None,
+        }
+    }
+}
+
 /// Rastreador 100% determinístico de clique simples / duplo / triplo baseado em
 /// `timestamp_ms: u64` (`dt <= 400 ms`, `dist <= 4 px`), sem dependência de relógio do SO.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -1157,6 +1203,10 @@ pub enum DragState {
     SidebarDivider {
         /// Retângulo total do workspace para calcular a largura lógica clamped em `[160, 520]`.
         workspace_bounds: Rect,
+        /// Distância entre o ponto agarrado e a borda da barra.
+        grab: f32,
+        /// Largura lógica antes do arraste, restaurada se ele fechar a barra.
+        start_width: f32,
     },
     /// Arraste do thumb da scrollbar vertical da barra lateral.
     SidebarScrollbarThumb {
@@ -1184,11 +1234,15 @@ pub enum DragState {
         axis: SplitAxis,
         /// Retângulo total do nó `Split`.
         split_bounds: Rect,
+        /// Distância entre o ponto agarrado e o centro do divisor.
+        grab: f32,
     },
     /// Arraste do divisor horizontal do painel inferior de terminal (`BottomDock`).
     BottomDockDivider {
         /// Retângulo total da região onde o dock reside.
         area_bounds: Rect,
+        /// Distância entre o ponto agarrado e o centro do divisor.
+        grab: f32,
     },
     /// Seleção linear por mouse sobre células de um terminal integrado.
     TerminalSelection {

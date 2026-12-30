@@ -5,6 +5,7 @@
 //! `path_arena`, `preview_arena`) com projeção virtualizada `O(1)` e zero
 //! alocações por frame.
 
+use crate::i18n::tr;
 use core::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -737,7 +738,7 @@ impl WorkspaceSearchState {
     pub fn write_status_summary(&self, out: &mut String) {
         out.clear();
         if let Some(err) = &self.regex_error {
-            out.push_str("Regex error: ");
+            out.push_str(tr("Regex error: "));
             out.push_str(err.as_str());
             return;
         }
@@ -745,31 +746,39 @@ impl WorkspaceSearchState {
             out.push_str(self.status_note.as_str());
             return;
         }
+        let files_word = tr(if self.files.len() == 1 {
+            "file"
+        } else {
+            "files"
+        });
         if self.searching {
             let _ = write!(
                 out,
-                "Searching... {} in {} file{}",
+                "{} {} {} {} {}",
+                tr("Searching..."),
                 self.matches.len(),
+                tr("in"),
                 self.files.len(),
-                if self.files.len() == 1 { "" } else { "s" }
+                files_word
             );
             return;
         }
         if self.query.text().is_empty() {
-            out.push_str("Type to search");
+            out.push_str(tr("Type to search"));
             return;
         }
         let plus = if self.truncated { "+" } else { "" };
         let _ = write!(
             out,
-            "{}{} in {} file{}",
+            "{}{} {} {} {}",
             self.matches.len(),
             plus,
+            tr("in"),
             self.files.len(),
-            if self.files.len() == 1 { "" } else { "s" }
+            files_word
         );
         if self.show_replace {
-            let _ = write!(out, " ({} checked)", self.total_selected_matches);
+            let _ = write!(out, " ({} {})", self.total_selected_matches, tr("checked"));
         }
     }
 

@@ -14,8 +14,10 @@ workspace = true
 [features]
 default = []
 wgpu-vulkan = ["wgpu/vulkan"]
+agents = ["dep:koda-agent-ui"]
 
 [dependencies]
+koda-agent-ui = { path = "../koda-agent-ui", optional = true }
 koda-core = { path = "../koda-core" }
 koda-text = { path = "../koda-text" }
 raw-window-handle = "0.6"

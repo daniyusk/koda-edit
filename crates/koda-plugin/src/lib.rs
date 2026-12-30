@@ -40,7 +40,7 @@ pub mod wasm;
 
 pub use capability::{
     CapabilityError, CapabilityGuard, ExecOutput, PreparedCommand, build_sanitized_env,
-    is_sensitive_env_var, validate_workspace_relative_path,
+    command_on_path, is_sensitive_env_var, validate_workspace_relative_path,
 };
 pub use diff::{
     INTRA_HUNK_REFINE_MAX_BYTES, compute_minimal_edits, edits_to_changeset, filter_edits_to_range,
@@ -211,6 +211,14 @@ pub fn layered_extension_dirs() -> Vec<PathBuf> {
         let adjacent = exe_dir.join("extensions");
         if adjacent.is_dir() {
             dirs.push(adjacent);
+        }
+        // A build run from the source tree uses the packs that ship with Koda.
+        let source = exe_dir.join("..").join("..");
+        if cfg!(debug_assertions) && source.join("Cargo.toml").is_file() {
+            let bundled = source.join("extensions");
+            if bundled.is_dir() {
+                dirs.push(bundled);
+            }
         }
         let mac_res = exe_dir.join("..").join("Resources").join("extensions");
         if mac_res.is_dir() {

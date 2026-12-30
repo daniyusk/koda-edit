@@ -61,7 +61,7 @@ pub use status_bar::{
 };
 pub use status_bar::{
     format_status_bar_left, format_status_bar_right, format_status_bar_segments,
-    write_status_bar_extras,
+    write_cursor_position, write_status_bar_extras,
 };
 pub use tabs::{
     ConflictBannerGeometry, GutterSlots, TabSlotGeometry, compute_conflict_banner_geometry,

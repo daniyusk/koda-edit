@@ -12,7 +12,9 @@ mod actions;
 mod bottom_panel_ctrl;
 mod chrome_ctrl;
 mod close_queue;
+mod divider_ctrl;
 mod dock_state;
+mod extensions_ctrl;
 mod external_conflict;
 mod file_commands;
 mod find_session;
@@ -29,6 +31,7 @@ mod render_build_bottom_panel;
 mod render_build_chrome;
 mod render_build_dialogs;
 mod render_build_explorer;
+mod render_build_extensions;
 mod render_build_menu;
 mod render_build_scm;
 mod render_build_scm_rows;
@@ -647,6 +650,7 @@ impl EditorCore {
                 self.handle_pointer_drag(x, y, measurer, &mut effects);
             }
             InputEvent::PointerUp { .. } => self.handle_pointer_up(&mut effects),
+            InputEvent::MiddleClick { x, y } => self.handle_middle_click(x, y, &mut effects),
             InputEvent::ContextMenu { x, y } => {
                 self.input.set_last_pointer_px((x, y));
                 self.handle_context_menu(x, y, measurer);
@@ -722,7 +726,9 @@ impl EditorCore {
             self.handle_sidebar_filter_key(stroke, text, effects);
         } else if focus == FocusTarget::WorkspaceSearch {
             self.handle_workspace_search_key(stroke, text, measurer, effects);
-        } else if self.scm_has_focus() && self.handle_scm_key(stroke, text, effects) {
+        } else if (self.scm_has_focus() && self.handle_scm_key(stroke, text, effects))
+            || (self.extensions_has_focus() && self.handle_extensions_key(stroke, text, effects))
+        {
         } else if focus == FocusTarget::BottomPanel {
             self.handle_bottom_panel_key(stroke, text, measurer, effects);
         } else if focus == FocusTarget::Settings {
@@ -752,6 +758,8 @@ impl EditorCore {
             self.handle_sidebar_filter_ime(ime_event);
         } else if focus == FocusTarget::WorkspaceSearch {
             self.handle_workspace_search_ime(ime_event, effects);
+        } else if self.extensions_has_focus() {
+            self.handle_extensions_ime(ime_event);
         } else if focus == FocusTarget::Scm {
             if self.scm_has_focus() && self.dock.scm().input_focused {
                 self.handle_scm_ime(ime_event);
@@ -824,14 +832,21 @@ impl EditorCore {
             let dy_px = if in_pixels { dy } else { dy * f64::from(rh) };
             let applied_dy = if self.dock.sidebar_dock().mode == SidebarMode::Search {
                 self.dock.workspace_search_mut().scroll_by_px(dy_px, rh)
-            } else if self.dock.sidebar_dock().mode == SidebarMode::Git {
+            } else if matches!(
+                self.dock.sidebar_dock().mode,
+                SidebarMode::Git | SidebarMode::Extensions
+            ) {
                 let raw = dy_px / f64::from(rh.max(1.0));
                 let rows = if raw.abs() < 1.0 && raw != 0.0 {
                     raw.signum() as isize
                 } else {
                     raw.round() as isize
                 };
-                self.scroll_scm_rows(rows);
+                if self.dock.sidebar_dock().mode == SidebarMode::Git {
+                    self.scroll_scm_rows(rows);
+                } else {
+                    self.dock.extensions_mut().scroll_by(rows);
+                }
                 dy_px
             } else {
                 self.dock.file_tree_mut().scroll_by_px(dy_px, rh)
@@ -1343,6 +1358,9 @@ impl EditorCore {
             ),
             InputEvent::GitHeadUpdated { head } => self.session.set_git_head(head),
             InputEvent::Scm(resp) => self.handle_scm_response(resp, effects),
+            InputEvent::ExtensionsListed { items, notice } => {
+                self.handle_extensions_listed(items, notice);
+            }
             InputEvent::GitStatusUpdated {
                 head,
                 file_masks,

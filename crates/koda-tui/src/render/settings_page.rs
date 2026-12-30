@@ -125,7 +125,7 @@ impl FrameProjector {
                     hx0.saturating_add(1),
                     hy0,
                     title_end,
-                    "Settings",
+                    koda_core::i18n::tr("Settings"),
                     hdr_fg,
                     Some(hdr_bg),
                     PackedColor::DEFAULT,

@@ -11,6 +11,8 @@ const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
 const TOP_BAR_HEIGHT_PX: f32 = 40.0;
 /// Altura da barra de abas.
 const TAB_BAR_HEIGHT_PX: f32 = 34.0;
+/// Altura da barra de abas compacta (`[tabs] compact`).
+const TAB_BAR_COMPACT_PX: f32 = 28.0;
 /// Largura da scrollbar vertical.
 const SCROLLBAR_WIDTH_PX: f32 = 10.0;
 /// Margem à esquerda dos números de linha.
@@ -40,7 +42,11 @@ pub fn desktop_config(base: &EditorConfig, scale: f32, font_line_height_px: f32)
             0.0
         },
         top_bar_height_px: px(TOP_BAR_HEIGHT_PX),
-        tab_bar_height_px: px(TAB_BAR_HEIGHT_PX),
+        tab_bar_height_px: px(if base.tabs.compact {
+            TAB_BAR_COMPACT_PX
+        } else {
+            TAB_BAR_HEIGHT_PX
+        }),
         scrollbar_width_px: px(SCROLLBAR_WIDTH_PX).max(6.0),
         gutter_padding_px: px(GUTTER_PADDING_PX),
         pane_divider_px: px(PANE_DIVIDER_PX).max(1.0),

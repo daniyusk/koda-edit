@@ -2,6 +2,7 @@
 //! em `O(log N + W_viewport)` com ~0 alocações por frame via *split borrows*
 //! e pools recicláveis de [`super::scratch::FrameScratch`].
 
+use crate::i18n::{tr, tr_fill, tr_static};
 use core::ops::Range;
 use std::path::Path;
 
@@ -317,6 +318,7 @@ impl EditorCore {
         out.viewport_px = (width, height);
         out.clear_color = self.session.theme().bg_or_fg(ThemeRole::EditorBg);
         out.divider_color = self.session.theme().bg_or_fg(ThemeRole::PaneDivider);
+        out.divider_highlight = self.divider_highlight(&metrics);
         self.build_chrome_tooltip(&metrics, out, measurer);
     }
 
@@ -962,7 +964,7 @@ impl EditorCore {
         let placeholder_btn = ConflictBannerButtonVisual {
             action: ConflictBannerAction::KeepLocal,
             rect: Rect::ZERO,
-            label: ConflictBannerAction::KeepLocal.label(),
+            label: tr_static(ConflictBannerAction::KeepLocal.label()),
             bg: btn_bg,
             border_color: btn_border,
             fg,
@@ -986,7 +988,7 @@ impl EditorCore {
             buttons[i] = ConflictBannerButtonVisual {
                 action,
                 rect,
-                label: action.label(),
+                label: tr_static(action.label()),
                 bg: btn_bg,
                 border_color: btn_bdr,
                 fg,
@@ -994,9 +996,9 @@ impl EditorCore {
         }
 
         let message = if is_deleted {
-            "File deleted on disk"
+            tr_static("File deleted on disk")
         } else {
-            "File modified externally on disk"
+            tr_static("File modified externally on disk")
         };
 
         PaneConflictBannerFrame {
@@ -1162,7 +1164,7 @@ impl EditorCore {
             buttons.push(OverlayButtonVisual {
                 id: OverlayButtonId::ReplaceCurrent,
                 rect: r1,
-                label: CompactString::const_new("Replace"),
+                label: CompactString::const_new(tr_static("Replace")),
                 is_active: false,
                 bg: input_bg,
                 border_color: border,
@@ -1171,7 +1173,7 @@ impl EditorCore {
             buttons.push(OverlayButtonVisual {
                 id: OverlayButtonId::ReplaceAll,
                 rect: r2,
-                label: CompactString::const_new("All"),
+                label: CompactString::const_new(tr_static("All")),
                 is_active: false,
                 bg: input_bg,
                 border_color: border,
@@ -1252,7 +1254,7 @@ impl EditorCore {
         frame.status_rect = geom.status_rect;
         frame.status_fg = detail_fg;
         frame.status_text = if picker.indexing {
-            format_compact!("Indexing ({})", picker.total_candidates)
+            format_compact!("{} ({})", tr("Indexing"), picker.total_candidates)
         } else {
             format_compact!("{}/{}", picker.items.len(), picker.total_candidates)
         };
@@ -1334,9 +1336,9 @@ impl EditorCore {
                     .map_or(Point::ZERO, |(pt, _)| pt)
             });
             let lsp_status = if let Some(notice) = self.session.status_notice() {
-                Some(CompactString::new(notice))
+                Some(CompactString::new(tr(notice)))
             } else if doc.lsp_status() == LspSyncStatus::OfflineLargeFile {
-                Some(CompactString::const_new("LSP: Offline (Large)"))
+                Some(CompactString::const_new(tr_static("LSP: Offline (Large)")))
             } else {
                 active_lsp_progress
             };
@@ -1370,7 +1372,7 @@ impl EditorCore {
             };
         }
 
-        doc_name_buf.push_str("[no document]");
+        doc_name_buf.push_str(tr("[no document]"));
         StatusBarFrame {
             rect,
             style,
@@ -1380,7 +1382,7 @@ impl EditorCore {
             cursor_col: 1,
             cursor_count: 0,
             line_ending: crate::document::LineEnding::Lf,
-            syntax_label: CompactString::const_new("Plain"),
+            syntax_label: CompactString::const_new(tr_static("Plain")),
             pending_chord,
             indexing_state: crate::document::Tier2IndexingState::NotApplicable,
             config_error,
@@ -1407,6 +1409,16 @@ impl EditorCore {
         let mode = self.dock.sidebar_dock().mode;
         if mode == SidebarMode::Git {
             return self.build_scm_sidebar(
+                metrics,
+                sidebar_rect,
+                divider_rect,
+                workspace_bounds,
+                has_desktop_rail,
+                measurer,
+            );
+        }
+        if mode == SidebarMode::Extensions {
+            return self.build_extensions_sidebar(
                 metrics,
                 sidebar_rect,
                 divider_rect,
@@ -1458,7 +1470,7 @@ impl EditorCore {
                     header.height,
                 );
                 sb.brand_rect = Rect::ZERO;
-                sb.header_title.push_str("SEARCH");
+                sb.header_title.push_str(tr("SEARCH"));
             }
             sb.filter_input = None;
             sb.list_rect = search_panel.list_rect;
@@ -1764,39 +1776,43 @@ impl EditorCore {
 
         let (title, message, show_input, is_danger, confirm_label) = match &prompt.kind {
             FileOpKind::CreateFile { parent_dir } => (
-                CompactString::const_new("New File"),
-                CompactString::new(format!("In: {}", short_dir_label(parent_dir))),
+                CompactString::const_new(tr_static("New File")),
+                CompactString::new(tr_fill("In: {}", &[&short_dir_label(parent_dir)])),
                 true,
                 false,
-                CompactString::const_new("Create"),
+                CompactString::const_new(tr_static("Create")),
             ),
             FileOpKind::CreateDir { parent_dir } => (
-                CompactString::const_new("New Folder"),
-                CompactString::new(format!("In: {}", short_dir_label(parent_dir))),
+                CompactString::const_new(tr_static("New Folder")),
+                CompactString::new(tr_fill("In: {}", &[&short_dir_label(parent_dir)])),
                 true,
                 false,
-                CompactString::const_new("Create"),
+                CompactString::const_new(tr_static("Create")),
             ),
             FileOpKind::Rename { target_path, .. } => (
-                CompactString::const_new("Rename"),
-                CompactString::new(format!("Target: {}", short_dir_label(target_path))),
+                CompactString::const_new(tr_static("Rename")),
+                CompactString::new(tr_fill("Target: {}", &[&short_dir_label(target_path)])),
                 true,
                 false,
-                CompactString::const_new("Rename"),
+                CompactString::const_new(tr_static("Rename")),
             ),
             FileOpKind::DeleteTrash {
                 display_name,
                 is_dir,
                 ..
             } => (
-                CompactString::const_new("Move to Trash"),
-                CompactString::new(format!(
-                    "Move {} '{display_name}' to system trash?",
-                    if *is_dir { "folder" } else { "file" }
+                CompactString::const_new(tr_static("Move to Trash")),
+                CompactString::new(tr_fill(
+                    if *is_dir {
+                        "Move folder '{}' to system trash?"
+                    } else {
+                        "Move file '{}' to system trash?"
+                    },
+                    &[display_name],
                 )),
                 false,
                 false,
-                CompactString::const_new("Move to Trash"),
+                CompactString::const_new(tr_static("Move to Trash")),
             ),
             FileOpKind::DeletePermanent {
                 display_name,
@@ -1806,24 +1822,29 @@ impl EditorCore {
             } => {
                 if *confirm_step <= 1 {
                     (
-                        CompactString::const_new("Delete Permanently (Step 1/2)"),
-                        CompactString::new(format!(
-                            "PERMANENTLY delete {} '{display_name}'? Cannot be undone.",
-                            if *is_dir { "folder" } else { "file" }
+                        CompactString::const_new(tr_static("Delete Permanently (Step 1/2)")),
+                        CompactString::new(tr_fill(
+                            if *is_dir {
+                                "PERMANENTLY delete folder '{}'? Cannot be undone."
+                            } else {
+                                "PERMANENTLY delete file '{}'? Cannot be undone."
+                            },
+                            &[display_name],
                         )),
                         false,
                         true,
-                        CompactString::const_new("Continue (1/2)"),
+                        CompactString::const_new(tr_static("Continue (1/2)")),
                     )
                 } else {
                     (
-                        CompactString::const_new("Confirm Permanent Delete (Step 2/2)"),
-                        CompactString::new(format!(
-                            "Type DELETE or '{display_name}' and press Enter:"
+                        CompactString::const_new(tr_static("Confirm Permanent Delete (Step 2/2)")),
+                        CompactString::new(tr_fill(
+                            "Type DELETE or '{}' and press Enter:",
+                            &[display_name],
                         )),
                         true,
                         true,
-                        CompactString::const_new("Delete Permanently"),
+                        CompactString::const_new(tr_static("Delete Permanently")),
                     )
                 }
             }
@@ -1902,11 +1923,11 @@ impl EditorCore {
 
         let cancel_w = metrics.file_op_cancel_w;
         let confirm_w = if metrics.cell_mode {
-            ((confirm_label.len() as f32) + 2.0)
+            ((confirm_label.chars().count() as f32) + 2.0)
                 .clamp(8.0, 22.0)
                 .round()
         } else {
-            (((confirm_label.len() as f32) * 8.5 + 24.0).clamp(96.0, 180.0)
+            (((confirm_label.chars().count() as f32) * 8.5 + 24.0).clamp(96.0, 200.0)
                 * metrics.effective_scale)
                 .round()
         };
@@ -1926,7 +1947,7 @@ impl EditorCore {
             OverlayButtonVisual {
                 id: OverlayButtonId::FileOpCancel,
                 rect: cancel_rect,
-                label: CompactString::const_new("Cancel"),
+                label: CompactString::const_new(tr_static("Cancel")),
                 is_active: false,
                 bg: input_bg,
                 border_color: overlay_border,
@@ -2204,6 +2225,7 @@ impl EditorCore {
                     is_active,
                     is_hovered: false,
                     is_close_hovered: false,
+                    show_close: true,
                     icon: FileIconKind::Terminal,
                     bg: Rgba8::TRANSPARENT,
                     fg: Rgba8::TRANSPARENT,
@@ -2215,6 +2237,7 @@ impl EditorCore {
             item.item = PaneItem::Terminal(term_id);
             item.is_hovered = is_hovered;
             item.is_close_hovered = is_close_hovered;
+            item.show_close = is_active || is_hovered;
             item.icon = FileIconKind::Terminal;
             item.rect = slot.tab_rect;
             item.close_rect = slot.close_rect;
@@ -2644,7 +2667,7 @@ impl EditorCore {
             bounds,
             bg,
             border_color: border,
-            title: CompactString::const_new("Rename Symbol (Enter / Esc)"),
+            title: CompactString::const_new(tr_static("Rename Symbol (Enter / Esc)")),
             title_rect,
             title_fg,
             input: input_visual,
@@ -2760,9 +2783,10 @@ pub(crate) fn update_mini_input_visual_with(
         out.text.clear();
         out.text.push_str(text);
     }
-    if out.placeholder != input.placeholder() {
+    let placeholder = tr(input.placeholder());
+    if out.placeholder != placeholder {
         out.placeholder.clear();
-        out.placeholder.push_str(input.placeholder());
+        out.placeholder.push_str(placeholder);
     }
     out.cursor_rect = cursor_rect;
     out.selection_rect = selection_rect;

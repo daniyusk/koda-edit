@@ -1,6 +1,7 @@
 //! População zero-alocação em passagem única das listas `PROBLEMS` e `OUTPUT`
 //! do painel inferior ([`BottomPanelListFrame`]).
 
+use crate::i18n::tr;
 use std::fmt::Write as _;
 
 use koda_text::{ByteOffset, MARK_DIAG_LAYERS_MASK, TextMeasurer};
@@ -159,9 +160,9 @@ impl EditorCore {
         }
         if total == 0 {
             let msg = if self.dock.bottom_panel().filter.text().is_empty() {
-                "No problems have been detected in the workspace."
+                tr("No problems have been detected in the workspace.")
             } else {
-                "No problems matching filter."
+                tr("No problems matching filter.")
             };
             lp.empty_notice = put(&mut lp.text_arena, msg);
             return;
@@ -312,9 +313,9 @@ impl EditorCore {
         }
         if total == 0 {
             let msg = if self.dock.bottom_panel().filter.text().is_empty() {
-                "No output messages logged in this session yet."
+                tr("No output messages logged in this session yet.")
             } else {
-                "No output lines matching filter."
+                tr("No output lines matching filter.")
             };
             lp.empty_notice = put(&mut lp.text_arena, msg);
             return;

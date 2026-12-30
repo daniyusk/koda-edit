@@ -158,6 +158,8 @@ pub enum IconId {
     Problems,
     /// Aba `OUTPUT`.
     Output,
+    /// Extensões.
+    Extensions,
     /// Mais ações (`⋯`).
     More,
     /// Maximizar painel inferior.
@@ -166,6 +168,20 @@ pub enum IconId {
     Restore,
     /// Limpar saída.
     ClearAll,
+    /// Símbolo do Koda Agents, um K aberto com estrela em negativo.
+    Agents,
+    /// Conversa de uma sessão.
+    Chat,
+    /// Camadas do gerenciador de modelos.
+    Layers,
+    /// Runtime de inferência.
+    Chip,
+    /// Modo de edição.
+    Pencil,
+    /// Etapas de um plano.
+    Steps,
+    /// Marca durante a entrada, ainda sem o sinal de código.
+    BrandCursor,
 }
 
 impl IconId {
@@ -220,6 +236,7 @@ impl IconId {
             C::Shield => Self::Shield,
             C::Problems => Self::Problems,
             C::Output => Self::Output,
+            C::Extensions => Self::Extensions,
             C::More => Self::More,
             C::Maximize => Self::Maximize,
             C::Restore => Self::Restore,
@@ -258,7 +275,7 @@ impl IconId {
     /// `true` para ícones policromáticos (plano `Color` do atlas, sem tingimento).
     #[must_use]
     pub const fn is_color(self) -> bool {
-        matches!(self, Self::Brand)
+        matches!(self, Self::Brand | Self::BrandCursor)
     }
 
     const fn layers(self) -> &'static [Layer] {
@@ -293,6 +310,13 @@ impl IconId {
             Self::PanelLeft => paths::PANEL_LEFT,
             Self::DirtyDot => paths::DIRTY_DOT,
             Self::Brand => paths::BRAND,
+            Self::Agents => paths::AGENTS,
+            Self::Chat => paths::CHAT,
+            Self::Layers => paths::LAYERS,
+            Self::Chip => paths::CHIP,
+            Self::Pencil => paths::PENCIL,
+            Self::Steps => paths::STEPS,
+            Self::BrandCursor => paths::BRAND_CURSOR,
             Self::SplitRight => paths::SPLIT_RIGHT,
             Self::Terminal => paths::TERMINAL,
             Self::NewFile => paths::NEW_FILE,
@@ -330,6 +354,7 @@ impl IconId {
             Self::Shield => paths::SHIELD,
             Self::Problems => paths::PROBLEMS,
             Self::Output => paths::OUTPUT,
+            Self::Extensions => paths::EXTENSIONS,
             Self::More => paths::MORE,
             Self::Maximize => paths::MAXIMIZE,
             Self::Restore => paths::RESTORE,
@@ -401,7 +426,7 @@ fn render_layer(
 /// Escala e deslocamento que centralizam a grade do ícone em `size × size` px.
 fn icon_transform(id: IconId, size: u32) -> (f32, (f32, f32)) {
     let px = size as f32;
-    if id == IconId::Brand {
+    if id.is_color() {
         let (vx, vy, vw, vh) = BRAND_VIEWBOX;
         let scale = px / vw.max(vh);
         let ox = (px - vw * scale) * 0.5 - vx * scale;
@@ -566,10 +591,18 @@ mod tests {
             IconId::Shield,
             IconId::Problems,
             IconId::Output,
+            IconId::Extensions,
             IconId::More,
             IconId::Maximize,
             IconId::Restore,
             IconId::ClearAll,
+            IconId::Agents,
+            IconId::Chat,
+            IconId::Layers,
+            IconId::Chip,
+            IconId::Pencil,
+            IconId::Steps,
+            IconId::BrandCursor,
         ];
         // Garante em tempo de compilação que novas variantes em `IconId` entrem no teste.
         let assert_covered = |id: IconId| match id {
@@ -640,12 +673,20 @@ mod tests {
             | IconId::Shield
             | IconId::Problems
             | IconId::Output
+            | IconId::Extensions
             | IconId::More
             | IconId::Maximize
             | IconId::Restore
-            | IconId::ClearAll => {}
+            | IconId::ClearAll
+            | IconId::Agents
+            | IconId::Chat
+            | IconId::Layers
+            | IconId::Chip
+            | IconId::Pencil
+            | IconId::Steps
+            | IconId::BrandCursor => {}
         };
-        assert_eq!(all.len(), usize::from(IconId::ClearAll as u8) + 1);
+        assert_eq!(all.len(), usize::from(IconId::BrandCursor as u8) + 1);
         for id in all {
             assert_covered(id);
             for size in [14_u16, 16, 32] {
@@ -655,6 +696,25 @@ mod tests {
                 assert_eq!(r.pixels.len(), usize::from(size) * usize::from(size) * bpp);
                 let ink: u32 = r.pixels.iter().map(|&b| u32::from(b)).sum();
                 assert!(ink > 0, "{id:?} @ {size}px vazio");
+            }
+        }
+    }
+
+    #[test]
+    fn welcome_cursor_preserves_the_official_mark_outside_the_reveal() {
+        let cursor = rasterize_icon(IconId::BrandCursor, 64).expect("cursor");
+        let logo = rasterize_icon(IconId::Brand, 64).expect("logo");
+        assert_ne!(cursor.pixels, logo.pixels);
+        for (i, (a, b)) in cursor
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(logo.pixels.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if !(23..56).contains(&(i % 64)) || !(11..53).contains(&(i / 64)) {
+                assert_eq!(a, b);
             }
         }
     }

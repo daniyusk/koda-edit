@@ -434,8 +434,13 @@ fn import_from_staging(
     dest_extensions_dir: &Path,
 ) -> Result<String, String> {
     extract_safe_ustar(tar_bytes, staging)?;
-
     let ext_root = locate_staged_extension_root(staging)?;
+    install_staged(&ext_root, dest_extensions_dir).map(|(_, summary)| summary)
+}
+
+/// Validates a staged extension and moves it into place; returns its name and a summary.
+#[cfg(feature = "syntax")]
+fn install_staged(ext_root: &Path, dest_extensions_dir: &Path) -> Result<(String, String), String> {
     let manifest_path = ext_root.join("plugin.toml");
     let raw = fs::read_to_string(&manifest_path)
         .map_err(|err| format!("falha ao ler plugin.toml do pacote: {err}"))?;
@@ -456,7 +461,7 @@ fn import_from_staging(
     let mut verified_lines = Vec::new();
     let mut errors = Vec::new();
     verify_manifest_assets(
-        &ext_root,
+        ext_root,
         &manifest,
         current_target_triple(),
         &mut verified_lines,
@@ -471,20 +476,91 @@ fn import_from_staging(
 
     let install_name = sanitize_install_dir_name(&manifest.plugin.id)?;
     let final_dir = dest_extensions_dir.join(&install_name);
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir)
+    // The previous version only goes away after the new one is in place.
+    let previous = dest_extensions_dir.join(format!(".previous-{}", std::process::id()));
+    let replaces = final_dir.exists();
+    if replaces {
+        fs::rename(&final_dir, &previous)
             .map_err(|err| format!("falha ao substituir extensão anterior: {err}"))?;
     }
-    fs::rename(&ext_root, &final_dir)
-        .map_err(|err| format!("falha ao instalar em {}: {err}", final_dir.display()))?;
+    if let Err(err) = fs::rename(ext_root, &final_dir) {
+        if replaces {
+            let _ = fs::rename(&previous, &final_dir);
+        }
+        return Err(format!(
+            "falha ao instalar em {}: {err}",
+            final_dir.display()
+        ));
+    }
+    if replaces {
+        let _ = fs::remove_dir_all(&previous);
+    }
 
-    Ok(format!(
+    let summary = format!(
         "Extensão '{}' v{} importada offline em {} ({})",
         manifest.plugin.id,
         manifest.plugin.version,
         final_dir.display(),
         verified_lines.join("; ")
-    ))
+    );
+    Ok((manifest.plugin.name.to_string(), summary))
+}
+
+/// Installs the extension in `folder`, copied to a staging folder and checked like an archive.
+/// Returns the extension name.
+#[cfg(feature = "syntax")]
+pub fn install_extension_folder(
+    folder: &Path,
+    dest_extensions_dir: &Path,
+) -> Result<String, String> {
+    if !folder.join("plugin.toml").is_file() {
+        return Err(String::from("This folder has no plugin.toml."));
+    }
+    fs::create_dir_all(dest_extensions_dir).map_err(|err| err.to_string())?;
+    let staging = dest_extensions_dir.join(format!(".staging-folder-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    let mut budget = (MAX_TAR_FILES, MAX_TAR_ARCHIVE_BYTES);
+    let result = copy_plain_tree(folder, &staging, &mut budget)
+        .and_then(|()| install_staged(&staging, dest_extensions_dir))
+        .map(|(name, _)| name);
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+/// Installing from a folder needs the `syntax` feature.
+#[cfg(not(feature = "syntax"))]
+pub fn install_extension_folder(
+    _folder: &Path,
+    _dest_extensions_dir: &Path,
+) -> Result<String, String> {
+    Err(String::from("This build cannot install extensions."))
+}
+
+/// Copies files and folders, skipping `.git`; refuses links and trees over the archive limits.
+#[cfg(feature = "syntax")]
+fn copy_plain_tree(from: &Path, to: &Path, budget: &mut (usize, u64)) -> Result<(), String> {
+    let text = |err: io::Error| err.to_string();
+    fs::create_dir_all(to).map_err(text)?;
+    for entry in fs::read_dir(from).map_err(text)? {
+        let entry = entry.map_err(text)?;
+        let meta = entry.path().symlink_metadata().map_err(text)?;
+        let target = to.join(entry.file_name());
+        budget.0 = budget.0.checked_sub(1).ok_or("The folder is too large.")?;
+        if meta.is_dir() {
+            if entry.file_name() != ".git" {
+                copy_plain_tree(&entry.path(), &target, budget)?;
+            }
+        } else if meta.is_file() {
+            budget.1 = budget
+                .1
+                .checked_sub(meta.len())
+                .ok_or("The folder is too large.")?;
+            fs::copy(entry.path(), target).map_err(text)?;
+        } else {
+            return Err(String::from("The folder contains links."));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "syntax")]

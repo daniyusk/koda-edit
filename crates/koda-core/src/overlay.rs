@@ -576,6 +576,21 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         shortcut: "Ctrl+Shift+E",
     },
     CommandSpec {
+        id: "view.extensions",
+        label: "View: Show Extensions",
+        shortcut: "Ctrl+Shift+X",
+    },
+    CommandSpec {
+        id: "extensions.install",
+        label: "Extensions: Install from Folder",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "extensions.refresh",
+        label: "Extensions: Refresh",
+        shortcut: "",
+    },
+    CommandSpec {
         id: "git.show_panel",
         label: "Git: Show Source Control",
         shortcut: "Ctrl+Shift+G",
@@ -1196,7 +1211,7 @@ impl PickerState {
             .iter()
             .map(|c| PickerItem {
                 id: CompactString::const_new(c.id),
-                label: CompactString::const_new(c.label),
+                label: crate::i18n::tr_command(c.label),
                 detail: (!c.shortcut.is_empty()).then(|| CompactString::const_new(c.shortcut)),
                 match_indices: Vec::new(),
             })

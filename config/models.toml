@@ -1,0 +1,132 @@
+# Koda Agents — copie para a pasta privada de dados do Koda, fora do workspace.
+# Limite só para pesos gerenciados pelo Koda. 0 desativa downloads.
+max_disk_bytes = 10_737_418_240
+
+# Os nomes são exemplos configuráveis. O daemon ou a API deve expor o modelo.
+# Nenhum peso é baixado ao carregar este registro. As chaves ficam no ambiente.
+[models.ollama-fast]
+model = "qwen2.5-coder:3b"
+base_url = "http://127.0.0.1:11434/v1"
+local = true
+context = 8192
+profile = "fast"
+tools = false
+
+[models.ollama-tiny]
+model = "qwen2.5-coder:1.5b"
+base_url = "http://127.0.0.1:11434/v1"
+local = true
+context = 4096
+profile = "fast"
+tools = false
+
+[models.ollama-agent]
+model = "qwen3:4b"
+base_url = "http://127.0.0.1:11434/v1"
+local = true
+context = 8192
+profile = "coder"
+tools = true
+
+[models.ollama-coder]
+model = "qwen2.5-coder:7b"
+base_url = "http://127.0.0.1:11434/v1"
+local = true
+context = 8192
+profile = "coder"
+tools = false
+
+[models.llama-server]
+# Inicie o daemon com --alias local-model. Habilite tools apenas se o modelo
+# e o template de chat realmente suportarem tool calling.
+model = "local-model"
+base_url = "http://127.0.0.1:8080/v1"
+local = true
+context = 8192
+profile = "coder"
+tools = false
+# Para baixar via ação explícita, forneça os quatro campos de um GGUF verificado.
+# download_name = "modelo-Q4_K_M.gguf"
+# download_url = "https://huggingface.co/autor/repo/resolve/revisao/modelo-Q4_K_M.gguf"
+# download_sha256 = "<64 dígitos hexadecimais fornecidos pelo publicador>"
+# download_bytes = 0  # substituir pelo tamanho exato em bytes
+
+[models.ollama-plan]
+model = "deepseek-r1:7b"
+base_url = "http://127.0.0.1:11434/v1"
+local = true
+context = 8192
+profile = "reasoning"
+tools = false
+
+[models.nvidia-fast]
+model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+base_url = "https://integrate.api.nvidia.com/v1"
+key_env = "NVIDIA_API_KEY"
+local = false
+context = 32768
+profile = "fast"
+tools = false
+
+[models.nvidia]
+model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+base_url = "https://integrate.api.nvidia.com/v1"
+key_env = "NVIDIA_API_KEY"
+local = false
+context = 32768
+profile = "coder"
+tools = true
+
+[models.nvidia-plan]
+model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+base_url = "https://integrate.api.nvidia.com/v1"
+key_env = "NVIDIA_API_KEY"
+local = false
+context = 32768
+profile = "reasoning"
+tools = false
+
+[models.openrouter]
+model = "qwen/qwen3-coder"
+base_url = "https://openrouter.ai/api/v1"
+key_env = "OPENROUTER_API_KEY"
+local = false
+context = 32768
+profile = "coder"
+tools = true
+
+[models.groq]
+model = "openai/gpt-oss-20b"
+base_url = "https://api.groq.com/openai/v1"
+key_env = "GROQ_API_KEY"
+local = false
+context = 32768
+profile = "fast"
+tools = true
+
+[models.together]
+model = "Qwen/Qwen3.5-9B"
+base_url = "https://api.together.ai/v1"
+key_env = "TOGETHER_API_KEY"
+local = false
+context = 32768
+profile = "coder"
+tools = true
+
+[models.fireworks]
+model = "accounts/fireworks/models/gpt-oss-120b"
+base_url = "https://api.fireworks.ai/inference/v1"
+key_env = "FIREWORKS_API_KEY"
+local = false
+context = 32768
+profile = "reasoning"
+tools = true
+
+[models.huggingface]
+model = "Qwen/Qwen3-Coder-Next"
+base_url = "https://router.huggingface.co/v1"
+key_env = "HF_TOKEN"
+local = false
+context = 32768
+profile = "coder"
+tools = false

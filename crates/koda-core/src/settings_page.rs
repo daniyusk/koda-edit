@@ -3,8 +3,10 @@
 
 use crate::arena::PaneId;
 use crate::config::ThemePreset;
+use crate::i18n::Lang;
 use crate::overlay::MiniInput;
 use crate::render_frame::{MiniInputVisual, Rect, ScrollbarVisual};
+use crate::tab_style::{TabClose, TabHighlight, TabWidth};
 use crate::theme::Rgba8;
 
 /// Controle interativo dentro da página de Configurações.
@@ -20,6 +22,18 @@ pub enum SettingsControlId {
     ThemeModeDark,
     /// Seleciona diretamente um preset de cor (22 opções).
     ThemePreset(ThemePreset),
+    /// Idioma da interface (`None` segue o sistema).
+    Language(Option<Lang>),
+    /// Regra de largura das abas.
+    TabWidth(TabWidth),
+    /// Quando o botão de fechar aparece.
+    TabClose(TabClose),
+    /// Linha da aba ativa.
+    TabHighlight(TabHighlight),
+    /// Mostra o ícone do tipo de arquivo nas abas.
+    ToggleTabIcons,
+    /// Barra de abas mais baixa.
+    ToggleTabCompact,
     /// Diminui o tamanho da fonte (`-1 px`).
     FontSizeDown,
     /// Aumenta o tamanho da fonte (`+1 px`).

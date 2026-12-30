@@ -1,6 +1,7 @@
 //! Projeção do painel Git (`SidebarMode::Git`) em [`ScmPanelFrame`]: cabeçalho,
 //! botões, campo de mensagem e filtro (0 alocações/frame em regime estacionário).
 
+use crate::i18n::tr;
 use koda_text::TextMeasurer;
 
 use crate::chrome_layout::{ChromeMetrics, compute_scm_panel_chrome, scm_graph_lane_width};
@@ -46,7 +47,7 @@ impl EditorCore {
             Some(GitHeadInfo::Detached(sha)) => {
                 put_fmt(&mut p.text_arena, format_args!("detached {sha}"))
             }
-            None => put(&mut p.text_arena, "no branch"),
+            None => put(&mut p.text_arena, tr("no branch")),
         };
         if let Some(s) = scm.snapshot()
             && (s.ahead > 0 || s.behind > 0)
@@ -201,7 +202,7 @@ impl EditorCore {
             let label = if id == ScmButtonId::Branch {
                 branch
             } else {
-                put(&mut p.text_arena, label)
+                put(&mut p.text_arena, tr(label))
             };
             if enabled {
                 hl.push_sidebar(rect, HitTarget::Scm(ScmHit::Button(id)));
@@ -248,16 +249,18 @@ impl EditorCore {
             p.filter_label = match (&f.rev, &f.path) {
                 (_, Some(path)) => {
                     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                    put_fmt(&mut p.text_arena, format_args!("File: {name}"))
+                    put_fmt(&mut p.text_arena, format_args!("{}: {name}", tr("File")))
                 }
-                (Some(rev), None) => put_fmt(&mut p.text_arena, format_args!("Branch: {rev}")),
-                (None, None) => put(&mut p.text_arena, "All branches"),
+                (Some(rev), None) => {
+                    put_fmt(&mut p.text_arena, format_args!("{}: {rev}", tr("Branch")))
+                }
+                (None, None) => put(&mut p.text_arena, tr("All branches")),
             };
         }
 
         if let Some((text, extra, is_error)) = notice {
             let start = p.text_arena.len() as u32;
-            p.text_arena.push_str(text);
+            p.text_arena.push_str(tr(text));
             if let Some(e) = extra {
                 p.text_arena.push_str(e);
             }
@@ -280,7 +283,7 @@ impl EditorCore {
         sb.bounds = sidebar_rect;
         sb.header_rect = geom.header_rect;
         sb.header_title.clear();
-        sb.header_title.push_str("SOURCE CONTROL");
+        sb.header_title.push_str(tr("SOURCE CONTROL"));
         sb.filter_input = None;
         sb.list_rect = geom.list_rect;
         sb.divider_rect = divider_rect;

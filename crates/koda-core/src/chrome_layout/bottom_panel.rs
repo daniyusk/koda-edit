@@ -1,6 +1,7 @@
 //! Geometria pura e zero-alocação do cabeçalho e corpo do painel inferior
 //! (`PROBLEMS` / `OUTPUT` / `TERMINAL`), compartilhada entre `koda-render` e `koda-tui`.
 
+use crate::i18n::tr_chars;
 use crate::layout::BottomDockMode;
 use crate::render_frame::Rect;
 
@@ -82,9 +83,9 @@ pub fn compute_bottom_panel_header(
         0.0
     };
     let desired_w = [
-        ("PROBLEMS".len() as f32 * cw + tab_pad * 2.0 + prob_extra).round(),
-        ("OUTPUT".len() as f32 * cw + tab_pad * 2.0).round(),
-        ("TERMINAL".len() as f32 * cw + tab_pad * 2.0).round(),
+        (tr_chars("PROBLEMS") as f32 * cw + tab_pad * 2.0 + prob_extra).round(),
+        (tr_chars("OUTPUT") as f32 * cw + tab_pad * 2.0).round(),
+        (tr_chars("TERMINAL") as f32 * cw + tab_pad * 2.0).round(),
     ];
     let mut mode_tabs = [Rect::ZERO; BOTTOM_PANEL_MODE_TAB_COUNT];
     let mut x = bar_rect.x + pad_x;

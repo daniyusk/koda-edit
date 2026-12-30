@@ -26,6 +26,8 @@ pub enum ConfigSettingPatch {
     CursorBlink(bool),
     /// `[editor] smooth_scroll = <bool>`
     SmoothScroll(bool),
+    /// `[editor] reduced_motion = <bool>`
+    ReducedMotion(bool),
     /// `[editor] status_bar = <bool>`
     StatusBarVisible(bool),
     /// `[explorer] auto_fold_dirs = <bool>`
@@ -47,6 +49,7 @@ impl ConfigSettingPatch {
             Self::FormatOnSave(_) => ("format", "on_save"),
             Self::CursorBlink(_) => ("editor", "cursor_blink"),
             Self::SmoothScroll(_) => ("editor", "smooth_scroll"),
+            Self::ReducedMotion(_) => ("editor", "reduced_motion"),
             Self::StatusBarVisible(_) => ("editor", "status_bar"),
             Self::AutoFoldDirs(_) => ("explorer", "auto_fold_dirs"),
             Self::GitInlineBlame(_) => ("git", "inline_blame"),
@@ -71,6 +74,7 @@ impl ConfigSettingPatch {
             | Self::FormatOnSave(b)
             | Self::CursorBlink(b)
             | Self::SmoothScroll(b)
+            | Self::ReducedMotion(b)
             | Self::StatusBarVisible(b)
             | Self::AutoFoldDirs(b)
             | Self::GitInlineBlame(b) => CompactString::const_new(if b { "true" } else { "false" }),
@@ -383,5 +387,16 @@ size = 14.0             # default size
         let cfg = parse_editor_config_toml(&out).config.expect("valid");
         assert_eq!(cfg.font_size_px, 18.0);
         assert_eq!(cfg.theme, ThemePreset::Vesper);
+    }
+
+    #[test]
+    fn config_patch_updates_reduced_motion_surgically() {
+        let out = patch_config_toml(
+            "[editor]\ntheme = \"dark\"\n",
+            &[ConfigSettingPatch::ReducedMotion(true)],
+        )
+        .expect("valid reduced_motion patch");
+        let cfg = parse_editor_config_toml(&out).config.expect("valid");
+        assert!(cfg.reduced_motion);
     }
 }

@@ -1,0 +1,44 @@
+/* Do seu jeito: a frase controla a janela */
+.tuning{height:560vh}
+.tune-pin{position:sticky;top:0;height:100svh;min-height:540px;overflow:hidden;display:flex;flex-direction:column}
+.tune-title{position:absolute;inset:0;display:grid;place-content:center start;padding-inline:max(var(--pad),calc((100vw - 1360px)/2 + var(--pad)));font:800 min(16.4vw,34svh)/.86 Anybody,sans-serif;letter-spacing:-.035em}
+.tune-title span{display:block;white-space:nowrap}
+.tune-title span+span{font-stretch:55%}
+.tune-say{flex:none;padding:clamp(84px,12.5svh,120px) max(var(--pad),calc((100vw - 1360px)/2 + var(--pad))) clamp(20px,3.6svh,38px);font:760 clamp(26px,min(4.25vw,7.4svh),78px)/1.18 Anybody,sans-serif;letter-spacing:-.025em;display:grid;gap:.18em}
+.say-line,.say-part{display:flex;align-items:center;gap:0 .26em;white-space:nowrap}
+.flip{overflow:hidden;padding:0 .24em;border-radius:.2em;background:var(--black);color:var(--lime);font:inherit;letter-spacing:inherit;white-space:nowrap;transition:background-color 160ms ease,color 160ms ease}
+.flip span{display:block}
+.flip:active{background:var(--white);color:var(--black)}
+.mini{position:relative;flex:1;min-height:0;display:flex;margin-inline:max(clamp(8px,2vw,32px),calc((100vw - 1500px)/2));border-radius:26px 26px 0 0;background:#121412;color:var(--white);overflow:hidden;transform-origin:50% 0}
+.mini-side{flex:none;overflow:hidden;background:#0b0d0b}
+.mini-side.glide{transition:width 460ms var(--drawer)}
+.mini-tree{display:grid;gap:3px;min-width:200px;padding:22px 14px;font-size:clamp(14px,1.25vw,18px)}
+.mini-tree>*{padding:5px 12px;border-radius:9px;white-space:nowrap}
+.mini-tree strong{margin-bottom:8px}.mini-tree span{color:#c6ccc6}.mini-tree .deep{margin-left:16px}
+.mini-tree .deep:nth-child(3){background:#2a2e2a;color:var(--white)}
+.mini-tree em{font-style:normal;color:var(--dim)}.mini-tree em:first-of-type{margin-top:16px}
+.grip{position:relative;width:1px;flex:none;background:var(--line);cursor:col-resize;touch-action:none;z-index:2}
+.grip::before{content:"";position:absolute;inset:0 -14px}
+.grip::after{content:"";position:absolute;left:-4px;top:50%;width:9px;height:72px;margin-top:-36px;border-radius:5px;background:var(--lime);transition:transform 200ms var(--out)}
+.grip.held::after{transform:scaleY(1.6)}
+.mini-main{flex:1;min-width:0;display:flex;flex-direction:column;position:relative}
+.mini-tabs{display:flex;flex:none;background:#0b0d0b;overflow:hidden}
+.mini-tabs>div{position:relative;display:flex;align-items:center;gap:11px;flex:none;height:clamp(50px,5vw,74px);padding:0 clamp(12px,1.7vw,26px);font-size:clamp(15px,1.45vw,21px);color:#aab1aa;white-space:nowrap}
+.mini-tabs .i{width:1.1em;height:1.1em}.mini-tabs b{font-weight:400;margin-left:auto;padding-left:6px}
+.mini-tabs .on{background:#121412;color:var(--white)}
+.mini-tabs .on::before,.mini-tabs .on::after{content:"";position:absolute;left:0;right:0;height:5px;background:var(--lime);transition:transform 420ms var(--out)}
+.mini-tabs .on::before{top:0}.mini-tabs .on::after{bottom:0}
+.mini:not(.h-top) .on::before,.mini:not(.h-bottom) .on::after{transform:scaleX(0)}
+.w-fixed .mini-tabs>div{width:clamp(130px,17vw,252px)}.bare .mini-tabs .i{display:none}
+.mini-code{flex:1;padding:22px 0;font:400 clamp(12.5px,1.35vw,20px)/1.75 var(--mono);overflow:hidden}
+.mini-toml{position:absolute;right:18px;bottom:18px;z-index:1;padding:8px 14px;border-radius:10px;background:#121412;color:var(--lime);font-size:clamp(13px,1.2vw,17px)}
+@media (hover:hover){.flip:hover{background:var(--white);color:var(--black)}}
+@media (max-width:759px){
+  .tune-say{font-size:clamp(20px,6.7vw,44px);padding-top:84px}.say-line{display:grid;gap:.12em}
+  .mini-tree{min-width:0;padding:16px 6px;font-size:14px}.mini-tree>*{padding:5px 8px}.mini-tree .deep{margin-left:8px}.mini-tree em{display:none}
+  .mini-tabs>div{gap:7px;padding:0 10px}.mini-tabs b{display:none}.w-fixed .mini-tabs>div{width:112px}
+}
+@media (prefers-reduced-motion:reduce){
+  .tuning{height:auto}.tune-pin{position:relative;height:auto;overflow:visible;padding-top:100px}
+  .tune-title{position:static}.tune-title span+span{font-stretch:100%}.tune-say{padding-top:50px}.mini{height:560px;flex:none}
+}

@@ -64,6 +64,13 @@ pub enum ScmRequest {
     Refresh,
     /// `git add -A -- paths`.
     Stage(Vec<CompactString>),
+    /// Apply a change to the index, forward or in reverse.
+    ApplyHunk {
+        /// Single unified patch.
+        patch: String,
+        /// True for stage, false for unstage.
+        stage: bool,
+    },
     /// Remove `paths` do índice.
     Unstage(Vec<CompactString>),
     /// Commit das alterações staged.

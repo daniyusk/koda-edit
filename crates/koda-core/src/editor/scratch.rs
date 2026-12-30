@@ -165,6 +165,11 @@ impl FrameScratch {
             pane.search_matches.clear();
             pane.diagnostic_undercurls.clear();
             pane.git_gutter_markers.clear();
+            pane.line_fills.clear();
+            pane.diff_bars.clear();
+            pane.diff_numbers.clear();
+            pane.diff_digits = 0;
+            pane.navigation = None;
             pane.selections.clear();
             pane.cursors.clear();
             pane.inline_blame = None;
@@ -785,6 +790,11 @@ impl FrameScratch {
             pane.search_matches.clear();
             pane.diagnostic_undercurls.clear();
             pane.git_gutter_markers.clear();
+            pane.line_fills.clear();
+            pane.diff_bars.clear();
+            pane.diff_numbers.clear();
+            pane.diff_digits = 0;
+            pane.navigation = None;
             pane.inline_blame = None;
             pane.selections.clear();
             pane.cursors.clear();
@@ -806,11 +816,18 @@ impl FrameScratch {
                 gutter_fg: Rgba8::TRANSPARENT,
                 gutter_active_fg: Rgba8::TRANSPARENT,
                 active_line_bg: Rgba8::TRANSPARENT,
+                review_rows: 0..0,
+                review_bg: Rgba8::TRANSPARENT,
                 total_logical_lines: 0,
                 rows: Vec::new(),
                 search_matches: Vec::new(),
                 diagnostic_undercurls: Vec::new(),
                 git_gutter_markers: Vec::new(),
+                line_fills: Vec::new(),
+                diff_bars: Vec::new(),
+                diff_numbers: Vec::new(),
+                diff_digits: 0,
+                navigation: None,
                 inline_blame: None,
                 selections: Vec::new(),
                 cursors: Vec::new(),

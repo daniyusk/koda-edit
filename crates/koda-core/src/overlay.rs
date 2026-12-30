@@ -581,6 +581,16 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         shortcut: "Ctrl+Shift+X",
     },
     CommandSpec {
+        id: "extensions.manage.toggle",
+        label: "Extensions: Enable or Disable Selected",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "extensions.manage.remove",
+        label: "Extensions: Uninstall Selected",
+        shortcut: "",
+    },
+    CommandSpec {
         id: "extensions.install",
         label: "Extensions: Install from Folder",
         shortcut: "",
@@ -906,6 +916,76 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         shortcut: "Shift+F8",
     },
     CommandSpec {
+        id: "git.stage_hunk",
+        label: "Git: Stage Hunk",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.unstage_hunk",
+        label: "Git: Unstage Hunk",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "git.open_hunk",
+        label: "Git: Open Hunk",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "run.run",
+        label: "Run: Run Active File",
+        shortcut: "Ctrl+F5",
+    },
+    CommandSpec {
+        id: "run.test",
+        label: "Run: Run Tests in Active File",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "run.debug",
+        label: "Run: Debug / Continue",
+        shortcut: "F5",
+    },
+    CommandSpec {
+        id: "run.breakpoint",
+        label: "Run: Toggle Breakpoint",
+        shortcut: "F9",
+    },
+    CommandSpec {
+        id: "run.next",
+        label: "Run: Step Over",
+        shortcut: "F10",
+    },
+    CommandSpec {
+        id: "run.step",
+        label: "Run: Step Into",
+        shortcut: "F11",
+    },
+    CommandSpec {
+        id: "run.out",
+        label: "Run: Step Out",
+        shortcut: "Shift+F11",
+    },
+    CommandSpec {
+        id: "run.stop",
+        label: "Run: Stop",
+        shortcut: "Shift+F5",
+    },
+    CommandSpec {
+        id: "editor.symbols",
+        label: "Go to Symbol in Editor",
+        shortcut: "Ctrl+Shift+O",
+    },
+    CommandSpec {
+        id: "editor.minimap",
+        label: "View: Toggle Minimap",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: "editor.breadcrumbs",
+        label: "View: Toggle Breadcrumbs",
+        shortcut: "",
+    },
+    CommandSpec {
         id: "git.next_hunk",
         label: "Git: Next Hunk",
         shortcut: "Alt+F5",
@@ -1014,6 +1094,66 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         id: "editor.goto_line",
         label: "Go: Go to Line...",
         shortcut: "Ctrl+G",
+    },
+    CommandSpec {
+        id: "editor.toggle_comment",
+        label: "Edit: Toggle Line Comment",
+        shortcut: "Ctrl+/",
+    },
+    CommandSpec {
+        id: "editor.indent",
+        label: "Edit: Indent Line",
+        shortcut: "Ctrl+]",
+    },
+    CommandSpec {
+        id: "editor.outdent",
+        label: "Edit: Outdent Line",
+        shortcut: "Ctrl+[",
+    },
+    CommandSpec {
+        id: "editor.move_lines_up",
+        label: "Edit: Move Line Up",
+        shortcut: "Alt+Up",
+    },
+    CommandSpec {
+        id: "editor.move_lines_down",
+        label: "Edit: Move Line Down",
+        shortcut: "Alt+Down",
+    },
+    CommandSpec {
+        id: "editor.copy_lines_up",
+        label: "Edit: Copy Line Up",
+        shortcut: "Shift+Alt+Up",
+    },
+    CommandSpec {
+        id: "editor.copy_lines_down",
+        label: "Edit: Copy Line Down",
+        shortcut: "Shift+Alt+Down",
+    },
+    CommandSpec {
+        id: "editor.delete_lines",
+        label: "Edit: Delete Line",
+        shortcut: "Ctrl+Shift+K",
+    },
+    CommandSpec {
+        id: "editor.insert_line_below",
+        label: "Edit: Insert Line Below",
+        shortcut: "Ctrl+Enter",
+    },
+    CommandSpec {
+        id: "editor.insert_line_above",
+        label: "Edit: Insert Line Above",
+        shortcut: "Ctrl+Shift+Enter",
+    },
+    CommandSpec {
+        id: "selection.add_next_occurrence",
+        label: "Selection: Add Next Occurrence",
+        shortcut: "Ctrl+D",
+    },
+    CommandSpec {
+        id: "selection.line",
+        label: "Selection: Expand Line Selection",
+        shortcut: "Ctrl+L",
     },
     CommandSpec {
         id: "selection.collapse",

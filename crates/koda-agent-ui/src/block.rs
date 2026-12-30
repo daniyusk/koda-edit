@@ -12,6 +12,8 @@ pub struct Advances {
     pub other: f32,
     /// Cell of the monospaced font used by code and diffs.
     pub mono: f32,
+    /// Space that bubbles, cards and indented details take from the width.
+    pub inset: f32,
 }
 
 impl Default for Advances {
@@ -20,6 +22,7 @@ impl Default for Advances {
             ascii: [1.0; 128],
             other: 1.0,
             mono: 1.0,
+            inset: 0.0,
         }
     }
 }
@@ -67,6 +70,8 @@ pub struct Block {
     pub role: Role,
     pub text: String,
     pub folded: bool,
+    /// Attachments sent with a message.
+    pub note: String,
     /// Added and removed lines of a diff.
     pub changes: (u32, u32),
     rows: Vec<Row>,
@@ -79,7 +84,8 @@ impl Block {
             id,
             role,
             text: String::new(),
-            folded: matches!(role, Role::Tool | Role::Progress),
+            folded: matches!(role, Role::Tool | Role::Progress | Role::Warning),
+            note: String::new(),
             changes: (0, 0),
             rows: Vec::new(),
             width: 0.0,
@@ -128,11 +134,12 @@ impl Block {
     }
 
     pub(super) fn reflow(&mut self, width: f32, advances: &Advances, appended: bool) {
-        let width = if self.role == Role::User {
-            (width * 0.8).max(8.0)
-        } else {
-            width
-        };
+        let width = match self.role {
+            Role::User => width * 0.84 - advances.inset,
+            Role::Assistant => width,
+            _ => width - advances.inset,
+        }
+        .max(8.0);
         if self.width == width && !appended {
             return;
         }
@@ -170,7 +177,12 @@ impl Block {
     }
 
     fn wrap_line(&mut self, line: Range<usize>, first: RowStyle, limit: f32, adv: &Advances) {
-        let mono = first.fence || matches!(self.role, Role::Diff);
+        let mono = first.fence || matches!(self.role, Role::Diff | Role::Output);
+        let limit = if first.fence {
+            (limit - adv.inset).max(8.0)
+        } else {
+            limit
+        };
         let inline = self.role == Role::Assistant && !mono && !first.marker;
         let (mut start, mut width) = (line.start, 0.0);
         let mut split: Option<(usize, f32, RowStyle)> = None;
@@ -179,7 +191,7 @@ impl Block {
         let bytes = self.text.as_bytes();
         for (i, c) in self.text[line.clone()].char_indices() {
             let i = i + line.start;
-            let next = adv.of(c, mono);
+            let next = adv.of(c, mono || style.code);
             if width + next > limit && i > start {
                 let (cut, rest, at) = split
                     .filter(|(j, _, _)| *j > start)
@@ -206,7 +218,7 @@ impl Block {
                     style.strong = !style.strong;
                 }
             }
-            if self.role == Role::Diff {
+            if matches!(self.role, Role::Diff | Role::Output) {
                 // Code follows fixed columns. A whitespace break would isolate the +/- marker.
                 continue;
             }
@@ -230,6 +242,36 @@ impl Block {
         let start = self.rows.get(row)?.range.start;
         let origin = self.text[..start].rfind('\n').map_or(0, |j| j + 1);
         self.text.as_bytes().get(origin).copied()
+    }
+
+    /// Whether a row begins a source line instead of continuing the previous one.
+    pub fn starts_line(&self, row: usize) -> bool {
+        self.rows.get(row).is_some_and(|r| {
+            let start = r.range.start;
+            start == 0 || self.text.as_bytes()[start - 1] == b'\n'
+        })
+    }
+
+    /// Byte where a row begins.
+    pub fn row_start(&self, row: usize) -> usize {
+        self.rows.get(row).map_or(0, |r| r.range.start)
+    }
+
+    /// Lines between the fence that opens at `fence` and the one that closes it.
+    pub fn code_at(&self, fence: usize) -> Option<&str> {
+        let open = self.text.get(fence..)?;
+        if !open.trim_start().starts_with("```") {
+            return None;
+        }
+        let from = fence + open.find('\n')? + 1;
+        let mut at = from;
+        for line in self.text[from..].split('\n') {
+            if line.trim_start().starts_with("```") {
+                return Some(self.text[from..at].trim_end_matches('\n'));
+            }
+            at += line.len() + 1;
+        }
+        None
     }
 
     /// Visible rows in document order.
@@ -315,6 +357,19 @@ mod tests {
         assert!(code.1.fence && !code.1.marker);
         let last = rows(&whole).pop().unwrap();
         assert!(!last.1.fence);
+    }
+
+    #[test]
+    fn code_is_taken_whole_and_only_after_the_fence_closes() {
+        let text = "Use:\n```rust\nlet a = 1;\n\nlet b = 2;\n```\nok\n```\nopen";
+        let b = assistant(text, 8.0);
+        let fences: Vec<_> = (0..b.row_count())
+            .filter(|&i| b.rows[i].style.marker && b.rows[i].style.fence && b.starts_line(i))
+            .map(|i| b.row_start(i))
+            .collect();
+        assert_eq!(b.code_at(fences[0]), Some("let a = 1;\n\nlet b = 2;"));
+        assert_eq!(b.code_at(fences[1]), None);
+        assert_eq!(b.code_at(0), None);
     }
 
     #[test]

@@ -50,6 +50,17 @@ pub enum ImeEvent {
 /// Evento de entrada despachado para [`crate::EditorCore::dispatch`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
+    /// Console output or stop location.
+    Run(crate::execution::RunEvent),
+    /// Navigation data from the syntax worker.
+    OverviewReady {
+        /// File.
+        doc_id: DocumentId,
+        /// Source revision.
+        rev: u64,
+        /// Overview if inside the size limits.
+        overview: Option<std::sync::Arc<crate::navigation::Overview>>,
+    },
     /// Pressionamento de tecla contendo [`KeyStroke`] e texto confirmado opcional
     /// extraído de `KeyEvent::text` (suportando *dead keys* ABNT2 / US-Intl).
     Key {

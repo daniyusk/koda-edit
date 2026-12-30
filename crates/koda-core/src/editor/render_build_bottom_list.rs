@@ -169,7 +169,7 @@ impl EditorCore {
         }
 
         let first = self.dock.bottom_panel().scroll_row;
-        let end = (first + vis + 1).min(total);
+        let end = (first + vis).min(total);
         let sel_row = self.dock.bottom_panel().selected_row;
         let hov_row = self.dock.bottom_panel().hovered_row;
         let theme = self.session.theme();
@@ -187,7 +187,7 @@ impl EditorCore {
         for (rel_idx, &target) in targets_slice.iter().enumerate() {
             let cur_idx = first + rel_idx;
             let vy = list_rect.y + rel_idx as f32 * row_h;
-            if vy >= list_rect.bottom() {
+            if vy + row_h > list_rect.bottom() + 0.5 {
                 break;
             }
             let rect = Rect::new(list_rect.x, vy, list_rect.width, row_h);
@@ -321,7 +321,7 @@ impl EditorCore {
             return;
         }
         let first = self.dock.bottom_panel().scroll_row;
-        let end = (first + vis + 1).min(total);
+        let end = (first + vis).min(total);
         let sel_row = self.dock.bottom_panel().selected_row;
         let hov_row = self.dock.bottom_panel().hovered_row;
         let theme = self.session.theme();
@@ -335,7 +335,7 @@ impl EditorCore {
         for (rel_idx, &entry_idx) in visible_indices.iter().enumerate() {
             let idx = first + rel_idx;
             let vy = list_rect.y + rel_idx as f32 * row_h;
-            if vy >= list_rect.bottom() {
+            if vy + row_h > list_rect.bottom() + 0.5 {
                 break;
             }
             let Some(line) = entries.get(entry_idx) else {

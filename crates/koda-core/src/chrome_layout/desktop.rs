@@ -6,13 +6,13 @@
 use crate::config::EditorConfig;
 
 /// Altura da barra de status em pixels lógicos.
-const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
+const STATUS_BAR_HEIGHT_PX: f32 = 32.0;
 /// Altura da barra superior (menus, Quick Open e ações frequentes).
 const TOP_BAR_HEIGHT_PX: f32 = 40.0;
 /// Altura da barra de abas.
-const TAB_BAR_HEIGHT_PX: f32 = 34.0;
+const TAB_BAR_HEIGHT_PX: f32 = 44.0;
 /// Altura da barra de abas compacta (`[tabs] compact`).
-const TAB_BAR_COMPACT_PX: f32 = 28.0;
+const TAB_BAR_COMPACT_PX: f32 = 34.0;
 /// Largura da scrollbar vertical.
 const SCROLLBAR_WIDTH_PX: f32 = 10.0;
 /// Margem à esquerda dos números de linha.
@@ -22,7 +22,7 @@ const PANE_DIVIDER_PX: f32 = 2.0;
 /// Largura do cursor.
 const CURSOR_WIDTH_PX: f32 = 2.0;
 /// Entrelinha do código em relação ao corpo da fonte.
-const CODE_LINE_HEIGHT_RATIO: f32 = 1.5;
+const CODE_LINE_HEIGHT_RATIO: f32 = 1.8;
 
 /// Converte a configuração lógica do usuário nas medidas físicas do desktop.
 ///
@@ -70,7 +70,7 @@ mod tests {
     fn code_gets_leading_while_terminal_keeps_the_natural_font_height() {
         let cfg = desktop_config(&EditorConfig::default(), 1.0, 17.0);
         let m = ChromeMetrics::from_config(&cfg, 8.0);
-        assert_eq!(m.line_height, 21.0);
+        assert_eq!(m.line_height, 26.0);
         assert_eq!(m.term_cell_h, 17.0);
     }
 
@@ -153,7 +153,7 @@ mod tests {
             InputEvent::Action(Action::FontSizeReset),
             &koda_text::MonospaceMeasurer::new(16.0, 4),
         );
-        assert_eq!(editor.config().line_height_px, 42.0);
+        assert_eq!(editor.config().line_height_px, 52.0);
     }
 
     #[test]

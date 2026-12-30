@@ -527,6 +527,7 @@ fn scm_busy_blocks_duplicate_writes_and_cancels_clear_pending_switch() {
         },
         &m,
     );
+    core.dispatch(InputEvent::Action(Action::FocusEditor), &m);
     core.dispatch(
         InputEvent::Action(Action::InsertText(CompactString::const_new("x"))),
         &m,
@@ -591,5 +592,95 @@ fn scm_history_enforces_max_commit_cap() {
             .scm_panel()
             .rows
             .contains(&koda_core::scm_panel::ScmRow::LoadMore)
+    );
+}
+
+#[test]
+fn revert_hunk_checks_the_open_buffer_and_is_one_undoable_edit() {
+    use koda_core::{ScmDiffKind, diff_view::DiffAction};
+    let m = MonospaceMeasurer::terminal(4);
+    for original in ["new\r\n", "unrelated\r\n"] {
+        let mut core = trusted_core();
+        core.dispatch(status(vec![]), &m);
+        core.dispatch(
+            InputEvent::FileLoaded {
+                path: PathBuf::from("/ws/a.rs"),
+                buffer: koda_text::TextBuffer::from_str(original),
+            },
+            &m,
+        );
+        let doc = core.workspace().active_document_id().unwrap();
+        core.dispatch(
+            InputEvent::Scm(ScmResponse::Diff {
+                kind: ScmDiffKind::WorkingTree,
+                path: Some("a.rs".into()),
+                result: Ok((
+                    "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n"
+                        .to_string(),
+                    false,
+                )),
+            }),
+            &m,
+        );
+        let effects = core.dispatch(InputEvent::Action(Action::Diff(DiffAction::Revert)), &m);
+        assert!(scm_requests(&effects).is_empty());
+        assert_eq!(core.workspace().active_document_id(), Some(doc));
+        let file = core.workspace().document(doc).unwrap();
+        assert_eq!(file.buffer().to_string(), original.replace("new", "old"));
+        assert_eq!(file.is_modified(), original.starts_with("new"));
+        core.dispatch(InputEvent::Action(Action::Undo), &m);
+        assert_eq!(
+            core.workspace().document(doc).unwrap().buffer().to_string(),
+            original
+        );
+    }
+}
+
+#[test]
+fn diff_tab_colors_and_navigates_changes_and_keeps_history_read_only() {
+    use koda_core::{ScmDiffKind, diff_view::DiffAction};
+    let mut core = trusted_core();
+    let m = MonospaceMeasurer::terminal(4);
+    core.dispatch(status(vec![]), &m);
+    let patch = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-let one = 1;\n+let one = 2;\n@@ -20 +20 @@\n-old\n+new\n";
+    let reply = |kind| {
+        InputEvent::Scm(ScmResponse::Diff {
+            kind,
+            path: Some("a.rs".into()),
+            result: Ok((patch.to_owned(), false)),
+        })
+    };
+    core.dispatch(reply(ScmDiffKind::WorkingTree), &m);
+    let id = core.workspace().active_document_id().unwrap();
+    assert!(core.workspace().document(id).unwrap().is_read_only());
+    let frame = core.build_render_frame((1280., 720.), &m);
+    let pane = &frame.panes[0];
+    assert_eq!(pane.diff_bars.len(), 2);
+    assert!(pane.line_fills.len() >= 8);
+    assert!(pane.diff_numbers.contains(&(1, 0)));
+    core.dispatch(InputEvent::Action(Action::NextHunk), &m);
+    let stage = || InputEvent::Action(Action::Diff(DiffAction::Stage));
+    let requests = scm_requests(&core.dispatch(stage(), &m));
+    assert!(
+        matches!(requests.as_slice(),[ScmRequest::ApplyHunk{patch,stage:true}] if patch.contains("+new") && !patch.contains("one"))
+    );
+    core.dispatch(
+        InputEvent::Scm(ScmResponse::Write {
+            op: ScmWriteOp::Stage,
+            result: Ok("ok".into()),
+        }),
+        &m,
+    );
+    core.dispatch(reply(ScmDiffKind::Commit("0123456".into())), &m);
+    assert_eq!(Some(id), core.workspace().active_document_id());
+    assert!(scm_requests(&core.dispatch(stage(), &m)).is_empty());
+    assert_eq!(
+        core.workspace()
+            .document(id)
+            .unwrap()
+            .diff()
+            .unwrap()
+            .actions(),
+        &[DiffAction::Open]
     );
 }

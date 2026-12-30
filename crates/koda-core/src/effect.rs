@@ -384,6 +384,15 @@ pub enum FormatTrigger {
 /// compartilhados ([`koda_runtime::SessionDriver`]).
 #[derive(Debug, Clone)]
 pub enum RuntimeEffect {
+    /// Move a user installation, preserving its files.
+    ManageExtension {
+        /// Selected manifest.
+        manifest: std::path::PathBuf,
+        /// Uninstall instead of toggling.
+        remove: bool,
+    },
+    /// Control a trusted process.
+    Launch(crate::execution::Launch),
     /// Solicita ao host abrir um arquivo do disco (Tier 1 ou Tier 2 via `TextBuffer::open_file`).
     OpenFile {
         /// Caminho do arquivo a ser aberto.

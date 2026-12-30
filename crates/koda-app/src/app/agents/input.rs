@@ -1,62 +1,36 @@
-//! Desktop event and focus routing.
+//! Pointer and focus routing. The panel and the code are both live, so each event goes to the
+//! side it belongs to: the pointer decides by position, the keyboard by the last click.
 use super::*;
 
-use koda_agent_ui::{COMPOSER_MIN, CaretMove, MAX_INPUT, SIDEBAR_DEFAULT, Unit};
-use koda_core::ClipboardPayload;
+use koda_agent_ui::{COMPOSER_MIN, CaretMove, SIDEBAR_DEFAULT};
+use koda_core::InputEvent;
 use winit::window::CursorIcon;
 
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
 fn resize_cursor(axis: ResizeAxis) -> CursorIcon {
     match axis {
-        ResizeAxis::Sidebar => CursorIcon::EwResize,
+        ResizeAxis::Dock | ResizeAxis::Sidebar => CursorIcon::EwResize,
         ResizeAxis::Composer => CursorIcon::NsResize,
     }
 }
 
-/// Keys that act on the message being written.
-fn edit(v: &mut View, key: &winit::event::KeyEvent, ctrl: bool, shift: bool) {
-    let unit = if ctrl { Unit::Word } else { Unit::Char };
-    let Key::Named(named) = key.logical_key else {
-        if !ctrl
-            && let Some(s) = key.text.as_deref()
-            && !s.chars().any(char::is_control)
-        {
-            v.insert(s);
-        }
-        return;
-    };
-    match named {
-        NamedKey::Enter => v.insert("\n"),
-        NamedKey::Backspace => v.erase(false, unit),
-        NamedKey::Delete => v.erase(true, unit),
-        NamedKey::ArrowLeft => v.travel(false, unit, shift),
-        NamedKey::ArrowRight => v.travel(true, unit, shift),
-        NamedKey::Home if ctrl => v.place(0, shift),
-        NamedKey::End if ctrl => v.place(usize::MAX, shift),
-        NamedKey::Home => v.travel(false, Unit::Line, shift),
-        NamedKey::End => v.travel(true, Unit::Line, shift),
-        NamedKey::ArrowUp | NamedKey::ArrowDown => {
-            v.pointer = Some(CaretMove::Row {
-                down: named == NamedKey::ArrowDown,
-                extend: shift,
-            });
-        }
-        _ => {
-            if !ctrl
-                && let Some(s) = key.text.as_deref()
-                && !s.chars().any(char::is_control)
-            {
-                v.insert(s);
-            }
-        }
-    }
+/// Whether the point belongs to the panel as it was last painted.
+pub(super) fn over_panel(v: &View, x: f32, y: f32) -> bool {
+    v.open && (v.area.contains(x, y) || v.resize_hit(x, y).is_some())
 }
 
 impl KodaApp {
     pub(in crate::app) fn open_agents(&mut self) {
         self.agent_action(Action::Open);
     }
+
+    /// The panel has the keyboard, and nothing of the editor is above it.
+    pub(in crate::app) fn agents_have_keyboard(&self) -> bool {
+        let v = &self.agents.view;
+        v.open && v.focused && self.session.editor().active_overlay_kind().is_none()
+    }
+
     fn set_agent_cursor(&mut self, icon: CursorIcon) {
         if self.cursor_icon != Some(icon)
             && let Some(w) = self.session.host().window.as_ref()
@@ -65,6 +39,17 @@ impl KodaApp {
             self.cursor_icon = Some(icon);
         }
     }
+
+    fn redraw_agents(&mut self) {
+        self.session.host_mut().dirty |= DirtyFlags::AGENTS;
+    }
+
+    fn over_launcher(&self) -> bool {
+        let (x, y) = self.cursor_pos_px;
+        let bar = self.session.render_frame().top_bar.as_ref();
+        bar.and_then(launcher).is_some_and(|r| r.contains(x, y))
+    }
+
     /// Update hover and cursor from the last painted layout. Returns whether something changed.
     fn hover_agents(&mut self) -> bool {
         let (x, y) = self.cursor_pos_px;
@@ -86,20 +71,16 @@ impl KodaApp {
         });
         changed
     }
-    fn paste_into_agents(&mut self) {
-        if self.agents.clipboard.is_some() {
-            return;
-        }
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let sender = ClipboardPasteSender::new(tx, self.agents.wake.clone());
-        if matches!(
-            self.session.host_mut().request_clipboard_paste(sender),
-            Some(Ok(()))
-        ) {
-            self.agents.clipboard = Some(rx);
-        }
+
+    /// Forget what was under the pointer. Returns whether something changed.
+    fn leave_agents(&mut self) -> bool {
+        self.agents.pointer_inside = false;
+        let v = &mut self.agents.view;
+        let edge = v.hovered_resize.take().is_some();
+        v.hovered.take().is_some() || edge
     }
-    fn agent_action(&mut self, action: Action) {
+
+    pub(super) fn agent_action(&mut self, action: Action) {
         let trusted = self.session.workspace_trust() == WorkspaceTrustState::Trusted;
         self.agents.sync(self.session.workspace_root(), trusted);
         if let Err(e) = self.agents.act(action, self.session.editor()) {
@@ -112,29 +93,38 @@ impl KodaApp {
             self.left_button_down = false;
             self.pending_layout_drag = None;
         }
+        self.run_editor_jobs();
+        self.sync_agent_dock();
     }
+
     pub(in crate::app) fn drain_agents(&mut self) {
         if self.agents.root.as_os_str().is_empty() {
             return;
         }
         let trusted = self.session.workspace_trust() == WorkspaceTrustState::Trusted;
         self.agents.sync(self.session.workspace_root(), trusted);
+        self.agents.follow_open_file(self.session.editor());
         if self.agents.poll() && self.agents.view.open {
-            self.session.host_mut().dirty |= DirtyFlags::AGENTS;
+            self.redraw_agents();
         }
+        self.run_editor_jobs();
+        self.sync_agent_dock();
     }
+
+    /// Offer the event to the panel. Returns `true` when the editor must not see it.
     pub(in crate::app) fn agent_input(&mut self, event: &WindowEvent) -> bool {
         if self.session.editor().active_overlay_kind().is_some() {
             return false;
         }
-        if let WindowEvent::KeyboardInput { event: key, .. } = event
-            && key.state == ElementState::Pressed
-            && !key.repeat
-            && self.modifiers.contains(Modifiers::CTRL | Modifiers::SHIFT)
-            && key
-                .logical_key
-                .to_text()
-                .is_some_and(|s| s.eq_ignore_ascii_case("i"))
+        if let WindowEvent::KeyboardInput { event: key, .. } = event {
+            return self.agent_key(key);
+        }
+        if let WindowEvent::MouseInput {
+            button: MouseButton::Left,
+            state: ElementState::Pressed,
+            ..
+        } = event
+            && self.over_launcher()
         {
             self.agent_action(if self.agents.view.open {
                 Action::Back
@@ -143,277 +133,230 @@ impl KodaApp {
             });
             return true;
         }
-        if !self.agents.view.open {
-            if let WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state: ElementState::Pressed,
-                ..
-            } = event
-                && self
-                    .session
-                    .render_frame()
-                    .top_bar
-                    .as_ref()
-                    .and_then(launcher)
-                    .is_some_and(|r| r.contains(self.cursor_pos_px.0, self.cursor_pos_px.1))
-            {
-                self.agent_action(Action::Open);
-                return true;
-            }
-            return false;
-        }
-        let scale = self.session.render_frame().chrome.effective_scale.max(1.0);
-        let mut action = None;
-        let mut keyboard = false;
         match event {
-            WindowEvent::CloseRequested => {
-                self.agents.view.open = false;
-                self.agents.view.active_drag = None;
-                self.agents.stop();
-                return false;
-            }
             WindowEvent::Focused(false) => {
                 let v = &mut self.agents.view;
                 v.active_drag = None;
                 v.selecting = false;
                 v.sidebar_pull = 0.0;
-                self.session.host_mut().dirty |= DirtyFlags::AGENTS;
-                return false;
+                self.redraw_agents();
+                false
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_pos_px = (position.x as f32, position.y as f32);
-                let (x, y) = self.cursor_pos_px;
-                let v = &mut self.agents.view;
-                if let Some(drag) = v.active_drag {
-                    let dx = (x - drag.start_px.0) / scale;
-                    let dy = (y - drag.start_px.1) / scale;
-                    match drag.axis {
-                        ResizeAxis::Sidebar => v.drag_sidebar(drag.start_val + dx),
-                        ResizeAxis::Composer => {
-                            v.composer_height = (drag.start_val - dy).clamp(COMPOSER_MIN, 320.0);
-                        }
-                    }
-                    self.set_agent_cursor(resize_cursor(drag.axis));
-                } else if v.selecting {
-                    v.pointer = Some(CaretMove::At { x, y, extend: true });
-                } else if !self.hover_agents() {
-                    return true;
-                }
+                self.move_over_agents((position.x as f32, position.y as f32))
             }
-            WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state: ElementState::Pressed,
-                ..
-            } => {
-                let (x, y) = self.cursor_pos_px;
-                let v = &mut self.agents.view;
-                let now = Instant::now();
-                let double = self.agents.last_press.is_some_and(|(at, px, py)| {
-                    now.duration_since(at) < DOUBLE_CLICK
-                        && (px - x).abs().max((py - y).abs()) < 5.0 * scale
-                });
-                self.agents.last_press = (!double).then_some((now, x, y));
-                if let Some(axis) = v.resize_hit(x, y) {
-                    if double {
-                        match axis {
-                            ResizeAxis::Sidebar => v.sidebar_width = SIDEBAR_DEFAULT,
-                            ResizeAxis::Composer => v.composer_height = 0.0,
-                        }
-                    } else {
-                        v.active_drag = Some(ActiveDrag {
-                            axis,
-                            start_px: (x, y),
-                            start_val: match axis {
-                                ResizeAxis::Sidebar => v.effective_sidebar_width(),
-                                ResizeAxis::Composer => v.effective_composer_height(),
-                            },
-                        });
-                    }
-                    self.set_agent_cursor(resize_cursor(axis));
-                    self.session.host_mut().dirty |= DirtyFlags::AGENTS;
-                    return true;
+            WindowEvent::CursorLeft { .. } => {
+                if self.leave_agents() {
+                    self.redraw_agents();
                 }
-                action = v.targets.hit(x, y);
-                if v.manager
-                    && !v.popup_rect.contains(x, y)
-                    && !matches!(action, Some(Action::Models))
-                {
-                    v.manager = false;
-                    v.confirm_clear = false;
-                    v.confirm_download = false;
-                    action = None;
-                } else if v.sidebar_overlay
-                    && !v.sidebar_rect.contains(x, y)
-                    && action != Some(Action::ToggleSidebar)
-                {
-                    v.sidebar_overlay = false;
-                    action = None;
-                } else if v.picker && !matches!(action, Some(Action::Pick(_) | Action::Mode)) {
-                    v.picker = false;
-                    action = None;
-                } else if action == Some(Action::Input) && !v.busy {
-                    if double {
-                        v.select_word();
-                    } else {
-                        let extend = self.modifiers.contains(Modifiers::SHIFT);
-                        v.pointer = Some(CaretMove::At { x, y, extend });
-                        v.selecting = true;
-                    }
-                    v.suggestions.clear();
-                    action = None;
-                }
+                false
             }
-            WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state: ElementState::Released,
-                ..
-            } => {
+            WindowEvent::MouseInput { button, state, .. } => self.press_agents(*button, *state),
+            WindowEvent::MouseWheel { delta, .. } => self.scroll_agents(delta),
+            WindowEvent::Ime(ime) if self.agents_have_keyboard() => {
                 let v = &mut self.agents.view;
-                v.selecting = false;
-                v.sidebar_pull = 0.0;
-                if v.active_drag.take().is_some() {
-                    self.hover_agents();
-                    self.session.host_mut().dirty |= DirtyFlags::AGENTS;
-                }
-                return true;
-            }
-            WindowEvent::MouseInput { .. } | WindowEvent::DroppedFile(_) => return true,
-            WindowEvent::MouseWheel { delta, .. } => {
-                let v = &mut self.agents.view;
-                let amount = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => *y * 3.,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 22.,
-                };
-                let n = if amount.abs() < 1. {
-                    amount.signum()
-                } else {
-                    amount.round()
-                } as isize;
-                if v.manager {
-                    if v.popup_rect
-                        .contains(self.cursor_pos_px.0, self.cursor_pos_px.1)
-                    {
-                        v.model_scroll = v.model_scroll.saturating_add_signed(-n);
-                    }
-                } else if !v.sidebar_rect.is_empty()
-                    && v.sidebar_rect
-                        .contains(self.cursor_pos_px.0, self.cursor_pos_px.1)
-                {
-                    v.sidebar_scroll = v.sidebar_scroll.saturating_add_signed(-n);
-                } else {
-                    v.scroll = v.scroll.saturating_add_signed(n);
-                }
-            }
-            WindowEvent::Ime(Ime::Commit(s))
-                if !self.agents.view.busy && !self.agents.view.manager =>
-            {
-                self.agents.view.preedit.clear();
-                self.agents.view.insert(s);
-                self.agents.suggest();
-            }
-            WindowEvent::Ime(Ime::Preedit(s, _)) => self.agents.view.preedit.clone_from(s),
-            WindowEvent::Ime(_) => return true,
-            WindowEvent::KeyboardInput { event: key, .. } => {
-                if key.state != ElementState::Pressed {
-                    return true;
-                }
-                let v = &mut self.agents.view;
-                let ctrl = self
-                    .modifiers
-                    .intersects(Modifiers::CTRL | Modifiers::SUPER);
-                let named = match &key.logical_key {
-                    Key::Named(n) => Some(*n),
-                    _ => None,
-                };
-                let shift = self.modifiers.contains(Modifiers::SHIFT);
-                let letter = key
-                    .logical_key
-                    .to_text()
-                    .filter(|_| ctrl && !self.modifiers.contains(Modifiers::ALT))
-                    .and_then(|s| s.chars().next())
-                    .map(|c| c.to_ascii_lowercase());
-                // Commands typed on the keyboard take effect without a transition.
-                keyboard = true;
-                match (named, letter) {
-                    (Some(NamedKey::Escape), _) => {
-                        if v.manager {
-                            action = Some(Action::Chat);
-                        } else if v.picker || !v.suggestions.is_empty() || v.sidebar_overlay {
-                            v.picker = false;
-                            v.suggestions.clear();
-                            v.sidebar_overlay = false;
-                        } else {
-                            action = Some(if v.busy { Action::Stop } else { Action::Back });
-                        }
-                    }
-                    (Some(NamedKey::PageUp), _) if v.manager => {
-                        v.model_scroll = v.model_scroll.saturating_sub(5);
-                    }
-                    (Some(NamedKey::PageDown), _) if v.manager => v.model_scroll += 5,
-                    (Some(NamedKey::PageUp), _) => v.scroll += 8,
-                    (Some(NamedKey::PageDown), _) => v.scroll = v.scroll.saturating_sub(8),
-                    (_, Some('b')) => action = Some(Action::ToggleSidebar),
-                    (_, Some('n')) if !v.busy => action = Some(Action::New),
-                    (_, Some('m')) => action = Some(Action::Models),
-                    (Some(NamedKey::Enter), _) if v.approval && ctrl && !key.repeat => {
-                        action = Some(Action::Accept);
-                    }
-                    _ if v.manager || v.busy || v.picker || v.sidebar_overlay => return true,
-                    (
-                        Some(
-                            n @ (NamedKey::ArrowUp
-                            | NamedKey::ArrowDown
-                            | NamedKey::Enter
-                            | NamedKey::Tab),
-                        ),
-                        _,
-                    ) if !v.suggestions.is_empty() => {
-                        let count = v.suggestions.len();
-                        match n {
-                            NamedKey::ArrowUp => {
-                                v.suggestion = (v.suggestion + count - 1) % count;
-                            }
-                            NamedKey::ArrowDown => v.suggestion = (v.suggestion + 1) % count,
-                            _ => action = Some(Action::Suggest(v.suggestion)),
-                        }
-                    }
-                    (Some(NamedKey::Enter), _) if !shift => {
-                        if !key.repeat {
-                            action = Some(Action::Send);
-                        }
-                    }
-                    (Some(NamedKey::Tab), _) => {
-                        let n = MODES.len();
-                        let step = if shift { n - 1 } else { 1 };
-                        action = Some(Action::Pick((v.mode + step) % n));
-                    }
-                    (_, Some('a')) => v.select_all(),
-                    (_, Some('v')) => self.paste_into_agents(),
-                    (_, Some(c @ ('c' | 'x'))) => {
-                        if let Some(text) = v.selected_text() {
-                            let copy = ClipboardPayload::Inline(text.into());
-                            if c == 'x' {
-                                v.delete_selection();
-                            }
-                            let _ = self.session.host_mut().set_clipboard(&copy, MAX_INPUT);
-                        }
-                    }
-                    _ => {
-                        edit(v, key, ctrl, shift);
+                match ime {
+                    Ime::Commit(s) if !v.busy && !v.manager => {
+                        v.preedit.clear();
+                        v.insert(s);
                         self.agents.suggest();
                     }
+                    Ime::Preedit(s, _) => v.preedit.clone_from(s),
+                    _ => return true,
+                }
+                self.redraw_agents();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn move_over_agents(&mut self, at: (f32, f32)) -> bool {
+        // A selection or divider being dragged in the editor keeps the pointer until released.
+        if self.left_button_down {
+            return false;
+        }
+        self.cursor_pos_px = at;
+        let (x, y) = at;
+        let scale = self.session.render_frame().chrome.effective_scale.max(1.0);
+        let v = &mut self.agents.view;
+        if let Some(drag) = v.active_drag {
+            let dx = (x - drag.start_px.0) / scale;
+            let dy = (y - drag.start_px.1) / scale;
+            match drag.axis {
+                ResizeAxis::Dock => v.drag_dock(drag.start_val - dx),
+                ResizeAxis::Sidebar => v.drag_sidebar(drag.start_val + dx),
+                ResizeAxis::Composer => {
+                    v.composer_height = (drag.start_val - dy).clamp(COMPOSER_MIN, 320.0);
                 }
             }
-            _ => return false,
+            self.set_agent_cursor(resize_cursor(drag.axis));
+            self.sync_agent_dock();
+            self.redraw_agents();
+            return true;
         }
-        if let Some(action) = action {
+        if v.selecting {
+            v.pointer = Some(CaretMove::At { x, y, extend: true });
+            self.redraw_agents();
+            return true;
+        }
+        if over_panel(v, x, y) {
+            if !self.agents.pointer_inside {
+                self.agents.pointer_inside = true;
+                self.cursor_icon = None;
+                self.session.cancel_hover_dwell();
+                // The editor must not keep a hover from where the pointer left it.
+                self.dispatch_core_event(
+                    InputEvent::PointerMove { x: -1.0, y: -1.0 },
+                    DirtyFlags::CONTENT,
+                );
+            }
+            if self.hover_agents() {
+                self.redraw_agents();
+            }
+            return true;
+        }
+        if self.agents.pointer_inside {
+            self.cursor_icon = None;
+        }
+        let target = self.over_launcher().then_some(Action::Open);
+        if self.agents.view.hovered != target || self.agents.view.hovered_resize.is_some() {
+            self.leave_agents();
+            self.agents.view.hovered = target;
+            self.redraw_agents();
+        }
+        self.agents.pointer_inside = false;
+        if target.is_some() {
+            self.set_agent_cursor(CursorIcon::Pointer);
+            return true;
+        }
+        false
+    }
+
+    fn press_agents(&mut self, button: MouseButton, state: ElementState) -> bool {
+        let (x, y) = self.cursor_pos_px;
+        let v = &mut self.agents.view;
+        let inside = over_panel(v, x, y);
+        if state == ElementState::Released {
+            let held = v.active_drag.take().is_some() | std::mem::take(&mut v.selecting);
+            v.sidebar_pull = 0.0;
+            if held && button == MouseButton::Left {
+                self.hover_agents();
+                self.redraw_agents();
+                return true;
+            }
+            return inside && !self.left_button_down;
+        }
+        if !inside {
+            if v.open && v.focused {
+                v.blur();
+                self.redraw_agents();
+            }
+            return false;
+        }
+        if button != MouseButton::Left {
+            return true;
+        }
+        v.focused = true;
+        if let Some(action) = self.press_panel(x, y) {
             self.agent_action(action);
         } else {
-            self.session.host_mut().dirty |= DirtyFlags::AGENTS;
+            self.redraw_agents();
         }
-        if keyboard {
-            self.agents.view.skip_motion();
+        true
+    }
+
+    fn press_panel(&mut self, x: f32, y: f32) -> Option<Action> {
+        let scale = self.session.render_frame().chrome.effective_scale.max(1.0);
+        let now = Instant::now();
+        let double = self.agents.last_press.is_some_and(|(at, px, py)| {
+            now.duration_since(at) < DOUBLE_CLICK
+                && (px - x).abs().max((py - y).abs()) < 5.0 * scale
+        });
+        self.agents.last_press = (!double).then_some((now, x, y));
+        let v = &mut self.agents.view;
+        if let Some(axis) = v.resize_hit(x, y) {
+            if double {
+                match axis {
+                    ResizeAxis::Dock => v.dock_width = 0.0,
+                    ResizeAxis::Sidebar => v.sidebar_width = SIDEBAR_DEFAULT,
+                    ResizeAxis::Composer => v.composer_height = 0.0,
+                }
+            } else {
+                v.active_drag = Some(ActiveDrag {
+                    axis,
+                    start_px: (x, y),
+                    start_val: match axis {
+                        ResizeAxis::Dock => v.effective_dock_width(),
+                        ResizeAxis::Sidebar => v.effective_sidebar_width(),
+                        ResizeAxis::Composer => v.effective_composer_height(),
+                    },
+                });
+            }
+            self.set_agent_cursor(resize_cursor(axis));
+            self.sync_agent_dock();
+            return None;
         }
+        let action = v.targets.hit(x, y);
+        if v.manager && !v.popup_rect.contains(x, y) && action != Some(Action::Models) {
+            v.close_menus();
+            return None;
+        }
+        if v.sidebar_overlay
+            && !v.sidebar_rect.contains(x, y)
+            && action != Some(Action::ToggleSidebar)
+        {
+            v.sidebar_overlay = false;
+            return None;
+        }
+        if v.picker && !matches!(action, Some(Action::Pick(_) | Action::Mode)) {
+            v.picker = false;
+            return None;
+        }
+        if action == Some(Action::Input) {
+            if !v.busy {
+                if double {
+                    v.select_word();
+                } else {
+                    let extend = self.modifiers.contains(Modifiers::SHIFT);
+                    v.pointer = Some(CaretMove::At { x, y, extend });
+                    v.selecting = true;
+                }
+                v.suggestions.clear();
+            }
+            return None;
+        }
+        action
+    }
+
+    fn scroll_agents(&mut self, delta: &MouseScrollDelta) -> bool {
+        let (x, y) = self.cursor_pos_px;
+        let v = &mut self.agents.view;
+        if !over_panel(v, x, y) {
+            return false;
+        }
+        let amount = match delta {
+            MouseScrollDelta::LineDelta(_, y) => *y * 3.,
+            MouseScrollDelta::PixelDelta(p) => p.y as f32 / 22.,
+        };
+        if amount == 0. {
+            return true;
+        }
+        let n = if amount.abs() < 1. {
+            amount.signum()
+        } else {
+            amount.round()
+        } as isize;
+        if v.manager {
+            if v.popup_rect.contains(x, y) {
+                v.model_scroll = v.model_scroll.saturating_add_signed(-n);
+            }
+        } else if !v.sidebar_rect.is_empty() && v.sidebar_rect.contains(x, y) {
+            v.sidebar_scroll = v.sidebar_scroll.saturating_add_signed(-n);
+        } else {
+            v.scroll = v.scroll.saturating_add_signed(n);
+        }
+        self.redraw_agents();
         true
     }
 }

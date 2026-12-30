@@ -22,10 +22,15 @@ dogfood-langs = [
     "koda-syntax?/lang-rust",
     "koda-syntax?/lang-toml",
     "koda-syntax?/lang-json",
+    "koda-syntax?/lang-markdown",
+    "koda-syntax?/lang-python",
+    "koda-syntax?/lang-web",
+    "koda-syntax?/lang-c",
 ]
 stdio-msgpack = ["koda-plugin/stdio-msgpack"]
 
 [dependencies]
+koda-process = { path = "../koda-process" }
 bitflags = { workspace = true }
 blake3 = { version = "1", default-features = false, features = ["std"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }

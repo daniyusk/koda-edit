@@ -475,7 +475,18 @@ fn install_staged(ext_root: &Path, dest_extensions_dir: &Path) -> Result<(String
     }
 
     let install_name = sanitize_install_dir_name(&manifest.plugin.id)?;
-    let final_dir = dest_extensions_dir.join(&install_name);
+    let disabled = dest_extensions_dir.join(".disabled");
+    if disabled.is_symlink() {
+        return Err("Invalid disabled folder".into());
+    }
+    let final_dir = if disabled.join(&install_name).is_dir() {
+        disabled.join(&install_name)
+    } else {
+        dest_extensions_dir.join(&install_name)
+    };
+    if final_dir.is_symlink() {
+        return Err("Invalid extension directory".into());
+    }
     // The previous version only goes away after the new one is in place.
     let previous = dest_extensions_dir.join(format!(".previous-{}", std::process::id()));
     let replaces = final_dir.exists();
@@ -567,6 +578,8 @@ fn copy_plain_tree(from: &Path, to: &Path, budget: &mut (usize, u64)) -> Result<
 fn sanitize_install_dir_name(plugin_id: &str) -> Result<String, String> {
     let trimmed = plugin_id.trim();
     if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.contains(':')
         || trimmed.contains("..")
         || trimmed.contains('/')
         || trimmed.contains('\\')

@@ -1,13 +1,13 @@
 # Koda Agents no desktop
 
-Esta é a primeira versão funcional da aba. Clique no ícone do Koda na barra lateral ou use **Ctrl+Shift+I**. A tela usa o renderizador nativo do Koda, com o tema, o atlas de fontes e os componentes do próprio editor. A tela segue o idioma do editor (português ou inglês) e a troca vale na hora. Os nomes abaixo estão em português. A barra de sessões tem largura ajustável.
+O painel tem duas abas com a mesma conversa. **Copiloto** abre à direita do código, sem cobrir o editor. **Agentes** ocupa toda a área de trabalho, com a lista de sessões à esquerda. Clique na aba ou use **Ctrl+Shift+A** para ir e voltar. O painel cresce a partir da própria borda e o código não se reorganiza embaixo dele. Com movimento reduzido, a troca é imediata. Para abrir o painel, clique no ícone do Koda na barra lateral ou use **Ctrl+Shift+I**. O atalho leva o teclado para o painel e, se o painel já estiver com o teclado, devolve ao código. O painel começa com 384 px e aceita de 300 a 760 px. Arraste a borda esquerda para ajustar e dê dois cliques nela para voltar ao padrão. A tela usa o renderizador nativo do Koda, com o tema, o atlas de fontes e os componentes do próprio editor. Ela segue o idioma do editor (português ou inglês) e a troca vale na hora. Os nomes abaixo estão em português.
 
 ## Rodar e fazer a primeira pergunta
 
 1. Abra um terminal na raiz do workspace Rust e execute `cargo run --locked -p koda-app --bin koda -- --new-window --no-session`.
 2. Abra o seletor de modelos com `Ctrl+M` ou clicando no nome do modelo dentro da caixa de texto. O inventário e a recomendação são calculados ao abrir. Use **Atualizar** para atualizar memória, arquivos e configuração. As opções da lista são rotas configuradas. O nome de um modelo na lista não confirma que ele já está instalado.
 3. Para operação local, deixe um serviço compatível rodando em loopback. Com [Ollama](https://docs.ollama.com/openai), confira `ollama list` e selecione uma rota cujo `model` esteja disponível. Para `llama-server`, sirva um GGUF existente na porta 8080 com o alias `local-model` ou edite o registro. Nenhum servidor é iniciado pelo Koda.
-4. Em **Perguntar**, escreva uma pergunta curta e pressione `Enter`. Uma mensagem sobre o daemon indica que a rota não respondeu. Confira a porta e o nome do modelo. Use `Shift+Enter` para quebrar a linha, `Esc` para interromper uma resposta ou fechar o seletor e `Ctrl+Shift+I` para voltar ao editor. Sair da aba mantém a sessão. O botão quadrado no lugar do enviar cancela o turno.
+4. Em **Perguntar**, escreva uma pergunta curta e pressione `Enter`. Uma mensagem sobre o daemon indica que a rota não respondeu. Confira a porta e o nome do modelo. Use `Shift+Enter` para quebrar a linha, `Esc` para interromper uma resposta ou fechar o seletor e `Ctrl+Shift+I` para voltar ao editor. Fechar o painel mantém a sessão. O botão quadrado no lugar do enviar cancela o turno.
 5. Para usar uma API, defina no ambiente do processo a variável indicada no seletor, inicie o Koda e escolha um modelo do grupo **Nuvem**. Confira a URL e o conteúdo antes de aceitar. Em conversas existentes, o histórico recente do mesmo destino também pode acompanhar o pedido. Use **Nova sessão** para começar sem histórico.
 
 | Modo | Perfil automático | Ações possíveis |
@@ -22,6 +22,8 @@ Esta é a primeira versão funcional da aba. Clique no ícone do Koda na barra l
 ### Contexto e aprovação
 
 - Em um workspace confiável, digite `@` e escolha com as setas e `Tab` ou `Enter`. Exemplos de filtros incluem `@arquivo:lib`, `@pasta:src`, `@terminal` e `@git`. Aceite até quatro anexos. Remova um pelo próprio marcador. A busca de sugestões usa um índice limitado a 2.048 entradas e cinco resultados visíveis.
+- O arquivo aberto aparece como sugestão na caixa de texto. Ele só entra na mensagem depois de um clique.
+- Cada bloco de código terminado em uma resposta tem **copiar** e **inserir no cursor**. Inserir usa o arquivo aberto, nunca um terminal, e pode ser desfeito com `Ctrl+Z`.
 - Um arquivo vem do disco. Uma pasta fornece a lista imediata de até 256 entradas. O terminal usa até 30 linhas da tela ativa. Git usa o HEAD e até 64 caminhos alterados disponíveis no editor. Revise possíveis segredos, especialmente no terminal. As heurísticas de proteção são parciais.
 - O envio com anexos ou para a nuvem exige revisão. A prévia temporária é removida depois da decisão. Cada ferramenta pede uma autorização própria. Na nuvem, a autorização inclui enviar o resultado da ferramenta ao provedor. Recusar encerra aquela solicitação.
 - Para editar, salve os documentos modificados e feche o arquivo de destino no editor. Escolha **Aplicar** ou **Descartar** sobre o diff do arquivo. A escrita exige uma segunda aprovação e revalida o conteúdo. **Desfazer** reverte a última edição do escopo atual se o arquivo continuar como foi gravado. O MVP trata uma substituição única por proposta.
@@ -35,7 +37,7 @@ Esta é a primeira versão funcional da aba. Clique no ícone do Koda na barra l
 | [koda-agent-tools](../crates/koda-agent-tools/src/lib.rs) | `ToolCall`, esquemas, validação de argumentos, arquivos, processos e MCP |
 | [koda-agents](../crates/koda-agents/src/lib.rs) | `Request`, `Mode`, `AgentEvent` e a porta para a thread do agente. Depende de models e tools |
 | [koda-agent-ui](../crates/koda-agent-ui/src/lib.rs) | `View`, `Action`, texto, seleção, áreas clicáveis e quebra de linhas, sem executor ou GPU |
-| [koda-render](../crates/koda-render/src/agent_scene.rs) | Composição das abas, [conversa](../crates/koda-render/src/agent_scene/conversation.rs) e [Models](../crates/koda-render/src/agent_scene/models.rs) sobre o backend do editor |
+| [koda-render](../crates/koda-render/src/agent_scene.rs) | Painel ao lado do código: [conversa](../crates/koda-render/src/agent_scene/feed.rs), [caixa de texto](../crates/koda-render/src/agent_scene/composer.rs) e [seletor de modelos](../crates/koda-render/src/agent_scene/popover.rs) sobre o backend do editor |
 | [koda-app](../crates/koda-app/src/app/agents.rs) | `Panel` liga winit, confiança da sessão, tarefas e apresentação |
 
 O desktop já usa winit e wgpu. A cena reutiliza as duas listas de instâncias de retângulos e glifos. O editor continua dono dos documentos, do terminal e da decisão de confiança. A TUI, `koda-core` e `koda-text` ficam fora da árvore de dependências de inferência.

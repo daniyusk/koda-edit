@@ -15,6 +15,8 @@
 //! Consulte `AGENTS.md` e `docs/architecture/ADR-003-marks-search-syntax.md`
 //! para os invariantes arquiteturais obrigatórios da Fase 3.
 
+mod builtin;
+pub mod embedded;
 pub mod provider;
 pub mod roles;
 pub mod session;
@@ -25,6 +27,7 @@ use std::path::PathBuf;
 
 use compact_str::CompactString;
 
+pub use embedded::{EmbeddedTree, parse_embedded};
 pub use provider::{
     GrammarProvider, HybridGrammarProvider, LanguageRegistration, MAX_FIRST_LINE_MATCH_BYTES,
     compute_file_sha256_hex, current_target_triple, default_data_dir, extract_bounded_first_line,

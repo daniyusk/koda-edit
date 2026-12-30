@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::actor::Output;
 use crate::history::prefix;
-use crate::{AgentEvent, AgentState, Mode, ModelProvider, Request, ToolCall};
+use crate::{AgentEvent, AgentState, Ask, Mode, ModelProvider, Request, ToolCall};
 
 const MAX_STEPS: usize = 6;
 const MAX_CALLS: usize = 8;
@@ -131,21 +131,15 @@ impl AgentState {
         mcp: Option<&PathBuf>,
         out: &Output<'_>,
     ) -> Result<Option<String>, String> {
-        let description = call.describe();
-        if description == "Unsupported or invalid tool request" {
-            return Err("Invalid or oversized tool request.".into());
-        }
-        let mut question = description.clone();
-        if call.name == "run_command" || call.name == "mcp" {
-            question.push_str(" · Runs a local process.");
-        }
-        if !req.model.local {
-            question.push_str(" · Send the result to the cloud model?");
-        }
-        if !out.approve(AgentEvent::Approval(question))? {
+        let ask = Ask {
+            target: call.target().ok_or("Invalid or oversized tool request.")?,
+            tool: call.name.clone(),
+            cloud: !req.model.local,
+        };
+        if !out.approve(AgentEvent::Approval(ask.clone()))? {
             return Ok(None);
         }
-        out.send(AgentEvent::Tool(description))?;
+        out.send(AgentEvent::Tool(ask.clone()))?;
         if out.stop.requested() {
             return Ok(None);
         }
@@ -172,7 +166,14 @@ impl AgentState {
             if call.name == "mcp" {
                 tools = tools.with_mcp(mcp.ok_or("MCP server unavailable.")?.clone(), Vec::new());
             }
-            tools.execute(&call).map(Some)
+            let text = tools.execute(&call)?;
+            if call.name == "run_command" {
+                out.send(AgentEvent::Output {
+                    command: ask.target,
+                    text: text.clone(),
+                })?;
+            }
+            Ok(Some(text))
         }
     }
 

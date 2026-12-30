@@ -12,13 +12,16 @@ mod actions;
 mod bottom_panel_ctrl;
 mod chrome_ctrl;
 mod close_queue;
+mod diff_ctrl;
 mod divider_ctrl;
 mod dock_state;
+mod execution_ctrl;
 mod extensions_ctrl;
 mod external_conflict;
 mod file_commands;
 mod find_session;
 mod input_ctrl;
+mod line_edit;
 mod lsp_coord;
 mod menu_ctrl;
 mod nav_history_ctrl;
@@ -45,6 +48,7 @@ mod scratch;
 mod session_restore;
 mod session_state;
 mod settings_ctrl;
+mod text_entry;
 mod workspace_search_ctrl;
 
 use std::collections::HashMap;
@@ -85,6 +89,7 @@ pub use lsp_coord::AcceptedLspResponse;
 
 use self::actions::SessionMeta;
 use self::dock_state::DockState;
+pub use self::dock_state::ReviewLines;
 use self::find_session::FindSession;
 use self::input_ctrl::InputController;
 use self::lsp_coord::LspCoordinator;
@@ -101,6 +106,8 @@ pub struct EditorCore {
     pub(crate) overlays: OverlayStack,
     pub(crate) lsp: LspCoordinator,
     pub(crate) dock: DockState,
+    execution: crate::execution::Execution,
+    pending_revert: Option<diff_ctrl::PendingRevert>,
     pub(crate) scratch: FrameScratch,
 }
 
@@ -111,6 +118,12 @@ impl Default for EditorCore {
 }
 
 impl EditorCore {
+    /// Discard contributions from the previous discovery before rebuilding the catalog.
+    pub fn reset_extension_catalog(&mut self) {
+        self.session.reset_catalog();
+        *self.input.key_resolver_mut() = crate::keymap::KeyResolver::with_defaults();
+    }
+
     /// Cria um [`EditorCore`] pronto para uso com um documento vazio, painel raiz,
     /// keymap padrão ([`KeyResolver::with_defaults`]) e [`Theme::dark`].
     pub fn new() -> Self {
@@ -132,6 +145,8 @@ impl EditorCore {
             overlays: OverlayStack::new(),
             lsp: LspCoordinator::new(),
             dock: DockState::new(),
+            execution: Default::default(),
+            pending_revert: None,
             scratch: FrameScratch::default(),
         }
     }
@@ -338,6 +353,27 @@ impl EditorCore {
         ))
     }
 
+    /// Reserva `width` pixels físicos à direita do código para um painel do host.
+    ///
+    /// Devolve `true` quando a medida mudou e o próximo frame precisa refazer o layout. A
+    /// faixa resultante, se couber, volta em [`crate::RenderFrame::right_dock`].
+    pub fn set_right_dock_px(&mut self, width: f32) -> bool {
+        let changed = self.dock.right_dock_px() != width.max(0.0);
+        self.dock.set_right_dock_px(width);
+        changed
+    }
+
+    /// Destaca as linhas de uma mudança em revisão, ou limpa o destaque com `None`.
+    pub fn set_review_lines(&mut self, review: Option<ReviewLines>) {
+        self.dock.set_review(review);
+    }
+
+    /// Linhas em revisão, se houver.
+    #[must_use]
+    pub const fn review_lines(&self) -> Option<&ReviewLines> {
+        self.dock.review()
+    }
+
     /// Referência somente-leitura ao [`BottomDock`] de terminais integrados.
     #[inline]
     pub const fn bottom_dock(&self) -> &BottomDock {
@@ -531,6 +567,15 @@ impl EditorCore {
             .register_language_mapping(language_id, extensions, filenames);
     }
 
+    /// Records how a language pack writes comments, for `Toggle Line Comment`.
+    pub fn register_language_comments(
+        &mut self,
+        language_id: &str,
+        style: crate::edit_ops::CommentStyle,
+    ) {
+        self.session.register_language_comments(language_id, style);
+    }
+
     /// Resolve o `language_id` canônico para `path`.
     #[must_use]
     pub fn detect_language_id_for_path(&self, path: &Path) -> Option<CompactString> {
@@ -628,6 +673,9 @@ impl EditorCore {
             InputEvent::Key { stroke, text } => {
                 self.dispatch_key_event(stroke, text.as_deref(), measurer, &mut effects);
             }
+            InputEvent::Action(crate::action::Action::InsertText(text)) => {
+                self.type_text(&text, measurer, &mut effects);
+            }
             InputEvent::Action(action) => self.execute_action(action, measurer, &mut effects),
             InputEvent::Ime(ime_event) => {
                 self.dispatch_ime_event(ime_event, measurer, &mut effects);
@@ -720,6 +768,13 @@ impl EditorCore {
             return;
         }
         let focus = self.input.focus();
+        if focus == FocusTarget::Editor
+            && self.execution.paused
+            && stroke == crate::KeyStroke::named(crate::NamedKey::F(10), crate::Modifiers::empty())
+        {
+            self.handle_run(crate::execution::RunCommand::Next, measurer, effects);
+            return;
+        }
         if focus == FocusTarget::Overlay && self.overlays.has_modal() {
             self.handle_overlay_key(stroke, text, measurer, effects);
         } else if focus == FocusTarget::Sidebar && self.dock.file_tree().is_filter_active() {
@@ -768,6 +823,10 @@ impl EditorCore {
             self.handle_bottom_panel_ime(ime_event);
         } else if focus == FocusTarget::Settings {
             self.handle_settings_ime(ime_event);
+        } else if focus != FocusTarget::Editor {
+            if let ImeEvent::Commit(text) = ime_event {
+                self.type_text(&text, measurer, effects);
+            }
         } else {
             self.handle_ime(ime_event, measurer, effects);
         }
@@ -1167,6 +1226,33 @@ impl EditorCore {
                 }
                 if should_clear_cache {
                     self.clear_syntax_caches_for_document(doc_id);
+                }
+            }
+            InputEvent::Run(event) => self.on_run_event(event, measurer, effects),
+            InputEvent::OverviewReady {
+                doc_id,
+                rev,
+                mut overview,
+            } => {
+                if let Some(map) = overview.as_mut()
+                    && let Some(path) = self.workspace.document(doc_id).and_then(|d| d.path())
+                    && let Some(root) = self.session.workspace_root()
+                    && let Some(parent) = path
+                        .ancestors()
+                        .find(|p| crate::workspace::paths_match(p, root))
+                    && let Ok(rel) = path.strip_prefix(parent)
+                {
+                    std::sync::Arc::make_mut(map).path = rel
+                        .iter()
+                        .map(|s| s.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("  ›  ")
+                        .into();
+                }
+                if let Some(doc) = self.workspace.document_mut(doc_id)
+                    && doc.revision() == rev
+                {
+                    doc.set_overview(overview);
                 }
             }
             InputEvent::SyntaxFoldsUpdated { doc_id, rev, folds } => {
@@ -1649,6 +1735,7 @@ impl EditorCore {
         if self.find.is_open() {
             self.trigger_find_search(effects);
         }
+        self.apply_pending_revert(doc_id, measurer, effects);
         if recovery_enabled {
             effects.push(RuntimeEffect::WalRecoverDocument { doc_id, path }.into());
         }

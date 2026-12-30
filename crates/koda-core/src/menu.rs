@@ -166,6 +166,7 @@ pub const EDIT_MENU: &[MenuEntrySpec] = &[
     item("Copy", "edit.copy"),
     item("Paste", "edit.paste"),
     SEP,
+    item("Toggle Line Comment", "editor.toggle_comment"),
     item("Find", "edit.find"),
     item("Replace", "edit.replace"),
     SEP,
@@ -183,6 +184,14 @@ pub const SELECTION_MENU: &[MenuEntrySpec] = &[
     SEP,
     item("Add Cursor Above", "selection.add_cursor_above"),
     item("Add Cursor Below", "selection.add_cursor_below"),
+    item("Add Next Occurrence", "selection.add_next_occurrence"),
+    item("Expand Line Selection", "selection.line"),
+    SEP,
+    item("Copy Line Up", "editor.copy_lines_up"),
+    item("Copy Line Down", "editor.copy_lines_down"),
+    item("Move Line Up", "editor.move_lines_up"),
+    item("Move Line Down", "editor.move_lines_down"),
+    item("Delete Line", "editor.delete_lines"),
 ];
 
 /// Menu `View`.
@@ -204,6 +213,8 @@ pub const VIEW_MENU: &[MenuEntrySpec] = &[
     item("Toggle Primary Side Bar", "view.toggle_sidebar"),
     item("Toggle Panel", "panel.toggle"),
     item("Word Wrap", "view.toggle_word_wrap"),
+    item("View: Toggle Breadcrumbs", "editor.breadcrumbs"),
+    item("View: Toggle Minimap", "editor.minimap"),
     SEP,
     item("Toggle Fold", "editor.fold.toggle"),
     item("Fold All", "editor.fold.all"),
@@ -216,6 +227,7 @@ pub const GO_MENU: &[MenuEntrySpec] = &[
     item("Forward", "nav.forward"),
     SEP,
     item("Go to File…", "file.quick_open"),
+    item("Go to Symbol in Editor", "editor.symbols"),
     item("Go to Line…", "editor.goto_line"),
     SEP,
     item("Go to Definition", "lsp.definition"),
@@ -241,6 +253,15 @@ pub const TERMINAL_MENU: &[MenuEntrySpec] = &[
         "Copy Last Command Output",
         "terminal.copy_last_command_output",
     ),
+    SEP,
+    item("Run: Run Active File", "run.run"),
+    item("Run: Run Tests in Active File", "run.test"),
+    item("Run: Debug / Continue", "run.debug"),
+    item("Run: Toggle Breakpoint", "run.breakpoint"),
+    item("Run: Step Into", "run.step"),
+    item("Run: Step Over", "run.next"),
+    item("Run: Step Out", "run.out"),
+    item("Run: Stop", "run.stop"),
 ];
 
 /// Menu `Help`.

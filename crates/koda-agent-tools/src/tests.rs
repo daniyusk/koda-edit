@@ -173,7 +173,7 @@ fn mentions_and_search_respect_exclusions_and_output_caps() {
 #[test]
 fn commands_are_argument_vectors_from_a_small_allowlist() {
     let allowed = call("run_command", json!({"program":"cargo","args":["check"]}));
-    assert_eq!(allowed.describe(), "cargo check");
+    assert_eq!(allowed.target().as_deref(), Some("cargo check"));
     for arguments in [
         json!({"program":"cargo","args":["check && echo"]}),
         json!({"program":"cargo","args":["check","--config"]}),

@@ -135,6 +135,14 @@ pub(super) fn run_io_worker(
                 workspace_root,
                 reload,
             } => list_extensions(&workspace_root, reload, None, &event_tx, &wake),
+            WorkerJob::ManageExtension {
+                workspace_root,
+                manifest,
+                remove,
+            } => {
+                let notice = extensions_job::manage(&manifest, remove);
+                list_extensions(&workspace_root, true, Some(notice), &event_tx, &wake);
+            }
             WorkerJob::InstallExtension {
                 workspace_root,
                 folder,

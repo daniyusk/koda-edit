@@ -363,3 +363,47 @@ fn scm_status_projects_same_masks_as_query_status() {
     assert_eq!(projected.file_masks, direct.file_masks);
     assert_eq!(projected.dir_masks, direct.dir_masks);
 }
+
+#[test]
+fn individual_changes_round_trip_through_index_and_history() {
+    if !git_available() {
+        return;
+    }
+    let tmp = TempRepo::new("hunks");
+    let dir = &tmp.0;
+    init(dir);
+    let src = "one\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\nlast\n";
+    let path = dir.join("file a.txt");
+    fs::write(&path, src).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "base"]);
+    let be = HardenedGitCliBackend::new();
+    let repo = repo(&be, dir);
+    let trust = GitTrust::Trusted;
+    let working = src.replace("one", "ONE").replace("last", "LAST");
+    fs::write(&path, &working).unwrap();
+    let diff = |t| {
+        be.scm_diff(&repo, trust, &t, Some("file a.txt"), 65536)
+            .unwrap()
+            .text
+    };
+    let patch = diff(ScmDiffTarget::WorkingTree);
+    let first = &patch[..patch.rfind("@@ -").unwrap()];
+    assert!(!first.contains("LAST"));
+    assert!(
+        be.scm_apply_hunk(&repo, GitTrust::Restricted, first, true)
+            .is_err()
+    );
+    be.scm_apply_hunk(&repo, trust, first, true).unwrap();
+    assert!(diff(ScmDiffTarget::Index).contains("+ONE"));
+    assert!(diff(ScmDiffTarget::WorkingTree).contains("+LAST"));
+    assert!(be.scm_apply_hunk(&repo, trust, first, true).is_err());
+    be.scm_apply_hunk(&repo, trust, first, false).unwrap();
+    assert!(diff(ScmDiffTarget::Index).is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), working);
+    be.scm_apply_hunk(&repo, trust, first, true).unwrap();
+    be.scm_commit(&repo, trust, "one hunk").unwrap();
+    let oid = git(dir, &["rev-parse", "HEAD"]);
+    let history = diff(ScmDiffTarget::Commit(oid.trim().to_owned()));
+    assert!(history.contains("+ONE") && !history.contains("+LAST"));
+}

@@ -145,12 +145,13 @@ impl SceneBuilder {
                 rail.height,
                 bar.border_color,
             ));
-            let rail_icon_sz = (24.0 * sf).round();
+            let rail_icon_sz = (19.0 * sf).round();
+            let rail_radius = (11.0 * sf).round();
             for c in &bar.panel_buttons {
                 if c.rect.is_empty() {
                     continue;
                 }
-                self.emit_control_bg(c, bar.hover_bg, bar.active_bg, radius);
+                self.emit_control_bg(c, bar.hover_bg, bar.active_bg, rail_radius);
                 if let Some(icon) = c.icon {
                     self.emit_icon(
                         text,
@@ -180,7 +181,7 @@ impl SceneBuilder {
                     (true, true) => bar.hover_bg,
                     (true, false) => Rgba8::TRANSPARENT,
                 };
-                self.emit_control_bg(c, bar.hover_bg, active_bg, radius);
+                self.emit_control_bg(c, bar.hover_bg, active_bg, rail_radius);
                 if let Some(icon) = c.icon {
                     let fg = if is_trust && !c.active {
                         bar.warning_fg

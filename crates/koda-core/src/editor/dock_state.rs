@@ -32,11 +32,22 @@ use crate::workspace::SplitAxis;
 use super::EditorCore;
 use super::overlay_stack::apply_mini_input_key;
 
+/// Linhas que o host pediu para destacar enquanto uma mudança é revisada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewLines {
+    /// Arquivo com as linhas.
+    pub path: PathBuf,
+    /// Linhas lógicas a partir de zero.
+    pub rows: std::ops::Range<u32>,
+}
+
 /// Sub-controlador de docks ortogonais (Explorador de Arquivos e Terminais Integrados).
 #[derive(Debug)]
 pub(crate) struct DockState {
     sidebar_dock: SidebarDock,
     bottom_dock: BottomDock,
+    right_dock_px: f32,
+    review: Option<ReviewLines>,
     terminals: Arena<TermId, TerminalSessionState>,
     hovered_term_link: Option<TerminalHoverLink>,
     pending_term_resizes: Vec<(TermId, u16, u16)>,
@@ -61,6 +72,8 @@ impl DockState {
         Self {
             sidebar_dock: SidebarDock::new(false),
             bottom_dock: BottomDock::new(false),
+            right_dock_px: 0.0,
+            review: None,
             terminals: Arena::new(),
             hovered_term_link: None,
             pending_term_resizes: Vec::new(),
@@ -72,6 +85,23 @@ impl DockState {
             bottom_panel: crate::bottom_panel::BottomPanelState::default(),
             settings_page: crate::settings_page::SettingsPageState::default(),
         }
+    }
+
+    /// Largura física reservada à direita pelo host (`0.0` = nenhuma).
+    pub(crate) const fn right_dock_px(&self) -> f32 {
+        self.right_dock_px
+    }
+
+    pub(crate) fn set_right_dock_px(&mut self, width: f32) {
+        self.right_dock_px = width.max(0.0);
+    }
+
+    pub(crate) const fn review(&self) -> Option<&ReviewLines> {
+        self.review.as_ref()
+    }
+
+    pub(crate) fn set_review(&mut self, review: Option<ReviewLines>) {
+        self.review = review;
     }
 
     #[inline]
@@ -288,7 +318,7 @@ impl DockState {
         } else {
             metrics.tab_bar_height
         };
-        let avail_w = (viewport_px.0 - pad_x).max(cell_w * 20.0);
+        let avail_w = (viewport_px.0 - self.right_dock_px - pad_x).max(cell_w * 20.0);
         let avail_h = (metrics.term_default_dock_h - tab_h - pad_y).max(cell_h * 4.0);
         let cols = (avail_w / cell_w).floor().clamp(20.0, 400.0) as u16;
         let rows = (avail_h / cell_h).floor().clamp(4.0, 120.0) as u16;

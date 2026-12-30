@@ -122,6 +122,7 @@ impl NavHistory {
 #[derive(Debug, Default, Clone)]
 pub struct OutputLog {
     entries: VecDeque<CompactString>,
+    pub(crate) targets: VecDeque<Option<(PathBuf, u32)>>,
     seq: u64,
 }
 
@@ -141,7 +142,9 @@ impl OutputLog {
         self.seq = self.seq.wrapping_add(1);
         if self.entries.len() >= MAX_OUTPUT_LOG_LINES {
             self.entries.pop_front();
+            self.targets.pop_front();
         }
+        self.targets.push_back(None);
         self.entries
             .push_back(compact_str::format_compact!("[#{:04}] {trimmed}", self.seq));
     }
@@ -155,6 +158,7 @@ impl OutputLog {
     /// Limpa todas as linhas registradas.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.targets.clear();
     }
 }
 

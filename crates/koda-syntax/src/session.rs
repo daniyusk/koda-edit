@@ -37,6 +37,7 @@ use tree_sitter::{
 };
 
 use crate::SyntaxError;
+use crate::embedded::EmbeddedTree;
 use crate::provider::{GrammarProvider, extract_bounded_first_line, validate_language_abi};
 use crate::roles::{HighlightSpan, RawCapture, SyntaxRole, resolve_overlapping_captures};
 use crate::text_source::{ParseOutcome, SnapshotTextProvider, parse_snapshot_with_options};
@@ -294,6 +295,7 @@ pub struct ParsedTree {
     tree: Tree,
     compiled: Arc<CompiledLanguage>,
     revision: u64,
+    embedded: Vec<EmbeddedTree>,
 }
 
 impl ParsedTree {
@@ -304,7 +306,15 @@ impl ParsedTree {
             tree,
             compiled,
             revision,
+            embedded: Vec::new(),
         }
+    }
+
+    /// Acrescenta as árvores de linguagens embutidas, em ordem de documento.
+    #[must_use]
+    pub fn with_embedded(mut self, embedded: Vec<EmbeddedTree>) -> Self {
+        self.embedded = embedded;
+        self
     }
 
     /// Referência à CST Tree-sitter imutável.
@@ -413,6 +423,35 @@ impl ViewportHighlighter {
         vp_byte_range: Range<usize>,
         out: &mut Vec<HighlightSpan>,
     ) {
+        self.query_layers(doc_tag, (tree, compiled, &[]), snapshot, vp_byte_range, out);
+    }
+
+    /// Como [`Self::query_viewport`], somando as linguagens embutidas que cruzam a janela.
+    pub fn query_parsed(
+        &mut self,
+        doc_tag: u64,
+        parsed: &ParsedTree,
+        snapshot: &BufferSnapshot,
+        vp_byte_range: Range<usize>,
+        out: &mut Vec<HighlightSpan>,
+    ) {
+        self.query_layers(
+            doc_tag,
+            (&parsed.tree, &parsed.compiled, &parsed.embedded),
+            snapshot,
+            vp_byte_range,
+            out,
+        );
+    }
+
+    fn query_layers(
+        &mut self,
+        doc_tag: u64,
+        (tree, compiled, embedded): (&Tree, &CompiledLanguage, &[EmbeddedTree]),
+        snapshot: &BufferSnapshot,
+        vp_byte_range: Range<usize>,
+        out: &mut Vec<HighlightSpan>,
+    ) {
         if self.last_doc_tag != u64::MAX && self.last_doc_tag != doc_tag {
             self.recycle_cursor();
         }
@@ -432,40 +471,18 @@ impl ViewportHighlighter {
         }
 
         self.cursor.set_match_limit(self.match_limit);
-        self.cursor.set_byte_range(clamped_start..clamped_end);
-
         self.raw_scratch.clear();
-        let provider = SnapshotTextProvider::new(buf);
-        let mut captures = self
-            .cursor
-            .captures(compiled.query(), tree.root_node(), provider);
-
+        let window = clamped_start..clamped_end;
         let mut order = 0u32;
-        while let Some((query_match, cap_idx)) = captures.next() {
-            let cap = query_match.captures()[*cap_idx];
-            let Some(role) = compiled.role_for_capture(cap.index) else {
-                continue;
-            };
-            let node_start = cap.node.start_byte();
-            let node_end = cap.node.end_byte();
-            if node_end <= clamped_start || node_start >= clamped_end {
-                continue;
-            }
-            let s = node_start.max(clamped_start);
-            let e = node_end.min(clamped_end);
-            if s < e {
-                self.raw_scratch.push(RawCapture {
-                    start: s,
-                    end: e,
-                    original_len: node_end.saturating_sub(node_start),
-                    pattern_index: query_match.pattern_index as u32,
-                    order,
-                    role_id: role.as_u16(),
-                });
-                order = order.saturating_add(1);
-            }
+        let mut exceeded = self.collect(tree, compiled, buf, &window, &mut order);
+        let first = embedded.partition_point(|e| e.range.end <= clamped_start);
+        for layer in embedded[first..]
+            .iter()
+            .take_while(|e| e.range.start < clamped_end)
+        {
+            let part = window.start.max(layer.range.start)..window.end.min(layer.range.end);
+            exceeded |= self.collect(&layer.tree, &layer.compiled, buf, &part, &mut order);
         }
-        let exceeded = self.cursor.did_exceed_match_limit();
 
         resolve_overlapping_captures(&mut self.raw_scratch, &mut self.active_scratch, out);
 
@@ -481,6 +498,43 @@ impl ViewportHighlighter {
         if exceeded || self.queries_since_recycle >= self.recycle_interval {
             self.recycle_cursor();
         }
+    }
+
+    /// Coleta as capturas de uma árvore dentro de `window`; `true` se o teto de matches estourou.
+    fn collect(
+        &mut self,
+        tree: &Tree,
+        compiled: &CompiledLanguage,
+        buf: &koda_text::TextBuffer,
+        window: &Range<usize>,
+        order: &mut u32,
+    ) -> bool {
+        self.cursor.set_byte_range(window.clone());
+        let mut captures = self.cursor.captures(
+            compiled.query(),
+            tree.root_node(),
+            SnapshotTextProvider::new(buf),
+        );
+        while let Some((query_match, cap_idx)) = captures.next() {
+            let cap = query_match.captures()[*cap_idx];
+            let Some(role) = compiled.role_for_capture(cap.index) else {
+                continue;
+            };
+            let (node_start, node_end) = (cap.node.start_byte(), cap.node.end_byte());
+            let (s, e) = (node_start.max(window.start), node_end.min(window.end));
+            if s < e {
+                self.raw_scratch.push(RawCapture {
+                    start: s,
+                    end: e,
+                    original_len: node_end - node_start,
+                    pattern_index: query_match.pattern_index as u32,
+                    order: *order,
+                    role_id: role.as_u16(),
+                });
+                *order = order.saturating_add(1);
+            }
+        }
+        self.cursor.did_exceed_match_limit()
     }
 }
 

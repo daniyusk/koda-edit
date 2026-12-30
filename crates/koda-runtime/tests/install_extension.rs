@@ -39,6 +39,17 @@ fn installs_replaces_and_refuses_without_leaving_files_behind() {
     install_extension_folder(&source, &dest).expect("replace");
     assert!(!installed.join("old.txt").exists());
 
+    let manifest = fs::read_to_string(source.join("plugin.toml")).unwrap();
+    fs::write(
+        source.join("plugin.toml"),
+        manifest.replace("[plugin]", "[plugin]\nmin_koda_version = \"99.0.0\""),
+    )
+    .unwrap();
+    assert!(
+        install_extension_folder(&source, &dest)
+            .unwrap_err()
+            .contains("Requires Koda")
+    );
     fs::write(source.join("plugin.toml"), "[plugin]\nid = 3\n").unwrap();
     assert!(install_extension_folder(&source, &dest).is_err());
     assert!(install_extension_folder(&base, &dest).is_err());

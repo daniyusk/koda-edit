@@ -18,6 +18,9 @@ use toml_spanner::{Arena, Item, Span, Table, Value};
 use crate::action::KeyStroke;
 use crate::keymap::parse_single_key_stroke;
 
+/// Corpo padrão da fonte de código, em pixels lógicos.
+pub const DEFAULT_FONT_SIZE_PX: f32 = 14.5;
+
 /// Predefinição de tema visual do editor (inclui suporte ao tema do sistema e 21 paletas).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThemePreset {
@@ -474,6 +477,14 @@ pub struct EditorConfig {
     pub tab_size: u8,
     /// Habilita quebra visual de linha (*soft-wrap*) nas views abertas.
     pub word_wrap: bool,
+    /// Path and nearest declaration above the editor.
+    pub breadcrumbs: bool,
+    /// Clickable code overview.
+    pub minimap: bool,
+    /// Include source symbols in navigation.
+    pub outline: bool,
+    /// Close brackets and quotes as they are typed, and wrap selections in them.
+    pub auto_close_pairs: bool,
     /// Predefinição de tema visual (`Dark` ou `Light`).
     pub theme: ThemePreset,
     /// Habilita piscar automático do cursor (com timeout de inatividade).
@@ -549,7 +560,7 @@ pub struct EditorConfig {
     // --- Explorador de Arquivos Virtualizado da Fase 6A (ADR-006) ---
     /// Exibe a barra lateral automaticamente ao abrir um workspace no app desktop (padrão `true`).
     pub sidebar_visible: bool,
-    /// Largura lógica inicial da barra lateral em pixels (`[160.0, 520.0]`, padrão `240.0`).
+    /// Largura lógica inicial da barra lateral em pixels (`[160.0, 520.0]`, padrão `212.0`).
     pub sidebar_width_px: f32,
     /// Compacta cadeias de diretórios com filho único (`a/b/c`, padrão `true`).
     pub auto_fold_dirs: bool,
@@ -578,11 +589,15 @@ impl Default for EditorConfig {
     fn default() -> Self {
         Self {
             font_family: CompactString::const_new(""),
-            font_size_px: 14.0,
+            font_size_px: DEFAULT_FONT_SIZE_PX,
             line_height_px: 20.0,
             ui_line_height_px: 0.0,
             tab_size: 4,
             word_wrap: false,
+            breadcrumbs: true,
+            minimap: true,
+            outline: true,
+            auto_close_pairs: true,
             theme: ThemePreset::Dark,
             cursor_blink: true,
             smooth_scroll: true,
@@ -614,7 +629,7 @@ impl Default for EditorConfig {
             max_git_diff_line_bytes: 32 * 1024,
             git_inline_blame: false,
             sidebar_visible: true,
-            sidebar_width_px: 240.0,
+            sidebar_width_px: 212.0,
             auto_fold_dirs: true,
             ui_scale_factor: 1.0,
             tui: TuiConfig::default(),
@@ -632,7 +647,8 @@ pub const fn default_config_toml_template() -> &'static str {
         "[editor]\n",
         "theme = \"dark\"          # \"dark\" | \"light\"\n",
         "tab_size = 4            # 1..=16\n",
-        "word_wrap = false\n",
+        "word_wrap = false\nbreadcrumbs = true\nminimap = true\noutline = true\n",
+        "auto_close_pairs = true\n",
         "cursor_blink = true\n",
         "smooth_scroll = true\n",
         "status_bar = true\n",
@@ -646,7 +662,7 @@ pub const fn default_config_toml_template() -> &'static str {
         "compact = false\n\n",
         "[font]\n",
         "family = \"\"             # e.g. \"JetBrains Mono\", \"Cascadia Mono\"\n",
-        "size = 14.0             # 8.0..=72.0\n\n",
+        "size = 14.5             # 8.0..=72.0\n\n",
         "[search]\n",
         "max_matches = 10000\n",
         "replace_all_ram_budget_mb = 32\n",
@@ -670,7 +686,7 @@ pub const fn default_config_toml_template() -> &'static str {
         "inline_blame = false\n\n",
         "[explorer]\n",
         "sidebar_visible = true\n",
-        "sidebar_width_px = 240.0      # 160.0..=520.0\n",
+        "sidebar_width_px = 212.0      # 160.0..=520.0\n",
         "auto_fold_dirs = true\n\n",
         "[tui]\n",
         "undercurl = \"auto\"            # \"auto\" | \"force\" | \"off\"\n",
@@ -953,6 +969,20 @@ fn parse_editor_section(
                     source,
                     item.span(),
                     "editor.tab_size must be an integer",
+                    diagnostics,
+                ),
+            },
+            "minimap" | "breadcrumbs" | "outline" | "auto_close_pairs" => match item.as_bool() {
+                Some(v) => match key.name {
+                    "minimap" => cfg.minimap = v,
+                    "outline" => cfg.outline = v,
+                    "auto_close_pairs" => cfg.auto_close_pairs = v,
+                    _ => cfg.breadcrumbs = v,
+                },
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "editor setting must be boolean",
                     diagnostics,
                 ),
             },
@@ -1895,7 +1925,7 @@ mod tests {
         let cfg = res.config.expect("valid default template");
         assert_eq!(cfg.theme, ThemePreset::Dark);
         assert_eq!(cfg.tab_size, 4);
-        assert_eq!(cfg.font_size_px, 14.0);
+        assert_eq!(cfg.font_size_px, DEFAULT_FONT_SIZE_PX);
 
         let custom = r#"
 [editor]

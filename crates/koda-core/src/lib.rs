@@ -25,9 +25,12 @@ pub mod completion;
 pub mod config;
 pub mod config_patch;
 pub mod dialog;
+pub mod diff_view;
 pub mod document;
+pub mod edit_ops;
 pub mod editor;
 pub mod effect;
+pub mod execution;
 pub mod extensions_panel;
 pub mod file_icon;
 pub mod file_tree;
@@ -40,6 +43,7 @@ pub mod keymap;
 pub mod layout;
 pub mod lsp;
 pub mod menu;
+pub mod navigation;
 pub mod overlay;
 pub mod path_picker;
 pub mod pending_close;
@@ -96,7 +100,9 @@ pub use document::{
     Document, ExternalConflict, LineEnding, TIER1_EXTERNAL_DIFF_MAX_BYTES,
     TIER1_EXTERNAL_DIFF_MAX_LINE_BYTES, Tier2IndexingState,
 };
-pub use editor::{AcceptedLspResponse, EditorCore, HoveredTab, MAX_REGEX_REPLACE_SELECTION_BYTES};
+pub use editor::{
+    AcceptedLspResponse, EditorCore, HoveredTab, MAX_REGEX_REPLACE_SELECTION_BYTES, ReviewLines,
+};
 pub use effect::{
     CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, ExternalCheckTarget,
     FormatTrigger, HostEffect, InlineRanges, InlineRangesIter, PluginMarkBatch, RuntimeEffect,

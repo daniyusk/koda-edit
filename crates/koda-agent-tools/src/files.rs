@@ -60,6 +60,11 @@ pub(super) fn limit(text: &str) -> String {
     format!("{}{SUFFIX}", &text[..end])
 }
 
+/// Controles e marcas de direção que mudam a aparência de um texto.
+pub(super) fn invisible(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn forbidden_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let stem = name.split('.').next().unwrap_or_default();
@@ -67,9 +72,7 @@ fn forbidden_name(name: &str) -> bool {
         || name.starts_with('.')
         || name.ends_with(['.', ' '])
         || name.contains([':', '\\', '/', '*', '?', '"', '<', '>', '|'])
-        || name
-            .chars()
-            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        || name.chars().any(invisible)
         || matches!(
             stem,
             "node_modules"

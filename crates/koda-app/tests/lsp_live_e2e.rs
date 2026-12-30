@@ -462,7 +462,7 @@ fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
     let helper_path = ws_dir.join("src").join("helper.rs");
     std::fs::write(
         &helper_path,
-        "/// Computes the sum of two values.\npub fn compute_total(left_val: i32, right_val: i32) -> i32 {\n    left_val + right_val\n}\n",
+        "/// Computes the sum of two values.\npub fn compute_total(left_val: i32, right_val: i32) -> i32 {\n    left_val+right_val\n}\n",
     )
     .expect("write helper.rs");
 
@@ -595,6 +595,18 @@ fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
     assert!(hover.markdown.contains("compute_total"));
     eprintln!("[phase43-e2e] hover_ms={hover_ms:.2}");
 
+    let effs = editor.dispatch(InputEvent::Action(Action::LspReferences), &measurer);
+    forward_core_effects(&pool, effs);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && editor.active_picker().is_none() {
+        pump_worker_events(&pool, &mut editor, &measurer);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let refs = editor.active_picker().expect("references result");
+    assert!(refs.items.iter().any(|i| i.label.contains("main.rs")));
+    assert!(refs.items.iter().any(|i| i.label.contains("helper.rs")));
+    editor.dispatch(InputEvent::Action(Action::CloseOverlay), &measurer);
+
     // 3. Valida Go-to-Definition (`F12`) saltando para `src/helper.rs` (que estava fechado!).
     let t_def = Instant::now();
     let effs = editor.dispatch(InputEvent::Action(Action::LspGotoDefinition), &measurer);
@@ -623,6 +635,66 @@ fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
     );
     eprintln!("[phase43-e2e] definition_ms={def_ms:.2}");
     // Fecha a aba de `helper.rs` para garantir que ela volte a ficar FECHADA no teste de Rename multi-arquivo!
+    let helper = editor
+        .workspace()
+        .active_document_id()
+        .expect("helper open");
+    let rev = editor
+        .workspace()
+        .document(helper)
+        .expect("helper")
+        .revision();
+    pool.submit(WorkerJob::LspFormatFallback {
+        doc_id: helper,
+        expected_rev: rev,
+        range: None,
+        trigger: koda_core::FormatTrigger::Manual,
+        tab_size: 4,
+        insert_spaces: true,
+    });
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < until, "LSP formatting timed out");
+        if let Some(WorkerEvent::FormatCompleted {
+            doc_id,
+            expected_rev,
+            trigger,
+            changeset,
+            status_message,
+            error,
+        }) = pool.try_recv()
+        {
+            assert!(error.is_none(), "{error:?}");
+            assert!(changeset.is_some());
+            let effects = editor.dispatch(
+                InputEvent::FormatCompleted {
+                    doc_id,
+                    expected_rev,
+                    trigger,
+                    changeset,
+                    status_message,
+                    error,
+                },
+                &measurer,
+            );
+            forward_core_effects(&pool, effects);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        editor
+            .workspace()
+            .document(helper)
+            .unwrap()
+            .buffer()
+            .to_string()
+            .contains("left_val + right_val")
+    );
+    forward_core_effects(
+        &pool,
+        editor.dispatch(InputEvent::Action(Action::Undo), &measurer),
+    );
     let close_effs = editor.dispatch(InputEvent::Action(Action::CloseTab), &measurer);
     forward_core_effects(&pool, close_effs);
     assert!(
@@ -736,6 +808,7 @@ fn live_rust_analyzer_phase43_full_code_intelligence_and_multi_file_rename() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(got_ca, "No code action reply");
     let ca_ms = t_ca.elapsed().as_secs_f64() * 1000.0;
     eprintln!("[phase43-e2e] code_action_ms={ca_ms:.2}");
     if editor.picker_state().is_some() {

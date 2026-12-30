@@ -141,6 +141,7 @@ pub struct SessionConfig<'a> {
 
 /// Controlador unificado de sessão compartilhado entre `koda-app`, `koda-tui` e `MockUiHost`.
 pub struct SessionDriver<H: UiHost> {
+    launch: Option<crossbeam_channel::Sender<koda_core::execution::Launch>>,
     editor: EditorCore,
     render_frame: RenderFrame,
     workers: WorkerHub,
@@ -228,7 +229,10 @@ impl<H: UiHost> SessionDriver<H> {
             }
         }
 
-        if let Some(path) = cfg.initial_file {
+        let initial_path = cfg
+            .initial_file
+            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+        if let Some(path) = initial_path.as_deref() {
             if path.is_file() {
                 workers.submit(WorkerJob::OpenFile {
                     path: path.to_path_buf(),
@@ -245,7 +249,8 @@ impl<H: UiHost> SessionDriver<H> {
             editor.set_force_no_session(true);
         }
         editor.set_cli_explicit_file(
-            cfg.initial_file
+            initial_path
+                .as_deref()
                 .filter(|p| p.is_file())
                 .map(Path::to_path_buf),
         );
@@ -293,6 +298,7 @@ impl<H: UiHost> SessionDriver<H> {
         editor.set_host_capabilities(host.capabilities());
 
         Self {
+            launch: None,
             editor,
             render_frame: RenderFrame::default(),
             workers,
@@ -330,30 +336,31 @@ impl<H: UiHost> SessionDriver<H> {
             self.editor.set_wait_mode(true);
         }
         for (idx, target) in plan.files.iter().enumerate() {
+            let path =
+                std::path::absolute(&target.path).unwrap_or_else(|_| target.path.to_path_buf());
             if let Some(line) = target.line {
                 self.editor
-                    .set_pending_open_at(target.path.clone(), line, target.col);
+                    .set_pending_open_at(path.clone(), line, target.col);
             }
             if idx == 0 {
                 if plan.wait {
-                    if target.path.is_file() {
-                        self.editor.queue_wait_file_path(target.path.clone());
+                    if path.is_file() {
+                        self.editor.queue_wait_file_path(path.clone());
                     } else if let Some(doc_id) = self.editor.workspace().active_document_id() {
                         self.editor.register_wait_doc(doc_id);
                     }
                 }
-            } else if target.path.is_file() {
+            } else if path.is_file() {
                 if plan.wait {
-                    self.editor.queue_wait_file_path(target.path.clone());
+                    self.editor.queue_wait_file_path(path.clone());
                 }
-                self.workers.submit(WorkerJob::OpenFile {
-                    path: target.path.clone(),
-                });
-            } else if !target.path.exists() {
+                self.workers
+                    .submit(WorkerJob::OpenFile { path: path.clone() });
+            } else if !path.exists() {
                 let (doc_id, view_id, _) = self
                     .editor
                     .workspace_mut()
-                    .open_buffer(koda_text::TextBuffer::new(), Some(target.path.clone()));
+                    .open_buffer(koda_text::TextBuffer::new(), Some(path.clone()));
                 let tab_size = self.editor.config().tab_size;
                 if let Some(v) = self.editor.workspace_mut().view_mut(view_id) {
                     v.set_tab_size(tab_size);
@@ -743,11 +750,30 @@ impl<H: UiHost> SessionDriver<H> {
             RuntimeEffect::CloseSyntax { doc_id } => {
                 self.workers.submit(WorkerJob::CloseSyntax { doc_id });
             }
+            RuntimeEffect::Launch(request) => {
+                if let Some(tx) = &self.launch {
+                    let _ = tx.try_send(request);
+                } else if matches!(
+                    request.command,
+                    koda_core::execution::RunCommand::Run
+                        | koda_core::execution::RunCommand::Debug
+                        | koda_core::execution::RunCommand::Test
+                ) {
+                    self.launch = Some(self.workers.launch(self.workspace_root.clone(), request));
+                }
+            }
             RuntimeEffect::ListExtensions { reload } => {
                 self.workers.submit(WorkerJob::ListExtensions {
                     workspace_root: self.workspace_root.clone(),
                     reload,
                 });
+            }
+            RuntimeEffect::ManageExtension { manifest, remove } => {
+                self.workers.submit(WorkerJob::ManageExtension {
+                    workspace_root: self.workspace_root.clone(),
+                    manifest,
+                    remove,
+                })
             }
             RuntimeEffect::InstallExtension { folder } => {
                 self.workers.submit(WorkerJob::InstallExtension {
@@ -870,6 +896,7 @@ impl<H: UiHost> SessionDriver<H> {
                         != crate::session_store::normalize_workspace_key(&self.workspace_root);
                 self.workspace_root = norm_path.clone();
                 if changed {
+                    self.launch = None;
                     self.workspace_trust = WorkspaceTrustState::Restricted;
                     self.workers
                         .submit(WorkerJob::GitSetTrust { trusted: false });
@@ -889,6 +916,7 @@ impl<H: UiHost> SessionDriver<H> {
             }
             RuntimeEffect::CloseWorkspace => {
                 self.session_lock_guard = None;
+                self.launch = None;
                 self.workspace_trust = WorkspaceTrustState::Restricted;
                 self.workspace_root.clear();
                 self.workers.submit(WorkerJob::ClearWorkspaceRoot);
@@ -1030,6 +1058,9 @@ impl<H: UiHost> SessionDriver<H> {
     }
 
     fn handle_worker_event(&mut self, ev: WorkerEvent) {
+        if matches!(&ev,WorkerEvent::Run(e) if e.finished) {
+            self.launch = None;
+        }
         match ev {
             WorkerEvent::FileLoaded {
                 path,
@@ -1096,6 +1127,7 @@ impl<H: UiHost> SessionDriver<H> {
             }
             #[cfg(feature = "syntax")]
             WorkerEvent::SyntaxReady {
+                overview,
                 doc_id,
                 rev,
                 mode,
@@ -1104,6 +1136,14 @@ impl<H: UiHost> SessionDriver<H> {
                 parse_us,
             } => {
                 self.host.on_syntax_ready(&mode, parse_us);
+                self.dispatch(
+                    InputEvent::OverviewReady {
+                        doc_id,
+                        rev,
+                        overview,
+                    },
+                    HostDirtyHint::CONTENT,
+                );
                 let current_rev = self
                     .editor
                     .workspace()
@@ -1336,6 +1376,9 @@ impl<H: UiHost> SessionDriver<H> {
             trust_state,
             catalog,
         );
+        if !next_trust.allows_workspace_local_execution() {
+            self.launch = None;
+        }
         self.workspace_trust = next_trust;
         self.host.mark_dirty(HostDirtyHint::CONTENT);
         self.execute_effects(effects);
@@ -1736,7 +1779,9 @@ fn runtime_effect_to_job(effect: RuntimeEffect) -> Option<WorkerJob> {
         },
         RuntimeEffect::StartWorkspaceSearch(_)
         | RuntimeEffect::CloseSyntax { .. }
+        | RuntimeEffect::Launch(_)
         | RuntimeEffect::ListExtensions { .. }
+        | RuntimeEffect::ManageExtension { .. }
         | RuntimeEffect::InstallExtension { .. }
         | RuntimeEffect::TrustWorkspace
         | RuntimeEffect::UntrustWorkspace
@@ -1975,6 +2020,7 @@ fn worker_event_to_input(ev: WorkerEvent) -> Option<(InputEvent, HostDirtyHint)>
         ),
         WorkerEvent::GitHeadUpdated { head } => (InputEvent::GitHeadUpdated { head }, content),
         WorkerEvent::Scm(resp) => (InputEvent::Scm(resp), content),
+        WorkerEvent::Run(e) => (InputEvent::Run(e), content),
         WorkerEvent::ExtensionsListed { items, notice } => {
             (InputEvent::ExtensionsListed { items, notice }, content)
         }
@@ -2493,12 +2539,12 @@ size = 14.0 # keep font note
         let saved = fs::read_to_string(&cfg_path).unwrap();
         assert!(saved.contains("# Custom user header"));
         assert!(saved.contains("theme = \"dracula\" # inline theme comment"));
-        assert!(saved.contains("size = 16.0 # keep font note"));
+        assert!(saved.contains("size = 16.50 # keep font note"));
         let parsed = parse_editor_config_toml(&saved)
             .config
             .expect("persisted config must parse cleanly");
         assert_eq!(parsed.theme, ThemePreset::Dracula);
-        assert_eq!(parsed.font_size_px, 16.0);
+        assert_eq!(parsed.font_size_px, 16.5);
         assert!(parsed.word_wrap);
         assert!(!parsed.status_bar_visible);
         assert!(parsed.format_on_save);

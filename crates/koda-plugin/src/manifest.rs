@@ -923,6 +923,19 @@ fn is_valid_hex_color(raw: &str) -> bool {
     (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn supported_minimum(raw: &str) -> bool {
+    fn version(s: &str) -> Option<[u32; 3]> {
+        let mut parts = s.split('.');
+        let v = [
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ];
+        parts.next().is_none().then_some(v)
+    }
+    matches!((version(raw),version(env!("CARGO_PKG_VERSION"))),(Some(required),Some(current)) if current>=required)
+}
+
 fn parse_plugin_section(
     source: &str,
     section_span: Span,
@@ -989,6 +1002,18 @@ fn parse_plugin_section(
             },
             "min_koda_version" => match item.as_str() {
                 Some(s) if !s.trim().is_empty() => {
+                    if !supported_minimum(s.trim()) {
+                        push_err(
+                            source,
+                            item.span(),
+                            &format!(
+                                "Requires Koda {} (installed {})",
+                                s.trim(),
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                            diagnostics,
+                        );
+                    }
                     min_koda_version = Some(CompactString::new(s.trim()));
                 }
                 Some(_) => push_err(

@@ -29,7 +29,72 @@ pub(super) fn list(workspace_root: &Path) -> Vec<ExtensionItem> {
         let eval = WorkspaceTrustStore::new().evaluate(workspace_root);
         DeclarativeCatalog::load_layered(Some(&eval.canonical_root), eval.state)
     };
-    items_from(&catalog, &default_extensions_dir())
+    let user = default_extensions_dir();
+    let mut items = items_from(&catalog, &user);
+    let mut disabled = DeclarativeCatalog::default();
+    let dir = user.join(".disabled");
+    if !dir.is_symlink() {
+        disabled.load_dir(&dir, ExtensionOrigin::UserGlobal);
+        items.extend(items_from(&disabled, &user).into_iter().map(|mut item| {
+            item.source = ExtensionSource::Disabled;
+            item
+        }));
+    }
+    items
+}
+
+pub(super) fn manage(manifest: &Path, remove: bool) -> CompactString {
+    match move_package(&default_extensions_dir(), manifest, remove) {
+        Ok(message) => message.into(),
+        Err(err) => format!("Extension unchanged: {err}").into(),
+    }
+}
+
+fn move_package(user: &Path, manifest: &Path, remove: bool) -> std::io::Result<&'static str> {
+    use std::{fs, io};
+    let invalid = || io::Error::other("Invalid extension location");
+    let folder = manifest.parent().ok_or_else(invalid)?;
+    let name = folder.file_name().ok_or_else(invalid)?;
+    let disabled = user.join(".disabled");
+    let inactive = folder.parent() == Some(&disabled);
+    if (!inactive && folder.parent() != Some(user))
+        || name.to_string_lossy().starts_with('.')
+        || !manifest.ends_with("plugin.toml")
+        || !manifest.is_file()
+        || manifest.is_symlink()
+        || folder.is_symlink()
+        || disabled.is_symlink()
+        || !folder.canonicalize()?.starts_with(user.canonicalize()?)
+    {
+        return Err(invalid());
+    }
+    let (target, notice) = if remove {
+        (user.join(".removed"), "Extension uninstalled")
+    } else if inactive {
+        (user.to_path_buf(), "Extension enabled")
+    } else {
+        (disabled, "Extension disabled")
+    };
+    if target.is_symlink() {
+        return Err(invalid());
+    }
+    fs::create_dir_all(&target)?;
+    if !target.canonicalize()?.starts_with(user.canonicalize()?) {
+        return Err(invalid());
+    }
+    let mut dest = target.join(name);
+    if remove {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        dest = target.join(format!("{stamp}-{}", name.to_string_lossy()));
+    }
+    if dest.try_exists()? || dest.is_symlink() {
+        return Err(io::Error::other("Destination already exists"));
+    }
+    fs::rename(folder, dest)?;
+    Ok(notice)
 }
 
 fn items_from(catalog: &DeclarativeCatalog, user_dir: &Path) -> Vec<ExtensionItem> {
@@ -134,6 +199,35 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn activation_changes_real_discovery_and_removal_is_recoverable() {
+        let user = std::env::temp_dir().join(format!("koda-catalog-{}", std::process::id()));
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions/toml");
+        install_extension_folder(&source, &user).unwrap();
+        let manifest = user.join("koda.toml/plugin.toml");
+        let disabled = user.join(".disabled/koda.toml/plugin.toml");
+        let loaded = || {
+            let mut catalog = DeclarativeCatalog::default();
+            catalog.load_dir(&user, ExtensionOrigin::UserGlobal);
+            catalog
+                .languages
+                .iter()
+                .any(|lang| lang.language_id == "toml")
+        };
+        assert!(loaded());
+        move_package(&user, &manifest, false).unwrap();
+        assert!(!loaded());
+        install_extension_folder(&source, &user).unwrap();
+        assert!(disabled.is_file() && !loaded());
+        move_package(&user, &disabled, false).unwrap();
+        assert!(loaded());
+        assert!(move_package(&user, &source.join("plugin.toml"), true).is_err());
+        move_package(&user, &manifest, true).unwrap();
+        assert!(!loaded() && user.join(".removed").is_dir());
+        let _ = std::fs::remove_dir_all(user);
+    }
 
     #[test]
     fn lists_the_bundled_packs_and_the_broken_ones() {

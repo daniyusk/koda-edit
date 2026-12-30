@@ -22,6 +22,10 @@ pub enum ConfigSettingPatch {
     TabSize(u8),
     /// `[editor] word_wrap = <bool>`
     WordWrap(bool),
+    /// Show the minimap in the editor.
+    Minimap(bool),
+    /// Show the path and active declaration.
+    Breadcrumbs(bool),
     /// `[format] on_save = <bool>`
     FormatOnSave(bool),
     /// `[editor] cursor_blink = <bool>`
@@ -57,6 +61,8 @@ impl ConfigSettingPatch {
             Self::Theme(_) => ("editor", "theme"),
             Self::FontSizePx(_) => ("font", "size"),
             Self::TabSize(_) => ("editor", "tab_size"),
+            Self::Minimap(_) => ("editor", "minimap"),
+            Self::Breadcrumbs(_) => ("editor", "breadcrumbs"),
             Self::WordWrap(_) => ("editor", "word_wrap"),
             Self::FormatOnSave(_) => ("format", "on_save"),
             Self::CursorBlink(_) => ("editor", "cursor_blink"),
@@ -91,7 +97,9 @@ impl ConfigSettingPatch {
             Self::TabWidth(v) => format_compact!("\"{}\"", v.as_str()),
             Self::TabClose(v) => format_compact!("\"{}\"", v.as_str()),
             Self::TabHighlight(v) => format_compact!("\"{}\"", v.as_str()),
-            Self::WordWrap(b)
+            Self::Minimap(b)
+            | Self::Breadcrumbs(b)
+            | Self::WordWrap(b)
             | Self::FormatOnSave(b)
             | Self::CursorBlink(b)
             | Self::SmoothScroll(b)

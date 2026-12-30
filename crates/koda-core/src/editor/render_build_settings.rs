@@ -464,7 +464,7 @@ impl EditorCore {
                 y,
                 "Font Size",
                 "Controls the font size in pixels for code and UI.",
-                Some(format_args!("{} px", cfg.font_size_px.round() as i32)),
+                Some(format_args!("{} px", cfg.font_size_px)),
                 &[
                     (SettingsControlId::FontSizeDown, "−", false),
                     (SettingsControlId::FontSizeUp, "+", false),

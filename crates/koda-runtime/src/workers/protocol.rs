@@ -33,6 +33,15 @@ use crate::session_store::{
 /// Trabalho submetido pela thread principal ao [`WorkerHub`](super::WorkerHub).
 #[derive(Debug)]
 pub enum WorkerJob {
+    /// Manage a user extension without deleting files.
+    ManageExtension {
+        /// Root for refreshing discovery.
+        workspace_root: PathBuf,
+        /// Selected manifest.
+        manifest: PathBuf,
+        /// Remove or toggle.
+        remove: bool,
+    },
     /// Abre um arquivo em disco (Tier 1 ou Tier 2) via `TextBuffer::open_file_with_notifier`.
     OpenFile {
         /// Caminho do arquivo a ser aberto.
@@ -683,6 +692,8 @@ pub enum WorkerJob {
 /// Evento assíncrono produzido pelos workers e drenado na thread principal.
 #[derive(Debug)]
 pub enum WorkerEvent {
+    /// Child output, break or exit.
+    Run(koda_core::execution::RunEvent),
     /// Arquivo aberto com sucesso (pronto para exibição imediata; Tier 2 pode continuar indexando).
     FileLoaded {
         /// Caminho do arquivo aberto.
@@ -798,6 +809,8 @@ pub enum WorkerEvent {
     /// Análise sintática incremental pronta no worker `koda-syntax`.
     #[cfg(feature = "syntax")]
     SyntaxReady {
+        /// Bounded navigation metadata.
+        overview: Option<std::sync::Arc<koda_core::navigation::Overview>>,
         /// Documento analisado.
         doc_id: DocumentId,
         /// Revisão correspondente à CST produzida.

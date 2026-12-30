@@ -91,8 +91,23 @@ pub enum WorkspaceSearchButtonId {
 /// Alvo lógico resolvido por [`HitLayout::hit_test`] em ordem reversa de Z-order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HitTarget {
+    /// Show sibling files via quick open.
+    Breadcrumb(crate::PaneId),
+    /// Click the current declaration to open the symbol picker.
+    Outline(crate::PaneId),
+    /// Jump to a relative position in the document.
+    Minimap(crate::PaneId, Rect, u32),
     /// Alvo dentro do painel Git.
     Scm(crate::scm_frame::ScmHit),
+    /// Button on an inline comparison.
+    DiffAction {
+        /// Comparison document.
+        doc_id: crate::DocumentId,
+        /// Index of the change.
+        hunk: usize,
+        /// Requested operation.
+        action: crate::diff_view::DiffAction,
+    },
     /// Alvo dentro da lista de extensões.
     Extensions(crate::extensions_panel::ExtensionsHit),
     /// Alvo dentro das abas `PROBLEMS` / `OUTPUT` ou cabeçalho de modos do painel inferior.
@@ -1171,6 +1186,16 @@ impl ClickTracker {
 /// Estado ativo de uma operação de arraste com o botão primário do mouse.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DragState {
+    /// Box selection with `Alt+Shift` held: one selection per line between the anchor
+    /// and the pointer, cut at the same horizontal positions.
+    ColumnSelection {
+        /// Pane where the drag started.
+        pane_id: PaneId,
+        /// View where the drag started.
+        view_id: ViewId,
+        /// Corner where the button went down.
+        anchor: ByteOffset,
+    },
     /// Seleção de texto preservando a granularidade inicial (`Char | Word | Line`).
     TextSelection {
         /// Painel folha onde o drag iniciou.

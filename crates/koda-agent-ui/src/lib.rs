@@ -1,14 +1,16 @@
 //! Interactive state for the desktop Agents tab. No executor, platform or rendering dependencies.
 #![forbid(unsafe_code)]
 
-use koda_core::{Rect, TopBarFrame};
+use koda_core::Rect;
 use std::collections::VecDeque;
 
 mod block;
+mod dock;
 mod draft;
 mod motion;
 
 pub use block::{Advances, Block, RowStyle, inline_runs};
+pub use dock::{DOCK_DEFAULT, Gate, Offer, launcher};
 pub use draft::Unit;
 pub use motion::{SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN};
 
@@ -18,6 +20,8 @@ pub use motion::{SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN};
 pub enum Action {
     Open,
     Back,
+    /// Go to the Agents tab, over the whole workspace, or back to the copilot beside the code.
+    Expand(bool),
     Chat,
     Models,
     New,
@@ -31,13 +35,21 @@ pub enum Action {
     Send,
     Stop,
     Attach,
+    /// Attach the file open in the editor.
+    AttachOpen,
     Suggest(usize),
     Remove(usize),
     Example(usize),
+    /// Next step suggested after an answer.
+    Offer(usize),
     Accept,
     Reject,
     Revert,
     Toggle(u64),
+    /// Copy the code whose opening fence is at this byte of a block.
+    CopyCode(u64, usize),
+    /// Insert that code at the cursor of the editor.
+    InsertCode(u64, usize),
     Clear,
     Refresh,
     Download,
@@ -54,6 +66,8 @@ pub enum Role {
     Progress,
     Tool,
     Diff,
+    /// Result of an approved command.
+    Output,
     Warning,
     Error,
 }
@@ -62,10 +76,15 @@ pub enum Role {
 #[derive(Clone, Debug, Default)]
 #[allow(missing_docs)]
 pub struct Choice {
+    /// Alias in the registry.
     pub name: String,
-    pub detail: String,
+    /// Model name shown to the user.
+    pub title: String,
+    /// Program or service that runs it.
+    pub provider: String,
     pub local: bool,
     pub ready: bool,
+    pub tools: bool,
     pub context: u32,
     pub downloadable: bool,
 }
@@ -74,6 +93,8 @@ pub struct Choice {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(missing_docs)]
 pub enum ResizeAxis {
+    /// Edge shared with the code.
+    Dock,
     Sidebar,
     Composer,
 }
@@ -132,43 +153,26 @@ impl Targets {
     }
 }
 
-/// Slot immediately below the existing workspace controls. Never cover the trust icon.
-pub fn launcher(bar: &TopBarFrame) -> Option<Rect> {
-    let last = bar.panel_buttons.last()?.rect;
-    if last.is_empty() {
-        return None;
-    }
-    let r = Rect::new(
-        last.x,
-        last.bottom() + last.x - bar.rail.x,
-        last.width,
-        last.height,
-    );
-    (r.bottom()
-        < bar
-            .rail_footer_buttons
-            .iter()
-            .map(|b| b.rect)
-            .filter(|r| !r.is_empty())
-            .fold(bar.rail.bottom(), |y, r| y.min(r.y)))
-    .then_some(r)
-}
-
 /// Order is also used for keyboard cycling.
 pub const MODES: [&str; 4] = ["Ask", "Edit", "Agent", "Plan"];
 /// What each mode is allowed to do, in the order of [`MODES`].
 pub const MODE_HINTS: [&str; 4] = [
-    "Answers without changing files",
-    "Proposes one patch for you to review",
-    "Works in steps and asks before each tool",
-    "Writes a plan before touching code",
+    "Only answers. Never opens or changes files.",
+    "Reads, searches and proposes changes.",
+    "Also runs the commands you allow.",
+    "Writes a plan, without using tools.",
 ];
-/// Examples only populate the composer.
-pub const EXAMPLES: [&str; 3] = ["Explain a file", "Plan a change", "Review my changes"];
+/// Starting points of an empty session.
+pub const EXAMPLES: [&str; 4] = [
+    "Fix an error",
+    "Explain a file",
+    "Run the tests",
+    "Plan a change",
+];
 /// Limit both user input and clipboard pastes.
 pub const MAX_INPUT: usize = 8192;
 /// Composer height before the draft or the user makes it taller.
-pub const COMPOSER_MIN: f32 = 100.0;
+pub const COMPOSER_MIN: f32 = 124.0;
 const HISTORY: usize = 128 * 1024;
 
 /// Small projection of a conversation held by the desktop host.
@@ -206,6 +210,7 @@ pub struct Conversation {
     pub usage: f32,
     pub activity: String,
     pub notice: String,
+    pub offers: Vec<Offer>,
 }
 
 /// UI state only. The host provides events and executes returned actions.
@@ -213,6 +218,20 @@ pub struct Conversation {
 #[allow(missing_docs)]
 pub struct View {
     pub open: bool,
+    /// The keyboard goes to the panel instead of the code.
+    pub focused: bool,
+    /// The Agents tab is on, over the whole workspace. Otherwise the copilot is beside the code.
+    pub expanded: bool,
+    /// The panel hides the code, by choice or because both do not fit. Set by the layout.
+    pub covers: bool,
+    /// Panel on screen, in physical pixels. Set by the layout.
+    pub area: Rect,
+    /// Width chosen for the panel, in logical pixels. Zero means the default.
+    pub dock_width: f32,
+    /// Question attached to the composer while [`Self::approval`] is set.
+    pub gate: Gate,
+    /// Next steps shown after the last answer.
+    pub offers: Vec<Offer>,
     pub manager: bool,
     pub sessions: Vec<SessionItem>,
     pub sidebar_hidden: bool,
@@ -262,6 +281,8 @@ pub struct View {
     pub selecting: bool,
     pub preedit: String,
     pub attachments: Vec<String>,
+    /// File open in the editor, relative to the workspace. Only offered, never sent by itself.
+    pub open_file: String,
     pub suggestions: Vec<String>,
     pub suggestion: usize,
     pub scroll: usize,
@@ -300,6 +321,19 @@ impl View {
     pub fn model(&self) -> Option<&Choice> {
         self.models.get(self.selected?)
     }
+    /// File of the editor that can still be offered as context.
+    pub fn offered_file(&self) -> Option<&str> {
+        let offer = self.trusted
+            && !self.busy
+            && !self.open_file.is_empty()
+            && self.attachments.len() < 4
+            && !self.attachments.contains(&self.open_file);
+        offer.then_some(self.open_file.as_str())
+    }
+    /// Code of an answer, given the block and the byte where its fence opens.
+    pub fn code(&self, block: u64, fence: usize) -> Option<&str> {
+        self.entries.iter().find(|b| b.id == block)?.code_at(fence)
+    }
     /// Clear conversational state without losing preferences or hardware data.
     pub fn clear(&mut self) {
         self.motion = motion::Motion::default();
@@ -313,6 +347,7 @@ impl View {
         self.stats.clear();
         self.usage = 0.;
         self.activity.clear();
+        self.offers.clear();
         self.clear_input();
     }
     /// Detach the current conversation while keeping workspace-wide preferences intact.
@@ -342,6 +377,7 @@ impl View {
             usage: std::mem::take(&mut self.usage),
             activity: std::mem::take(&mut self.activity),
             notice: std::mem::take(&mut self.notice),
+            offers: std::mem::take(&mut self.offers),
         }
     }
     /// Restore a previously detached conversation and mark its layout for reflow.
@@ -373,6 +409,7 @@ impl View {
         self.usage = conv.usage;
         self.activity = conv.activity;
         self.notice = conv.notice;
+        self.offers = conv.offers;
     }
     /// Use measured advances for wrapping. Changing the font lays every block out again.
     pub fn set_advances(&mut self, advances: Advances) {
@@ -443,86 +480,4 @@ impl View {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn streamed_wrap_preserves_multibyte_text_and_partial_lines() {
-        let mut v = View::default();
-        v.reflow(12);
-        for s in ["Olá ", "mundo!", "\nSegunda li", "nha!"] {
-            v.push(Role::Assistant, s);
-        }
-        let b = &v.entries[0];
-        assert_eq!(b.lines().collect::<String>(), "Olá mundo!Segunda linha!");
-        v.reflow(8);
-        assert!(v.entries[0].lines().count() >= 3);
-        for _ in 0..300 {
-            v.push(Role::User, "x");
-        }
-        assert!(v.entries.len() <= 128);
-    }
-    #[test]
-    fn diff_marker_stays_with_code_across_wraps() {
-        let mut v = View::default();
-        v.reflow(10);
-        v.push(Role::Diff, "-    very_long_name()\n+    value");
-        let block = &v.entries[0];
-        assert_eq!(block.lines().next().unwrap(), "-    very_");
-        assert_eq!(block.diff_sign(1), Some(b'-'));
-        assert_eq!(block.lines().nth(2), Some(")"));
-        assert_eq!(block.diff_sign(2), Some(b'-'));
-        assert_eq!(block.diff_sign(3), Some(b'+'));
-    }
-    #[test]
-    fn sustained_stream_keeps_a_bounded_unicode_tail() {
-        let mut view = View::default();
-        view.reflow(72);
-        let delta = "let código = 123;\n".repeat(12);
-        let mut samples = Vec::with_capacity(8192);
-        for _ in 0..8192 {
-            let start = std::time::Instant::now();
-            view.push(Role::Assistant, &delta);
-            samples.push(start.elapsed().as_nanos());
-        }
-        samples.sort_unstable();
-        eprintln!(
-            "UI state only, {} B in {} batches, p95 {} ns, p99 {} ns",
-            delta.len() * samples.len(),
-            samples.len(),
-            samples[samples.len() * 95 / 100],
-            samples[samples.len() * 99 / 100]
-        );
-        assert!(view.bytes <= HISTORY);
-        assert_eq!(
-            view.bytes,
-            view.entries.iter().map(|b| b.text.len()).sum::<usize>()
-        );
-        assert!(view.entries.back().unwrap().text.ends_with(&delta));
-        view.reflow(22);
-        assert!(
-            view.entries
-                .iter()
-                .flat_map(|b| b.lines())
-                .all(|line| line.chars().count() <= 22)
-        );
-    }
-
-    #[test]
-    fn top_layer_wins_and_coordinates_are_not_reused() {
-        let mut t = Targets::default();
-        let r = Rect::new(0., 0., 30., 30.);
-        t.add(r, Action::Send);
-        t.add(r, Action::Stop);
-        assert_eq!(t.hit(10., 10.), Some(Action::Stop));
-        t.clear();
-        assert_eq!(t.hit(10., 10.), None);
-
-        let mut v = View::default();
-        v.resize_zones
-            .push((Rect::new(236., 0., 8., 600.), ResizeAxis::Sidebar));
-        v.resize_zones
-            .push((Rect::new(230., 590., 20., 20.), ResizeAxis::Composer));
-        assert_eq!(v.resize_hit(240., 100.), Some(ResizeAxis::Sidebar));
-        assert_eq!(v.resize_hit(240., 595.), Some(ResizeAxis::Composer));
-    }
-}
+mod tests;

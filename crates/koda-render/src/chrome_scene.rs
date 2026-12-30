@@ -628,7 +628,7 @@ impl SceneBuilder {
         let sf = ui_scale(chrome, self.scale_factor);
         let pixel = !chrome.cell_mode;
         let inset = if pixel { (4.0 * sf).round() } else { 0.0 };
-        let radius = if pixel { (4.0 * sf).round() } else { 0.0 };
+        let radius = if pixel { (8.0 * sf).round() } else { 0.0 };
         let pill = Rect::new(
             clipped_row.x + inset,
             clipped_row.y,
@@ -820,7 +820,7 @@ impl SceneBuilder {
         if status.rect.is_empty() {
             return;
         }
-        let bg = status.style.bg.unwrap_or(Rgba8::from_hex_rgb(0x111317));
+        let bg = status.style.bg.unwrap_or(Rgba8::from_hex_rgb(0x0A0B0A));
         let r = status.rect;
         self.quads
             .push(QuadInstance::solid(r.x, r.y, r.width, r.height, bg));

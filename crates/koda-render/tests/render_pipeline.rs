@@ -673,7 +673,10 @@ fn virtualized_sidebar_and_file_op_prompt_render_clipped_in_exact_two_draw_calls
 
     let frame = editor.build_render_frame((1024.0, 600.0), &measurer);
     let sidebar = frame.sidebar.as_ref().expect("sidebar visible");
-    assert_eq!(sidebar.bounds.width, 240.0);
+    assert_eq!(
+        sidebar.bounds.width,
+        koda_core::EditorConfig::default().sidebar_width_px
+    );
     assert_eq!(sidebar.divider_rect.width, 1.0);
     assert!(sidebar.scrollbar_v.is_some());
     assert!(sidebar.filter_input.is_some());

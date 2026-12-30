@@ -4,10 +4,14 @@ use super::{
     WindowEvent,
 };
 use koda_agent_tools::{ToolCall, Toolbox};
-use koda_agent_ui::{Action, ActiveDrag, Choice, MODES, ResizeAxis, Role, View, launcher};
-use koda_agents::{Agent, AgentEvent, Mode, Request};
+use koda_agent_ui::{
+    Action, ActiveDrag, Choice, Gate, MODES, Offer, ResizeAxis, Role, View, launcher,
+};
+use koda_agents::{Agent, AgentEvent, Ask, Mode, Request};
+use koda_core::i18n::{tr, tr_fill};
 use koda_models::{Download, Hardware, Inventory, Model, Profile, Registry, Storage};
 use koda_runtime::{ClipboardPasteResult, ClipboardPasteSender, WorkerEvent, WorkspaceTrustState};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -44,13 +48,54 @@ fn receive<T>(slot: &mut Option<Job<T>>) -> Option<Result<T, String>> {
     Some(value)
 }
 
+mod actions;
 mod catalog;
+mod editor;
+mod events;
 mod input;
+mod keys;
 mod sessions;
 #[cfg(test)]
 mod tests;
 mod turn;
+mod wording;
 use catalog::{Catalog, Update, gib, load, memory};
+
+/// What the conversation asks from the editor. Executed on the main thread.
+#[derive(Debug, PartialEq, Eq)]
+enum EditorJob {
+    /// Open the file and bring a 1-based line into view.
+    Show {
+        path: String,
+        line: u32,
+    },
+    /// Mark the rows being reviewed, or the ones that were just changed.
+    Mark {
+        path: String,
+        rows: Range<u32>,
+    },
+    Unmark,
+    /// The agent wrote this file. The open tab follows it, and undo still works there.
+    Reload(String),
+    /// Put code of an answer on the clipboard.
+    Copy(String),
+    /// Insert code of an answer at the cursor, as one change that can be undone.
+    Insert(String),
+}
+
+/// What happened since the last message, to suggest a useful next step.
+#[derive(Default)]
+struct Turn {
+    prompt: String,
+    mode: usize,
+    answer: String,
+    applied: bool,
+    ran: bool,
+    /// End of the output of a command that failed.
+    failed: Option<String>,
+    /// Stopped, rejected or ended with an error.
+    cut: bool,
+}
 
 pub(super) struct Panel {
     pub(super) view: View,
@@ -71,6 +116,15 @@ pub(super) struct Panel {
     last_model: Option<Model>,
     undo: Option<String>,
     pending_path: Option<String>,
+    /// Rows changed by the proposal, before and after it.
+    pending_rows: (Range<u32>, Range<u32>),
+    turn: Turn,
+    /// Draft and attachments set aside while a suggested step is sent.
+    held: Option<(String, Vec<String>)>,
+    jobs: Vec<EditorJob>,
+    /// File last seen in the editor, to notice when it changes.
+    open_path: Option<PathBuf>,
+    pointer_inside: bool,
     sessions: sessions::Sessions,
     /// Time and place of the last press, to recognise a double click.
     last_press: Option<(Instant, f32, f32)>,
@@ -104,6 +158,12 @@ impl Panel {
             last_model: None,
             undo: None,
             pending_path: None,
+            pending_rows: (0..0, 0..0),
+            turn: Turn::default(),
+            held: None,
+            jobs: vec![EditorJob::Unmark],
+            open_path: None,
+            pointer_inside: false,
             sessions: sessions::Sessions::default(),
             last_press: None,
         }
@@ -115,10 +175,16 @@ impl Panel {
         }
         self.storage_cancel.store(true, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
-        let open = self.view.open;
-        *self = Self::new(self.wake.clone());
+        let old = std::mem::replace(self, Self::new(self.wake.clone()));
+        let open = old.view.open;
         self.root = root.into();
         self.view.open = open;
+        self.view.focused = old.view.focused;
+        self.view.expanded = old.view.expanded;
+        self.view.dock_width = old.view.dock_width;
+        self.view.sidebar_width = old.view.sidebar_width;
+        self.view.sidebar_hidden = old.view.sidebar_hidden;
+        self.view.composer_height = old.view.composer_height;
         self.view.local = true;
         self.view.auto = true;
         self.view.trusted = trusted;
@@ -184,16 +250,13 @@ impl Panel {
                 };
                 Choice {
                     name: m.id.clone(),
+                    title: m.model.clone(),
+                    provider: wording::runs_on(&m.base_url, m.local),
                     local: m.local,
                     ready,
+                    tools: m.tools,
                     context: m.context,
                     downloadable: m.download.is_some(),
-                    detail: format!(
-                        "{}   {}k{}",
-                        m.model,
-                        (m.context / 1024).max(1),
-                        if m.tools { "   tools" } else { "" },
-                    ),
                 }
             })
             .collect();
@@ -286,238 +349,15 @@ impl Panel {
         }
         if self.pending.take().is_some() || self.prepared.take().is_some() {
             self.view.busy = false;
+            self.view.activity.clear();
+            self.view.notice = "Canceled. Nothing left this computer.".into();
+            self.release_draft();
+        } else {
+            self.view.activity = "Stopped".into();
         }
-        self.view.activity = "Stopped".into();
+        self.turn.cut = true;
         self.view.approval = false;
         self.pending_path = None;
-    }
-    fn check_file(&self, editor: &EditorCore, path: &str) -> Result<(), String> {
-        if !self.view.trusted || editor.workspace().has_dirty_documents() {
-            return Err("Save modified files before approving changes.".into());
-        }
-        if editor
-            .workspace()
-            .find_document_by_path(&self.root.join(path))
-            .is_some()
-        {
-            return Err("Close this file in the editor before applying the disk change.".into());
-        }
-        Ok(())
-    }
-    fn act(&mut self, action: Action, editor: &EditorCore) -> Result<(), String> {
-        if !matches!(action, Action::Clear | Action::Download) {
-            self.view.confirm_clear = false;
-            self.view.confirm_download = false;
-        }
-        if action != Action::Mode {
-            self.view.picker = false;
-        }
-        if self.view.busy
-            && !matches!(
-                action,
-                Action::Stop
-                    | Action::Open
-                    | Action::Back
-                    | Action::Accept
-                    | Action::Reject
-                    | Action::Toggle(_)
-                    | Action::ToggleSidebar
-                    | Action::Chat
-            )
-        {
-            return Ok(());
-        }
-        self.view.notice.clear();
-        if matches!(
-            action,
-            Action::Back
-                | Action::Chat
-                | Action::Models
-                | Action::New
-                | Action::Session(_)
-                | Action::ToggleSidebar
-        ) {
-            self.view.targets.clear();
-            self.view.resize_zones.clear();
-            self.view.hovered = None;
-            self.view.hovered_resize = None;
-            if action != Action::ToggleSidebar {
-                self.view.sidebar_overlay = false;
-            }
-        }
-        match action {
-            Action::Open => {
-                self.view.open = true;
-                if self.catalog.is_none() {
-                    self.refresh(Update::Load);
-                }
-            }
-            Action::Back => {
-                self.view.open = false;
-                self.view.suggestions.clear();
-                self.clipboard = None;
-            }
-            Action::Chat => self.view.manager = false,
-            Action::ToggleSidebar => {
-                let v = &mut self.view;
-                v.suggestions.clear();
-                v.preedit.clear();
-                if v.compact {
-                    v.sidebar_overlay = !v.sidebar_overlay;
-                } else {
-                    v.sidebar_overlay = false;
-                    v.sidebar_hidden = !v.sidebar_hidden;
-                }
-            }
-            Action::Models => {
-                self.view.manager = !self.view.manager;
-                self.view.suggestions.clear();
-            }
-            Action::Mode => {
-                self.view.picker = !self.view.picker;
-                self.view.suggestions.clear();
-            }
-            Action::Pick(i) => {
-                self.view.mode = i;
-                self.route();
-            }
-            Action::New => self.switch_session(None)?,
-            Action::Session(id) => self.switch_session(Some(id))?,
-            Action::Send => self.begin(editor)?,
-            Action::Stop => self.stop(),
-            Action::Toggle(i) => self.view.toggle(i, true),
-            Action::Automatic(local) => {
-                self.view.local = local;
-                self.view.auto = true;
-                self.view.manager = false;
-                self.route();
-            }
-            Action::Select(i) => {
-                if let Some(local) = self.view.models.get(i).map(|m| m.local) {
-                    self.view.local = local;
-                    self.view.selected = Some(i);
-                    self.view.auto = false;
-                    self.view.manager = false;
-                    self.update_session_model();
-                }
-            }
-            Action::Attach => {
-                if self.view.mention().is_none() {
-                    self.view
-                        .insert(if self.view.caret == 0 { "@" } else { " @" });
-                }
-                self.suggest();
-            }
-            Action::Suggest(i) => self.view.attach(i),
-            Action::Remove(i) => {
-                if i < self.view.attachments.len() {
-                    self.view.attachments.remove(i);
-                }
-            }
-            Action::Example(i) => {
-                if !self.view.draft.is_empty() {
-                    return Ok(());
-                }
-                let v = &mut self.view;
-                match i {
-                    0 => v.insert(if v.trusted {
-                        "Explain this file: @"
-                    } else {
-                        "Explain this code: "
-                    }),
-                    1 => {
-                        v.mode = 3;
-                        v.insert("Plan the following change: ");
-                        self.route();
-                    }
-                    _ => {
-                        v.insert("Review my changes and suggest what to test.");
-                        if v.trusted
-                            && !v.attachments.iter().any(|s| s == "git")
-                            && v.attachments.len() < 4
-                        {
-                            v.attachments.push("git".into());
-                        }
-                    }
-                }
-                self.suggest();
-            }
-            Action::Accept | Action::Reject if self.view.approval => {
-                self.view.targets.clear();
-                let accept = action == Action::Accept;
-                if let Some(req) = self.prepared.take() {
-                    self.view.dismiss_preview();
-                    self.view.approval = false;
-                    if accept {
-                        if let Err(e) = self.dispatch(req) {
-                            self.view.busy = false;
-                            return Err(e);
-                        }
-                    } else {
-                        self.view.busy = false;
-                        self.view.activity = "Not sent".into();
-                    }
-                } else {
-                    if accept && let Some(path) = &self.pending_path {
-                        self.check_file(editor, path)?;
-                    }
-                    self.core.as_ref().ok_or("No agent")?.respond(accept)?;
-                    self.view.approval = false;
-                    self.pending_path = None;
-                }
-            }
-            Action::Revert => {
-                self.check_file(editor, self.undo.as_deref().ok_or("No edit to revert")?)?;
-                self.core.as_ref().ok_or("No agent")?.revert()?;
-                self.chars = 0;
-                self.view.busy = true;
-                self.view.activity = "Reverting…".into();
-            }
-            Action::Refresh => self.refresh(Update::Load),
-            Action::Clear => {
-                self.view.confirm_download = false;
-                if self.view.confirm_clear {
-                    let limit = self
-                        .catalog
-                        .as_ref()
-                        .ok_or("No registry")?
-                        .registry
-                        .max_disk_bytes;
-                    self.refresh(if self.view.disk_fraction > 1. {
-                        Update::Trim(limit)
-                    } else {
-                        Update::Clear(limit)
-                    });
-                } else {
-                    self.view.confirm_clear = true;
-                }
-            }
-            Action::Download => {
-                self.view.confirm_clear = false;
-                let spec = self
-                    .selected()
-                    .and_then(|m| m.download.clone())
-                    .ok_or("No verified download configured")?;
-                if self.view.confirm_download {
-                    let limit = self
-                        .catalog
-                        .as_ref()
-                        .ok_or("No registry")?
-                        .registry
-                        .max_disk_bytes;
-                    self.refresh(Update::Download(spec, limit));
-                } else {
-                    self.view.notice = format!(
-                        "Download {} · {:.2} GiB from Hugging Face?",
-                        spec.name,
-                        gib(spec.bytes)
-                    );
-                    self.view.confirm_download = true;
-                }
-            }
-            Action::CancelDownload => self.storage_cancel.store(true, Ordering::Release),
-            _ => {}
-        }
-        Ok(())
+        self.jobs.push(EditorJob::Unmark);
     }
 }

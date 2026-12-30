@@ -319,7 +319,14 @@ impl InputController {
         text: Option<&str>,
         ctx: KeyContext,
     ) -> KeyResolution {
-        self.key_resolver.resolve(stroke, text, ctx)
+        match self.key_resolver.resolve(stroke, text, ctx) {
+            KeyResolution::Action(a)
+                if ctx.focus != FocusTarget::Editor && a.needs_document_focus() =>
+            {
+                KeyResolution::Ignored
+            }
+            other => other,
+        }
     }
 
     /// Calcula o [`KeyContext`] instantâneo combinando o estado de entrada e o workspace/overlays.
@@ -912,6 +919,10 @@ impl EditorCore {
                     self.input.register_click(pane_id, x, y, timestamp_ms);
                 let extend = mods.contains(Modifiers::SHIFT);
                 let add_cursor = mods.contains(Modifiers::ALT);
+                if extend && add_cursor {
+                    self.start_column_selection(pane_id, view_id, offset);
+                    return;
+                }
 
                 if add_cursor && click_count == 1 {
                     if let Some(view) = self.workspace.view_mut(view_id) {
@@ -989,6 +1000,28 @@ impl EditorCore {
                 self.input.reset_clicks();
                 self.handle_settings_pointer_down(hit, x, y, mods, measurer, effects);
             }
+            HitTarget::Breadcrumb(id) => {
+                self.workspace.set_active_pane(id);
+                self.open_picker(crate::overlay::PickerKind::QuickOpen, effects);
+            }
+            HitTarget::Outline(id) => {
+                self.workspace.set_active_pane(id);
+                self.open_symbols();
+            }
+            HitTarget::Minimap(id, rect, count) => {
+                self.workspace.set_active_pane(id);
+                self.input.set_focus(FocusTarget::Editor);
+                self.go_to_line(
+                    (((y - rect.y) / rect.height * count as f32) as u32)
+                        .min(count.saturating_sub(1)),
+                    measurer,
+                );
+            }
+            HitTarget::DiffAction {
+                doc_id,
+                hunk,
+                action,
+            } => self.run_diff_action(doc_id, hunk, action, measurer, effects),
             HitTarget::Scm(_)
             | HitTarget::Extensions(_)
             | HitTarget::BottomPanel(_)
@@ -1013,6 +1046,20 @@ impl EditorCore {
         };
 
         match drag {
+            DragState::ColumnSelection {
+                pane_id,
+                view_id,
+                anchor,
+            } => {
+                let head = self
+                    .input
+                    .hit_layout()
+                    .pane_rows(pane_id)
+                    .and_then(|p| p.hit_test_text(x, y, measurer));
+                if let Some((_, head)) = head {
+                    self.select_column(view_id, anchor, head, measurer);
+                }
+            }
             DragState::SidebarDivider {
                 workspace_bounds,
                 grab,

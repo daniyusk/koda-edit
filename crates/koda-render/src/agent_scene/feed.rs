@@ -1,40 +1,43 @@
-//! Conversation history on a fixed line grid, so only visible rows are shaped.
+//! Conversation history. Only what is inside the visible area is shaped.
 use super::*;
-use koda_agent_ui::{Advances, Block, RowStyle, inline_runs};
+use koda_agent_ui::{Advances, Block};
 
-const LINE: f32 = 22.;
-const MONO: FontStyleKey = FontStyleKey {
-    ui: false,
-    bold: false,
-    italic: false,
-};
 /// Stands in for non-ASCII letters and reveals a change of font.
 const SAMPLE: &str = "nnnnnnnnnn";
+/// Space between blocks and at both ends of the conversation.
+const GAP: f32 = 16.;
+const FOOT: f32 = 16.;
+/// Title of a code card, and one line of code inside it.
+const CAPTION: f32 = 39.;
+pub(super) const CODE_LINE: f32 = 23.;
+/// Horizontal space a card takes from its text.
+const INSET: f32 = 32.;
+/// How far cards continue under the surfaces around the conversation.
+const OVERSCAN: f32 = 20.;
 
-fn is_activity(b: &Block) -> bool {
-    matches!(b.role, Role::Tool | Role::Progress)
+/// Visible part of the conversation and the block being drawn.
+pub(super) struct Area {
+    pub(super) x: f32,
+    pub(super) w: f32,
+    /// First row of the block. May be above the visible area.
+    pub(super) y: f32,
+    pub(super) top: f32,
+    pub(super) end: f32,
 }
 
-/// Rows used by a block, including the space after it. Consecutive activities stay together.
-fn block_rows(b: &Block, next: Option<&Block>) -> usize {
-    let lines = b.lines().len();
-    match b.role {
-        Role::User | Role::Diff | Role::Warning => lines + 2,
-        Role::Assistant | Role::Error => lines + 1,
-        Role::Tool | Role::Progress => lines + usize::from(!next.is_some_and(is_activity)),
+impl Area {
+    pub(super) fn sees(&self, y: f32, h: f32) -> bool {
+        y + h > self.top && y < self.end
     }
 }
 
-/// Plain verb for a tool call. The model still receives the original name.
-fn verb(name: &str) -> &str {
-    tr(match name {
-        "read_file" => "Read",
-        "edit_file" => "Edit",
-        "run_command" => "Run",
-        "list_files" => "List",
-        "search" => "Search",
-        other => other,
-    })
+fn block_height(b: &Block) -> f32 {
+    let lines = b.lines().len() as f32;
+    match b.role {
+        Role::User => lines * LINE + 24. + if b.note.is_empty() { 0. } else { LINE },
+        Role::Diff | Role::Output => CAPTION + (lines - 1.) * CODE_LINE + 16.,
+        _ => lines * LINE,
+    }
 }
 
 impl Paint<'_> {
@@ -46,23 +49,20 @@ impl Paint<'_> {
             *slot = if c.is_ascii_control() {
                 0.
             } else {
-                self.text.shape_into(
-                    c.encode_utf8(&mut buf),
-                    REGULAR,
-                    &mut self.scene.shaped_scratch,
-                )
+                self.text_w(c.encode_utf8(&mut buf), REGULAR) * self.s
             };
         }
-        adv.other = self
-            .text
-            .shape_into(SAMPLE, REGULAR, &mut self.scene.shaped_scratch)
-            / SAMPLE.len() as f32
-            * 1.08;
-        adv.mono = self.text.metrics().cell_width.max(1.);
+        adv.other = self.text_w(SAMPLE, REGULAR) * self.s / SAMPLE.len() as f32 * 1.08;
+        adv.mono = self.text.metrics().cell_width.max(1.) * CODE;
+        adv.inset = INSET * self.s;
         adv
     }
 
     pub(super) fn feed(&mut self, v: &mut View, x: f32, w: f32, top: f32, end: f32) {
+        let view = end - top;
+        if view < LINE {
+            return;
+        }
         let key = [
             self.text.metrics().cell_width.to_bits(),
             self.text.ui_metrics().ascent.to_bits(),
@@ -73,179 +73,126 @@ impl Paint<'_> {
             let advances = self.advances();
             v.set_advances(advances);
         }
-        v.reflow_to((w - 28.) * self.s);
-        let count = (0..v.entries.len())
-            .map(|i| block_rows(&v.entries[i], v.entries.get(i + 1)))
-            .sum::<usize>();
-        let available = ((end - top) / LINE).floor().max(0.) as usize;
-        v.scroll = v.scroll.min(count.saturating_sub(available));
-        let first = count.saturating_sub(available + v.scroll);
+        v.reflow_to(w * self.s);
+        let working = v.busy && !v.approval && !v.activity.is_empty();
+        let offers = !v.busy && !v.offers.is_empty();
+        let mut total = 10. + v.entries.iter().map(|b| block_height(b) + GAP).sum::<f32>();
+        if working {
+            total += LINE + GAP;
+        }
+        let notice = !v.notice.is_empty() && !v.manager;
+        if notice {
+            total += self.wrap(tr(&v.notice), REGULAR, BODY, w - 24.).len() as f32 * LINE + GAP;
+        }
+        if offers {
+            total += GAP + self.flow(v.offers.iter().map(|o| tr(o.label())), w, |_, _, _, _| {});
+        }
+        total += FOOT - GAP;
 
-        let mut index = 0;
-        for (i, b) in v.entries.iter().enumerate() {
-            let height = block_rows(b, v.entries.get(i + 1));
-            if index + height > first {
-                if index >= first + available {
-                    break;
-                }
-                let area = Area {
-                    x,
-                    w,
-                    y: top + (index as f32 - first as f32) * LINE,
-                    top,
-                    end,
-                    skip: first.saturating_sub(index),
-                };
+        let hidden = (total - view).max(0.);
+        v.scroll = v.scroll.min((hidden / LINE).ceil() as usize);
+        let mut a = Area {
+            x,
+            w,
+            y: top + 10. - (hidden - v.scroll as f32 * LINE).max(0.),
+            top,
+            end,
+        };
+        self.clip = Some(self.rect(x - 6., top, w + 12., view));
+        for b in &v.entries {
+            let h = block_height(b);
+            if a.y >= end {
+                break;
+            }
+            if a.sees(a.y, h) {
                 match b.role {
-                    Role::User => self.user(b, &area),
-                    Role::Assistant => self.assistant(b, &area),
-                    Role::Tool | Role::Progress => self.activity(b, v.detail_alpha(b.id), &area),
-                    Role::Diff => self.diff(b, &area),
-                    Role::Warning => self.review(b, &area),
-                    Role::Error => self.error(b, &area),
+                    Role::User => self.user(b, &a),
+                    Role::Assistant => self.assistant(b, &a),
+                    Role::Tool | Role::Progress | Role::Warning => {
+                        self.activity(b, v.detail_alpha(b.id), &a);
+                    }
+                    Role::Diff => self.diff(b, &a),
+                    Role::Output => self.output(b, &a),
+                    Role::Error => self.error(b, &a),
                 }
             }
-            index += height;
+            a.y += h + GAP;
         }
+        if working {
+            self.working(&v.activity, v.pulse(), &a);
+            a.y += LINE + GAP;
+        }
+        if notice {
+            let warn = self.bar.warning_fg;
+            self.symbol(IconId::Warning, self.rect(x, a.y + 3., 16., 16.), warn);
+            let fg = self.bar.fg;
+            a.y += self.paragraph(tr(&v.notice), [x + 24., a.y, w - 24.], fg) + GAP;
+        }
+        if offers {
+            let y = a.y;
+            let titles = v.offers.iter().map(|o| tr(o.label()));
+            self.flow(titles, w, |p, i, [bx, by, bw, bh], title| {
+                let r = p.rect(x + bx, y + by, bw, bh);
+                if y + by >= top && y + by + bh <= end {
+                    p.choice(r, Action::Offer(i), title, i == 0);
+                }
+            });
+        }
+        self.clip = None;
 
-        if count > available && available > 0 {
-            let track = end - top;
-            let thumb = (track * available as f32 / count as f32).max(24.);
-            let at = first as f32 / (count - available) as f32;
-            self.fill(
-                self.rect(x + w + 10., top + (track - thumb) * at, 4., thumb),
-                self.tint(self.bar.fg, 44),
-                2.,
-            );
+        if hidden > 0. {
+            let thumb = (view * view / total).max(24.);
+            let at = 1. - (v.scroll as f32 * LINE / hidden).min(1.);
+            let r = self.rect(x + w + 8., top + (view - thumb) * at, 3., thumb);
+            self.fill(r, self.tint(self.bar.fg, 44), 1.5);
         }
     }
 
-    /// Rounded surface behind part of a block, cut by the visible area.
-    fn slab(&mut self, a: &Area, x: f32, w: f32, from: f32, to: f32, c: Rgba8) -> Rect {
-        let (y0, y1) = (from.max(a.top - 2.), to.min(a.end));
-        let r = self.rect(x, y0, w, y1 - y0);
-        self.fill(r, c, 10.);
-        r
+    /// Part of a surface that can be seen, plus the margin that hides its cut edge.
+    pub(super) fn slab(&self, a: &Area, x: f32, w: f32, from: f32, to: f32) -> Rect {
+        let y0 = from.max(a.top - OVERSCAN);
+        self.rect(x, y0, w, to.min(a.end + OVERSCAN) - y0)
     }
 
     fn user(&mut self, b: &Block, a: &Area) {
-        let mut widest = 0f32;
+        let mut widest = self.text_w(&b.note, REGULAR);
         for s in b.lines() {
-            widest = widest.max(
-                self.text
-                    .shape_into(s, REGULAR, &mut self.scene.shaped_scratch),
-            );
+            widest = widest.max(self.text_w(s, REGULAR));
         }
-        let bw = (widest / self.s + 28.).min(a.w);
+        let bw = (widest + 33.).ceil().min(a.w * 0.84 + 2.);
         let bx = a.x + a.w - bw;
-        let to = a.y + b.lines().len() as f32 * LINE + 15.;
-        self.slab(a, bx, bw, a.y - 1., to, self.tint(self.bar.fg, 22));
-        for (i, s) in b.lines().enumerate().skip(a.skip) {
-            let y = a.y + 7. + i as f32 * LINE;
-            if y + LINE > a.end + 7. {
-                break;
-            }
-            self.label(
-                self.rect(bx + 14., y, bw - 26., LINE),
-                s,
-                self.bar.fg,
-                false,
-            );
+        let to = a.y + block_height(b);
+        let fill = self.tint(self.bar.fg, 25);
+        let r = self.slab(a, bx, bw, a.y, to);
+        self.fill(r, fill, 18.);
+        if to < a.end {
+            // The corner next to the sender is almost square.
+            self.fill(self.rect(bx + bw - 20., to - 20., 20., 20.), fill, 5.);
         }
-    }
-
-    fn assistant(&mut self, b: &Block, a: &Area) {
-        let bar = self.bar;
-        let mut code_from: Option<f32> = None;
-        let rows = b.rows().len();
-        for (i, (s, style)) in b.rows().enumerate() {
-            let y = a.y + i as f32 * LINE;
-            let in_code = style.fence || style.marker;
-            if in_code && code_from.is_none() {
-                code_from = Some(y + if style.marker { 0. } else { -6. });
-            }
-            // A closing marker, or the text still being streamed, ends the surface.
-            let closes = (style.marker && !style.fence) || (in_code && i + 1 == rows);
-            if closes && let Some(from) = code_from.take() {
-                let to = y + if style.marker { 8. } else { LINE + 6. };
-                if to > a.top && from < a.end {
-                    self.slab(a, a.x, a.w, from, to, self.tones.surface);
-                }
-            }
-            if i < a.skip || y + LINE > a.end + 0.1 {
-                continue;
-            }
-            if style.marker {
-                if style.fence {
-                    let name = s.trim_start().trim_start_matches('`').trim();
-                    self.label(
-                        self.rect(a.x + 14., y + 2., a.w - 28., LINE),
-                        name,
-                        self.tones.faint,
-                        false,
-                    );
-                }
-            } else if style.fence {
-                self.mono(self.rect(a.x + 14., y, a.w - 28., LINE), s, bar.fg);
-            } else {
-                self.prose(s, style, a.x, y, a.w);
-            }
-        }
-    }
-
-    fn prose(&mut self, row: &str, style: RowStyle, x: f32, y: f32, w: f32) {
-        let s = self.s;
-        let area = self.rect(x, y, w, LINE);
-        let (mut pen, end) = (area.x, area.right());
-        let mut row = row;
-        // Lists get a real bullet, indented as written.
-        let body = row.trim_start();
-        if !style.heading && (body.starts_with("- ") || body.starts_with("* ")) {
-            let indent = (row.len() - body.len()) as f32 * 7. * s;
-            self.fill(
-                Rect::new(pen + indent + 6. * s, area.y + 9.5 * s, 4. * s, 4. * s),
-                self.bar.dim_fg,
-                2.,
-            );
-            pen += indent + 18. * s;
-            row = &body[2..];
-        }
-        let fg = self.bar.fg;
-        inline_runs(row, style, |text, strong, code| {
-            let r = Rect::new(pen, area.y, (end - pen).max(0.), area.height);
-            if code {
-                let inner = Rect::new(pen + 3. * s, r.y, (r.width - 6. * s).max(0.), r.height);
-                let used = self.mono(inner, text, fg);
-                let c = self.tint(fg, 26);
-                self.fill(
-                    Rect::new(pen, r.y + 2. * s, used + 6. * s, r.height - 4. * s),
-                    c,
-                    4.,
+        let mut y = a.y + 12.;
+        for s in b.lines() {
+            if a.sees(y, LINE) {
+                self.label(
+                    self.rect(bx + 16., y, bw - 30., LINE),
+                    s,
+                    self.bar.fg,
+                    false,
                 );
-                pen += used + 6. * s;
-            } else {
-                let key = if strong { BOLD } else { REGULAR };
-                pen += self.styled(r, text, key, fg);
             }
-        });
+            y += LINE;
+        }
+        if !b.note.is_empty() {
+            let r = self.rect(bx + 16., y, bw - 30., LINE);
+            self.small(r, &b.note, self.bar.accent, Align::Left);
+        }
     }
 
-    fn mono(&mut self, r: Rect, s: &str, c: Rgba8) -> f32 {
-        self.styled(r, s, MONO, c)
-    }
-
-    fn styled(&mut self, r: Rect, s: &str, style: FontStyleKey, c: Rgba8) -> f32 {
-        let c = self.shade(c);
-        self.scene.emit_label(
-            self.text,
-            s,
-            style,
-            r,
-            Align::Left,
-            c,
-            self.lcd,
-            self.occlude,
-        )
+    /// What the agent is doing now, with an icon that breathes.
+    fn working(&mut self, text: &str, pulse: f32, a: &Area) {
+        let accent = self.tint(self.bar.accent, (110. + 145. * pulse) as u8);
+        self.symbol(IconId::Steps, self.rect(a.x, a.y + 3., 16., 16.), accent);
+        let r = self.rect(a.x + 25., a.y, a.w - 25., LINE);
+        self.label(r, tr(text), self.bar.fg, false);
     }
 
     fn activity(&mut self, b: &Block, alpha: u8, a: &Area) {
@@ -254,150 +201,150 @@ impl Paint<'_> {
         let row = self.rect(a.x, a.y, a.w, LINE);
         let hovered = foldable && self.hover == Some(Action::Toggle(b.id));
         let c = if hovered { bar.fg } else { bar.dim_fg };
-        for (i, s) in b.lines().enumerate().skip(a.skip) {
+        for (i, s) in b.lines().enumerate() {
             let y = a.y + i as f32 * LINE;
-            if y + LINE > a.end + 0.1 {
-                break;
+            if !a.sees(y, LINE) {
+                continue;
             }
             if i > 0 {
                 let ink = blend_over(with_alpha(bar.dim_fg, alpha), self.bg);
-                self.label(self.rect(a.x + 24., y, a.w - 28., LINE), tr(s), ink, false);
+                self.label(self.rect(a.x + 25., y, a.w - 25., LINE), s, ink, false);
                 continue;
             }
-            let tool = b.role == Role::Tool;
-            self.symbol(
-                if tool {
-                    IconId::Terminal
-                } else {
-                    IconId::Steps
-                },
-                self.rect(a.x + 1., y + 4., 14., 14.),
-                c,
-            );
-            let mut end = a.x + 24.;
-            if let (true, Some((name, rest))) = (tool, s.split_once(char::is_whitespace)) {
-                let used = self.label(self.rect(end, y, a.w - 60., LINE), verb(name), c, false);
-                end += used + 8.;
-                let r = self.rect(end, y, a.x + a.w - end - 22., LINE);
-                end += self.mono(r, rest.trim_start(), c) / self.s;
-            } else {
-                end += self.label(self.rect(end, y, a.w - 60., LINE), tr(s), c, false);
+            let icon = match b.role {
+                Role::Tool => IconId::Check,
+                Role::Warning => IconId::Shield,
+                _ => IconId::Steps,
+            };
+            self.symbol(icon, self.rect(a.x, y + 3., 16., 16.), c);
+            let mut end = a.x + 25.;
+            let room = a.x + a.w - 20.;
+            // The verb comes first, then the exact file, search or command in a chip.
+            let (text, code) = s.split_once('\t').unwrap_or((s, ""));
+            end += self.label(self.rect(end, y, room - end, LINE), text, c, false);
+            if !code.is_empty() {
+                end += 8.;
+                let w = (self.text_w(code, MONO) + 12.).min(room - end);
+                self.fill(
+                    self.rect(end, y + 1., w, LINE - 2.),
+                    self.tint(bar.fg, 25),
+                    6.,
+                );
+                let r = self.rect(end + 6., y, w - 12. + 1., LINE);
+                self.put(r, code, MONO, bar.fg, Align::Left, CODE);
+                end += w;
             }
             if foldable {
-                self.targets.add(row, Action::Toggle(b.id));
-                if hovered || !b.folded {
-                    self.symbol(
-                        if b.folded {
-                            IconId::ChevronRight
-                        } else {
-                            IconId::ChevronDown
-                        },
-                        self.rect(end + 6., y + 6., 11., 11.),
-                        c,
-                    );
-                }
+                self.press(row, Action::Toggle(b.id));
+                let icon = if b.folded {
+                    IconId::ChevronRight
+                } else {
+                    IconId::ChevronDown
+                };
+                self.symbol(icon, self.rect(end + 6., y + 6., 11., 11.), c);
             }
         }
+    }
+
+    /// Card with a title, used by changes and by the output of commands.
+    fn code_card(&mut self, b: &Block, title: &str, a: &Area) -> f32 {
+        let r = self.slab(a, a.x, a.w, a.y, a.y + block_height(b));
+        self.card(r, self.tones.card, self.tones.line, 14.);
+        let y = a.y + CAPTION - 1.;
+        if a.sees(y, 1.) {
+            self.fill(self.rect(a.x, y, a.w, 1.), self.tones.line, 0.);
+        }
+        let mut room = a.w - 32.;
+        if b.role == Role::Diff {
+            let text = format!("+{}  −{}", b.changes.0, b.changes.1);
+            let r = self.rect(a.x + a.w - 116., a.y, 100., CAPTION);
+            room -= self.small(r, &text, self.bar.accent, Align::Right) + 12.;
+        }
+        let r = self.rect(a.x + 16., a.y, room, CAPTION);
+        self.small(r, title, self.bar.fg, Align::Left);
+        a.y + CAPTION + 8.
     }
 
     fn diff(&mut self, b: &Block, a: &Area) {
         let bar = self.bar;
-        let (add_c, del_c) = change_colors(self.bg);
-        let lines = b.lines().len();
-        let to = a.y + lines as f32 * LINE + 12.;
-        self.slab(a, a.x, a.w, a.y - 2., to, self.tones.surface);
-        for (i, s) in b.lines().enumerate().skip(a.skip) {
-            let y = a.y + i as f32 * LINE + if i == 0 { 3. } else { 7. };
-            if y + LINE > a.end + 7. {
-                break;
-            }
-            let r = self.rect(a.x + 14., y, a.w - 28., LINE);
-            if i == 0 {
-                self.changes(b.changes, a.x + a.w - 14., y);
-                self.label(self.rect(a.x + 14., y, a.w - 130., LINE), s, bar.fg, true);
+        let card = self.tones.card;
+        let y0 = self.code_card(b, b.lines().next().unwrap_or_default(), a);
+        for (i, s) in b.lines().enumerate().skip(1) {
+            let y = y0 + (i - 1) as f32 * CODE_LINE;
+            if !a.sees(y, CODE_LINE) {
                 continue;
             }
-            let tone = match b.diff_sign(i) {
-                Some(b'+') => Some(add_c),
-                Some(b'-') => Some(del_c),
-                _ => None,
+            let sign = b.diff_sign(i);
+            let first = b.starts_line(i);
+            let (mark, ink, fill) = match sign {
+                Some(b'+') => ("+", bar.fg, Some(self.tint_on(bar.accent, 40, card))),
+                Some(b'-') => ("−", bar.dim_fg, Some(self.tint_on(bar.fg, 14, card))),
+                Some(b'@') => ("", self.tones.faint, None),
+                _ => ("", self.tint_on(bar.fg, 200, card), None),
             };
-            if let Some(c) = tone {
-                self.fill(
-                    self.rect(a.x, y, a.w, LINE),
-                    self.tint_on(c, 30, self.tones.surface),
-                    0.,
-                );
+            if let Some(fill) = fill {
+                let r = self.rect(a.x + 1., y, a.w - 2., CODE_LINE);
+                self.fill(self.seen(r), fill, 0.);
             }
-            let ink = if s.starts_with("@@") {
-                self.tones.faint
+            let text = if first && sign != Some(b'@') {
+                s.get(1..).unwrap_or_default()
             } else {
-                tone.unwrap_or(bar.fg)
+                s
             };
-            self.mono(r, s, ink);
+            if first && !mark.is_empty() {
+                let r = self.rect(a.x + 12., y, 10., CODE_LINE);
+                let c = if mark == "+" { bar.accent } else { bar.dim_fg };
+                self.put(r, mark, MONO, c, Align::Left, CODE);
+            }
+            let r = self.rect(a.x + 28., y, a.w - 32., CODE_LINE);
+            let used = self.put(r, text, MONO, ink, Align::Left, CODE) / self.s;
+            if mark == "−" && !text.trim().is_empty() {
+                let lead = text.len() - text.trim_start().len();
+                let from = self.text_w(&text[..lead], MONO);
+                let r = self.rect(a.x + 28. + from, y + 12., used - from, 1.);
+                self.fill(self.seen(r), self.tones.faint, 0.);
+            }
         }
     }
 
-    /// `+3 −1`, right aligned at `right`.
-    pub(super) fn changes(&mut self, (add, del): (u32, u32), right: f32, y: f32) {
-        let (add_c, del_c) = change_colors(self.bg);
-        self.label_right(
-            self.rect(right - 40., y, 40., LINE),
-            &format!("−{del}"),
-            del_c,
-        );
-        self.label_right(
-            self.rect(right - 86., y, 50., LINE),
-            &format!("+{add}"),
-            add_c,
-        );
-    }
-
-    /// Exact request waiting for a decision.
-    fn review(&mut self, b: &Block, a: &Area) {
-        let to = a.y + b.lines().len() as f32 * LINE + 12.;
-        self.slab(a, a.x, a.w, a.y - 2., to, self.tones.surface);
-        for (i, s) in b.lines().enumerate().skip(a.skip) {
-            let y = a.y + i as f32 * LINE + 4.;
-            if y + LINE > a.end + 7. {
-                break;
+    fn output(&mut self, b: &Block, a: &Area) {
+        let bar = self.bar;
+        let y0 = self.code_card(b, b.lines().next().unwrap_or_default(), a);
+        for (i, s) in b.lines().enumerate().skip(1) {
+            let y = y0 + (i - 1) as f32 * CODE_LINE;
+            if !a.sees(y, CODE_LINE) {
+                continue;
             }
-            let c = if i == 0 { self.bar.fg } else { self.bar.dim_fg };
-            self.label(self.rect(a.x + 14., y, a.w - 28., LINE), s, c, i == 0);
+            let r = self.rect(a.x + 16., y, a.w - 24., CODE_LINE);
+            let good = s.starts_with("test result: ok");
+            let bad = s.starts_with("error") || s.contains("FAILED") || s.contains("panicked at");
+            if bad {
+                let w = self.text_w(s, MONO).min(a.w - 24.);
+                let mark = self.rect(a.x + 12., y + 1., w + 8., CODE_LINE - 2.);
+                self.fill(self.seen(mark), bar.fg, 3.);
+            }
+            let ink = match (good, bad) {
+                (_, true) => contrast_on(bar.fg),
+                (true, _) => bar.accent,
+                _ => self.tint_on(bar.fg, 200, self.tones.card),
+            };
+            self.put(r, s, MONO, ink, Align::Left, CODE);
         }
     }
 
     fn error(&mut self, b: &Block, a: &Area) {
-        let (_, red) = change_colors(self.bg);
-        for (i, s) in b.lines().enumerate().skip(a.skip) {
+        let c = self.bar.warning_fg;
+        self.symbol(IconId::Warning, self.rect(a.x, a.y + 3., 16., 16.), c);
+        for (i, s) in b.lines().enumerate() {
             let y = a.y + i as f32 * LINE;
-            if y + LINE > a.end + 0.1 {
-                break;
+            if a.sees(y, LINE) {
+                self.label(
+                    self.rect(a.x + 25., y, a.w - 25., LINE),
+                    s,
+                    self.bar.fg,
+                    false,
+                );
             }
-            if i == 0 {
-                self.symbol(IconId::Problems, self.rect(a.x + 1., y + 4., 14., 14.), red);
-            }
-            let c = if i == 0 { red } else { self.bar.dim_fg };
-            self.label(self.rect(a.x + 24., y, a.w - 28., LINE), tr(s), c, false);
         }
-    }
-}
-
-struct Area {
-    x: f32,
-    w: f32,
-    /// First row of the block. May be above the visible area.
-    y: f32,
-    top: f32,
-    end: f32,
-    /// Rows hidden above the visible area.
-    skip: usize,
-}
-
-fn change_colors(bg: Rgba8) -> (Rgba8, Rgba8) {
-    if u16::from(bg.r) + u16::from(bg.g) + u16::from(bg.b) > 384 {
-        (Rgba8::rgb(26, 127, 55), Rgba8::rgb(196, 43, 58))
-    } else {
-        (Rgba8::rgb(99, 201, 122), Rgba8::rgb(240, 120, 128))
     }
 }

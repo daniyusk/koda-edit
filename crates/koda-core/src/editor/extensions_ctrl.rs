@@ -41,6 +41,28 @@ impl EditorCore {
             ExtensionsCommand::Refresh => {
                 effects.push(RuntimeEffect::ListExtensions { reload: true }.into());
             }
+            ExtensionsCommand::Toggle | ExtensionsCommand::Remove => {
+                use crate::extensions_panel::ExtensionSource;
+                let panel = self.dock.extensions();
+                let Some(item) = panel.row(panel.selected) else {
+                    return;
+                };
+                if !matches!(
+                    item.source,
+                    ExtensionSource::User | ExtensionSource::Disabled
+                ) {
+                    self.session
+                        .set_status_notice("Only user installations can be changed");
+                    return;
+                }
+                effects.push(
+                    RuntimeEffect::ManageExtension {
+                        manifest: item.manifest.clone(),
+                        remove: cmd == ExtensionsCommand::Remove,
+                    }
+                    .into(),
+                );
+            }
             ExtensionsCommand::Install => self.request_install_extension(effects),
         }
     }

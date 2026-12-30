@@ -58,6 +58,17 @@ impl std::fmt::Debug for Request {
     }
 }
 
+/// Operação que o agente quer fazer, separada para o host redigir a pergunta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    /// Nome da ferramenta.
+    pub tool: String,
+    /// Arquivo, termo de busca ou comando completo.
+    pub target: String,
+    /// O resultado será enviado a um modelo na nuvem.
+    pub cloud: bool,
+}
+
 /// Eventos ordenados. Apenas Approval e Diff aceitam resposta, uma única vez.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentEvent {
@@ -66,15 +77,22 @@ pub enum AgentEvent {
     /// Texto visível agregado em pequenos lotes.
     Delta(String),
     /// Operação autorizada iniciada.
-    Tool(String),
+    Tool(Ask),
     /// Solicitação de autorização com descrição da operação.
-    Approval(String),
+    Approval(Ask),
     /// Proposta de escrita aguardando revisão completa.
     Diff {
         /// Caminho relativo.
         path: String,
         /// Alterações no arquivo.
         diff: String,
+    },
+    /// Resultado de um processo autorizado, já limitado em bytes.
+    Output {
+        /// Comando executado.
+        command: String,
+        /// Código de saída, saída padrão e diagnósticos.
+        text: String,
     },
     /// Arquivo alterado com sucesso.
     Applied(String),

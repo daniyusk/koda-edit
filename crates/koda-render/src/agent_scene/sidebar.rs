@@ -1,8 +1,8 @@
 //! Session list. Rows are plain text until hovered or active.
 use super::*;
 
-const ROW_H: f32 = 30.;
-const STRIDE: f32 = 32.;
+const ROW_H: f32 = 32.;
+const STRIDE: f32 = 34.;
 const LIST_TOP: f32 = 116.;
 
 impl Paint<'_> {
@@ -11,10 +11,11 @@ impl Paint<'_> {
         let bar = self.bar;
         let bg = bar.bg;
         self.fill(self.rect(0., 0., shown, self.h), bg, 0.);
+        self.clip = Some(self.rect(0., 0., shown, self.h));
         self.dx = (shown - w).min(0.);
 
         self.icon_button(
-            self.rect(10., 8., 30., 30.),
+            self.rect(8., 6., 32., 32.),
             Action::ToggleSidebar,
             IconId::PanelLeft,
             bg,
@@ -23,13 +24,13 @@ impl Paint<'_> {
         let new_r = self.rect(8., 50., w - 16., ROW_H);
         let new_hover = self.hover == Some(Action::New) && !v.busy;
         if new_hover {
-            self.fill(new_r, self.tint_on(bar.fg, 16, bg), 7.);
+            self.fill(new_r, self.tint_on(bar.fg, 16, bg), 8.);
         }
         let new_c = if v.busy { bar.dim_fg } else { bar.fg };
         if !v.busy {
-            self.targets.add(new_r, Action::New);
+            self.press(new_r, Action::New);
         }
-        self.symbol(IconId::Pencil, self.rect(17., 58., 14., 14.), new_c);
+        self.symbol(IconId::Pencil, self.rect(17., 58., 16., 16.), new_c);
         self.label(
             self.rect(40., 50., w - 110., ROW_H),
             tr("New session"),
@@ -37,15 +38,12 @@ impl Paint<'_> {
             false,
         );
         if new_hover {
-            self.label_right(self.rect(w - 76., 50., 58., ROW_H), "Ctrl+N", bar.dim_fg);
+            let r = self.rect(w - 76., 50., 58., ROW_H);
+            self.small(r, "Ctrl+N", bar.dim_fg, Align::Right);
         }
 
-        self.label(
-            self.rect(18., 90., w - 36., 22.),
-            workspace_name(bar),
-            bar.dim_fg,
-            false,
-        );
+        let r = self.rect(18., 90., w - 36., 22.);
+        self.small(r, workspace_name(bar), bar.dim_fg, Align::Left);
 
         let bottom = self.h - 10.;
         let visible = ((bottom - LIST_TOP) / STRIDE).floor().max(0.) as usize;
@@ -63,10 +61,10 @@ impl Paint<'_> {
             let hovered = self.hover == Some(Action::Session(item.id)) && !v.busy;
             if item.active || hovered {
                 let alpha = if item.active { 24 } else { 14 };
-                self.fill(r, self.tint_on(bar.fg, alpha, bg), 7.);
+                self.fill(r, self.tint_on(bar.fg, alpha, bg), 8.);
             }
             if !v.busy {
-                self.targets.add(r, Action::Session(item.id));
+                self.press(r, Action::Session(item.id));
             }
             let running = item.active && v.busy;
             if running {
@@ -100,5 +98,6 @@ impl Paint<'_> {
         }
 
         self.dx = 0.;
+        self.clip = None;
     }
 }

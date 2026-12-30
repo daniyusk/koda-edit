@@ -43,23 +43,25 @@ impl ToolCall {
         Ok(())
     }
 
-    /// Prévia de autorização. Não adota rótulos ou descrições do modelo.
+    /// Alvo exibido na autorização: arquivo, busca ou comando completo.
+    ///
+    /// Não adota rótulos do modelo. Caracteres invisíveis, que poderiam disfarçar o alvo,
+    /// aparecem como `�`. Pedidos inválidos ou grandes demais devolvem `None`.
     #[must_use]
-    pub fn describe(&self) -> String {
+    pub fn target(&self) -> Option<String> {
         let text = match self.name.as_str() {
             "run_command" => process::allowed_command(self)
                 .map(|(program, args)| format!("{program} {}", args.join(" "))),
-            "mcp" => protocol::parameters(self).map(|v| format!("MCP {v}")),
-            "search" => self.field("query").map(|q| format!("Search {q:?}")),
-            "read_file" | "edit_file" => self
-                .field("path")
-                .map(|path| format!("{} {path:?}", self.name)),
-            _ => Err("Unknown tool".into()),
+            "mcp" => protocol::parameters(self).map(|v| v.to_string()),
+            "search" => self.field("query").map(str::to_owned),
+            "read_file" | "edit_file" => self.field("path").map(str::to_owned),
+            _ => return None,
         };
-        match text {
-            Ok(s) if s.len() <= 1024 => s,
-            _ => "Unsupported or invalid tool request".into(),
-        }
+        text.ok().filter(|s| s.len() <= 1024).map(|s| {
+            s.chars()
+                .map(|c| if files::invisible(c) { '\u{fffd}' } else { c })
+                .collect()
+        })
     }
 }
 

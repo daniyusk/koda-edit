@@ -172,6 +172,8 @@ pub trait GrammarProvider: Send + Sync {
         let _ = reg;
         Ok(())
     }
+    /// Invalidate only dynamically registered languages on catalog replacement.
+    fn clear_registered_languages(&self) {}
 }
 
 /// Teto máximo da ABI Tree-sitter aceito pelo runtime compilado (Etapa 6C.3: `MIN..=15`).
@@ -486,20 +488,20 @@ impl HybridGrammarProvider {
             "toml" => Some(Language::new(tree_sitter_toml_ng::LANGUAGE)),
             #[cfg(feature = "lang-json")]
             "json" => Some(Language::new(tree_sitter_json::LANGUAGE)),
-            _ => None,
+            _ => crate::builtin::grammar(lang),
         }
     }
 
     /// Tenta retornar a query estática embutida de `highlights.scm` para uma gramática habilitada por feature.
-    fn static_highlight_query(lang: &str) -> Option<&'static str> {
+    fn static_highlight_query(lang: &str) -> Option<Cow<'static, str>> {
         match lang {
             #[cfg(feature = "lang-rust")]
-            "rust" => Some(RUST_HIGHLIGHTS_QUERY),
+            "rust" => Some(RUST_HIGHLIGHTS_QUERY.into()),
             #[cfg(feature = "lang-toml")]
-            "toml" => Some(TOML_HIGHLIGHTS_QUERY),
+            "toml" => Some(TOML_HIGHLIGHTS_QUERY.into()),
             #[cfg(feature = "lang-json")]
-            "json" => Some(JSON_HIGHLIGHTS_QUERY),
-            _ => None,
+            "json" => Some(JSON_HIGHLIGHTS_QUERY.into()),
+            _ => crate::builtin::highlights(lang),
         }
     }
 
@@ -512,7 +514,7 @@ impl HybridGrammarProvider {
             "toml" => Some(TOML_FOLDS_QUERY),
             #[cfg(feature = "lang-json")]
             "json" => Some(JSON_FOLDS_QUERY),
-            _ => None,
+            _ => crate::builtin::folds(lang),
         }
     }
 
@@ -606,6 +608,11 @@ fn default_extensions_dir_from(data_dir: &Path) -> PathBuf {
 }
 
 impl GrammarProvider for HybridGrammarProvider {
+    fn clear_registered_languages(&self) {
+        if let Ok(mut registry) = self.dynamic_registry.write() {
+            *registry = DynamicLanguageRegistry::default();
+        }
+    }
     fn language_for_path(&self, path: &Path) -> Option<CompactString> {
         if let Ok(guard) = self.dynamic_registry.read() {
             if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
@@ -753,7 +760,7 @@ impl GrammarProvider for HybridGrammarProvider {
 
         // 2. Queries embutidas de compilação.
         if let Some(static_query) = Self::static_highlight_query(lang) {
-            return Ok(Cow::Borrowed(static_query));
+            return Ok(static_query);
         }
 
         // 3. Diretório legado `$DATA_DIR/queries/<lang>/highlights.scm`.

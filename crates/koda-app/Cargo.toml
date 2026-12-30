@@ -26,6 +26,10 @@ dogfood-langs = [
     "koda-syntax/lang-rust",
     "koda-syntax/lang-toml",
     "koda-syntax/lang-json",
+    "koda-syntax/lang-markdown",
+    "koda-syntax/lang-python",
+    "koda-syntax/lang-web",
+    "koda-syntax/lang-c",
 ]
 wasm-plugins = ["koda-plugin/wasm-plugins"]
 desktop-trash = ["dep:trash"]

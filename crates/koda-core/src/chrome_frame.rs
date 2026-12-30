@@ -72,6 +72,8 @@ pub struct TopBarFrame {
     pub panel_buttons: [ChromeControlFrame; RAIL_TOP_BUTTON_COUNT],
     /// Atalhos fixados no rodapé da Activity Bar (`Workspace Trust`, `Settings`).
     pub rail_footer_buttons: [ChromeControlFrame; RAIL_FOOTER_BUTTON_COUNT],
+    /// Último slot da Activity Bar, desenhado e operado pelo host.
+    pub host_button: Rect,
     /// Caixa central de Quick Open (`rect.width == 0` quando oculta).
     pub quick_open: ChromeControlFrame,
     /// Buffer UTF-8 inline do título atual (nome da pasta aberta) sem alocação na heap.

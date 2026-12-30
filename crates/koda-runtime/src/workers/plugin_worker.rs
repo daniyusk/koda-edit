@@ -137,7 +137,7 @@ fn run_plugin_worker_with_interval(
                     next_map.insert(item.plugin_id.clone(), item);
                 }
                 for old_id in plugins.keys() {
-                    if !next_map.contains_key(old_id) {
+                    {
                         engine.evict_plugin(old_id.as_str());
                         stdio_backend.evict_plugin(old_id.as_str());
                     }

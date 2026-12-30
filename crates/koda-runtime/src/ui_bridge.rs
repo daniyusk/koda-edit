@@ -89,14 +89,8 @@ impl SyntaxHighlighter for SyntaxUiCache {
             return false;
         }
         let doc_tag = *self.doc_tags.get(&doc_id).unwrap_or(&0);
-        self.highlighter.query_viewport(
-            doc_tag,
-            parsed.tree(),
-            parsed.compiled(),
-            snapshot,
-            vp_byte_range,
-            &mut self.scratch,
-        );
+        self.highlighter
+            .query_parsed(doc_tag, parsed, snapshot, vp_byte_range, &mut self.scratch);
         out.clear();
         out.extend(
             self.scratch
@@ -163,6 +157,7 @@ pub fn apply_trust_and_catalog(
     trust_state: TrustState,
     catalog: DeclarativeCatalog,
 ) -> (WorkspaceTrustState, Vec<CoreEffect>) {
+    editor.reset_extension_catalog();
     for load_diag in &catalog.diagnostics {
         for diag in &load_diag.diagnostics {
             eprintln!(
@@ -201,6 +196,17 @@ pub fn apply_trust_and_catalog(
                 &lang.filenames,
             );
         }
+        let comments = match (&lang.comment_token, &lang.block_comment) {
+            (Some(token), _) => Some(koda_core::edit_ops::CommentStyle::Line(token.clone())),
+            (None, Some((open, close))) => Some(koda_core::edit_ops::CommentStyle::Block(
+                open.clone(),
+                close.clone(),
+            )),
+            (None, None) => None,
+        };
+        if let Some(style) = comments {
+            editor.register_language_comments(lang.language_id.as_str(), style);
+        }
         #[cfg(feature = "syntax")]
         syntax_regs.push(LanguageRegistration {
             language_id: lang.language_id.clone(),
@@ -214,13 +220,13 @@ pub fn apply_trust_and_catalog(
         });
     }
     #[cfg(feature = "syntax")]
-    if !syntax_regs.is_empty() {
+    {
         workers.submit(WorkerJob::RegisterSyntaxLanguages {
             languages: syntax_regs,
         });
     }
 
-    if !catalog.lsp_servers.is_empty() {
+    {
         workers.submit(WorkerJob::RegisterLspServers {
             servers: catalog.lsp_servers,
         });

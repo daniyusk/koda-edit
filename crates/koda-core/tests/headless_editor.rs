@@ -2561,18 +2561,18 @@ fn phase6a_sidebar_dock_orthogonality_drag_resize_filter_and_double_confirm_dele
         &measurer,
     );
 
-    // 1. Frame inicial: sidebar 240 px + divisor 1 px + BSP preservado.
+    // 1. Frame inicial: sidebar 212 px + divisor 1 px + BSP preservado.
     let frame = core.build_render_frame((1200.0, 800.0), &measurer);
     let sb = frame.sidebar.as_ref().expect("sidebar visible");
-    assert_eq!(sb.bounds.width, 240.0);
+    assert_eq!(sb.bounds.width, 212.0);
     assert_eq!(sb.divider_rect.width, 1.0);
     assert_eq!(frame.panes.len(), 2);
-    assert_eq!(frame.panes[0].bounds.x, 241.0);
+    assert_eq!(frame.panes[0].bounds.x, 213.0);
 
-    // 2. Arrasta o divisor de 1 px (x=240.5) para 900.0 (clamp em 520.0) e para 120.0 (clamp em 160.0).
+    // 2. Arrasta o divisor de 1 px (x=212.5) para 900.0 (clamp em 520.0) e para 120.0 (clamp em 160.0).
     core.dispatch(
         InputEvent::PointerDown {
-            x: 240.5,
+            x: 212.5,
             y: 200.0,
             mods: Modifiers::empty(),
             timestamp_ms: 100,

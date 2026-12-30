@@ -16,7 +16,9 @@ use koda_text::{
 
 use crate::action::Action;
 use crate::arena::{DocumentId, PaneId, ViewId};
-use crate::config::{ConfigDiagnostic, EditorConfig, RecoveryConfig, ThemePreset};
+use crate::config::{
+    ConfigDiagnostic, DEFAULT_FONT_SIZE_PX, EditorConfig, RecoveryConfig, ThemePreset,
+};
 use crate::dialog::{HostCapabilities, PendingFileDialog, detect_home_dir};
 use crate::effect::{
     CLIPBOARD_INLINE_THRESHOLD_BYTES, ClipboardPayload, CoreEffect, FormatTrigger, HostEffect,
@@ -70,6 +72,7 @@ pub(crate) struct SessionMeta {
     registered_commands: Vec<RegisteredCommand>,
     extra_language_extensions: HashMap<CompactString, CompactString>,
     extra_language_filenames: HashMap<CompactString, CompactString>,
+    language_comments: HashMap<CompactString, crate::edit_ops::CommentStyle>,
     format_in_flight: HashMap<DocumentId, u64>,
     pending_save_after_format: HashMap<DocumentId, PathBuf>,
     git_head: Option<GitHeadInfo>,
@@ -115,6 +118,7 @@ impl SessionMeta {
             registered_commands: Vec::new(),
             extra_language_extensions: HashMap::new(),
             extra_language_filenames: HashMap::new(),
+            language_comments: HashMap::new(),
             format_in_flight: HashMap::new(),
             pending_save_after_format: HashMap::new(),
             git_head: None,
@@ -530,6 +534,15 @@ impl SessionMeta {
         false
     }
 
+    pub(super) fn reset_catalog(&mut self) {
+        self.custom_themes.clear();
+        self.extra_language_extensions.clear();
+        self.extra_language_filenames.clear();
+        self.language_comments.clear();
+        self.registered_commands.clear();
+        self.snippet_catalog = SnippetCatalog::new();
+    }
+
     pub(crate) fn register_snippet(&mut self, snippet: DeclarativeSnippet) {
         self.snippet_catalog.register(snippet);
     }
@@ -572,6 +585,19 @@ impl SessionMeta {
                     .insert(name.clone(), lang.clone());
             }
         }
+    }
+
+    pub(crate) fn register_language_comments(
+        &mut self,
+        language_id: &str,
+        style: crate::edit_ops::CommentStyle,
+    ) {
+        self.language_comments
+            .insert(CompactString::new(language_id), style);
+    }
+
+    pub(crate) fn comment_style(&self, language_id: &str) -> Option<crate::edit_ops::CommentStyle> {
+        self.language_comments.get(language_id).cloned()
     }
 
     pub(crate) fn detect_language_id_for_path(&self, path: &Path) -> Option<CompactString> {
@@ -642,8 +668,13 @@ impl EditorCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         match action {
+            Action::InsertText(text) if text.as_str() == "\t" => {
+                self.tab_pressed(measurer, effects)
+            }
             Action::InsertText(text) => {
-                self.insert_str_at_active_view(&text, measurer, effects);
+                if !self.type_with_pairs(&text, measurer, effects) {
+                    self.insert_str_at_active_view(&text, measurer, effects);
+                }
                 if let Some(view_id) = self.workspace.active_view_id()
                     && let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id)
                 {
@@ -651,7 +682,9 @@ impl EditorCore {
                 }
             }
             Action::Backspace => {
-                self.apply_edit_tx(Transaction::delete_backward, measurer, effects);
+                if !self.backspace_pair(measurer, effects) {
+                    self.apply_edit_tx(Transaction::delete_backward, measurer, effects);
+                }
                 if let Some(view_id) = self.workspace.active_view_id()
                     && let Some(doc_id) = self.workspace.view(view_id).map(crate::View::doc_id)
                 {
@@ -668,12 +701,7 @@ impl EditorCore {
             }
             Action::Newline => {
                 self.dismiss_transient_lsp_popups(effects);
-                let newline = self
-                    .workspace
-                    .active_document_id()
-                    .and_then(|id| self.workspace.document(id))
-                    .map_or("\n", |doc| doc.line_ending().as_str());
-                self.insert_str_at_active_view(newline, measurer, effects);
+                self.newline_with_indent(measurer, effects);
             }
             Action::Undo => {
                 self.dismiss_transient_lsp_popups(effects);
@@ -853,6 +881,7 @@ impl EditorCore {
             Action::NewFile => self.new_file_in_folder(measurer, effects),
             Action::SaveAll => self.request_save_all(effects),
             Action::CloseFolder => self.request_close_folder(effects),
+            Action::Execute(command) => self.handle_run(command, measurer, effects),
             Action::OpenMenu(menu) => self.open_bar_menu(menu, measurer),
             Action::ShowExplorer => self.show_explorer(),
             Action::Scm(cmd) => self.execute_scm_command(cmd, effects),
@@ -1012,16 +1041,18 @@ impl EditorCore {
                 self.mutate_config_and_notify(
                     |c| {
                         // Sem mudança de fonte o host mantém as métricas físicas atuais.
-                        if (c.font_size_px - 14.0).abs() > 0.01 {
+                        if (c.font_size_px - DEFAULT_FONT_SIZE_PX).abs() > 0.01 {
                             c.line_height_px = 20.0;
                         }
-                        c.font_size_px = 14.0;
+                        c.font_size_px = DEFAULT_FONT_SIZE_PX;
                     },
                     effects,
                 );
                 effects.push(
-                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FontSizePx(14.0))
-                        .into(),
+                    RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::FontSizePx(
+                        DEFAULT_FONT_SIZE_PX,
+                    ))
+                    .into(),
                 );
             }
             Action::CycleTabSize => {
@@ -1150,7 +1181,43 @@ impl EditorCore {
             Action::JumpToDiagnostic { next } => self.jump_to_diagnostic(next, measurer),
             Action::NextHunk => self.jump_to_git_hunk(true, measurer),
             Action::PrevHunk => self.jump_to_git_hunk(false, measurer),
-            Action::RevertHunk => self.revert_git_hunk_at_cursor(measurer, effects),
+            Action::Navigate(nav) => match nav {
+                crate::navigation::Navigation::Symbols => self.open_symbols(),
+                crate::navigation::Navigation::Minimap => {
+                    self.mutate_config_and_notify(|cfg| cfg.minimap = !cfg.minimap, effects);
+                    effects.push(
+                        RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::Minimap(
+                            self.session.config().minimap,
+                        ))
+                        .into(),
+                    );
+                }
+                crate::navigation::Navigation::Breadcrumbs => {
+                    self.mutate_config_and_notify(
+                        |cfg| cfg.breadcrumbs = !cfg.breadcrumbs,
+                        effects,
+                    );
+                    effects.push(
+                        RuntimeEffect::PersistConfigUpdate(crate::ConfigSettingPatch::Breadcrumbs(
+                            self.session.config().breadcrumbs,
+                        ))
+                        .into(),
+                    );
+                }
+            },
+            Action::Diff(action) => {
+                self.run_diff_action_at_cursor(action, measurer, effects);
+            }
+            Action::Edit(cmd) => self.run_edit_command(cmd, measurer, effects),
+            Action::RevertHunk => {
+                if !self.run_diff_action_at_cursor(
+                    crate::diff_view::DiffAction::Revert,
+                    measurer,
+                    effects,
+                ) {
+                    self.revert_git_hunk_at_cursor(measurer, effects);
+                }
+            }
             Action::ToggleInlineBlame => self.toggle_inline_blame(effects),
             Action::ToggleSidebar => self.toggle_sidebar(),
             Action::FocusSidebar => self.focus_sidebar(),
@@ -1467,6 +1534,8 @@ impl EditorCore {
             {
                 self.dock.file_tree_mut().rebuild_filtered_rows();
             }
+        } else if self.input.focus() == FocusTarget::WorkspaceSearch {
+            self.handle_workspace_search_ime(crate::input::ImeEvent::Commit(text.into()), effects);
         } else if self.extensions_has_focus() {
             self.paste_into_extensions_filter(text);
         } else if self.input.focus() == FocusTarget::Scm {
@@ -2330,7 +2399,7 @@ impl EditorCore {
         }
     }
 
-    fn go_to_line(&mut self, target_row: u32, measurer: &dyn TextMeasurer) {
+    pub(crate) fn go_to_line(&mut self, target_row: u32, measurer: &dyn TextMeasurer) {
         let Some(view_id) = self.workspace.active_view_id() else {
             return;
         };
@@ -2706,6 +2775,10 @@ impl EditorCore {
     }
 
     fn jump_to_git_hunk(&mut self, next: bool, measurer: &dyn TextMeasurer) {
+        if let Some(row) = self.diff_neighbour_row(next) {
+            self.go_to_line(row, measurer);
+            return;
+        }
         let Some(view_id) = self.workspace.active_view_id() else {
             return;
         };
@@ -2758,7 +2831,7 @@ impl EditorCore {
             return;
         };
 
-        let (changeset, before_buf) = {
+        let changeset = {
             let Some(doc) = self.workspace.document(doc_id) else {
                 return;
             };
@@ -2777,14 +2850,32 @@ impl EditorCore {
             else {
                 return;
             };
-            let before = (doc.lsp_status() == LspSyncStatus::Open).then(|| doc.buffer().clone());
-            (cs, before)
+            cs
         };
+        self.apply_revert_changeset(doc_id, &changeset, measurer, effects);
+    }
 
+    pub(crate) fn apply_revert_changeset(
+        &mut self,
+        doc_id: crate::DocumentId,
+        changeset: &koda_text::ChangeSet,
+        measurer: &dyn TextMeasurer,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let Some(doc) = self.workspace.document(doc_id) else {
+            return;
+        };
+        if self.workspace.active_document_id() != Some(doc_id) || doc.is_read_only() {
+            return;
+        }
+        let before_buf = (doc.lsp_status() == LspSyncStatus::Open).then(|| doc.buffer().clone());
         let applied = if let Some((doc, view)) = self.workspace.active_doc_and_view_mut() {
             doc.break_history_coalesce();
             let ok = doc
-                .apply_bulk_changeset(&changeset, &mut view.selections)
+                .apply_bulk_changeset(changeset, &mut view.selections)
                 .is_ok();
             if ok {
                 doc.break_history_coalesce();
@@ -2804,7 +2895,7 @@ impl EditorCore {
             }
             self.emit_update_syntax(doc_id, Vec::new(), true, effects);
             if let Some(before) = before_buf {
-                self.on_document_edited_lsp(doc_id, &before, &changeset, None, effects);
+                self.on_document_edited_lsp(doc_id, &before, changeset, None, effects);
             } else {
                 self.cancel_lsp_requests_for_doc(doc_id, effects);
             }
@@ -3207,6 +3298,8 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "view.command_palette" => Action::OpenCommandPalette,
         "view.explorer" => Action::ShowExplorer,
         "view.extensions" => Action::Extensions(ExtensionsCommand::Show),
+        "extensions.manage.toggle" => Action::Extensions(ExtensionsCommand::Toggle),
+        "extensions.manage.remove" => Action::Extensions(ExtensionsCommand::Remove),
         "extensions.install" => Action::Extensions(ExtensionsCommand::Install),
         "extensions.refresh" => Action::Extensions(ExtensionsCommand::Refresh),
         "git.show_panel" => Action::Scm(crate::scm_panel::ScmCommand::ShowPanel),
@@ -3288,6 +3381,20 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "editor.fold.level4" => Action::FoldLevel(4),
         "lsp.diagnostic.next" => Action::JumpToDiagnostic { next: true },
         "lsp.diagnostic.prev" => Action::JumpToDiagnostic { next: false },
+        "run.run" => Action::Execute(crate::execution::RunCommand::Run),
+        "run.test" => Action::Execute(crate::execution::RunCommand::Test),
+        "run.debug" => Action::Execute(crate::execution::RunCommand::Debug),
+        "run.breakpoint" => Action::Execute(crate::execution::RunCommand::Breakpoint),
+        "run.next" => Action::Execute(crate::execution::RunCommand::Next),
+        "run.step" => Action::Execute(crate::execution::RunCommand::Step),
+        "run.out" => Action::Execute(crate::execution::RunCommand::Out),
+        "run.stop" => Action::Execute(crate::execution::RunCommand::Stop),
+        "editor.symbols" => Action::Navigate(crate::navigation::Navigation::Symbols),
+        "editor.minimap" => Action::Navigate(crate::navigation::Navigation::Minimap),
+        "editor.breadcrumbs" => Action::Navigate(crate::navigation::Navigation::Breadcrumbs),
+        "git.stage_hunk" => Action::Diff(crate::diff_view::DiffAction::Stage),
+        "git.unstage_hunk" => Action::Diff(crate::diff_view::DiffAction::Unstage),
+        "git.open_hunk" => Action::Diff(crate::diff_view::DiffAction::Open),
         "git.next_hunk" => Action::NextHunk,
         "git.prev_hunk" => Action::PrevHunk,
         "git.revert_hunk" => Action::RevertHunk,
@@ -3322,6 +3429,9 @@ pub(crate) fn command_id_to_action(id: &str) -> Option<Action> {
         "panel.toggle_maximize" => Action::ToggleBottomMaximize,
         "panel.clear_output" => Action::ClearOutput,
         other => {
+            if let Some(cmd) = crate::edit_ops::EditCommand::from_id(other) {
+                return Some(Action::Edit(cmd));
+            }
             if let Some(theme_id) = other.strip_prefix("theme.")
                 && !theme_id.is_empty()
             {

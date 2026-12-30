@@ -21,6 +21,10 @@ pub enum ExtensionsCommand {
     Refresh,
     /// Pick a folder with a `plugin.toml` and copy it to the user extensions.
     Install,
+    /// Move the selected package into or out of the disabled folder.
+    Toggle,
+    /// Move a user package to the local recovery folder.
+    Remove,
 }
 
 /// Where an extension comes from.
@@ -30,6 +34,8 @@ pub enum ExtensionSource {
     Workspace,
     /// Installed by the user.
     User,
+    /// User installation outside of active discovery.
+    Disabled,
     /// Shipped with Koda.
     BuiltIn,
 }
@@ -41,6 +47,7 @@ impl ExtensionSource {
         match self {
             Self::Workspace => "From this folder",
             Self::User => "Installed",
+            Self::Disabled => "Disabled",
             Self::BuiltIn => "Built in",
         }
     }
@@ -71,9 +78,27 @@ pub struct ExtensionItem {
 
 impl ExtensionItem {
     fn matches(&self, needle: &str) -> bool {
-        [&self.name, &self.id, &self.provides]
-            .into_iter()
-            .any(|text| text.to_lowercase().contains(needle))
+        needle.split_whitespace().all(|term| match term {
+            "@installed" => matches!(
+                self.source,
+                ExtensionSource::User | ExtensionSource::Disabled
+            ),
+            "@builtin" => self.source == ExtensionSource::BuiltIn,
+            "@workspace" => self.source == ExtensionSource::Workspace,
+            "@enabled" => self.source != ExtensionSource::Disabled && self.error.is_empty(),
+            "@disabled" => self.source == ExtensionSource::Disabled,
+            "@error" => !self.error.is_empty() || !self.missing.is_empty(),
+            _ => [
+                &self.name,
+                &self.id,
+                &self.provides,
+                &self.version,
+                &self.missing,
+                &self.error,
+            ]
+            .iter()
+            .any(|v| v.to_lowercase().contains(term)),
+        })
     }
 }
 
@@ -268,6 +293,13 @@ mod tests {
             source,
             manifest: PathBuf::new(),
         }
+    }
+
+    #[test]
+    fn combines_state_and_text() {
+        let pack = item("Python", ExtensionSource::Disabled);
+        assert!(pack.matches("@installed @disabled pyth"));
+        assert!(!pack.matches("@enabled"));
     }
 
     #[test]

@@ -314,6 +314,10 @@ impl LspBridge {
                     .set_workspace_trust(WorkspaceRoot::new(canonical), trust);
             }
             LspJob::RegisterServers(servers) => {
+                self.lang_to_server.clear();
+                self.server_root_markers.clear();
+                self.server_langs.clear();
+                self.register_default_servers();
                 self.register_declarative_servers(servers);
             }
             LspJob::Open {

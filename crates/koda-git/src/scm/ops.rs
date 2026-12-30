@@ -280,7 +280,15 @@ impl HardenedGitCliBackend {
                 args.push(oid.as_str());
             }
         }
-        args.extend(["--no-ext-diff", "--no-textconv", "--no-color", "--"]);
+        args.extend([
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--unified=3",
+            "--",
+        ]);
         if matches!(target, ScmDiffTarget::Untracked) {
             args.push("/dev/null");
         }
@@ -292,6 +300,36 @@ impl HardenedGitCliBackend {
             text: String::from_utf8_lossy(&cap.stdout).into_owned(),
             truncated: cap.truncated,
         })
+    }
+
+    /// Apply one unified change to the index, leaving the working file untouched.
+    pub fn scm_apply_hunk(
+        &self,
+        repo: &RepoLocation,
+        trust: GitTrust,
+        patch: &str,
+        stage: bool,
+    ) -> Result<(), GitError> {
+        if patch.len() > DEFAULT_MAX_DIFF_OUTPUT_BYTES || patch.contains('\0') {
+            return Err(GitError::ProcessFailed {
+                code: None,
+                stderr: "Invalid Git patch".into(),
+            });
+        }
+        let mut args = vec!["apply", "--cached", "--whitespace=nowarn"];
+        if !stage {
+            args.push("--reverse");
+        }
+        args.push("-");
+        self.run_ok(
+            repo,
+            trust,
+            &args,
+            Some(patch.as_bytes()),
+            MAX_LIST_OUTPUT_BYTES,
+            &[0],
+        )?;
+        Ok(())
     }
 
     /// Página de histórico em ordem topológica. Repositório sem commits → vazio.

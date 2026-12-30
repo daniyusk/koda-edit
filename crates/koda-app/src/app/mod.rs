@@ -617,7 +617,9 @@ impl KodaApp {
         };
 
         let cursor_vis = !self.session.host().base_config.cursor_blink || self.blink.is_visible();
-        self.scene.set_cursor_visible(cursor_vis);
+        // Only one caret at a time: the panel's while it has the keyboard, the editor's otherwise.
+        let agents_typing = self.agents_have_keyboard();
+        self.scene.set_cursor_visible(cursor_vis && !agents_typing);
 
         let Some(ref mut backend) = self.backend else {
             return;
@@ -631,24 +633,25 @@ impl KodaApp {
                 } else {
                     self.session.build_render_frame_and_host_mut(viewport)
                 };
-            if self.agents.view.open && frame.overlays.is_empty() && frame.top_bar.is_some() {
+            // The panel over the code leaves no welcome screen to animate.
+            if self.agents.view.open && self.agents.view.covers {
                 self.welcome_motion.cancel();
+            } else if let Some((reveal, hover)) = self.welcome_motion.sample(frame, Instant::now())
+            {
+                self.scene.set_welcome_motion(reveal, hover);
+            }
+            if frame.top_bar.is_some() {
                 let (animate, interval) = self.welcome_motion.settings();
-                self.agents
-                    .view
-                    .sample_motion(Instant::now(), animate, interval);
-                let result = self.scene.render_agents(
-                    &mut self.agents.view,
-                    frame,
-                    &mut host.text_system,
-                    backend,
-                );
-                host.apply_ime_cursor_area(self.agents.view.cursor);
+                let view = &mut self.agents.view;
+                view.sample_motion(Instant::now(), animate, interval);
+                let result = self
+                    .scene
+                    .render_agents(view, frame, &mut host.text_system, backend);
+                if agents_typing {
+                    host.apply_ime_cursor_area(view.cursor);
+                }
                 result
             } else {
-                if let Some((reveal, hover)) = self.welcome_motion.sample(frame, Instant::now()) {
-                    self.scene.set_welcome_motion(reveal, hover);
-                }
                 self.scene
                     .render_to_backend(frame, &mut host.text_system, backend)
             }
@@ -1334,14 +1337,15 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                 .overlays
                 .iter()
                 .all(|o| matches!(o, koda_core::OverlayFrame::Menu(_)));
-        let blink_enabled =
-            self.session.host().base_config.cursor_blink && !welcome_idle && !self.agents.view.open;
+        let blink_enabled = self.session.host().base_config.cursor_blink
+            && !welcome_idle
+            && !self.agents_have_keyboard();
         let welcome_due = self.welcome_motion.next_deadline();
         let agent_due = self
             .agents
             .view
             .motion_deadline()
-            .filter(|_| frame.overlays.is_empty() && frame.top_bar.is_some());
+            .filter(|_| self.agents.view.open && frame.top_bar.is_some());
         {
             let host = self.session.host_mut();
             if blink_enabled && self.blink.advance(now) {
@@ -1356,7 +1360,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         }
 
         let dirty = self.session.host().dirty;
-        if dirty.needs_ime_update() {
+        if dirty.needs_ime_update() && !self.agents_have_keyboard() {
             let (host, editor) = self.session.host_and_editor_mut();
             host.sync_ime_cursor_area(editor);
         }

@@ -149,12 +149,36 @@ pub struct Document {
     indexing_state: Tier2IndexingState,
     syntax_mode: SyntaxMode,
     git_hunks: Option<GitHunkIndex>,
+    overview: Option<(u64, std::sync::Arc<crate::navigation::Overview>)>,
+    diff: Option<crate::diff_view::DiffView>,
     inline_blame: Option<(u32, GitBlameInfo)>,
     wal_uuid: [u8; 16],
     disk_fingerprint: Option<crate::FileFingerprint>,
     external_conflict: Option<ExternalConflict>,
     read_only: bool,
     display_title: Option<CompactString>,
+}
+
+impl Document {
+    pub(crate) fn overview(&self) -> Option<&std::sync::Arc<crate::navigation::Overview>> {
+        self.overview
+            .as_ref()
+            .filter(|(r, _)| *r == self.revision())
+            .map(|(_, m)| m)
+    }
+    pub(crate) fn set_overview(
+        &mut self,
+        map: Option<std::sync::Arc<crate::navigation::Overview>>,
+    ) {
+        self.overview = map.map(|m| (self.revision(), m));
+    }
+    /// Metadata of the current read-only comparison, if any.
+    pub fn diff(&self) -> Option<&crate::diff_view::DiffView> {
+        self.diff.as_ref()
+    }
+    pub(crate) fn set_diff(&mut self, value: Option<crate::diff_view::DiffView>) {
+        self.diff = value;
+    }
 }
 
 impl Document {
@@ -194,6 +218,8 @@ impl Document {
             indexing_state,
             syntax_mode: SyntaxMode::Plain,
             git_hunks: None,
+            overview: None,
+            diff: None,
             inline_blame: None,
             wal_uuid: next_wal_uuid(),
             disk_fingerprint: None,

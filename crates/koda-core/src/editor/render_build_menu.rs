@@ -250,6 +250,7 @@ impl EditorCore {
             rail,
             panel_buttons,
             rail_footer_buttons,
+            host_button: rail_layout.host_button,
             quick_open,
             quick_open_title,
             quick_open_title_len,

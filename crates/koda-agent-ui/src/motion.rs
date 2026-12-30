@@ -10,6 +10,12 @@ pub const SIDEBAR_MAX: f32 = 420.0;
 pub const SIDEBAR_DEFAULT: f32 = 248.0;
 /// Dragging the edge left of this point closes the sidebar.
 const SIDEBAR_COLLAPSE: f32 = 110.0;
+/// Response of everything that moves between the copilot and Agents, so it reads as one object.
+const TRAVEL: f32 = 0.42;
+/// One full cycle of the working icon, in seconds.
+const BREATH: f32 = 1.4;
+/// The icon changes slowly, so a dozen frames per second are enough.
+const BREATH_FRAME: Duration = Duration::from_millis(80);
 
 /// Critically damped spring. It has no fixed duration, so a new target never causes a jump.
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,7 +60,12 @@ pub(super) struct Motion {
     models: Spring,
     modes: Spring,
     dock: Spring,
+    gate: Spring,
+    /// 0 beside the code, 1 over the whole workspace.
+    full: Spring,
     fold: Option<Fold>,
+    /// Phase of the icon shown while the agent works, in seconds.
+    breath: f32,
 }
 
 #[derive(Debug)]
@@ -105,25 +116,29 @@ impl View {
         }
     }
 
-    fn targets_for_motion(&self) -> [f32; 4] {
+    fn targets_for_motion(&self) -> [f32; 6] {
         let on = |open: bool| if open { 1.0 } else { 0.0 };
         [
             self.sidebar_target(),
             on(self.manager),
             on(self.picker),
             on(!self.entries.is_empty()),
+            on(self.approval),
+            on(self.expanded),
         ]
     }
 
     /// Jump to the final state. Used for keyboard commands, session changes and still images.
     pub fn settle(&mut self) {
-        let [side, models, modes, dock] = self.targets_for_motion();
+        let [side, models, modes, dock, gate, full] = self.targets_for_motion();
         self.finish_fold();
         let m = &mut self.motion;
         m.side.snap(side);
         m.models.snap(models);
         m.modes.snap(modes);
         m.dock.snap(dock);
+        m.gate.snap(gate);
+        m.full.snap(full);
         m.primed = true;
         m.last = None;
         m.due = None;
@@ -161,6 +176,23 @@ impl View {
     pub fn modes_shown(&self) -> f32 {
         self.motion.modes.pos.clamp(0.0, 1.0)
     }
+    /// How far the question rose from behind the composer, from 0 to 1.
+    pub fn gate_shown(&self) -> f32 {
+        self.motion.gate.pos.clamp(0.0, 1.0)
+    }
+    /// How far the panel went from the copilot, 0, to the Agents tab, 1.
+    pub fn full_shown(&self) -> f32 {
+        self.motion.full.pos.clamp(0.0, 1.0)
+    }
+    /// The panel is on its way between the two tabs.
+    pub fn is_travelling(&self) -> bool {
+        self.motion.full.pos != self.motion.full.target
+    }
+    /// Brightness of the icon shown while the agent works, from 0 to 1.
+    pub fn pulse(&self) -> f32 {
+        let turn = self.motion.breath / BREATH * std::f32::consts::TAU;
+        0.5 + 0.5 * turn.cos()
+    }
     /// Composer position: 0 in the middle of an empty session, 1 at the bottom.
     pub fn composer_docked(&self) -> f32 {
         self.motion.dock.pos.clamp(0.0, 1.0)
@@ -175,7 +207,7 @@ impl View {
         let Some(b) = self.entries.iter_mut().find(|b| b.id == id) else {
             return;
         };
-        if !matches!(b.role, Role::Tool | Role::Progress) {
+        if !matches!(b.role, Role::Tool | Role::Progress | Role::Warning) {
             return;
         }
         let opening = from.map_or(b.folded, |(_, opening)| !opening);
@@ -209,11 +241,13 @@ impl View {
 
     /// Advance before presentation. Long stalls take one larger step.
     pub fn sample_motion(&mut self, now: Instant, enabled: bool, interval: Duration) {
+        let working = self.busy && !self.approval && enabled;
         if !enabled || !self.motion.primed {
             self.settle();
+            self.motion.due = working.then(|| now + BREATH_FRAME);
             return;
         }
-        let [side, models, modes, dock] = self.targets_for_motion();
+        let [side, models, modes, dock, gate, full] = self.targets_for_motion();
         let held = self.active_drag.is_some() && !self.sidebar_hidden;
         let m = &mut self.motion;
         let dt = m
@@ -225,18 +259,32 @@ impl View {
             m.side.snap(side);
         }
         let closing = |open: f32| if open > 0.0 { 0.22 } else { 0.14 };
-        let mut active = m.side.step(side, if held { 0.16 } else { 0.3 }, dt, 0.4);
+        let mut active = m.full.step(full, TRAVEL, dt, 0.001);
+        let response = match (held, active) {
+            (true, _) => 0.16,
+            (_, true) => TRAVEL,
+            _ => 0.3,
+        };
+        active |= m.side.step(side, response, dt, 0.4);
         active |= m.models.step(models, closing(models), dt, 0.004);
         active |= m.modes.step(modes, closing(modes), dt, 0.004);
         active |= m.dock.step(dock, 0.42, dt, 0.001);
+        active |= m.gate.step(gate, 0.36, dt, 0.004);
         let mut folded = false;
         if let Some(fold) = &mut m.fold {
             let target = if fold.opening { 1.0 } else { 0.0 };
             folded = !fold.spring.step(target, closing(target), dt, 0.01);
             active |= !folded;
         }
-        m.last = active.then_some(now);
-        m.due = active.then(|| now + interval);
+        if working {
+            m.breath = (m.breath + dt.min(0.2)) % BREATH;
+        }
+        m.last = (active || working).then_some(now);
+        m.due = match (active, working) {
+            (true, _) => Some(now + interval),
+            (false, true) => Some(now + BREATH_FRAME),
+            (false, false) => None,
+        };
         if folded {
             self.finish_fold();
         }
@@ -297,6 +345,31 @@ mod tests {
         assert!((v.sidebar_shown() - halfway).abs() < 40.0);
         run(&mut v, t, 200);
         assert_eq!(v.sidebar_shown(), start);
+        assert!(v.motion_deadline().is_none());
+    }
+
+    #[test]
+    fn the_way_to_agents_can_be_turned_back_and_then_rests() {
+        let mut v = View {
+            open: true,
+            ..View::default()
+        };
+        v.settle();
+        assert_eq!(v.full_shown(), 0.0);
+        v.expanded = true;
+        let t = run(&mut v, Instant::now(), 12);
+        let halfway = v.full_shown();
+        assert!(halfway > 0.1 && halfway < 0.9 && v.is_travelling());
+        v.expanded = false;
+        let t = run(&mut v, t, 1);
+        assert!((v.full_shown() - halfway).abs() < 0.1);
+        let t = run(&mut v, t, 200);
+        assert_eq!(v.full_shown(), 0.0);
+        assert!(!v.is_travelling() && v.motion_deadline().is_none());
+        // Reduced motion goes straight to the other tab.
+        v.expanded = true;
+        v.sample_motion(t, false, FRAME);
+        assert_eq!(v.full_shown(), 1.0);
         assert!(v.motion_deadline().is_none());
     }
 

@@ -180,7 +180,8 @@ pub fn compute_status_bar_layout(
     natural_w: [f32; STATUS_SEGMENT_COUNT],
     min_file_w: f32,
 ) -> StatusBarLayout {
-    let pad = metrics.status_bar_pad_x;
+    // Em janelas mínimas a margem encolhe antes de esconder Trust e cursor.
+    let pad = metrics.status_bar_pad_x.min(rect.width * 0.4);
     let avail = (rect.width - pad * 2.0).max(0.0);
     let mut w = natural_w.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
 
@@ -329,7 +330,7 @@ mod layout_tests {
         // Sem extras: largura suficiente apenas com arquivo truncado.
         let mut nat = NATURAL;
         nat[StatusSegment::Extras as usize] = 0.0;
-        let l = compute_status_bar_layout(&m, Rect::new(0.0, 0.0, 440.0, 24.0), nat, 40.0);
+        let l = compute_status_bar_layout(&m, Rect::new(0.0, 0.0, 452.0, 24.0), nat, 40.0);
         let file = l
             .slot(StatusSegment::File)
             .expect("file truncated, not hidden");

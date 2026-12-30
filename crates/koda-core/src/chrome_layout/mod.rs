@@ -12,6 +12,7 @@ mod desktop;
 pub mod menu;
 pub mod metrics;
 pub mod overlays;
+mod right_dock;
 mod scm_panel;
 pub mod search_panel;
 pub mod settings;
@@ -38,6 +39,7 @@ pub use overlays::{
     compute_dirty_confirm_overlay_geometry, compute_find_overlay_geometry,
     compute_path_picker_overlay_geometry, compute_picker_overlay_geometry, compute_rename_bounds,
 };
+pub use right_dock::{RIGHT_DOCK_MIN_CODE_PX, RIGHT_DOCK_MIN_PX, split_right_dock};
 pub use scm_panel::{
     ScmPanelGeometry, ScmRowGeometry, compute_scm_panel_chrome, compute_scm_row_geometry,
     scm_graph_lane_width,

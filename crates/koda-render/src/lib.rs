@@ -15,11 +15,13 @@
 mod agent_scene;
 pub mod backend;
 pub mod chrome_scene;
+mod diff_scene;
 pub mod explorer_scene;
 mod extensions_scene;
 pub mod icons;
 mod label;
 pub mod menu_scene;
+mod navigation_scene;
 mod overlay_scene;
 pub mod primitives;
 pub mod scene;

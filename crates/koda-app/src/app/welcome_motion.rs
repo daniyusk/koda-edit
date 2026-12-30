@@ -73,6 +73,11 @@ impl WelcomeMotion {
         }
     }
 
+    #[cfg(feature = "agents")]
+    pub(super) fn settings(&self) -> (bool, Duration) {
+        (self.enabled, self.interval)
+    }
+
     pub(super) fn set_frame_interval(&mut self, interval: Duration) {
         self.interval = interval.clamp(Duration::from_millis(4), Duration::from_millis(33));
     }

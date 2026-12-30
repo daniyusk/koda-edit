@@ -50,6 +50,8 @@ pub struct SceneBuilder {
     pub(crate) cursor_visible: bool,
     pub(crate) scale_factor: f32,
     pub(crate) welcome_motion: Option<(f32, [f32; 8])>,
+    #[cfg(feature = "agents")]
+    pub(crate) agent_heights_scratch: Vec<f32>,
 }
 
 impl Default for SceneBuilder {
@@ -72,6 +74,8 @@ impl SceneBuilder {
             cursor_visible: true,
             scale_factor: 1.0,
             welcome_motion: None,
+            #[cfg(feature = "agents")]
+            agent_heights_scratch: Vec::with_capacity(64),
         }
     }
 
@@ -205,6 +209,8 @@ impl SceneBuilder {
         // 4b. Barra superior (menus e ações frequentes).
         if let Some(ref bar) = frame.top_bar {
             self.emit_top_bar(bar, &frame.chrome, text, subpixel_lcd);
+            #[cfg(feature = "agents")]
+            self.emit_agent_launcher(bar, text, subpixel_lcd);
         }
 
         // 5. Overlays flutuantes (Find/Replace, Picker, Completion, Hover, SignatureHelp, Rename, FileOpPrompt).

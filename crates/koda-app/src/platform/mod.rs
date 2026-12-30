@@ -6,17 +6,12 @@ pub(crate) mod display_gpu;
 
 /// Lê a preferência nativa no início e ao recuperar foco, nunca durante a renderização.
 pub(crate) fn animations_enabled() -> bool {
-    if std::env::var_os("KODA_REDUCED_MOTION").is_some_and(|v| v == "1") {
-        return false;
-    }
+    let reduced = std::env::var_os("KODA_REDUCED_MOTION").is_some_and(|v| v == "1");
     #[cfg(windows)]
-    {
-        client_area_animations_enabled()
-    }
+    let system_allows = client_area_animations_enabled();
     #[cfg(not(windows))]
-    {
-        true
-    }
+    let system_allows = true;
+    !reduced && system_allows
 }
 
 #[cfg(windows)]

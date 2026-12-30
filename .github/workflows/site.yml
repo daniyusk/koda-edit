@@ -1,0 +1,49 @@
+name: Site
+
+on:
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'tests/site/**'
+      - '.github/workflows/site.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - 'tests/site/**'
+      - '.github/workflows/site.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  browsers:
+    name: Firefox, Chromium and WebKit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: tests/site
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - run: npx playwright install --with-deps firefox webkit chromium --only-shell
+      - run: npm test
+
+  safari:
+    name: Safari on macOS
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Check the site in Safari
+        run: |
+          sudo safaridriver --enable
+          python3 -m venv "$RUNNER_TEMP/safari"
+          source "$RUNNER_TEMP/safari/bin/activate"
+          python -m pip install selenium==4.38.0
+          python tests/site/safari.py

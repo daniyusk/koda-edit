@@ -32,9 +32,14 @@ pub(super) fn agent(config: ConfigBuilder<AgentScope>, https: bool) -> Result<Ag
     if !https {
         return Ok(config.build().new_agent());
     }
+    #[expect(
+        deprecated,
+        reason = "the replacement is aws-lc-rs, which ADR-014 rules out; ring only lacks post-quantum key exchange"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::from(system_roots().ok_or(Failure::Transport)?))
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .unversioned_rustls_crypto_provider(Arc::new(provider))
         .build();
     Ok(config.tls_config(tls).build().new_agent())
 }

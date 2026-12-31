@@ -57,6 +57,7 @@ fn start(
     if !path.starts_with(&root) || !path.is_file() {
         return Err(io::Error::other("File outside workspace"));
     }
+    let (root, path) = (plain(root), plain(path));
     let (program, args) = command(&root, &path, request)?;
     send(RunEvent {
         text: format!("{:?} · {}", request.command, path.display()).into(),
@@ -65,6 +66,14 @@ fn start(
         finished: false,
     });
     supervise(&root, &path, program, &args, rx, send)
+}
+
+/// Resolved path as the tools expect it. `node --test` does not find files under `\\?\`.
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().map(koda_core::workspace::display_path) {
+        Some(shown) => PathBuf::from(shown.into_owned()),
+        None => path,
+    }
 }
 
 fn command(root: &Path, path: &Path, request: &Launch) -> io::Result<(&'static str, Vec<String>)> {
@@ -223,6 +232,40 @@ mod tests {
         assert_eq!(ev.at, Some((file.to_owned(), 7)));
         assert!(!ev.paused);
         assert!(line_event(file, "unknown".into()).at.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tools_receive_paths_without_the_verbatim_prefix() {
+        let shown = |s: &str| plain(PathBuf::from(s));
+        assert_eq!(shown(r"\\?\C:\demo\a.js"), Path::new(r"C:\demo\a.js"));
+        assert_eq!(shown(r"\\?\UNC\srv\a.js"), Path::new(r"\\srv\a.js"));
+        assert_eq!(shown(r"C:\demo\a.js"), Path::new(r"C:\demo\a.js"));
+    }
+
+    #[test]
+    #[ignore = "requires Node.js on PATH"]
+    fn live_node_finds_the_test_file() {
+        let root = std::env::temp_dir().join(format!("koda-node-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("sum.test.js");
+        std::fs::write(&file, "require('node:test')('sum', () => {})\n").unwrap();
+        let dir = plain(root.canonicalize().unwrap());
+        let file = plain(file.canonicalize().unwrap());
+        let launch = Launch {
+            path: file.clone(),
+            command: RunCommand::Test,
+            breaks: Vec::new(),
+        };
+        let (program, args) = command(&dir, &file, &launch).unwrap();
+        let (_tx, rx) = bounded(4);
+        let hits = std::cell::RefCell::new(Vec::new());
+        let result = supervise(&dir, &file, program, &args, rx, &|event| {
+            hits.borrow_mut().push(event);
+        });
+        let events = hits.into_inner();
+        assert!(result.unwrap().ends_with('0'), "{events:?}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -16,6 +16,51 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// Horizontal placement of everything, resolved before anything is painted.
+pub(super) struct Columns {
+    /// The sessions take their own room instead of covering the panel.
+    pub(super) beside: bool,
+    /// Visible width of the sessions.
+    pub(super) shown: f32,
+    /// The arrangement of the copilot is on screen, not the one of the Agents tab.
+    copilot: bool,
+    /// Column of the conversation and the composer at each end of the way.
+    full: (f32, f32),
+    side: (f32, f32),
+}
+
+impl Columns {
+    /// `whole` and `side` are the widths of the Agents tab and of the copilot, `w` the current one.
+    pub(super) fn new(v: &View, whole: f32, side: Option<f32>, w: f32) -> Self {
+        let t = side.map_or(1., |_| v.full_shown());
+        let shown = v.sidebar_shown().min(w * 0.9);
+        // On the way back the sessions leave with the edge, not as a drawer over the panel.
+        let beside = !v.compact || (side.is_some() && t > 0.);
+        let sessions = match (beside, t > 0. && t < 1.) {
+            (true, true) if whole < 680. || v.sidebar_hidden => 0.,
+            (true, true) => v.effective_sidebar_width(),
+            (true, false) => shown.round(),
+            (false, _) => 0.,
+        };
+        Self {
+            beside,
+            shown,
+            copilot: t < SWAP,
+            full: column(sessions, whole.max(w) - sessions),
+            side: column(0., side.unwrap_or(w)),
+        }
+    }
+
+    /// Width of the lines of the conversation. It only changes where the text is invisible.
+    pub(super) fn feed_width(&self) -> f32 {
+        (if self.copilot {
+            self.side.1
+        } else {
+            self.full.1
+        }) - 12.
+    }
+}
+
 /// Column of the conversation and the composer inside `w`, after `x`.
 fn column(x: f32, w: f32) -> (f32, f32) {
     let col = (w - if w < 520. { 24. } else { 64. }).clamp(1., 760.);
@@ -23,57 +68,37 @@ fn column(x: f32, w: f32) -> (f32, f32) {
 }
 
 impl Paint<'_> {
-    pub(super) fn draw(&mut self, v: &mut View) {
+    pub(super) fn draw(&mut self, v: &View) {
         self.fill(self.rect(0., 0., self.w, self.h), self.bg, 0.);
         // 0 for the copilot beside the code, 1 for the Agents tab.
         let t = self.side.map_or(1., |_| v.full_shown());
         let travelling = t > 0. && t < 1.;
-        let target = match self.side {
-            Some(side) if !v.expanded => side,
-            _ => self.whole,
-        };
-        let compact = target < 680.;
-        v.drawer_width = (target - 44.).clamp(216., 288.);
-        if v.compact != compact {
-            v.compact = compact;
-            v.sidebar_overlay = false;
-            if !v.is_travelling() {
-                v.skip_motion();
-            }
-        }
-        v.settle_if_needed();
-        v.popup_rect = Rect::default();
-        v.sidebar_rect = Rect::default();
         if self.w < 280. || self.h < 260. {
-            self.too_small(v);
+            self.too_small();
             return;
         }
 
-        let shown = v.sidebar_shown().min(self.w * 0.9);
-        // On the way back the sessions leave with the edge, not as a drawer over the panel.
-        let beside = !compact || (self.side.is_some() && t > 0.);
+        let columns = Columns::new(v, self.whole, self.side, self.w);
+        let Columns {
+            beside,
+            shown,
+            copilot,
+            full,
+            side,
+        } = columns;
         let main_x = if beside { shown.round() } else { 0. };
         let main_w = self.w - main_x;
         let empty = v.entries.is_empty();
-        let sessions = match (beside, travelling) {
-            (true, true) if self.whole < 680. || v.sidebar_hidden => 0.,
-            (true, true) => v.effective_sidebar_width(),
-            _ => main_x,
-        };
-        let full = column(sessions, self.whole.max(self.w) - sessions);
-        let side = column(0., self.side.unwrap_or(self.w));
         // The composer is the object that travels. Everything else follows it.
         let (col_x, col_w) = (
             mix(side.0, full.0, t).round(),
             mix(side.1, full.1, t).round(),
         );
-        let copilot = t < SWAP;
         let fade = if copilot {
             1. - t / SWAP
         } else {
             (t - SWAP) / (1. - SWAP)
         };
-        let text_w = if copilot { side.1 } else { full.1 };
 
         // The composer decides where everything else goes.
         let note = self.footnote(v);
@@ -95,14 +120,14 @@ impl Paint<'_> {
         }
 
         if beside && shown > 0. {
-            v.sidebar_rect = self.rect(0., 0., shown, self.h);
+            self.out.sidebar_rect = self.rect(0., 0., shown, self.h);
             let w = v.effective_sidebar_width().max(shown);
             self.sidebar(v, shown, w);
         }
         let gate = self.measure_gate(v, col_w);
         self.fade = fade;
         if empty && copilot {
-            self.welcome(v, [col_x, text_w], comp_y);
+            self.welcome(v, [col_x, side.1], comp_y);
         } else if empty {
             let ideas = if travelling {
                 ((t - IDEAS) / (1. - IDEAS)).max(0.)
@@ -112,7 +137,7 @@ impl Paint<'_> {
             self.start(v, &start, comp, ideas);
         } else {
             let end = comp_y - gate.visible * v.gate_shown() - 10.;
-            self.feed(v, col_x + 6., text_w - 12., HEADER_H, end);
+            self.feed(v, col_x + 6., columns.feed_width(), HEADER_H, end);
             // Cards cut by the edges of the conversation end below these surfaces.
             self.fade = 1.;
             self.fill(self.rect(main_x, 0., main_w, HEADER_H), self.bg, 0.);
@@ -131,10 +156,13 @@ impl Paint<'_> {
         if drawer {
             self.drawer(v, shown);
         }
+        self.recycle_draft(draft);
+        self.recycle_start(start);
+        self.recycle_gate(gate);
     }
 
-    fn too_small(&mut self, v: &mut View) {
-        v.sidebar_overlay = false;
+    fn too_small(&mut self) {
+        self.out.clear_sidebar_overlay = true;
         let title = tr("Editor");
         let w = self.text_w(title, REGULAR) + 24.;
         self.text_button(self.rect(8., 8., w, 30.), Action::Back, title, self.bg);
@@ -144,18 +172,18 @@ impl Paint<'_> {
     }
 
     /// Fades in place, because sliding from the left would cross the code.
-    fn drawer(&mut self, v: &mut View, shown: f32) {
+    fn drawer(&mut self, v: &View, shown: f32) {
         let w = v.drawer_width;
         let open = (shown / w).min(1.);
         let shadow = with_alpha(Rgba8::rgb(0, 0, 0), (open * 120.) as u8);
         self.fill(self.rect(0., 0., self.w, self.h), shadow, 0.);
-        v.sidebar_rect = self.rect(0., 0., w, self.h);
+        self.out.sidebar_rect = self.rect(0., 0., w, self.h);
         self.fade = open;
         self.sidebar(v, w, w);
         self.fade = 1.;
     }
 
-    fn handles(&mut self, v: &mut View, shown: f32, comp: [f32; 4]) {
+    fn handles(&mut self, v: &View, shown: f32, comp: [f32; 4]) {
         let menu = v.manager || v.picker;
         let edge = |p: &Self, axis, rest| {
             if v.active_drag.is_some_and(|d| d.axis == axis) {
@@ -180,16 +208,16 @@ impl Paint<'_> {
         }
         if !v.covers {
             let r = self.rect(-4., 0., 9., self.h);
-            v.resize_zones.push((r, ResizeAxis::Dock));
+            self.out.resize_zones.push((r, ResizeAxis::Dock));
         }
         if docked_sidebar && (!v.sidebar_hidden || v.active_drag.is_some()) {
             let r = self.rect(shown - 5., 0., 10., self.h);
-            v.resize_zones.push((r, ResizeAxis::Sidebar));
+            self.out.resize_zones.push((r, ResizeAxis::Sidebar));
         }
         if self.h >= 450. && !v.approval {
             let [x, y, w, _] = comp;
             let r = self.rect(x + 18., y - 4., w - 36., 8.);
-            v.resize_zones.push((r, ResizeAxis::Composer));
+            self.out.resize_zones.push((r, ResizeAxis::Composer));
         }
     }
 

@@ -134,6 +134,7 @@ impl KodaApp {
             return true;
         }
         match event {
+            WindowEvent::CloseRequested => self.agents.handle_close_requested(),
             WindowEvent::Focused(false) => {
                 let v = &mut self.agents.view;
                 v.active_drag = None;

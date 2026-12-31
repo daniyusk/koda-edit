@@ -14,10 +14,11 @@ pub(super) struct Draft {
 }
 
 impl Paint<'_> {
-    /// Wrap the draft and return the height it asks for.
+    /// Wrap the draft in a reused buffer and return the height it asks for.
     pub(super) fn measure_draft(&mut self, v: &View, w: f32, max: f32) -> (Draft, f32) {
         let limit = (w - PAD * 2.) * self.s / BODY;
-        let mut rows = Vec::with_capacity(4);
+        let mut rows = std::mem::take(&mut self.scene.agent_draft_rows);
+        rows.clear();
         let mut start = 0;
         for line in v.draft.split('\n') {
             self.wrap_draft_line(line, start, limit, &mut rows);
@@ -30,6 +31,11 @@ impl Paint<'_> {
             .max(COMPOSER_MIN)
             .max(content + CHROME);
         (Draft { rows, chips }, wanted.min(max))
+    }
+
+    /// Give the rows back for the next frame.
+    pub(super) fn recycle_draft(&mut self, draft: Draft) {
+        self.scene.agent_draft_rows = draft.rows;
     }
 
     fn wrap_draft_line(
@@ -80,7 +86,7 @@ impl Paint<'_> {
         row.len()
     }
 
-    pub(super) fn draft_text(&mut self, v: &mut View, rows: &[Range<usize>], area: [f32; 4]) {
+    pub(super) fn draft_text(&mut self, v: &View, rows: &[Range<usize>], area: [f32; 4]) {
         let [x, y, w, h] = area;
         let bar = self.bar;
         let visible = ((h + 4.) / LINE).floor().max(1.) as usize;
@@ -93,7 +99,9 @@ impl Paint<'_> {
         let clip = self.rect(x, y, w, LINE * visible as f32);
         let line_px = LINE * self.s;
 
-        if let Some(step) = v.pointer.take() {
+        // The host moves the caret after the frame. Here it is only drawn where it will be.
+        let (mut at_caret, mut anchor) = (v.caret, v.anchor);
+        if let Some(step) = v.pointer {
             let first = first_for(v.caret) as f32;
             let (px, line, extend) = match step {
                 CaretMove::At { x, y, extend } => {
@@ -124,7 +132,9 @@ impl Paint<'_> {
                     row.start + at
                 }
             };
-            v.place(offset, extend);
+            self.out.resolved_caret = Some((offset, extend));
+            anchor = extend.then(|| anchor.unwrap_or(v.caret));
+            at_caret = offset.min(v.draft.len());
         }
 
         let active = v.focused && !v.busy && !v.manager;
@@ -136,16 +146,18 @@ impl Paint<'_> {
             });
             // One line only: the controls start right below it in a narrow panel.
             self.label(self.rect(x, y, w, LINE), text, self.tones.faint, false);
-            v.cursor = self.rect(x - 3., y + 2., 1.5, 18.);
+            self.out.cursor = self.rect(x - 3., y + 2., 1.5, 18.);
             if active {
-                self.fill(v.cursor, bar.accent, 0.);
+                self.fill(self.out.cursor, bar.accent, 0.);
             }
             return;
         }
 
-        let selection = v.selection();
-        let caret_row = row_of(v.caret);
-        let first = first_for(v.caret);
+        let selection = anchor
+            .filter(|&a| a != at_caret)
+            .map(|a| a.min(at_caret)..a.max(at_caret));
+        let caret_row = row_of(at_caret);
+        let first = first_for(at_caret);
         for (slot, row) in rows.iter().enumerate().skip(first).take(visible) {
             let area = self.rect(x, y + (slot - first) as f32 * LINE, w, LINE);
             if let Some(sel) = &selection {
@@ -164,19 +176,19 @@ impl Paint<'_> {
                 self.run(&v.draft[row.clone()], area.x, area, bar.fg);
                 continue;
             }
-            let caret = v.caret.clamp(row.start, row.end);
+            let caret = at_caret.clamp(row.start, row.end);
             let mut pen = area.x;
             pen += self.run(&v.draft[row.start..caret], pen, area, bar.fg);
             pen += self.run(&v.preedit, pen, area, bar.accent);
             self.run(&v.draft[caret..row.end], pen, area, bar.fg);
-            v.cursor = Rect::new(
+            self.out.cursor = Rect::new(
                 pen.min(area.right()).round(),
                 area.y + 2. * self.s,
                 (1.5 * self.s).round().max(1.),
                 18. * self.s,
             );
             if active {
-                self.fill(v.cursor, bar.accent, 0.);
+                self.fill(self.out.cursor, bar.accent, 0.);
             }
         }
         if rows.len() > visible {

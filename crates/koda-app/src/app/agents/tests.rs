@@ -294,3 +294,45 @@ fn both_tabs_share_the_conversation_and_the_open_file_is_only_offered() {
     assert_eq!(p.view.entries.len(), 1);
     assert_eq!(p.view.draft, "half a thought");
 }
+
+#[test]
+fn catalog_load_aborts_immediately_when_cancelled() {
+    let cancel = Arc::new(AtomicBool::new(true));
+    let start = Instant::now();
+    let err = catalog::load(PathBuf::new(), false, catalog::Update::Load, cancel)
+        .err()
+        .expect("cancelled catalog load must return Err");
+    assert!(err.contains("Cancelled"), "unexpected error: {err}");
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "cancelled catalog::load took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn panel_shutdown_cancels_loading_and_clears_core_immediately() {
+    let wake = CoalescedWaker::new(Arc::new(Wake));
+    let mut panel = Panel::new(wake);
+    panel.core = Some(Agent::spawn(|| {}));
+    panel.view.busy = true;
+    panel.view.busy_storage = true;
+    let storage_flag = Arc::clone(&panel.storage_cancel);
+    let cancel_flag = Arc::clone(&panel.cancel);
+    panel.shutdown();
+    assert!(storage_flag.load(Ordering::Acquire));
+    assert!(cancel_flag.load(Ordering::Acquire));
+    assert!(panel.core.is_none());
+    assert!(!panel.view.busy);
+    assert!(!panel.view.busy_storage);
+}
+
+#[test]
+fn close_requested_preserves_open_agents_panel_until_exit_confirmed() {
+    let mut p = panel();
+    p.view.open = true;
+    p.view.busy = true;
+    assert!(!p.handle_close_requested());
+    assert!(p.view.open);
+    assert!(p.view.busy);
+}

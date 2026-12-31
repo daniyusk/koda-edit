@@ -14,9 +14,10 @@ workspace = true
 [features]
 default = []
 wgpu-vulkan = ["wgpu/vulkan"]
+agents = ["dep:koda-agent-ui"]
 
 [dependencies]
-koda-agent-ui = { path = "../koda-agent-ui" }
+koda-agent-ui = { path = "../koda-agent-ui", optional = true }
 koda-core = { path = "../koda-core" }
 koda-text = { path = "../koda-text" }
 raw-window-handle = "0.6"
@@ -37,3 +38,7 @@ wgpu = { version = "30", default-features = false, features = ["metal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[[test]]
+name = "agent_panel"
+required-features = ["agents"]

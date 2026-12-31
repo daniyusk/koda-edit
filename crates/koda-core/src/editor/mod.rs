@@ -353,6 +353,14 @@ impl EditorCore {
         ))
     }
 
+    /// Reserva o último lugar da Activity Bar para o botão de um painel do host.
+    ///
+    /// Sem isso a barra não deixa espaço vazio. O lugar volta em
+    /// [`crate::TopBarFrame::host_button`].
+    pub fn reserve_host_button(&mut self) {
+        self.dock.reserve_host_button();
+    }
+
     /// Reserva `width` pixels físicos à direita do código para um painel do host.
     ///
     /// Devolve `true` quando a medida mudou e o próximo frame precisa refazer o layout. A

@@ -254,3 +254,26 @@ fn endpoints_never_mix_local_models_and_cloud_credentials() {
         assert!(error.starts_with("Use a loopback endpoint"), "{error}");
     }
 }
+
+#[test]
+fn agent_shutdown_interrupts_active_turn_within_250ms() {
+    let (listener, url) = socket();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        read_body(&mut socket);
+        tx.send(()).unwrap();
+        assert!(hung_up(&mut socket));
+    });
+    let agent = Agent::spawn(|| {});
+    agent.start(request(url, Mode::Ask)).unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let start = Instant::now();
+    agent.shutdown();
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "shutdown took {:?}",
+        start.elapsed()
+    );
+    handle.join().unwrap();
+}

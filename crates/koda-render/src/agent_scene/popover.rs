@@ -90,7 +90,7 @@ impl Paint<'_> {
         menus
     }
 
-    pub(super) fn paint_menus(&mut self, v: &mut View, menus: Menus, comp: [f32; 4]) {
+    pub(super) fn paint_menus(&mut self, v: &View, menus: Menus, comp: [f32; 4]) {
         // Only the overlays of the editor may still cover what comes next.
         self.scene.overlay_occluders.truncate(self.floating);
         self.occlude = self.floating > 0;
@@ -103,7 +103,7 @@ impl Paint<'_> {
         }
         if let Some(area) = menus.models {
             self.enter(v.models_shown(), area, comp);
-            v.popup_rect = self.rect(area[0], area[1], area[2], area[3]);
+            self.out.popup_rect = self.rect(area[0], area[1], area[2], area[3]);
             self.models_menu(v, area);
         }
         self.fade = 1.;
@@ -209,7 +209,7 @@ impl Paint<'_> {
         }
     }
 
-    pub(super) fn models_menu(&mut self, v: &mut View, area: [f32; 4]) {
+    pub(super) fn models_menu(&mut self, v: &View, area: [f32; 4]) {
         let bar = self.bar;
         let raised = self.tones.raised;
         self.sheet(area);
@@ -217,16 +217,25 @@ impl Paint<'_> {
         let (top, bottom) = (y + 6., y + h - FOOT);
         let total = items(v).count();
         let mut room = bottom - top;
-        // Last start that still fills the list.
-        let mut heights = items(v).map(height).collect::<Vec<_>>();
-        while heights.last().is_some_and(|last| *last <= room) {
-            room -= heights.pop().unwrap_or(0.);
+        // Last start that still fills the list, reusing `SceneBuilder` scratch buffer.
+        self.scene.agent_heights_scratch.clear();
+        self.scene
+            .agent_heights_scratch
+            .extend(items(v).map(height));
+        while self
+            .scene
+            .agent_heights_scratch
+            .last()
+            .is_some_and(|last| *last <= room)
+        {
+            room -= self.scene.agent_heights_scratch.pop().unwrap_or(0.);
         }
-        let last_start = heights.len();
-        v.model_scroll = v.model_scroll.min(last_start);
+        let last_start = self.scene.agent_heights_scratch.len();
+        let model_scroll = v.model_scroll.min(last_start);
+        self.out.clamped_model_scroll = Some(model_scroll);
 
         let mut ry = top;
-        for item in items(v).skip(v.model_scroll) {
+        for item in items(v).skip(model_scroll) {
             let ih = height(item);
             if ry + ih > bottom + 0.5 {
                 break;
@@ -264,7 +273,7 @@ impl Paint<'_> {
         if last_start > 0 {
             let track = bottom - top;
             let thumb = (track * (total - last_start) as f32 / total as f32).max(24.);
-            let at = v.model_scroll as f32 / last_start as f32;
+            let at = model_scroll as f32 / last_start as f32;
             self.fill(
                 self.rect(x + w - 5., top + (track - thumb) * at, 3., thumb),
                 self.tint_on(bar.fg, 60, raised),

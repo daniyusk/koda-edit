@@ -2,14 +2,13 @@
 //! A descoberta de caches externos nunca escrita mantém os pesos nas origens.
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use sha2::{Digest, Sha256};
-
 use crate::http::{Connection, HttpUrl, Limits, Reply};
+
+mod download;
 
 const DOWNLOAD: Limits = Limits {
     connect: Duration::from_secs(10),
@@ -78,9 +77,12 @@ fn allowed_host(url: &HttpUrl) -> bool {
 }
 
 /// Cada salto passa pela mesma lista de hosts antes de abrir a conexão.
-fn fetch(start: &str) -> Result<Reply, String> {
+fn fetch(start: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<Reply, String> {
     let mut url = HttpUrl::parse(start).ok_or("Invalid GGUF URL")?;
     for _ in 0..=MAX_REDIRECTS {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
         if !allowed_host(&url) {
             break;
         }
@@ -397,101 +399,6 @@ impl Storage {
         }
         Ok(freed)
     }
-
-    /// Fluxo HTTPS sem credenciais, com deduplicação por SHA-256. O cliente bloqueante
-    /// exige uma thread dedicada, nunca a da interface.
-    pub fn download(
-        &self,
-        spec: &Download,
-        cancel: &AtomicBool,
-        progress: impl FnMut(u64),
-    ) -> Result<CachedModel, String> {
-        spec.validate()?;
-        let _guard = self.lock()?;
-        let inv = self.scan()?;
-        for m in inv.managed.iter().chain(&inv.shared) {
-            if m.bytes == spec.bytes && verify(&m.path, spec, cancel)? {
-                if inv.managed.contains(m) {
-                    File::options()
-                        .write(true)
-                        .open(m.path.with_extension("json"))
-                        .map_err(err)?
-                        .set_modified(SystemTime::now())
-                        .map_err(err)?;
-                }
-                return Ok(m.clone());
-            }
-        }
-        if inv.partial {
-            return Err("Incomplete cache scan. Cannot rule out an existing weight.".into());
-        }
-        if spec.bytes > self.max_disk_bytes.saturating_sub(inv.managed_bytes) {
-            return Err(
-                "Insufficient model budget. Review local models or increase max_disk_bytes.".into(),
-            );
-        }
-        cancelled(cancel)?;
-        let reply = fetch(&spec.url)?;
-        if reply.status() != 200 || reply.length().is_some_and(|n| n != spec.bytes) {
-            return Err("GGUF response status or size mismatch".into());
-        }
-        self.install(spec, reply.into_reader(), cancel, progress)
-    }
-
-    fn install(
-        &self,
-        spec: &Download,
-        stream: impl Read,
-        cancel: &AtomicBool,
-        mut progress: impl FnMut(u64),
-    ) -> Result<CachedModel, String> {
-        let path = self.root.join(format!("{}.gguf", spec.sha256));
-        let receipt = path.with_extension("json");
-        let part = path.with_extension("part");
-        if fs::symlink_metadata(&path).is_ok() {
-            return Err("Conflict in private model cache".into());
-        }
-        let mut output = File::create_new(&part).map_err(err)?;
-        let result = (|| {
-            copy_checked(stream, &mut output, spec, cancel, &mut progress)?;
-            output.sync_all().map_err(err)?;
-            drop(output);
-            cancelled(cancel)?;
-            if !regular(&receipt) {
-                let mut f = File::create_new(&receipt).map_err(err)?;
-                let data = serde_json::json!({"owner":"koda-gguf-v1","sha256":spec.sha256,"bytes":spec.bytes,"name":spec.name});
-                f.write_all(data.to_string().as_bytes()).map_err(err)?;
-                f.sync_all().map_err(err)?;
-            } else {
-                let mut f = File::options()
-                    .read(true)
-                    .write(true)
-                    .open(&receipt)
-                    .map_err(err)?;
-                let data: serde_json::Value =
-                    serde_json::from_reader((&mut f).take(1024)).map_err(err)?;
-                if data["owner"] != "koda-gguf-v1"
-                    || data["sha256"] != spec.sha256
-                    || data["bytes"] != spec.bytes
-                    || data["name"] != spec.name
-                {
-                    return Err("Conflicting model receipt".into());
-                }
-                f.set_modified(SystemTime::now()).map_err(err)?;
-            }
-            fs::rename(&part, &path).map_err(err)?;
-            Ok(CachedModel {
-                name: spec.name.clone(),
-                path,
-                bytes: spec.bytes,
-                last_used: SystemTime::now(),
-            })
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&part);
-        }
-        result
-    }
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -504,63 +411,4 @@ fn has_gguf_header(path: &Path) -> bool {
         .and_then(|mut f| f.read_exact(&mut magic))
         .is_ok()
         && &magic == b"GGUF"
-}
-
-fn cancelled(flag: &AtomicBool) -> Result<(), String> {
-    if flag.load(Ordering::Relaxed) {
-        Err("Cancelled".into())
-    } else {
-        Ok(())
-    }
-}
-
-fn verify(path: &Path, spec: &Download, flag: &AtomicBool) -> Result<bool, String> {
-    let result = copy_checked(
-        File::open(path).map_err(err)?,
-        &mut std::io::sink(),
-        spec,
-        flag,
-        &mut |_| {},
-    );
-    cancelled(flag)?;
-    Ok(result.is_ok())
-}
-
-fn copy_checked(
-    mut input: impl Read,
-    output: &mut impl Write,
-    spec: &Download,
-    flag: &AtomicBool,
-    progress: &mut impl FnMut(u64),
-) -> Result<(), String> {
-    let mut hash = Sha256::new();
-    let mut buf = vec![0; 128 * 1024];
-    let mut n = 0u64;
-    let mut header = [0; 4];
-    loop {
-        cancelled(flag)?;
-        let len = input.read(&mut buf).map_err(err)?;
-        if len == 0 {
-            break;
-        }
-        if n < 4 {
-            let start = n as usize;
-            let take = (4 - start).min(len);
-            header[start..start + take].copy_from_slice(&buf[..take]);
-        }
-        n = n
-            .checked_add(len as u64)
-            .filter(|n| *n <= spec.bytes)
-            .ok_or("Oversized GGUF")?;
-        if n >= 4 && &header != b"GGUF" {
-            return Err("Invalid GGUF header".into());
-        }
-        hash.update(&buf[..len]);
-        output.write_all(&buf[..len]).map_err(err)?;
-        progress(n);
-    }
-    if n != spec.bytes || format!("{:x}", hash.finalize()) != spec.sha256 {
-        return Err("GGUF size or SHA-256 mismatch".into());
-    }
-    Ok(())
 }

@@ -2,9 +2,11 @@
 
 O painel tem duas abas com a mesma conversa. **Copiloto** abre à direita do código, sem cobrir o editor. **Agentes** ocupa toda a área de trabalho, com a lista de sessões à esquerda. Clique na aba ou use **Ctrl+Shift+A** para ir e voltar. O painel cresce a partir da própria borda e o código não se reorganiza embaixo dele. Com movimento reduzido, a troca é imediata. Para abrir o painel, clique no ícone do Koda na barra lateral ou use **Ctrl+Shift+I**. O atalho leva o teclado para o painel e, se o painel já estiver com o teclado, devolve ao código. O painel começa com 384 px e aceita de 300 a 760 px. Arraste a borda esquerda para ajustar e dê dois cliques nela para voltar ao padrão. A tela usa o renderizador nativo do Koda, com o tema, o atlas de fontes e os componentes do próprio editor. Ela segue o idioma do editor (português ou inglês) e a troca vale na hora. Os nomes abaixo estão em português.
 
+O painel é opcional ([ADR-014](architecture/ADR-014-optional-koda-agents.md)). Ele só existe em um build feito com `--features agents`. Sem essa opção, o Koda não mostra o ícone, não reserva espaço para ele e não inclui o cliente de rede.
+
 ## Rodar e fazer a primeira pergunta
 
-1. Abra um terminal na raiz do workspace Rust e execute `cargo run --locked -p koda-app --bin koda -- --new-window --no-session`.
+1. Abra um terminal na raiz do workspace Rust e execute `cargo run --locked -p koda-app --features agents --bin koda -- --new-window --no-session`.
 2. Abra o seletor de modelos com `Ctrl+M` ou clicando no nome do modelo dentro da caixa de texto. O inventário e a recomendação são calculados ao abrir. Use **Atualizar** para atualizar memória, arquivos e configuração. As opções da lista são rotas configuradas. O nome de um modelo na lista não confirma que ele já está instalado.
 3. Para operação local, deixe um serviço compatível rodando em loopback. Com [Ollama](https://docs.ollama.com/openai), confira `ollama list` e selecione uma rota cujo `model` esteja disponível. Para `llama-server`, sirva um GGUF existente na porta 8080 com o alias `local-model` ou edite o registro. Nenhum servidor é iniciado pelo Koda.
 4. Em **Perguntar**, escreva uma pergunta curta e pressione `Enter`. Uma mensagem sobre o daemon indica que a rota não respondeu. Confira a porta e o nome do modelo. Use `Shift+Enter` para quebrar a linha, `Esc` para interromper uma resposta ou fechar o seletor e `Ctrl+Shift+I` para voltar ao editor. Fechar o painel mantém a sessão. O botão quadrado no lugar do enviar cancela o turno.
@@ -124,10 +126,10 @@ cargo check --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast -- --skip peak_memory_30m_lines_plus_active_terminal_stays_within_16mib
 cargo test --locked --release -p koda-tui --test memory_30m_terminal_guard -- --nocapture
-cargo test --locked -p koda-app --bin koda app::agents
+cargo test --locked -p koda-app --features agents --bin koda app::agents
 cargo test --locked -p koda-agent-ui sustained_stream -- --nocapture
-cargo run --locked -p koda-render --example ui_gallery -- target/agent-gallery/dark dark 1 --agents
-cargo run --locked -p koda-render --example ui_gallery -- target/agent-gallery/light light 1 --agents
+cargo run --locked -p koda-render --features agents --example ui_gallery -- target/agent-gallery/dark dark 1 --agents
+cargo run --locked -p koda-render --features agents --example ui_gallery -- target/agent-gallery/light light 1 --agents
 ```
 
 O [CI](../.github/workflows/ci.yml) executa a medição de pico de memória do terminal separadamente em release. O comando acima reproduz essa separação. O teste §sustained_stream§ mede o custo de atualizar o estado de texto com 8.192 lotes sintéticos.

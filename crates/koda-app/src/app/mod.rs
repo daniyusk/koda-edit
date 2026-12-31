@@ -11,6 +11,7 @@
 //! - Realiza hot-reload atômico de `Arc<EditorConfig>` vigiando o diretório pai
 //!   de `config.toml` com debounce de 200 ms.
 
+#[cfg(feature = "agents")]
 mod agents;
 mod welcome_motion;
 
@@ -380,7 +381,10 @@ impl UiHost for DesktopHost {
 
 /// Aplicação desktop `koda-edit` conectando `winit` ao `koda-core` e `koda-render`.
 pub struct KodaApp {
+    #[cfg(feature = "agents")]
     agents: agents::Panel,
+    #[cfg(feature = "agents")]
+    agent_feedback: koda_render::AgentPaintFeedback,
     session: SessionDriver<DesktopHost>,
     scene: SceneBuilder,
     backend: Option<ActiveSurfaceBackend>,
@@ -484,6 +488,7 @@ impl KodaApp {
             dialogs: NativeDialogController::new(wake.clone()),
             exit_requested: None,
         };
+        #[cfg(feature = "agents")]
         let agents = agents::Panel::new(wake.clone());
         let mut session = SessionDriver::new(
             editor,
@@ -503,8 +508,13 @@ impl KodaApp {
             session.apply_cli_plan(plan);
         }
 
+        #[cfg(feature = "agents")]
+        session.host_and_editor_mut().1.reserve_host_button();
+
+        #[cfg(feature = "agents")]
         let mut app = Self {
             agents,
+            agent_feedback: koda_render::AgentPaintFeedback::default(),
             session,
             scene: SceneBuilder::new(),
             backend: None,
@@ -512,7 +522,10 @@ impl KodaApp {
             app_start: opts.process_start,
             blink: CursorBlinkState::new(now),
             scroller: SmoothScroller::default(),
-            welcome_motion: WelcomeMotion::new(crate::platform::animations_enabled()),
+            welcome_motion: WelcomeMotion::new(base_config.animations_allowed(
+                opts.backend_choice == RenderBackendChoice::Software,
+                crate::platform::animations_enabled(),
+            )),
             modifiers: Modifiers::empty(),
             cursor_pos_px: (0.0, 0.0),
             left_button_down: false,
@@ -521,6 +534,28 @@ impl KodaApp {
             viewport_px: (0, 0),
             last_window_title: String::new(),
         };
+        #[cfg(not(feature = "agents"))]
+        let app = Self {
+            session,
+            scene: SceneBuilder::new(),
+            backend: None,
+            backend_choice: opts.backend_choice,
+            app_start: opts.process_start,
+            blink: CursorBlinkState::new(now),
+            scroller: SmoothScroller::default(),
+            welcome_motion: WelcomeMotion::new(base_config.animations_allowed(
+                opts.backend_choice == RenderBackendChoice::Software,
+                crate::platform::animations_enabled(),
+            )),
+            modifiers: Modifiers::empty(),
+            cursor_pos_px: (0.0, 0.0),
+            left_button_down: false,
+            pending_layout_drag: None,
+            cursor_icon: None,
+            viewport_px: (0, 0),
+            last_window_title: String::new(),
+        };
+        #[cfg(feature = "agents")]
         if std::env::var_os("KODA_OPEN_AGENTS").is_some_and(|v| v == "1") {
             app.open_agents();
         }
@@ -625,6 +660,11 @@ impl KodaApp {
             return;
         };
 
+        let is_sw = backend.is_software();
+        if self.session.host().base_config.reduced_motion || is_sw {
+            self.welcome_motion.set_enabled(false);
+        }
+
         let render_result = {
             let viewport = (self.viewport_px.0 as f32, self.viewport_px.1 as f32);
             let (frame, host) =
@@ -634,24 +674,45 @@ impl KodaApp {
                     self.session.build_render_frame_and_host_mut(viewport)
                 };
             // The panel over the code leaves no welcome screen to animate.
+            #[cfg(feature = "agents")]
             if self.agents.view.open && self.agents.view.covers {
                 self.welcome_motion.cancel();
             } else if let Some((reveal, hover)) = self.welcome_motion.sample(frame, Instant::now())
             {
                 self.scene.set_welcome_motion(reveal, hover);
             }
+            #[cfg(feature = "agents")]
             if frame.top_bar.is_some() {
                 let (animate, interval) = self.welcome_motion.settings();
-                let view = &mut self.agents.view;
-                view.sample_motion(Instant::now(), animate, interval);
-                let result = self
-                    .scene
-                    .render_agents(view, frame, &mut host.text_system, backend);
+                self.agents
+                    .view
+                    .sample_motion(Instant::now(), animate, interval);
+                koda_render::prepare_agents_view(
+                    &mut self.agents.view,
+                    frame,
+                    &mut host.text_system,
+                );
+                let result = self.scene.render_agents(
+                    &self.agents.view,
+                    &mut self.agent_feedback,
+                    frame,
+                    &mut host.text_system,
+                    backend,
+                );
+                self.agent_feedback.apply_to(&mut self.agents.view);
                 if agents_typing {
-                    host.apply_ime_cursor_area(view.cursor);
+                    host.apply_ime_cursor_area(self.agents.view.cursor);
                 }
                 result
             } else {
+                self.scene
+                    .render_to_backend(frame, &mut host.text_system, backend)
+            }
+            #[cfg(not(feature = "agents"))]
+            {
+                if let Some((reveal, hover)) = self.welcome_motion.sample(frame, Instant::now()) {
+                    self.scene.set_welcome_motion(reveal, hover);
+                }
                 self.scene
                     .render_to_backend(frame, &mut host.text_system, backend)
             }
@@ -675,7 +736,15 @@ impl KodaApp {
         }
     }
 
+    /// Sem o painel de Agentes o teclado é sempre do editor.
+    #[cfg(not(feature = "agents"))]
+    const fn agents_have_keyboard(&self) -> bool {
+        false
+    }
+
     fn cleanup_resources(&mut self) {
+        #[cfg(feature = "agents")]
+        self.agents.shutdown();
         let host = self.session.host_mut();
         host.dialogs.cancel_active_on_exit();
         host.clipboard = None;
@@ -771,6 +840,11 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             self.session.host().scale_factor,
         ) {
             Ok(backend) => {
+                let allow_anim = self.session.host().base_config.animations_allowed(
+                    backend.is_software(),
+                    crate::platform::animations_enabled(),
+                );
+                self.welcome_motion.set_enabled(allow_anim);
                 self.backend = Some(backend);
             }
             Err(err) => {
@@ -808,6 +882,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
         event: WindowEvent,
     ) {
         let now = Instant::now();
+        #[cfg(feature = "agents")]
         if self.agent_input(&event) {
             return;
         }
@@ -842,8 +917,16 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             }
             WindowEvent::Focused(focused) => {
                 if focused {
-                    self.welcome_motion
-                        .set_enabled(crate::platform::animations_enabled());
+                    let is_sw = self
+                        .backend
+                        .as_ref()
+                        .is_some_and(ActiveSurfaceBackend::is_software);
+                    let allow = self
+                        .session
+                        .host()
+                        .base_config
+                        .animations_allowed(is_sw, crate::platform::animations_enabled());
+                    self.welcome_motion.set_enabled(allow);
                 }
                 let host = self.session.host_mut();
                 host.focused = focused;
@@ -1046,14 +1129,13 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                                 | HitTarget::MenuItem(_)
                                 | HitTarget::Scm(_)
                                 | HitTarget::Extensions(_)
+                                | HitTarget::SidebarDivider { .. }
+                                | HitTarget::PaneDivider { .. }
+                                | HitTarget::BottomDockDivider { .. }
                                 | HitTarget::BottomPanel(_)
                                 | HitTarget::Settings(_)
                         )
                     );
-                    let on_divider = hit
-                        .as_ref()
-                        .and_then(koda_core::hit_test::DividerId::of)
-                        .is_some();
                     let in_sidebar = self
                         .session
                         .editor()
@@ -1068,7 +1150,6 @@ impl ApplicationHandler<WakeUp> for KodaApp {
                         .is_some_and(|r| r.contains(self.cursor_pos_px.0, self.cursor_pos_px.1));
                     let in_terminal = matches!(hit, Some(HitTarget::TerminalArea { .. }));
                     if in_sidebar
-                        || on_divider
                         || in_bottom_dock
                         || in_tabs
                         || in_chrome_or_menu
@@ -1286,6 +1367,7 @@ impl ApplicationHandler<WakeUp> for KodaApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.process_dialog_completions();
         self.session.drain_worker_events();
+        #[cfg(feature = "agents")]
         self.drain_agents();
         if self.check_exit(event_loop) {
             return;
@@ -1341,11 +1423,14 @@ impl ApplicationHandler<WakeUp> for KodaApp {
             && !welcome_idle
             && !self.agents_have_keyboard();
         let welcome_due = self.welcome_motion.next_deadline();
+        #[cfg(feature = "agents")]
         let agent_due = self
             .agents
             .view
             .motion_deadline()
             .filter(|_| self.agents.view.open && frame.top_bar.is_some());
+        #[cfg(not(feature = "agents"))]
+        let agent_due: Option<Instant> = None;
         {
             let host = self.session.host_mut();
             if blink_enabled && self.blink.advance(now) {

@@ -51,15 +51,17 @@ pub fn desktop_rail_width(metrics: &ChromeMetrics, width: f32, height: f32) -> f
 pub struct RailLayout {
     /// Botões superiores (`Explorer`, `Search`, `Source Control`, `Problems`).
     pub top_buttons: [Rect; RAIL_TOP_BUTTON_COUNT],
-    /// Último botão da coluna, reservado para o painel próprio do host.
+    /// Último botão da coluna, para o painel próprio do host. Vazio quando não há painel.
     pub host_button: Rect,
     /// Botões inferiores (`Manage Trust`, `Settings`) acima dele, omitidos quando colidiriam com o topo.
     pub footer_buttons: [Rect; RAIL_FOOTER_BUTTON_COUNT],
 }
 
 /// Calcula os retângulos dos botões da Activity Bar sem sobreposição em janelas baixas.
+///
+/// `host` reserva o último lugar da coluna para o painel próprio do host.
 #[must_use]
-pub fn compute_rail_layout(metrics: &ChromeMetrics, rail: Rect) -> RailLayout {
+pub fn compute_rail_layout(metrics: &ChromeMetrics, rail: Rect, host: bool) -> RailLayout {
     if rail.is_empty() {
         return RailLayout::default();
     }
@@ -93,10 +95,10 @@ pub fn compute_rail_layout(metrics: &ChromeMetrics, rail: Rect) -> RailLayout {
             Rect::ZERO
         }
     };
-    let host_button = from_bottom(0);
+    let host_button = if host { from_bottom(0) } else { Rect::ZERO };
     let mut footer_buttons = [Rect::ZERO; RAIL_FOOTER_BUTTON_COUNT];
     for (index, button) in footer_buttons.iter_mut().enumerate() {
-        *button = from_bottom(RAIL_FOOTER_BUTTON_COUNT - index);
+        *button = from_bottom(RAIL_FOOTER_BUTTON_COUNT - index - usize::from(!host));
     }
 
     RailLayout {
@@ -291,7 +293,13 @@ mod tests {
         let m = metrics();
         for height in [40.0, 120.0, 180.0, 220.0, 260.0, 320.0, 600.0] {
             let rail = Rect::new(0.0, 36.0, 52.0, height);
-            let layout = compute_rail_layout(&m, rail);
+            let layout = compute_rail_layout(&m, rail, true);
+            let alone = compute_rail_layout(&m, rail, false);
+            assert!(alone.host_button.is_empty());
+            // Without a panel of the host, the last button takes the end of the column.
+            if !layout.host_button.is_empty() {
+                assert_eq!(alone.footer_buttons.last(), Some(&layout.host_button));
+            }
             let max_top_bottom = layout
                 .top_buttons
                 .iter()

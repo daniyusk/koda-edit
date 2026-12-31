@@ -132,12 +132,37 @@ pub(super) struct Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        self.storage_cancel.store(true, Ordering::Release);
-        self.cancel.store(true, Ordering::Release);
+        self.shutdown();
     }
 }
 
 impl Panel {
+    /// Libera apenas arrastes transitórios em `CloseRequested`; o teardown efetivo
+    /// acontece em [`Self::shutdown`] quando a saída for confirmada (evitando abortar
+    /// turnos se o usuário cancelar o fechamento de abas sujas).
+    pub(super) fn handle_close_requested(&mut self) -> bool {
+        self.view.active_drag = None;
+        self.view.selecting = false;
+        false
+    }
+
+    /// Cancela imediatamente consultas de catálogo, threads pendentes e conexões ativas
+    /// antes do encerramento do loop de eventos desktop.
+    pub(super) fn shutdown(&mut self) {
+        self.storage_cancel.store(true, Ordering::Release);
+        self.cancel.store(true, Ordering::Release);
+        if let Some(agent) = self.core.take() {
+            agent.shutdown();
+        }
+        self.loading = None;
+        self.pending = None;
+        self.prepared = None;
+        self.clipboard = None;
+        self.view.busy = false;
+        self.view.busy_storage = false;
+        self.view.download_active = false;
+    }
+
     pub(super) fn new(wake: CoalescedWaker) -> Self {
         Self {
             view: sessions::initial_view(),

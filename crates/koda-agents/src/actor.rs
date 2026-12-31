@@ -148,6 +148,12 @@ impl Agent {
         self.reply.take();
     }
 
+    /// Encerra deterministicamente o turno ativo e fecha os canais do worker de agentes.
+    pub fn shutdown(self) {
+        self.stop();
+        drop(self);
+    }
+
     /// Isola o próximo turno, inclusive se a fila de controle estiver cheia.
     pub fn reset(&self) {
         self.stop();

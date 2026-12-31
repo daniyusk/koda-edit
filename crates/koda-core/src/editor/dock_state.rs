@@ -47,6 +47,7 @@ pub(crate) struct DockState {
     sidebar_dock: SidebarDock,
     bottom_dock: BottomDock,
     right_dock_px: f32,
+    host_button: bool,
     review: Option<ReviewLines>,
     terminals: Arena<TermId, TerminalSessionState>,
     hovered_term_link: Option<TerminalHoverLink>,
@@ -73,6 +74,7 @@ impl DockState {
             sidebar_dock: SidebarDock::new(false),
             bottom_dock: BottomDock::new(false),
             right_dock_px: 0.0,
+            host_button: false,
             review: None,
             terminals: Arena::new(),
             hovered_term_link: None,
@@ -90,6 +92,15 @@ impl DockState {
     /// Largura física reservada à direita pelo host (`0.0` = nenhuma).
     pub(crate) const fn right_dock_px(&self) -> f32 {
         self.right_dock_px
+    }
+
+    /// O host tem um painel próprio e pede um lugar para ele na Activity Bar.
+    pub(crate) const fn host_button(&self) -> bool {
+        self.host_button
+    }
+
+    pub(crate) fn reserve_host_button(&mut self) {
+        self.host_button = true;
     }
 
     pub(crate) fn set_right_dock_px(&mut self, width: f32) {

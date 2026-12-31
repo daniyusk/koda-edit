@@ -156,6 +156,20 @@ impl TextSystem {
         self.fonts.borrow_mut().ui_metrics()
     }
 
+    /// Geração tipográfica atual (alterada em mudanças de família, tamanho ou locale).
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.fonts.borrow().generation()
+    }
+
+    /// Tabela de avanços ASCII em pixels para a fonte proporcional de interface.
+    #[inline]
+    pub fn ascii_ui_advances(&self) -> [f32; 128] {
+        self.fonts
+            .borrow_mut()
+            .build_ascii_advance_table(FontStyleKey::UI)
+    }
+
     /// Baseline que centraliza uma linha de texto em `r` pelas métricas da fonte usada.
     pub(crate) fn baseline_in(&self, r: Rect, ui: bool) -> f32 {
         let m = if ui {

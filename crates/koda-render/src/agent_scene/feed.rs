@@ -1,9 +1,8 @@
 //! Conversation history. Only what is inside the visible area is shaped.
 use super::*;
-use koda_agent_ui::{Advances, Block};
+use koda_agent_ui::Block;
+use std::fmt::Write;
 
-/// Stands in for non-ASCII letters and reveals a change of font.
-const SAMPLE: &str = "nnnnnnnnnn";
 /// Space between blocks and at both ends of the conversation.
 const GAP: f32 = 16.;
 const FOOT: f32 = 16.;
@@ -11,7 +10,7 @@ const FOOT: f32 = 16.;
 const CAPTION: f32 = 39.;
 pub(super) const CODE_LINE: f32 = 23.;
 /// Horizontal space a card takes from its text.
-const INSET: f32 = 32.;
+pub(super) const INSET: f32 = 32.;
 /// How far cards continue under the surfaces around the conversation.
 const OVERSCAN: f32 = 20.;
 
@@ -41,39 +40,11 @@ fn block_height(b: &Block) -> f32 {
 }
 
 impl Paint<'_> {
-    fn advances(&mut self) -> Advances {
-        let mut adv = Advances::default();
-        let mut buf = [0u8; 4];
-        for (i, slot) in adv.ascii.iter_mut().enumerate() {
-            let c = char::from(i as u8);
-            *slot = if c.is_ascii_control() {
-                0.
-            } else {
-                self.text_w(c.encode_utf8(&mut buf), REGULAR) * self.s
-            };
-        }
-        adv.other = self.text_w(SAMPLE, REGULAR) * self.s / SAMPLE.len() as f32 * 1.08;
-        adv.mono = self.text.metrics().cell_width.max(1.) * CODE;
-        adv.inset = INSET * self.s;
-        adv
-    }
-
-    pub(super) fn feed(&mut self, v: &mut View, x: f32, w: f32, top: f32, end: f32) {
+    pub(super) fn feed(&mut self, v: &View, x: f32, w: f32, top: f32, end: f32) {
         let view = end - top;
         if view < LINE {
             return;
         }
-        let key = [
-            self.text.metrics().cell_width.to_bits(),
-            self.text.ui_metrics().ascent.to_bits(),
-            self.text_w(SAMPLE, REGULAR).to_bits(),
-        ];
-        if v.font_key != key {
-            v.font_key = key;
-            let advances = self.advances();
-            v.set_advances(advances);
-        }
-        v.reflow_to(w * self.s);
         let working = v.busy && !v.approval && !v.activity.is_empty();
         let offers = !v.busy && !v.offers.is_empty();
         let mut total = 10. + v.entries.iter().map(|b| block_height(b) + GAP).sum::<f32>();
@@ -82,7 +53,9 @@ impl Paint<'_> {
         }
         let notice = !v.notice.is_empty() && !v.manager;
         if notice {
-            total += self.wrap(tr(&v.notice), REGULAR, BODY, w - 24.).len() as f32 * LINE + GAP;
+            let rows = self.wrap(tr(&v.notice), REGULAR, BODY, w - 24.);
+            total += rows.len() as f32 * LINE + GAP;
+            self.recycle(rows);
         }
         if offers {
             total += GAP + self.flow(v.offers.iter().map(|o| tr(o.label())), w, |_, _, _, _| {});
@@ -90,11 +63,12 @@ impl Paint<'_> {
         total += FOOT - GAP;
 
         let hidden = (total - view).max(0.);
-        v.scroll = v.scroll.min((hidden / LINE).ceil() as usize);
+        let scroll = v.scroll.min((hidden / LINE).ceil() as usize);
+        self.out.clamped_scroll = Some(scroll);
         let mut a = Area {
             x,
             w,
-            y: top + 10. - (hidden - v.scroll as f32 * LINE).max(0.),
+            y: top + 10. - (hidden - scroll as f32 * LINE).max(0.),
             top,
             end,
         };
@@ -142,7 +116,7 @@ impl Paint<'_> {
 
         if hidden > 0. {
             let thumb = (view * view / total).max(24.);
-            let at = 1. - (v.scroll as f32 * LINE / hidden).min(1.);
+            let at = 1. - (scroll as f32 * LINE / hidden).min(1.);
             let r = self.rect(x + w + 8., top + (view - thumb) * at, 3., thumb);
             self.fill(r, self.tint(self.bar.fg, 44), 1.5);
         }
@@ -256,9 +230,12 @@ impl Paint<'_> {
         }
         let mut room = a.w - 32.;
         if b.role == Role::Diff {
-            let text = format!("+{}  −{}", b.changes.0, b.changes.1);
+            let mut text = std::mem::take(&mut self.scene.scratch_right);
+            text.clear();
+            let _ = write!(text, "+{}  −{}", b.changes.0, b.changes.1);
             let r = self.rect(a.x + a.w - 116., a.y, 100., CAPTION);
             room -= self.small(r, &text, self.bar.accent, Align::Right) + 12.;
+            self.scene.scratch_right = text;
         }
         let r = self.rect(a.x + 16., a.y, room, CAPTION);
         self.small(r, title, self.bar.fg, Align::Left);

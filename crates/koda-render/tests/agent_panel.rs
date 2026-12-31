@@ -2,7 +2,10 @@
 use koda_agent_ui::{Action, Role, View};
 use koda_core::chrome_layout::desktop_config;
 use koda_core::{EditorConfig, EditorCore, RenderFrame};
-use koda_render::{FontConfig, FontTextMeasurer, SceneBuilder, SoftwareCanvas, TextSystem};
+use koda_render::{
+    AgentPaintFeedback, FontConfig, FontTextMeasurer, SceneBuilder, SoftwareCanvas, TextSystem,
+    prepare_agents_view,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +17,7 @@ struct Stage {
     scene: SceneBuilder,
     text: TextSystem,
     canvas: SoftwareCanvas,
+    feedback: AgentPaintFeedback,
 }
 
 impl Stage {
@@ -26,6 +30,7 @@ impl Stage {
             1.0,
             text.metrics().line_height,
         )));
+        core.reserve_host_button();
         core.set_right_dock_px(view.effective_dock_width());
         let mut frame = RenderFrame::default();
         core.build_render_frame_into((SIZE.0 as f32, SIZE.1 as f32), &measurer, &mut frame);
@@ -35,13 +40,22 @@ impl Stage {
             scene: SceneBuilder::new(),
             text,
             canvas: SoftwareCanvas::new(SIZE.0, SIZE.1, 1.0),
+            feedback: AgentPaintFeedback::default(),
         }
     }
 
     fn paint(&mut self, view: &mut View) {
+        prepare_agents_view(view, &self.frame, &mut self.text);
         self.scene
-            .render_agents(view, &self.frame, &mut self.text, &mut self.canvas)
+            .render_agents(
+                view,
+                &mut self.feedback,
+                &self.frame,
+                &mut self.text,
+                &mut self.canvas,
+            )
             .expect("software canvas");
+        self.feedback.apply_to(view);
     }
 }
 

@@ -25,7 +25,7 @@ impl Paint<'_> {
                 rows: Vec::new(),
             };
         }
-        let title = tr_fill("What should we work on in {}?", &[workspace_name(self.bar)]);
+        let title = self.greeting();
         let mut rows = self.wrap(&title, BOLD, HEADING, w - 8.);
         let mut head = rows.len() as f32 * HEADING_LINE + 20.;
         let ideas = 16. + self.flow(EXAMPLES.iter().map(|t| tr(t)), w, |_, _, _, _| {});
@@ -39,6 +39,18 @@ impl Paint<'_> {
             y: (HEADER_H + head + spare * 0.46).min(bottom - comp_h),
             title,
             rows,
+        }
+    }
+
+    pub(super) fn recycle_start(&mut self, start: Start) {
+        self.recycle(start.rows);
+        self.keep_greeting(start.title);
+    }
+
+    /// Give the buffer of [`Self::greeting`] back. An empty one never replaces a used one.
+    fn keep_greeting(&mut self, title: String) {
+        if title.capacity() > self.scene.agent_title.capacity() {
+            self.scene.agent_title = title;
         }
     }
 
@@ -70,18 +82,21 @@ impl Paint<'_> {
         const TITLE_LINE: f32 = 25.;
         let [x, w] = at;
         if !v.notice.is_empty() && !v.manager {
-            let rows = self.wrap(tr(&v.notice), REGULAR, BODY, w - 12.).len();
-            let y = end - rows as f32 * LINE - 12.;
+            let rows = self.wrap(tr(&v.notice), REGULAR, BODY, w - 12.);
+            let y = end - rows.len() as f32 * LINE - 12.;
+            self.recycle(rows);
             self.paragraph(tr(&v.notice), [x + 6., y, w - 12.], self.bar.warning_fg);
             return;
         }
-        let title = tr_fill("What should we work on in {}?", &[workspace_name(self.bar)]);
+        let title = self.greeting();
         let rows = self.wrap(&title, BOLD, TITLE, w - 12.);
         let head = rows.len() as f32 * TITLE_LINE + 16.;
         let ideas = self.flow(EXAMPLES.iter().map(|t| tr(t)), w, |_, _, _, _| {});
         let room = end - HEADER_H;
         let fits = room >= head + ideas + 24.;
         if !fits && room < ideas + 24. {
+            self.recycle(rows);
+            self.keep_greeting(title);
             return;
         }
         let mut y = end - ideas - 16.;
@@ -102,6 +117,8 @@ impl Paint<'_> {
                 self.put(r, &title[row.clone()], BOLD, fg, Align::Left, TITLE);
             }
         }
+        self.recycle(rows);
+        self.keep_greeting(title);
     }
 
     /// `ideas` is the opacity of the starting points, which arrive last.
@@ -144,6 +161,8 @@ impl Paint<'_> {
             let r = self.rect(x, y + i as f32 * LINE, w, LINE);
             self.label(r, &text[row.clone()], c, false);
         }
-        rows.len() as f32 * LINE
+        let height = rows.len() as f32 * LINE;
+        self.recycle(rows);
+        height
     }
 }

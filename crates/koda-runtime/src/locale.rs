@@ -33,6 +33,10 @@ fn from_env() -> Option<String> {
 }
 
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "consulta somente leitura do locale do usuário via GetUserDefaultLocaleName"
+)]
 fn from_system() -> Option<String> {
     /// `LOCALE_NAME_MAX_LENGTH`.
     const MAX: usize = 85;

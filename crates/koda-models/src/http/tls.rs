@@ -34,7 +34,7 @@ pub(super) fn agent(config: ConfigBuilder<AgentScope>, https: bool) -> Result<Ag
     }
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::from(system_roots().ok_or(Failure::Transport)?))
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .build();
     Ok(config.tls_config(tls).build().new_agent())
 }

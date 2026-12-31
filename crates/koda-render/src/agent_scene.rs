@@ -5,10 +5,8 @@ use crate::scene::{clip_rect, compute_baseline_y};
 use crate::{
     FontStyleKey, IconId, QuadInstance, RenderError, SceneBuilder, SurfaceBackend, TextSystem,
 };
-use koda_agent_ui::{
-    Action, EXAMPLES, MODE_HINTS, MODES, ResizeAxis, Role, Targets, View, launcher,
-};
-use koda_core::i18n::{tr, tr_fill};
+use koda_agent_ui::{Action, EXAMPLES, MODE_HINTS, MODES, ResizeAxis, Role, View, launcher};
+use koda_core::i18n::tr;
 use koda_core::{Rect, RenderFrame, Rgba8, TopBarFrame, blend_over};
 use std::ops::Range;
 
@@ -16,11 +14,14 @@ mod composer;
 mod draft;
 mod empty;
 mod feed;
+mod feedback;
 mod gate;
 mod layout;
 mod popover;
 mod prose;
 mod sidebar;
+
+pub use feedback::{AgentPaintFeedback, prepare_agents_view};
 
 use koda_agent_ui::COMPOSER_MIN;
 
@@ -122,32 +123,25 @@ impl SceneBuilder {
     /// Emit the panel over the editor and under its floating overlays.
     pub(crate) fn emit_agents(
         &mut self,
-        view: &mut View,
+        view: &View,
+        feedback: &mut AgentPaintFeedback,
         frame: &RenderFrame,
         text: &mut TextSystem,
         lcd: bool,
     ) {
+        feedback.reset();
         let Some(bar) = frame.top_bar.as_ref().filter(|_| view.open) else {
-            view.targets.clear();
-            view.resize_zones.clear();
-            view.area = Rect::default();
             return;
         };
-        view.settle_if_needed();
-        view.covers = view.expanded || frame.right_dock.is_none();
-        view.area = panel_area(view, frame, bar);
         let floating = frame.overlays.len() + usize::from(frame.tooltip.is_some());
         self.overlay_occluders.truncate(floating);
         let s = frame.chrome.effective_scale.max(1.0);
         let bg = bar.input_bg;
-        let mut targets = std::mem::take(&mut view.targets);
-        targets.clear();
-        view.resize_zones.clear();
         let mut paint = Paint {
             scene: self,
             text,
             bar,
-            targets: &mut targets,
+            out: feedback,
             tones: Tones::new(bar, bg),
             lcd,
             occlude: floating > 0,
@@ -168,21 +162,24 @@ impl SceneBuilder {
             blocked: !frame.overlays.is_empty(),
         };
         paint.draw(view);
-        view.targets = targets;
         self.overlay_occluders.truncate(floating);
     }
 
     /// Present the editor and the panel in a single frame, with the same two draw calls.
+    ///
+    /// `view` stays untouched: call [`prepare_agents_view`] before, and
+    /// [`AgentPaintFeedback::apply_to`] after.
     pub fn render_agents(
         &mut self,
-        view: &mut View,
+        view: &View,
+        feedback: &mut AgentPaintFeedback,
         frame: &RenderFrame,
         text: &mut TextSystem,
         backend: &mut dyn SurfaceBackend,
     ) -> Result<(), RenderError> {
         self.set_scale_factor(backend.scale_factor());
         let lcd = backend.supports_subpixel_lcd();
-        self.build_with(frame, Some(view), text, lcd);
+        self.build_with(frame, Some((view, feedback)), text, lcd);
         text.flush_atlas(backend)?;
         backend.render_frame(frame.clear_color, &self.quads, &self.glyphs)
     }
@@ -223,7 +220,8 @@ struct Paint<'a> {
     scene: &'a mut SceneBuilder,
     text: &'a mut TextSystem,
     bar: &'a TopBarFrame,
-    targets: &'a mut Targets,
+    /// Geometry handed back to the host. The view itself is read only here.
+    out: &'a mut AgentPaintFeedback,
     tones: Tones,
     lcd: bool,
     occlude: bool,
@@ -313,7 +311,7 @@ impl Paint<'_> {
     /// Make the visible part of a control respond to the pointer.
     fn press(&mut self, r: Rect, a: Action) {
         let r = self.seen(r);
-        self.targets.add(r, a);
+        self.out.targets.add(r, a);
     }
     fn fill(&mut self, r: Rect, c: Rgba8, radius: f32) {
         let r = self.cut(r);
@@ -437,7 +435,8 @@ impl Paint<'_> {
         let limit = w * self.s / zoom;
         self.text
             .shape_into(s, style, &mut self.scene.shaped_scratch);
-        let mut rows = Vec::with_capacity(3);
+        let mut rows = self.scene.agent_rows.pop().unwrap_or_default();
+        rows.clear();
         let (mut start, mut width) = (0, 0.);
         let mut space: Option<(usize, f32)> = None;
         for g in &self.scene.shaped_scratch {
@@ -457,6 +456,23 @@ impl Paint<'_> {
         }
         rows.push(start..s.len());
         rows
+    }
+    /// Give the rows of [`Self::wrap`] back, so the next frame does not allocate them again.
+    fn recycle(&mut self, rows: Vec<Range<usize>>) {
+        if rows.capacity() > 0 && self.scene.agent_rows.len() < 8 {
+            self.scene.agent_rows.push(rows);
+        }
+    }
+    /// Greeting of an empty session, in a buffer that goes back to `agent_title`.
+    fn greeting(&mut self) -> String {
+        let mut out = std::mem::take(&mut self.scene.agent_title);
+        out.clear();
+        let text = tr("What should we work on in {}?");
+        let (before, after) = text.split_once("{}").unwrap_or((text, ""));
+        for part in [before, workspace_name(self.bar), after] {
+            out.push_str(part);
+        }
+        out
     }
     fn symbol(&mut self, icon: IconId, r: Rect, c: Rgba8) {
         let clip = self.seen(r);

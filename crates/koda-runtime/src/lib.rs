@@ -15,7 +15,6 @@ pub mod cli_tools;
 pub mod crash;
 #[allow(unsafe_code)]
 pub mod fingerprint;
-#[allow(unsafe_code)]
 pub mod locale;
 pub mod ports;
 pub mod session;

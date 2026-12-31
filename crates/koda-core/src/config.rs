@@ -491,6 +491,8 @@ pub struct EditorConfig {
     pub cursor_blink: bool,
     /// Habilita interpolação suave na roda do mouse (`LineDelta`).
     pub smooth_scroll: bool,
+    /// Desativa animações decorativas (útil para acessibilidade e PCs low-end, padrão `false`).
+    pub reduced_motion: bool,
     /// Limite máximo em bytes exportado para a área de transferência do SO (padrão `128 MiB`).
     pub clipboard_os_max_bytes: usize,
 
@@ -601,6 +603,7 @@ impl Default for EditorConfig {
             theme: ThemePreset::Dark,
             cursor_blink: true,
             smooth_scroll: true,
+            reduced_motion: false,
             clipboard_os_max_bytes: DEFAULT_CLIPBOARD_OS_MAX_BYTES,
             gutter_padding_px: 10.0,
             status_bar_visible: true,
@@ -637,6 +640,18 @@ impl Default for EditorConfig {
             recovery: RecoveryConfig::default(),
             session: SessionSettingsConfig::default(),
         }
+    }
+}
+
+impl EditorConfig {
+    /// Indica se animações decorativas podem executar nesta sessão.
+    ///
+    /// Sempre retorna `false` quando o usuário ativa `editor.reduced_motion`, quando o SO
+    /// solicita redução de movimento ou quando o backend ativo é renderização em software.
+    #[inline]
+    #[must_use]
+    pub const fn animations_allowed(&self, is_software: bool, system_allows: bool) -> bool {
+        !self.reduced_motion && !is_software && system_allows
     }
 }
 
@@ -1001,6 +1016,15 @@ fn parse_editor_section(
                     source,
                     item.span(),
                     "editor.cursor_blink must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "reduced_motion" => match item.as_bool() {
+                Some(b) => cfg.reduced_motion = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "editor.reduced_motion must be a boolean",
                     diagnostics,
                 ),
             },
@@ -2094,5 +2118,24 @@ mode = "keychain"
             parse_editor_config_toml("[session]\nenabled = \"yes\"\nmax_recent_workspaces = 500\n");
         assert!(bad.config.is_none());
         assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
+    }
+
+    #[test]
+    fn editor_reduced_motion_defaults_false_and_parses_true() {
+        let defaults = EditorConfig::default();
+        assert!(!defaults.reduced_motion);
+        assert!(defaults.animations_allowed(false, true));
+        assert!(!defaults.animations_allowed(true, true));
+        assert!(!defaults.animations_allowed(false, false));
+
+        let parsed = parse_editor_config_toml("[editor]\nreduced_motion = true\n");
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let cfg = parsed.config.expect("valid [editor] reduced_motion");
+        assert!(cfg.reduced_motion);
+        assert!(!cfg.animations_allowed(false, true));
+
+        let bad = parse_editor_config_toml("[editor]\nreduced_motion = \"yes\"\n");
+        assert!(bad.config.is_none());
+        assert_eq!(bad.diagnostics.len(), 1);
     }
 }

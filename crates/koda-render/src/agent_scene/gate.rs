@@ -36,6 +36,11 @@ impl Paint<'_> {
         }
     }
 
+    pub(super) fn recycle_gate(&mut self, gate: GateBox) {
+        self.recycle(gate.title);
+        self.recycle(gate.detail);
+    }
+
     pub(super) fn gate(&mut self, v: &View, gate: &GateBox, comp: [f32; 4]) {
         let shown = v.gate_shown();
         if gate.visible <= 0. || shown <= 0. {

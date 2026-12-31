@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "agents")]
 mod agent_scene;
 pub mod backend;
 pub mod chrome_scene;
@@ -33,6 +34,8 @@ pub mod term_scene;
 pub mod text;
 pub mod welcome_scene;
 
+#[cfg(feature = "agents")]
+pub use agent_scene::{AgentPaintFeedback, prepare_agents_view};
 pub use backend::{
     AtlasPatch, AtlasTarget, GpuAllocatorSummary, GpuBackendPreference, NullBackend,
     RecordedAtlasPatch, RenderError, SoftwareCanvas, SurfaceBackend, WgpuBackend,

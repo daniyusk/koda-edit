@@ -73,6 +73,7 @@ impl WelcomeMotion {
         }
     }
 
+    #[cfg(feature = "agents")]
     pub(super) fn settings(&self) -> (bool, Duration) {
         (self.enabled, self.interval)
     }

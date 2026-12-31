@@ -33,6 +33,11 @@ use koda_core::{
 use koda_render::{FontConfig, FontTextMeasurer, SceneBuilder, SoftwareCanvas, TextSystem};
 use koda_text::{BufferSnapshot, TextBuffer};
 
+#[cfg(feature = "agents")]
+use koda_agent_ui::View as AgentsView;
+#[cfg(not(feature = "agents"))]
+use std::convert::Infallible as AgentsView;
+
 /// Trecho exibido no editor: exercita todos os papéis sintáticos frequentes.
 const SAMPLE: &str = r#"//! Coalesced wake-ups for the desktop event loop.
 
@@ -328,15 +333,19 @@ impl Gallery {
         core: &mut EditorCore,
         name: &str,
         size: (u32, u32),
-        agents: Option<&mut koda_agent_ui::View>,
+        agents: Option<&mut AgentsView>,
     ) -> io::Result<()> {
         let sf = self.scale;
         let (w, h) = (
             (size.0 as f32 * sf).round() as u32,
             (size.1 as f32 * sf).round() as u32,
         );
-        let dock = agents.as_ref().filter(|v| v.open);
-        core.set_right_dock_px(dock.map_or(0., |v| v.effective_dock_width() * sf));
+        #[cfg(feature = "agents")]
+        {
+            let dock = agents.as_ref().filter(|v| v.open);
+            core.reserve_host_button();
+            core.set_right_dock_px(dock.map_or(0., |v| v.effective_dock_width() * sf));
+        }
         let mut frame = RenderFrame::default();
         let mut highlighter = SampleHighlighter;
         // O 1º quadro resolve a geometria de hit-test usada por hover e popups.
@@ -351,18 +360,30 @@ impl Gallery {
         let mut canvas = SoftwareCanvas::new(w, h, sf);
         // O atlas só envia patches novos: cada tela precisa de um atlas correspondente.
         self.text = TextSystem::with_shared_fonts(self.text.shared_fonts());
-        if let Some(view) = agents {
-            if !view.is_travelling() {
-                view.settle();
+        let painted = match agents {
+            #[cfg(feature = "agents")]
+            Some(view) => {
+                if !view.is_travelling() {
+                    view.settle();
+                }
+                view.sidebar_overlay &= size.0 < 680;
+                let mut feedback = koda_render::AgentPaintFeedback::default();
+                koda_render::prepare_agents_view(view, &frame, &mut self.text);
+                let painted = self.scene.render_agents(
+                    view,
+                    &mut feedback,
+                    &frame,
+                    &mut self.text,
+                    &mut canvas,
+                );
+                feedback.apply_to(view);
+                painted
             }
-            view.sidebar_overlay &= size.0 < 680;
-            self.scene
-                .render_agents(view, &frame, &mut self.text, &mut canvas)
-        } else {
-            self.scene
-                .render_to_backend(&frame, &mut self.text, &mut canvas)
-        }
-        .map_err(|e| io::Error::other(e.to_string()))?;
+            _ => self
+                .scene
+                .render_to_backend(&frame, &mut self.text, &mut canvas),
+        };
+        painted.map_err(|e| io::Error::other(e.to_string()))?;
         let path = self.out_dir.join(format!("{name}.png"));
         write_png(&path, w, h, canvas.pixels_bgra())?;
         println!("{}", path.display());
@@ -490,6 +511,7 @@ fn main() -> io::Result<()> {
     if selection.as_deref() == Some("--personal") {
         return personal(&mut g, desktop);
     }
+    #[cfg(feature = "agents")]
     if selection.as_deref() == Some("--agents") {
         return agent_gallery(&mut g, &mut core);
     }
@@ -879,10 +901,11 @@ fn write_chunk(out: &mut impl io::Write, kind: [u8; 4], data: &[u8]) -> io::Resu
 
 // Synthetic, offline gallery. Always uses the desktop layout and actual rendering pipeline.
 /// Quadros da passagem do copiloto para a aba Agents, com a mola real a 60 Hz.
+#[cfg(feature = "agents")]
 fn travel(
     g: &mut Gallery,
     core: &mut EditorCore,
-    v: &mut koda_agent_ui::View,
+    v: &mut AgentsView,
     name: &str,
 ) -> io::Result<()> {
     let frame = std::time::Duration::from_micros(16_667);
@@ -900,6 +923,7 @@ fn travel(
     Ok(())
 }
 
+#[cfg(feature = "agents")]
 fn agent_gallery(g: &mut Gallery, _core: &mut EditorCore) -> io::Result<()> {
     use koda_agent_ui::{Choice, Gate, Offer, Role, SessionItem, View};
     let mut core = g.workspace();

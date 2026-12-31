@@ -92,7 +92,7 @@ impl EditorCore {
         }
         let lateral = !rail.is_empty();
         let layout = compute_top_bar_layout(metrics, rect, widths);
-        let rail_layout = compute_rail_layout(metrics, rail);
+        let rail_layout = compute_rail_layout(metrics, rail, self.dock.host_button());
 
         let hovered = self.input.hovered_chrome();
         let open_menu = self.overlays.menu().map(|m| (m.menu, m.is_context));

@@ -6,7 +6,7 @@ const TOOL: f32 = 40.;
 const SEND: f32 = 42.;
 
 impl Paint<'_> {
-    pub(super) fn composer(&mut self, v: &mut View, draft: &Draft, area: [f32; 4]) {
+    pub(super) fn composer(&mut self, v: &View, draft: &Draft, area: [f32; 4]) {
         let [x, y, w, h] = area;
         let r = self.rect(x, y, w, h);
         let border = if is_resizing(v, ResizeAxis::Composer) {

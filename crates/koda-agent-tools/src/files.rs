@@ -1,8 +1,8 @@
 //! E/S limitada, propostas de substituição e prevenção de conflitos.
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,10 +11,44 @@ use imara_diff::{Algorithm, BasicLineDiffPrinter, Diff, InternedInput, UnifiedDi
 
 use super::{ToolCall, Toolbox};
 
+mod security;
+pub(crate) use security::invisible;
+use security::{checked, forbidden_name, link, resolve};
+
+pub(super) fn sensitive(text: &str) -> bool {
+    security::sensitive_inner(text)
+}
+
+pub(super) fn read(root: &Path, path: &str) -> Result<(PathBuf, String), String> {
+    security::read_inner(root, path)
+}
+
 const FILE_BYTES: usize = 256 * 1024;
 pub(super) const RESULT_BYTES: usize = 16 * 1024;
 const DIFF_BYTES: usize = 24 * 1024;
 const SEARCH_BYTES: usize = 8 * 1024 * 1024;
+/// Tabela fixa de backoff (ms) em conflitos transitórios de rename Win32 (`os error 5/32`, ADR-013).
+#[cfg(any(windows, test))]
+pub(super) const WIN_RENAME_RETRY_BACKOFF_MS: [u64; 4] = [10, 20, 30, 40];
+
+/// Classifica erros Win32 transitórios (`ERROR_ACCESS_DENIED = 5`, `ERROR_SHARING_VIOLATION = 32`).
+#[cfg(any(windows, test))]
+pub(super) const fn is_retryable_win_rename_code(code: Option<i32>) -> bool {
+    matches!(code, Some(5 | 32))
+}
+
+fn rename_with_windows_backoff(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    for delay_ms in WIN_RENAME_RETRY_BACKOFF_MS {
+        match fs::rename(from, to) {
+            Err(err) if is_retryable_win_rename_code(err.raw_os_error()) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    fs::rename(from, to)
+}
 
 /// Conteúdo imutável vinculado à raiz, ao caminho e às duas versões em disco.
 #[derive(Clone)]
@@ -58,163 +92,6 @@ pub(super) fn limit(text: &str) -> String {
         end -= 1;
     }
     format!("{}{SUFFIX}", &text[..end])
-}
-
-/// Controles e marcas de direção que mudam a aparência de um texto.
-pub(super) fn invisible(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-
-fn forbidden_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let stem = name.split('.').next().unwrap_or_default();
-    name.is_empty()
-        || name.starts_with('.')
-        || name.ends_with(['.', ' '])
-        || name.contains([':', '\\', '/', '*', '?', '"', '<', '>', '|'])
-        || name.chars().any(invisible)
-        || matches!(
-            stem,
-            "node_modules"
-                | "target"
-                | "con"
-                | "prn"
-                | "aux"
-                | "nul"
-                | "com1"
-                | "com2"
-                | "com3"
-                | "com4"
-                | "com5"
-                | "com6"
-                | "com7"
-                | "com8"
-                | "com9"
-                | "lpt1"
-                | "lpt2"
-                | "lpt3"
-                | "lpt4"
-                | "lpt5"
-                | "lpt6"
-                | "lpt7"
-                | "lpt8"
-                | "lpt9"
-                | "id_rsa"
-                | "id_ed25519"
-                | "id_dsa"
-                | "id_ecdsa"
-        )
-        || [
-            "secret",
-            "credential",
-            "private_key",
-            "password",
-            "token.json",
-        ]
-        .iter()
-        .any(|s| name.contains(s))
-        || matches!(
-            name.rsplit('.').next(),
-            Some("pem" | "key" | "pfx" | "p12" | "keystore" | "jks" | "kdbx" | "env")
-        )
-}
-
-fn link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
-
-fn checked(root: &Path, path: &str) -> Result<PathBuf, String> {
-    if path.is_empty() || path.len() > 512 {
-        return Err("Invalid workspace path".into());
-    }
-    let mut full = root.to_owned();
-    for component in Path::new(path).components() {
-        let Component::Normal(part) = component else {
-            return Err("Expected a workspace-relative path".into());
-        };
-        if part.to_str().is_none_or(forbidden_name) {
-            return Err("Protected file or directory".into());
-        }
-        full.push(part);
-        let meta = fs::symlink_metadata(&full).map_err(|_| "Path unavailable")?;
-        if link(&meta) {
-            return Err("Linked paths are not allowed".into());
-        }
-    }
-    let canonical = full.canonicalize().map_err(|_| "Path unavailable")?;
-    if !canonical.starts_with(root) {
-        return Err("Path outside workspace".into());
-    }
-    Ok(canonical)
-}
-
-fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
-    let canonical = checked(root, path)?;
-    let meta = canonical.metadata().map_err(|_| "File unavailable")?;
-    if !meta.is_file() || meta.len() > FILE_BYTES as u64 {
-        return Err("Expected a regular file up to 256 KiB".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() > 1 {
-            return Err("Hard links are not allowed".into());
-        }
-    }
-    Ok(canonical)
-}
-
-pub(super) fn sensitive(text: &str) -> bool {
-    text.contains('\0')
-        || text.lines().any(|line| {
-            let lower = line.to_ascii_lowercase();
-            (lower.contains("-----begin ") && lower.contains("private key-----"))
-                || lower.contains("authorization: bearer ")
-                || ["sk-proj-", "ghp_", "github_pat_", "xoxb-", "akia"]
-                    .iter()
-                    .any(|prefix| {
-                        lower.split_once(prefix).is_some_and(|(_, suffix)| {
-                            suffix
-                                .bytes()
-                                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                                .count()
-                                >= 16
-                        })
-                    })
-                || lower.split_once(['=', ':']).is_some_and(|(k, v)| {
-                    [
-                        "api_key",
-                        "access_token",
-                        "password",
-                        "client_secret",
-                        "private_key",
-                        "apikey",
-                    ]
-                    .iter()
-                    .any(|key| k.trim_end_matches([' ', '"', '\'']).ends_with(key))
-                        && !v.trim().is_empty()
-                })
-        })
-}
-
-pub(super) fn read(root: &Path, path: &str) -> Result<(PathBuf, String), String> {
-    let full = resolve(root, path)?;
-    let file = File::open(&full).map_err(|_| "Cannot open file")?;
-    let mut text = String::new();
-    file.take(FILE_BYTES as u64 + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| "Expected readable UTF-8 text")?;
-    if text.len() > FILE_BYTES || sensitive(&text) || resolve(root, path)? != full {
-        return Err("Protected, binary, oversized or changed file".into());
-    }
-    Ok((full, text))
 }
 
 impl Toolbox {
@@ -433,14 +310,14 @@ impl Toolbox {
                 .map_err(|_| "Could not stage edit")?;
             file.set_permissions(permissions)
                 .map_err(|_| "Cannot preserve permissions")?;
-            file.sync_all().map_err(|_| "Cannot sync temporary file")?;
+            file.sync_data().map_err(|_| "Cannot sync temporary file")?;
             drop(file);
             let (current, text) = read(&root, &p.path)?;
             if current != path || text != expected {
                 return Err("File changed. Generate a new diff.".into());
             }
             self.active()?;
-            fs::rename(&temp, &path).map_err(|_| "Cannot commit edit".to_owned())
+            rename_with_windows_backoff(&temp, &path).map_err(|_| "Cannot commit edit".to_owned())
         })();
         if result.is_err() {
             let _ = fs::remove_file(temp);

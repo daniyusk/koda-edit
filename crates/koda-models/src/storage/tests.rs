@@ -1,3 +1,7 @@
+use std::sync::atomic::AtomicBool;
+
+use sha2::{Digest, Sha256};
+
 use super::*;
 
 const FIRST: &[u8] = b"GGUF-synthetic-local-test-payload-one";
@@ -105,4 +109,13 @@ fn bad_hash_short_read_and_cancellation_leave_no_partial_file() {
         assert_eq!(store.cleanup().unwrap(), 0);
         assert!(orphan.exists());
     });
+}
+
+#[test]
+fn storage_rename_backoff_matches_adr013() {
+    assert_eq!(download::WIN_RENAME_RETRY_BACKOFF_MS, [10, 20, 30, 40]);
+    assert!(download::is_retryable_win_rename_code(Some(5)));
+    assert!(download::is_retryable_win_rename_code(Some(32)));
+    assert!(!download::is_retryable_win_rename_code(Some(2)));
+    assert!(!download::is_retryable_win_rename_code(None));
 }

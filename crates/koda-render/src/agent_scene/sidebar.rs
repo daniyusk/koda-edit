@@ -7,7 +7,7 @@ const LIST_TOP: f32 = 116.;
 
 impl Paint<'_> {
     /// `shown` is the visible width. The content keeps its own width and slides with the edge.
-    pub(super) fn sidebar(&mut self, v: &mut View, shown: f32, w: f32) {
+    pub(super) fn sidebar(&mut self, v: &View, shown: f32, w: f32) {
         let bar = self.bar;
         let bg = bar.bg;
         self.fill(self.rect(0., 0., shown, self.h), bg, 0.);
@@ -48,11 +48,12 @@ impl Paint<'_> {
         let bottom = self.h - 10.;
         let visible = ((bottom - LIST_TOP) / STRIDE).floor().max(0.) as usize;
         let total = v.sessions.len();
-        v.sidebar_scroll = v.sidebar_scroll.min(total.saturating_sub(visible));
+        let sidebar_scroll = v.sidebar_scroll.min(total.saturating_sub(visible));
+        self.out.clamped_sidebar_scroll = Some(sidebar_scroll);
         for (slot, item) in v
             .sessions
             .iter()
-            .skip(v.sidebar_scroll)
+            .skip(sidebar_scroll)
             .take(visible)
             .enumerate()
         {
@@ -89,7 +90,7 @@ impl Paint<'_> {
         if total > visible && visible > 0 {
             let track = bottom - LIST_TOP;
             let thumb = (track * visible as f32 / total as f32).max(20.);
-            let y = LIST_TOP + (track - thumb) * v.sidebar_scroll as f32 / (total - visible) as f32;
+            let y = LIST_TOP + (track - thumb) * sidebar_scroll as f32 / (total - visible) as f32;
             self.fill(
                 self.rect(w - 5., y, 3., thumb),
                 self.tint_on(bar.fg, 50, bg),

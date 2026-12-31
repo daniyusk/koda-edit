@@ -50,6 +50,15 @@ pub struct SceneBuilder {
     pub(crate) cursor_visible: bool,
     pub(crate) scale_factor: f32,
     pub(crate) welcome_motion: Option<(f32, [f32; 8])>,
+    #[cfg(feature = "agents")]
+    pub(crate) agent_heights_scratch: Vec<f32>,
+    #[cfg(feature = "agents")]
+    pub(crate) agent_draft_rows: Vec<core::ops::Range<usize>>,
+    /// Linhas quebradas devolvidas pelo painel, prontas para o próximo quadro.
+    #[cfg(feature = "agents")]
+    pub(crate) agent_rows: Vec<Vec<core::ops::Range<usize>>>,
+    #[cfg(feature = "agents")]
+    pub(crate) agent_title: String,
 }
 
 impl Default for SceneBuilder {
@@ -72,6 +81,14 @@ impl SceneBuilder {
             cursor_visible: true,
             scale_factor: 1.0,
             welcome_motion: None,
+            #[cfg(feature = "agents")]
+            agent_heights_scratch: Vec::with_capacity(64),
+            #[cfg(feature = "agents")]
+            agent_draft_rows: Vec::with_capacity(16),
+            #[cfg(feature = "agents")]
+            agent_rows: Vec::with_capacity(8),
+            #[cfg(feature = "agents")]
+            agent_title: String::new(),
         }
     }
 
@@ -118,7 +135,13 @@ impl SceneBuilder {
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) -> (&[QuadInstance], &[GlyphInstance]) {
-        self.build_with(frame, None, text, subpixel_lcd);
+        self.build_with(
+            frame,
+            #[cfg(feature = "agents")]
+            None,
+            text,
+            subpixel_lcd,
+        );
         (&self.quads, &self.glyphs)
     }
 
@@ -126,7 +149,10 @@ impl SceneBuilder {
     pub(crate) fn build_with(
         &mut self,
         frame: &RenderFrame,
-        mut agents: Option<&mut koda_agent_ui::View>,
+        #[cfg(feature = "agents")] mut agents: Option<(
+            &koda_agent_ui::View,
+            &mut crate::AgentPaintFeedback,
+        )>,
         text: &mut TextSystem,
         subpixel_lcd: bool,
     ) {
@@ -148,8 +174,8 @@ impl SceneBuilder {
         {
             self.overlay_occluders.push(tip.bounds);
         }
-        if let Some(view) = agents.as_mut() {
-            view.settle_if_needed();
+        #[cfg(feature = "agents")]
+        if let Some((view, _)) = &agents {
             self.cover_with_agents(view, frame);
         }
 
@@ -221,10 +247,12 @@ impl SceneBuilder {
         // 4b. Barra superior (menus e ações frequentes).
         if let Some(ref bar) = frame.top_bar {
             self.emit_top_bar(bar, &frame.chrome, text, subpixel_lcd);
-            self.emit_agent_launcher(bar, text, agents.as_deref());
+            #[cfg(feature = "agents")]
+            self.emit_agent_launcher(bar, text, agents.as_ref().map(|(view, _)| *view));
         }
-        if let Some(view) = agents.as_mut() {
-            self.emit_agents(view, frame, text, subpixel_lcd);
+        #[cfg(feature = "agents")]
+        if let Some((view, feedback)) = agents.as_mut() {
+            self.emit_agents(view, feedback, frame, text, subpixel_lcd);
         }
 
         // 5. Overlays flutuantes (Find/Replace, Picker, Completion, Hover, SignatureHelp, Rename, FileOpPrompt).

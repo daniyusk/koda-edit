@@ -32,6 +32,8 @@ pub enum ConfigSettingPatch {
     CursorBlink(bool),
     /// `[editor] smooth_scroll = <bool>`
     SmoothScroll(bool),
+    /// `[editor] reduced_motion = <bool>`
+    ReducedMotion(bool),
     /// `[editor] language = "auto" | "<tag>"`
     Language(Option<Lang>),
     /// `[tabs] width = "<name>"`
@@ -67,6 +69,7 @@ impl ConfigSettingPatch {
             Self::FormatOnSave(_) => ("format", "on_save"),
             Self::CursorBlink(_) => ("editor", "cursor_blink"),
             Self::SmoothScroll(_) => ("editor", "smooth_scroll"),
+            Self::ReducedMotion(_) => ("editor", "reduced_motion"),
             Self::Language(_) => ("editor", "language"),
             Self::TabWidth(_) => ("tabs", "width"),
             Self::TabClose(_) => ("tabs", "close_button"),
@@ -103,6 +106,7 @@ impl ConfigSettingPatch {
             | Self::FormatOnSave(b)
             | Self::CursorBlink(b)
             | Self::SmoothScroll(b)
+            | Self::ReducedMotion(b)
             | Self::StatusBarVisible(b)
             | Self::TabIcons(b)
             | Self::TabCompact(b)
@@ -417,5 +421,16 @@ size = 14.0             # default size
         let cfg = parse_editor_config_toml(&out).config.expect("valid");
         assert_eq!(cfg.font_size_px, 18.0);
         assert_eq!(cfg.theme, ThemePreset::Vesper);
+    }
+
+    #[test]
+    fn config_patch_updates_reduced_motion_surgically() {
+        let out = patch_config_toml(
+            "[editor]\ntheme = \"dark\"\n",
+            &[ConfigSettingPatch::ReducedMotion(true)],
+        )
+        .expect("valid reduced_motion patch");
+        let cfg = parse_editor_config_toml(&out).config.expect("valid");
+        assert!(cfg.reduced_motion);
     }
 }

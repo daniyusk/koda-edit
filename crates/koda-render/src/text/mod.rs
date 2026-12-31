@@ -156,6 +156,20 @@ impl TextSystem {
         self.fonts.borrow_mut().ui_metrics()
     }
 
+    /// Geração tipográfica atual (alterada em mudanças de família, tamanho ou locale).
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.fonts.borrow().generation()
+    }
+
+    /// Tabela de avanços ASCII em pixels para a fonte proporcional de interface.
+    #[inline]
+    pub fn ascii_ui_advances(&self) -> [f32; 128] {
+        self.fonts
+            .borrow_mut()
+            .build_ascii_advance_table(FontStyleKey::UI)
+    }
+
     /// Baseline que centraliza uma linha de texto em `r` pelas métricas da fonte usada.
     pub(crate) fn baseline_in(&self, r: Rect, ui: bool) -> f32 {
         let m = if ui {
@@ -242,9 +256,29 @@ impl TextSystem {
         subpixel_lcd: bool,
         foreground: Rgba8,
     ) -> Option<CachedGlyph> {
+        self.get_or_rasterize_scaled_glyph(
+            font_id,
+            glyph_id,
+            subpixel_x_pos,
+            subpixel_lcd,
+            foreground,
+            1.0,
+        )
+    }
+
+    /// Rasteriza no tamanho final sem alterar a métrica global nem ampliar o bitmap.
+    pub(crate) fn get_or_rasterize_scaled_glyph(
+        &mut self,
+        font_id: FontId,
+        glyph_id: u32,
+        subpixel_x_pos: f32,
+        subpixel_lcd: bool,
+        foreground: Rgba8,
+        scale: f32,
+    ) -> Option<CachedGlyph> {
         let fonts = self.fonts.borrow();
         let loaded = fonts.face(font_id)?;
-        let font_size_px = loaded.size_px(fonts.font_size_px());
+        let font_size_px = loaded.size_px(fonts.font_size_px()) * scale;
         let size_q4 = GlyphKey::quantize_size(font_size_px);
         let (subpixel_bin, subpixel_x) = GlyphKey::quantize_subpixel_x(subpixel_x_pos);
 

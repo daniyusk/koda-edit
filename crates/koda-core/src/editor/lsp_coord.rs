@@ -1172,7 +1172,7 @@ impl EditorCore {
                 } else if locs.len() == 1 {
                     self.navigate_to_location(&locs[0], measurer, effects);
                 } else {
-                    self.open_lsp_locations_picker(locs);
+                    self.open_lsp_locations_picker(locs, None);
                 }
             }
             LspResponsePayload::CodeActions(actions) => {
@@ -1434,12 +1434,62 @@ impl EditorCore {
         );
     }
 
-    fn open_lsp_locations_picker(&mut self, locs: Vec<LspLocation>) {
+    pub(crate) fn open_symbols(&mut self) {
+        if !self.config().outline {
+            self.session.set_status_notice("Outline disabled");
+            return;
+        }
+        let Some(doc) = self
+            .workspace
+            .active_document_id()
+            .and_then(|id| self.workspace.document(id))
+        else {
+            return;
+        };
+        let (Some(path), Some(map)) = (doc.path(), doc.overview().cloned()) else {
+            self.session
+                .set_status_notice("No source outline available");
+            return;
+        };
+        if map.symbols.is_empty() {
+            self.session.set_status_notice("No symbols found");
+            return;
+        }
+        let locations = map
+            .symbols
+            .iter()
+            .map(|symbol| {
+                let at = LspPosition {
+                    line: symbol.row,
+                    character: 0,
+                };
+                LspLocation {
+                    path: path.to_owned(),
+                    range: LspRange { start: at, end: at },
+                    encoding: LspPositionEncoding::Utf8,
+                }
+            })
+            .collect();
+        self.open_lsp_locations_picker(locations, Some(&map.symbols));
+    }
+    fn open_lsp_locations_picker(
+        &mut self,
+        locs: Vec<LspLocation>,
+        symbols: Option<&[crate::navigation::Symbol]>,
+    ) {
         let generation = self.overlays.next_picker_generation();
         let items: Vec<PickerItem> = locs
             .iter()
             .enumerate()
             .map(|(idx, loc)| {
+                if let Some(symbol) = symbols.and_then(|s| s.get(idx)) {
+                    return PickerItem {
+                        id: idx.to_string().into(),
+                        label: symbol.title.clone(),
+                        detail: Some((symbol.row + 1).to_string().into()),
+                        match_indices: Vec::new(),
+                    };
+                }
                 let file_name = loc
                     .path
                     .file_name()

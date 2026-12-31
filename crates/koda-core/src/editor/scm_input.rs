@@ -124,11 +124,27 @@ impl EditorCore {
                     let suffix = if truncated { " (truncated)" } else { "" };
                     let title = compact_str::format_compact!("{name} ({}){suffix}", kind.label());
                     let text = if text.is_empty() {
-                        String::from("No differences.\n")
+                        String::from(crate::i18n::tr("No differences.\n"))
                     } else {
                         text
                     };
+                    let (parsed, text) = if truncated
+                        || text.contains('\u{fffd}')
+                        || !text.contains("@@ -") && !text.contains("Binary files ")
+                    {
+                        (None, text)
+                    } else {
+                        let (parsed, text) =
+                            crate::diff_view::DiffView::parse(text, Some(kind), path).map_or_else(
+                                || (None, super::diff_ctrl::no_differences().to_string()),
+                                |(d, t)| (Some(d), t),
+                            );
+                        (parsed, text)
+                    };
                     self.show_scm_diff(title, text);
+                    if let Some(id) = self.dock.scm().diff_doc {
+                        self.attach_diff(id, parsed, effects);
+                    }
                 }
                 Err(e) => self.report_scm_failure(&e),
             },
@@ -192,6 +208,7 @@ impl EditorCore {
                 }
                 self.session.set_status_notice(msg);
                 self.refresh_git_decorations(effects);
+                self.refresh_open_diff(effects);
             }
             Err(ScmFailure::Failed(msg)) if op == ScmWriteOp::Switch && is_dirty_refusal(&msg) => {
                 self.offer_stash_switch(&msg);

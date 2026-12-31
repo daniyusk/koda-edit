@@ -41,6 +41,7 @@ impl EditorCore {
         let is_write = matches!(
             req,
             ScmRequest::Stage(_)
+                | ScmRequest::ApplyHunk { .. }
                 | ScmRequest::Unstage(_)
                 | ScmRequest::Commit { .. }
                 | ScmRequest::Switch { .. }

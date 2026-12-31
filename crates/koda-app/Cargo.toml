@@ -26,14 +26,33 @@ dogfood-langs = [
     "koda-syntax/lang-rust",
     "koda-syntax/lang-toml",
     "koda-syntax/lang-json",
+    "koda-syntax/lang-markdown",
+    "koda-syntax/lang-python",
+    "koda-syntax/lang-web",
+    "koda-syntax/lang-c",
 ]
 wasm-plugins = ["koda-plugin/wasm-plugins"]
 desktop-trash = ["dep:trash"]
 wgpu-vulkan = ["koda-render/wgpu-vulkan"]
 stdio-msgpack = ["koda-runtime/stdio-msgpack", "koda-plugin/stdio-msgpack"]
 script-luau = ["koda-plugin/script-luau"]
+agents = [
+    "dep:koda-agents",
+    "dep:koda-models",
+    "dep:koda-agent-ui",
+    "dep:koda-agent-tools",
+    "dep:crossbeam-channel",
+    "dep:serde_json",
+    "koda-render/agents",
+]
 
 [dependencies]
+koda-agents = { path = "../koda-agents", optional = true }
+koda-models = { path = "../koda-models", optional = true }
+koda-agent-ui = { path = "../koda-agent-ui", optional = true }
+koda-agent-tools = { path = "../koda-agent-tools", optional = true }
+crossbeam-channel = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 bitflags = { workspace = true }
 compact_str = { workspace = true }
 koda-core = { path = "../koda-core" }

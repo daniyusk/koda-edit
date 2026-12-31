@@ -7,11 +7,11 @@
 use crate::config::EditorConfig;
 
 /// Raio padrão de cantos dos painéis flutuantes (pixels lógicos/físicos GPU).
-pub const OVERLAY_CORNER_RADIUS_PX: f32 = 6.0;
+pub const OVERLAY_CORNER_RADIUS_PX: f32 = 14.0;
 /// Raio padrão de cantos de inputs e botões em overlays.
-pub const CONTROL_CORNER_RADIUS_PX: f32 = 4.0;
+pub const CONTROL_CORNER_RADIUS_PX: f32 = 8.0;
 /// Margem horizontal interna padrão da barra de status em modo pixel.
-pub const STATUS_BAR_PADDING_X_PX: f32 = 10.0;
+pub const STATUS_BAR_PADDING_X_PX: f32 = 16.0;
 /// Margem horizontal interna à direita dos números de linha no gutter GPU.
 pub const GUTTER_RIGHT_PADDING_PX: f32 = 8.0;
 
@@ -128,6 +128,8 @@ pub struct ChromeMetrics {
     pub tab_icon_w: f32,
     /// Espaço entre o ícone e o título da aba (`0.0` em célula).
     pub tab_icon_gap: f32,
+    /// Preferências de aparência das abas.
+    pub tabs: crate::tab_style::TabStyle,
     /// `true` quando o indicador de alterações pendentes ocupa o slot do botão `×`
     /// (largura da aba estável); `false` mantém o sufixo textual ` •` do modo célula.
     pub tab_dirty_in_close_slot: bool,
@@ -351,7 +353,7 @@ impl ChromeMetrics {
             cursor_width: config.cursor_width_px.max(1.0),
 
             tab_cell_w,
-            tab_pad_x: if cell_mode { 1.0 } else { (10.0 * sf).round() },
+            tab_pad_x: if cell_mode { 1.0 } else { px(15.0) },
             tab_label_inset_x: if cell_mode { 1.0 } else { px(8.0) },
             tab_close_gap: if cell_mode { 1.0 } else { (6.0 * sf).round() },
             tab_close_w: if cell_mode { 2.0 } else { (20.0 * sf).round() },
@@ -397,7 +399,7 @@ impl ChromeMetrics {
             sidebar_row_h: if cell_mode {
                 1.0
             } else {
-                (ui_lh + 7.0 * sf).round()
+                (ui_lh + 7.0 * sf).max(32.0 * sf).round()
             },
             sidebar_sb_w: if cell_mode {
                 config.scrollbar_width_px.max(0.0)
@@ -420,8 +422,17 @@ impl ChromeMetrics {
 
             icon_size: if cell_mode { 0.0 } else { (16.0 * sf).round() },
             status_icon_size: if cell_mode { 0.0 } else { (14.0 * sf).round() },
-            tab_icon_w: if cell_mode { 0.0 } else { (16.0 * sf).round() },
-            tab_icon_gap: if cell_mode { 0.0 } else { (6.0 * sf).round() },
+            tab_icon_w: if cell_mode || !config.tabs.icons {
+                0.0
+            } else {
+                (16.0 * sf).round()
+            },
+            tab_icon_gap: if cell_mode || !config.tabs.icons {
+                0.0
+            } else {
+                (6.0 * sf).round()
+            },
+            tabs: config.tabs,
             tab_dirty_in_close_slot: !cell_mode,
             status_bar_item_gap: if cell_mode { 2.0 } else { (16.0 * sf).round() },
             status_bar_item_gap_min: if cell_mode { 1.0 } else { (8.0 * sf).round() },

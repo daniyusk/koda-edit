@@ -2,6 +2,7 @@
 //! em `O(log N + W_viewport)` com ~0 alocações por frame via *split borrows*
 //! e pools recicláveis de [`super::scratch::FrameScratch`].
 
+use crate::i18n::{tr, tr_fill, tr_static};
 use core::ops::Range;
 use std::path::Path;
 
@@ -113,6 +114,8 @@ impl EditorCore {
 
         let (workspace_rect, status_rect) =
             split_workspace_and_status_rects(&metrics, width, height);
+        let (workspace_rect, right_dock) = self.split_right_dock(&metrics, workspace_rect);
+        out.right_dock = right_dock;
         let bsp_root = self
             .workspace
             .root_node()
@@ -317,7 +320,23 @@ impl EditorCore {
         out.viewport_px = (width, height);
         out.clear_color = self.session.theme().bg_or_fg(ThemeRole::EditorBg);
         out.divider_color = self.session.theme().bg_or_fg(ThemeRole::PaneDivider);
+        out.divider_highlight = self.divider_highlight(&metrics);
         self.build_chrome_tooltip(&metrics, out, measurer);
+    }
+
+    fn split_right_dock(&self, metrics: &ChromeMetrics, workspace: Rect) -> (Rect, Option<Rect>) {
+        let sidebar = self
+            .dock
+            .sidebar_dock()
+            .split_rect(workspace, metrics.effective_scale)
+            .0
+            .map_or(0.0, |r| r.width);
+        crate::chrome_layout::split_right_dock(
+            metrics,
+            workspace,
+            sidebar,
+            self.dock.right_dock_px(),
+        )
     }
 
     /// Calcula o retângulo do cursor primário em coordenadas de tela para posicionar a janela do IME.
@@ -326,6 +345,7 @@ impl EditorCore {
         let (width, height) = self.input.viewport_px();
         let metrics = self.chrome_metrics(measurer);
         let (workspace_rect, _) = split_workspace_and_status_rects(&metrics, width, height);
+        let (workspace_rect, _) = self.split_right_dock(&metrics, workspace_rect);
         let (layouts, _) = self
             .workspace
             .layout_panes(workspace_rect, metrics.pane_divider);
@@ -334,11 +354,18 @@ impl EditorCore {
         let (_, content_rect) = split_pane_tab_bar_rect(&metrics, layout.rect);
         let doc_id = self.workspace.view(view_id)?.doc_id();
         let doc = self.workspace.document(doc_id)?;
-        let total_lines = doc.buffer().line_count();
+        let total_lines = doc
+            .diff()
+            .map_or_else(|| doc.buffer().line_count(), |d| d.gutter_lines());
         let (_, body_rect) = split_pane_conflict_banner_rect(
             &metrics,
             content_rect,
             doc.external_conflict().is_some(),
+        );
+        let (body_rect, _, _) = crate::navigation::split(
+            body_rect,
+            self.config(),
+            !metrics.cell_mode && doc.path().is_some(),
         );
         let (_, text_rect, _) = compute_pane_sub_rects(&metrics, body_rect, total_lines);
 
@@ -374,8 +401,19 @@ impl EditorCore {
         };
         let (banner_rect_opt, body_rect) =
             split_pane_conflict_banner_rect(metrics, content_rect, conflict.is_some());
-        let (gutter_rect, text_rect, scrollbar_track) =
-            compute_pane_sub_rects(metrics, body_rect, total_logical_lines);
+        let (body_rect, header, map) = crate::navigation::split(
+            body_rect,
+            self.config(),
+            !metrics.cell_mode && self.workspace.document(doc_id)?.path().is_some(),
+        );
+        let (gutter_rect, text_rect, scrollbar_track) = compute_pane_sub_rects(
+            metrics,
+            body_rect,
+            self.workspace
+                .document(doc_id)?
+                .diff()
+                .map_or(total_logical_lines, |d| d.gutter_lines()),
+        );
         let lh = metrics.line_height;
         let cursor_w = metrics.cursor_width;
         let theme = self.session.theme();
@@ -408,6 +446,8 @@ impl EditorCore {
         let gutter_fg = theme.style(ThemeRole::GutterFg).fg;
         let gutter_active_fg = theme.style(ThemeRole::GutterActiveFg).fg;
         let active_line_bg = theme.bg_or_fg(ThemeRole::ActiveLineBg);
+        let accent = theme.style(ThemeRole::TabAccent).fg;
+        let review_bg = Rgba8::rgba(accent.r, accent.g, accent.b, 0x29);
 
         let (primary_point, ime_preedit_snapshot, scroll_x, snapshot, vp_byte_range, subpixel_y) = {
             let view = self.workspace.view_mut(view_id)?;
@@ -564,9 +604,61 @@ impl EditorCore {
         ) = self.scratch.pane_loop_split_mut();
         let hit_layout = self.input.hit_layout_mut();
 
+        if let Some(overview) = doc_ref.and_then(|d| d.overview())
+            && (!header.is_empty() || !map.is_empty())
+        {
+            let current = if self.session.config().outline {
+                overview
+                    .symbols
+                    .partition_point(|s| s.row <= primary_logical_row)
+                    .checked_sub(1)
+            } else {
+                None
+            };
+            let nav = crate::navigation::NavigationFrame {
+                overview: overview.clone(),
+                current,
+                header,
+                map,
+            };
+            if !header.is_empty() {
+                let mut path_rect = header;
+                if current.is_some() {
+                    path_rect.width *= 0.55;
+                }
+                hit_layout.push_tab(header, HitTarget::Outline(layout.pane_id));
+                hit_layout.push_tab(path_rect, HitTarget::Breadcrumb(layout.pane_id));
+            }
+            if !map.is_empty() {
+                let track = Rect::new(map.x, map.y, map.width, nav.map_height());
+                hit_layout.push_tab(
+                    track,
+                    HitTarget::Minimap(layout.pane_id, track, total_logical_lines),
+                );
+            }
+            pane_frame.navigation = Some(nav);
+        }
+        let diff = doc_ref
+            .and_then(|d| d.diff())
+            .map(|d| (d, super::diff_ctrl::DiffPalette::new(theme)));
         for (row_idx, vrow) in viewport.rows.iter().enumerate() {
             let row_y = text_rect.y + (row_idx as f32) * lh - subpixel_y;
             let is_active_line = vrow.logical_row == primary_logical_row;
+            if vrow.wrap_subrow == 0
+                && !gutter_rect.is_empty()
+                && !self.execution.breaks.is_empty()
+                && let Some(path) = doc_ref.and_then(|d| d.path())
+                && self
+                    .execution
+                    .breaks
+                    .iter()
+                    .any(|(p, n)| p == path && *n == vrow.logical_row + 1)
+            {
+                pane_frame.line_fills.push(crate::render_frame::LineFill {
+                    rect: Rect::new(gutter_rect.x + 1., row_y + lh * 0.25, lh * 0.5, lh * 0.5),
+                    color: diag_error_color,
+                });
+            }
             let fold_indicator = if vrow.wrap_subrow == 0 {
                 doc_ref.and_then(|d| d.fold_indicator_for_row(vrow.logical_row))
             } else {
@@ -665,6 +757,41 @@ impl EditorCore {
             }
 
             let line_range = vrow.line_range.clone();
+            if let Some((diff, palette)) = &diff
+                && let Some(line) = diff.lines.get(vrow.logical_row as usize)
+            {
+                pane_frame.diff_digits = diff.digits;
+                pane_frame.diff_numbers.push((line.old, line.new));
+                let row = Rect::new(gutter_rect.x, row_y, text_rect.right() - gutter_rect.x, lh);
+                if let crate::diff_view::DiffLineKind::Hunk(i) = line.kind {
+                    if row_y >= text_rect.y && row.bottom() <= text_rect.bottom() + 0.5 {
+                        palette.push_bar(&mut pane_frame, row, diff, i, metrics, |rect, target| {
+                            hit_layout.push_tab(rect, target)
+                        });
+                    }
+                } else if let Some(color) = palette.side(line.kind, false) {
+                    use crate::render_frame::LineFill;
+                    pane_frame.line_fills.push(LineFill { rect: row, color });
+                    if !line.changed.is_empty()
+                        && let Some(color) = palette.side(line.kind, true)
+                    {
+                        let range = super::diff_ctrl::word_range(line_range.start, &line.changed);
+                        if let Some(rect) = compute_row_selection_rect(
+                            vrow,
+                            line_range.clone(),
+                            SelectionRange::new(range.start, range.end),
+                            text_rect,
+                            row_y,
+                            lh,
+                            scroll_x,
+                            cell_w,
+                            measurer,
+                        ) {
+                            pane_frame.line_fills.push(LineFill { rect, color });
+                        }
+                    }
+                }
+            }
 
             while match_cursor < visible_matches.len()
                 && visible_matches[match_cursor].end_byte < line_range.start.0
@@ -924,6 +1051,17 @@ impl EditorCore {
         pane_frame.gutter_fg = gutter_fg;
         pane_frame.gutter_active_fg = gutter_active_fg;
         pane_frame.active_line_bg = active_line_bg;
+        pane_frame.review_rows = self
+            .dock
+            .review()
+            .filter(|r| {
+                self.workspace
+                    .document(doc_id)
+                    .and_then(crate::Document::path)
+                    .is_some_and(|p| crate::workspace::paths_match(p, &r.path))
+            })
+            .map_or(0..0, |r| r.rows.clone());
+        pane_frame.review_bg = review_bg;
         pane_frame.total_logical_lines = total_logical_lines;
         pane_frame.conflict_banner = banner_rect_opt.and_then(|banner_rect| {
             conflict.map(|c| {
@@ -962,7 +1100,7 @@ impl EditorCore {
         let placeholder_btn = ConflictBannerButtonVisual {
             action: ConflictBannerAction::KeepLocal,
             rect: Rect::ZERO,
-            label: ConflictBannerAction::KeepLocal.label(),
+            label: tr_static(ConflictBannerAction::KeepLocal.label()),
             bg: btn_bg,
             border_color: btn_border,
             fg,
@@ -986,7 +1124,7 @@ impl EditorCore {
             buttons[i] = ConflictBannerButtonVisual {
                 action,
                 rect,
-                label: action.label(),
+                label: tr_static(action.label()),
                 bg: btn_bg,
                 border_color: btn_bdr,
                 fg,
@@ -994,9 +1132,9 @@ impl EditorCore {
         }
 
         let message = if is_deleted {
-            "File deleted on disk"
+            tr_static("File deleted on disk")
         } else {
-            "File modified externally on disk"
+            tr_static("File modified externally on disk")
         };
 
         PaneConflictBannerFrame {
@@ -1162,7 +1300,7 @@ impl EditorCore {
             buttons.push(OverlayButtonVisual {
                 id: OverlayButtonId::ReplaceCurrent,
                 rect: r1,
-                label: CompactString::const_new("Replace"),
+                label: CompactString::const_new(tr_static("Replace")),
                 is_active: false,
                 bg: input_bg,
                 border_color: border,
@@ -1171,7 +1309,7 @@ impl EditorCore {
             buttons.push(OverlayButtonVisual {
                 id: OverlayButtonId::ReplaceAll,
                 rect: r2,
-                label: CompactString::const_new("All"),
+                label: CompactString::const_new(tr_static("All")),
                 is_active: false,
                 bg: input_bg,
                 border_color: border,
@@ -1252,7 +1390,7 @@ impl EditorCore {
         frame.status_rect = geom.status_rect;
         frame.status_fg = detail_fg;
         frame.status_text = if picker.indexing {
-            format_compact!("Indexing ({})", picker.total_candidates)
+            format_compact!("{} ({})", tr("Indexing"), picker.total_candidates)
         } else {
             format_compact!("{}/{}", picker.items.len(), picker.total_candidates)
         };
@@ -1334,9 +1472,9 @@ impl EditorCore {
                     .map_or(Point::ZERO, |(pt, _)| pt)
             });
             let lsp_status = if let Some(notice) = self.session.status_notice() {
-                Some(CompactString::new(notice))
+                Some(CompactString::new(tr(notice)))
             } else if doc.lsp_status() == LspSyncStatus::OfflineLargeFile {
-                Some(CompactString::const_new("LSP: Offline (Large)"))
+                Some(CompactString::const_new(tr_static("LSP: Offline (Large)")))
             } else {
                 active_lsp_progress
             };
@@ -1370,7 +1508,7 @@ impl EditorCore {
             };
         }
 
-        doc_name_buf.push_str("[no document]");
+        doc_name_buf.push_str(tr("[no document]"));
         StatusBarFrame {
             rect,
             style,
@@ -1380,7 +1518,7 @@ impl EditorCore {
             cursor_col: 1,
             cursor_count: 0,
             line_ending: crate::document::LineEnding::Lf,
-            syntax_label: CompactString::const_new("Plain"),
+            syntax_label: CompactString::const_new(tr_static("Plain")),
             pending_chord,
             indexing_state: crate::document::Tier2IndexingState::NotApplicable,
             config_error,
@@ -1407,6 +1545,16 @@ impl EditorCore {
         let mode = self.dock.sidebar_dock().mode;
         if mode == SidebarMode::Git {
             return self.build_scm_sidebar(
+                metrics,
+                sidebar_rect,
+                divider_rect,
+                workspace_bounds,
+                has_desktop_rail,
+                measurer,
+            );
+        }
+        if mode == SidebarMode::Extensions {
+            return self.build_extensions_sidebar(
                 metrics,
                 sidebar_rect,
                 divider_rect,
@@ -1458,7 +1606,7 @@ impl EditorCore {
                     header.height,
                 );
                 sb.brand_rect = Rect::ZERO;
-                sb.header_title.push_str("SEARCH");
+                sb.header_title.push_str(tr("SEARCH"));
             }
             sb.filter_input = None;
             sb.list_rect = search_panel.list_rect;
@@ -1764,39 +1912,43 @@ impl EditorCore {
 
         let (title, message, show_input, is_danger, confirm_label) = match &prompt.kind {
             FileOpKind::CreateFile { parent_dir } => (
-                CompactString::const_new("New File"),
-                CompactString::new(format!("In: {}", short_dir_label(parent_dir))),
+                CompactString::const_new(tr_static("New File")),
+                CompactString::new(tr_fill("In: {}", &[&short_dir_label(parent_dir)])),
                 true,
                 false,
-                CompactString::const_new("Create"),
+                CompactString::const_new(tr_static("Create")),
             ),
             FileOpKind::CreateDir { parent_dir } => (
-                CompactString::const_new("New Folder"),
-                CompactString::new(format!("In: {}", short_dir_label(parent_dir))),
+                CompactString::const_new(tr_static("New Folder")),
+                CompactString::new(tr_fill("In: {}", &[&short_dir_label(parent_dir)])),
                 true,
                 false,
-                CompactString::const_new("Create"),
+                CompactString::const_new(tr_static("Create")),
             ),
             FileOpKind::Rename { target_path, .. } => (
-                CompactString::const_new("Rename"),
-                CompactString::new(format!("Target: {}", short_dir_label(target_path))),
+                CompactString::const_new(tr_static("Rename")),
+                CompactString::new(tr_fill("Target: {}", &[&short_dir_label(target_path)])),
                 true,
                 false,
-                CompactString::const_new("Rename"),
+                CompactString::const_new(tr_static("Rename")),
             ),
             FileOpKind::DeleteTrash {
                 display_name,
                 is_dir,
                 ..
             } => (
-                CompactString::const_new("Move to Trash"),
-                CompactString::new(format!(
-                    "Move {} '{display_name}' to system trash?",
-                    if *is_dir { "folder" } else { "file" }
+                CompactString::const_new(tr_static("Move to Trash")),
+                CompactString::new(tr_fill(
+                    if *is_dir {
+                        "Move folder '{}' to system trash?"
+                    } else {
+                        "Move file '{}' to system trash?"
+                    },
+                    &[display_name],
                 )),
                 false,
                 false,
-                CompactString::const_new("Move to Trash"),
+                CompactString::const_new(tr_static("Move to Trash")),
             ),
             FileOpKind::DeletePermanent {
                 display_name,
@@ -1806,24 +1958,29 @@ impl EditorCore {
             } => {
                 if *confirm_step <= 1 {
                     (
-                        CompactString::const_new("Delete Permanently (Step 1/2)"),
-                        CompactString::new(format!(
-                            "PERMANENTLY delete {} '{display_name}'? Cannot be undone.",
-                            if *is_dir { "folder" } else { "file" }
+                        CompactString::const_new(tr_static("Delete Permanently (Step 1/2)")),
+                        CompactString::new(tr_fill(
+                            if *is_dir {
+                                "PERMANENTLY delete folder '{}'? Cannot be undone."
+                            } else {
+                                "PERMANENTLY delete file '{}'? Cannot be undone."
+                            },
+                            &[display_name],
                         )),
                         false,
                         true,
-                        CompactString::const_new("Continue (1/2)"),
+                        CompactString::const_new(tr_static("Continue (1/2)")),
                     )
                 } else {
                     (
-                        CompactString::const_new("Confirm Permanent Delete (Step 2/2)"),
-                        CompactString::new(format!(
-                            "Type DELETE or '{display_name}' and press Enter:"
+                        CompactString::const_new(tr_static("Confirm Permanent Delete (Step 2/2)")),
+                        CompactString::new(tr_fill(
+                            "Type DELETE or '{}' and press Enter:",
+                            &[display_name],
                         )),
                         true,
                         true,
-                        CompactString::const_new("Delete Permanently"),
+                        CompactString::const_new(tr_static("Delete Permanently")),
                     )
                 }
             }
@@ -1902,11 +2059,11 @@ impl EditorCore {
 
         let cancel_w = metrics.file_op_cancel_w;
         let confirm_w = if metrics.cell_mode {
-            ((confirm_label.len() as f32) + 2.0)
+            ((confirm_label.chars().count() as f32) + 2.0)
                 .clamp(8.0, 22.0)
                 .round()
         } else {
-            (((confirm_label.len() as f32) * 8.5 + 24.0).clamp(96.0, 180.0)
+            (((confirm_label.chars().count() as f32) * 8.5 + 24.0).clamp(96.0, 200.0)
                 * metrics.effective_scale)
                 .round()
         };
@@ -1926,7 +2083,7 @@ impl EditorCore {
             OverlayButtonVisual {
                 id: OverlayButtonId::FileOpCancel,
                 rect: cancel_rect,
-                label: CompactString::const_new("Cancel"),
+                label: CompactString::const_new(tr_static("Cancel")),
                 is_active: false,
                 bg: input_bg,
                 border_color: overlay_border,
@@ -2204,6 +2361,7 @@ impl EditorCore {
                     is_active,
                     is_hovered: false,
                     is_close_hovered: false,
+                    show_close: true,
                     icon: FileIconKind::Terminal,
                     bg: Rgba8::TRANSPARENT,
                     fg: Rgba8::TRANSPARENT,
@@ -2215,6 +2373,7 @@ impl EditorCore {
             item.item = PaneItem::Terminal(term_id);
             item.is_hovered = is_hovered;
             item.is_close_hovered = is_close_hovered;
+            item.show_close = is_active || is_hovered;
             item.icon = FileIconKind::Terminal;
             item.rect = slot.tab_rect;
             item.close_rect = slot.close_rect;
@@ -2273,7 +2432,9 @@ impl EditorCore {
         let (_, content_rect) = split_pane_tab_bar_rect(metrics, layout.rect);
         let doc_id = workspace.view(view_id)?.doc_id();
         let doc = workspace.document(doc_id)?;
-        let total_lines = doc.buffer().line_count();
+        let total_lines = doc
+            .diff()
+            .map_or_else(|| doc.buffer().line_count(), |d| d.gutter_lines());
         let (_, body_rect) = split_pane_conflict_banner_rect(
             metrics,
             content_rect,
@@ -2644,7 +2805,7 @@ impl EditorCore {
             bounds,
             bg,
             border_color: border,
-            title: CompactString::const_new("Rename Symbol (Enter / Esc)"),
+            title: CompactString::const_new(tr_static("Rename Symbol (Enter / Esc)")),
             title_rect,
             title_fg,
             input: input_visual,
@@ -2760,9 +2921,10 @@ pub(crate) fn update_mini_input_visual_with(
         out.text.clear();
         out.text.push_str(text);
     }
-    if out.placeholder != input.placeholder() {
+    let placeholder = tr(input.placeholder());
+    if out.placeholder != placeholder {
         out.placeholder.clear();
-        out.placeholder.push_str(input.placeholder());
+        out.placeholder.push_str(placeholder);
     }
     out.cursor_rect = cursor_rect;
     out.selection_rect = selection_rect;

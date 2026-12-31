@@ -21,7 +21,7 @@ use koda_core::{DocumentId, SyntaxMode as CoreSyntaxMode};
 use koda_syntax::{
     CompiledLanguage, GrammarProvider, HybridGrammarProvider, LanguageRegistration, ParseOutcome,
     ParsedTree, Parser, SyntaxConfig, Tree, admit_document, extract_bounded_first_line,
-    extract_fold_ranges, parse_snapshot_with_options, text_edit_to_input_edit,
+    extract_fold_ranges, parse_embedded, parse_snapshot_with_options, text_edit_to_input_edit,
 };
 use koda_text::{BufferSnapshot, TextEditEvent};
 
@@ -80,6 +80,7 @@ fn run_syntax_worker_with_provider(
     provider: &dyn GrammarProvider,
 ) {
     let mut parser = Parser::new();
+    let mut embedded_parser = Parser::new();
     let mut active_parser_lang: Option<CompactString> = None;
     let mut compiled_cache: HashMap<CompactString, Option<Arc<CompiledLanguage>>> = HashMap::new();
     let mut docs: HashMap<DocumentId, WorkerDocState> = HashMap::new();
@@ -102,6 +103,10 @@ fn run_syntax_worker_with_provider(
                 drop(old_tree);
             }
             SyntaxJob::RegisterLanguages(regs) => {
+                provider.clear_registered_languages();
+                active_parser_lang = None;
+                compiled_cache.clear();
+                docs.clear();
                 for reg in regs {
                     let lang_id = reg.language_id.clone();
                     if provider.register_language(reg).is_ok() {
@@ -187,6 +192,7 @@ fn run_syntax_worker_with_provider(
                 if admit_document(snapshot.summary(), &guard_cfg).is_err() {
                     docs.remove(&doc_id);
                     let _ = event_tx.send(WorkerEvent::SyntaxReady {
+                        overview: None,
                         doc_id,
                         rev,
                         mode: CoreSyntaxMode::PlainLargeFile,
@@ -203,6 +209,7 @@ fn run_syntax_worker_with_provider(
                 else {
                     docs.remove(&doc_id);
                     let _ = event_tx.send(WorkerEvent::SyntaxReady {
+                        overview: koda_core::navigation::Overview::build(&path, snapshot.buffer()),
                         doc_id,
                         rev,
                         mode: CoreSyntaxMode::Plain,
@@ -226,6 +233,7 @@ fn run_syntax_worker_with_provider(
                 let Some(compiled) = compiled else {
                     docs.remove(&doc_id);
                     let _ = event_tx.send(WorkerEvent::SyntaxReady {
+                        overview: koda_core::navigation::Overview::build(&path, snapshot.buffer()),
                         doc_id,
                         rev,
                         mode: CoreSyntaxMode::Plain,
@@ -281,8 +289,27 @@ fn run_syntax_worker_with_provider(
                         let folds = extract_fold_ranges(
                             &new_tree, &compiled, &snapshot, &guard_cfg, &cancel,
                         );
+                        let embedded = parse_embedded(
+                            &mut embedded_parser,
+                            &new_tree,
+                            compiled.name(),
+                            &snapshot,
+                            &mut |name| {
+                                compiled_cache
+                                    .entry(CompactString::new(name))
+                                    .or_insert_with(|| {
+                                        CompiledLanguage::load_with_provider(name, provider)
+                                            .ok()
+                                            .map(Arc::new)
+                                    })
+                                    .clone()
+                            },
+                            &cancel,
+                        )
+                        .unwrap_or_default();
                         let parse_us = t0.elapsed().as_micros() as u64;
-                        let ui_tree = ParsedTree::new(new_tree.clone(), Arc::clone(&compiled), rev);
+                        let ui_tree = ParsedTree::new(new_tree.clone(), Arc::clone(&compiled), rev)
+                            .with_embedded(embedded);
                         docs.insert(
                             doc_id,
                             WorkerDocState {
@@ -292,6 +319,10 @@ fn run_syntax_worker_with_provider(
                             },
                         );
                         let _ = event_tx.send(WorkerEvent::SyntaxReady {
+                            overview: koda_core::navigation::Overview::build(
+                                &path,
+                                snapshot.buffer(),
+                            ),
                             doc_id,
                             rev,
                             mode: CoreSyntaxMode::Active(lang_name),

@@ -6,6 +6,7 @@
 //! still referenced in another BSP split pane close their view immediately
 //! without prompting.
 
+use crate::i18n::{tr, tr_fill};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 
@@ -201,13 +202,16 @@ impl DirtyConfirmState {
     ) -> Self {
         let mut title = String::with_capacity(32);
         if total_dirty > 1 {
-            let _ = write!(title, "Unsaved Changes ({current_ordinal}/{total_dirty})");
+            let _ = write!(
+                title,
+                "{} ({current_ordinal}/{total_dirty})",
+                tr("Unsaved Changes")
+            );
         } else {
-            title.push_str("Unsaved Changes");
+            title.push_str(tr("Unsaved Changes"));
         }
 
-        let mut message = String::with_capacity(64);
-        let _ = write!(message, "Save changes to '{file_label}' before closing?");
+        let message = tr_fill("Save changes to '{}' before closing?", &[&file_label]);
 
         Self {
             doc_id,

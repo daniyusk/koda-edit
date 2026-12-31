@@ -13,22 +13,30 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use koda_core::chrome_layout::desktop_config;
+use koda_core::extensions_panel::{ExtensionItem, ExtensionSource, ExtensionsCommand};
 use koda_core::layout::BottomDockMode;
 use koda_core::menu::MenuId;
 use koda_core::scm_panel::ScmCommand;
 use koda_core::session_types::RecentWorkspaceItem;
+use koda_core::tab_style::{TabClose, TabHighlight, TabStyle, TabWidth};
 use koda_core::{
     Action, CoreEffect, DiagnosticSeverity, DirEntryData, DocumentId, EditorConfig, EditorCore,
-    GIT_STATUS_ADDED, GIT_STATUS_MODIFIED, GitHeadInfo, HighlightSpan, ImeEvent, InputEvent,
-    LspCompletionItem, LspCompletionItemDefaults, LspCompletionListResult, LspDiagnosticInput,
-    LspHoverResult, LspParameterInfo, LspPosition, LspPositionEncoding, LspRange, LspRequestKind,
-    LspResponsePayload, LspServerCapabilitiesSummary, LspSignatureHelpResult, LspSignatureInfo,
-    RenderFrame, RuntimeEffect, ScmEntryKind, ScmFileEntry, ScmResponse, ScmStatusSnapshot,
-    SearchBatchMatch, SearchFileBatch, SearchFileFlags, SplitAxis, SyntaxHighlighter, SyntaxMode,
-    ThemePreset, TrustState, syntax_role,
+    FileIconKind, GIT_STATUS_ADDED, GIT_STATUS_MODIFIED, GitHeadInfo, HighlightSpan, ImeEvent,
+    InputEvent, LspCompletionItem, LspCompletionItemDefaults, LspCompletionListResult,
+    LspDiagnosticInput, LspHoverResult, LspParameterInfo, LspPosition, LspPositionEncoding,
+    LspRange, LspRequestKind, LspResponsePayload, LspServerCapabilitiesSummary,
+    LspSignatureHelpResult, LspSignatureInfo, RenderFrame, RuntimeEffect, ScmEntryKind,
+    ScmFileEntry, ScmResponse, ScmStatusSnapshot, SearchBatchMatch, SearchFileBatch,
+    SearchFileFlags, SplitAxis, SyntaxHighlighter, SyntaxMode, ThemePreset, TrustState, i18n,
+    syntax_role,
 };
 use koda_render::{FontConfig, FontTextMeasurer, SceneBuilder, SoftwareCanvas, TextSystem};
 use koda_text::{BufferSnapshot, TextBuffer};
+
+#[cfg(feature = "agents")]
+use koda_agent_ui::View as AgentsView;
+#[cfg(not(feature = "agents"))]
+use std::convert::Infallible as AgentsView;
 
 /// Trecho exibido no editor: exercita todos os papéis sintáticos frequentes.
 const SAMPLE: &str = r#"//! Coalesced wake-ups for the desktop event loop.
@@ -175,7 +183,7 @@ struct Gallery {
 impl Gallery {
     fn new(out_dir: PathBuf, theme: ThemePreset, scale: f32) -> Self {
         let text = TextSystem::new(FontConfig {
-            font_size_px: 14.0 * scale,
+            font_size_px: 14.5 * scale,
             ..FontConfig::default()
         });
         Self {
@@ -317,11 +325,27 @@ impl Gallery {
     }
 
     fn shot(&mut self, core: &mut EditorCore, name: &str, size: (u32, u32)) -> io::Result<()> {
+        self.draw(core, name, size, None)
+    }
+
+    fn draw(
+        &mut self,
+        core: &mut EditorCore,
+        name: &str,
+        size: (u32, u32),
+        agents: Option<&mut AgentsView>,
+    ) -> io::Result<()> {
         let sf = self.scale;
         let (w, h) = (
             (size.0 as f32 * sf).round() as u32,
             (size.1 as f32 * sf).round() as u32,
         );
+        #[cfg(feature = "agents")]
+        {
+            let dock = agents.as_ref().filter(|v| v.open);
+            core.reserve_host_button();
+            core.set_right_dock_px(dock.map_or(0., |v| v.effective_dock_width() * sf));
+        }
         let mut frame = RenderFrame::default();
         let mut highlighter = SampleHighlighter;
         // O 1º quadro resolve a geometria de hit-test usada por hover e popups.
@@ -336,9 +360,30 @@ impl Gallery {
         let mut canvas = SoftwareCanvas::new(w, h, sf);
         // O atlas só envia patches novos: cada tela precisa de um atlas correspondente.
         self.text = TextSystem::with_shared_fonts(self.text.shared_fonts());
-        self.scene
-            .render_to_backend(&frame, &mut self.text, &mut canvas)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let painted = match agents {
+            #[cfg(feature = "agents")]
+            Some(view) => {
+                if !view.is_travelling() {
+                    view.settle();
+                }
+                view.sidebar_overlay &= size.0 < 680;
+                let mut feedback = koda_render::AgentPaintFeedback::default();
+                koda_render::prepare_agents_view(view, &frame, &mut self.text);
+                let painted = self.scene.render_agents(
+                    view,
+                    &mut feedback,
+                    &frame,
+                    &mut self.text,
+                    &mut canvas,
+                );
+                feedback.apply_to(view);
+                painted
+            }
+            _ => self
+                .scene
+                .render_to_backend(&frame, &mut self.text, &mut canvas),
+        };
+        painted.map_err(|e| io::Error::other(e.to_string()))?;
         let path = self.out_dir.join(format!("{name}.png"));
         write_png(&path, w, h, canvas.pixels_bgra())?;
         println!("{}", path.display());
@@ -459,6 +504,31 @@ fn main() -> io::Result<()> {
     let desktop = (1280, 800);
 
     let mut core = g.editor();
+    let selection = args.next();
+    if std::env::var("KODA_LANG").is_ok_and(|lang| lang == "pt") {
+        i18n::set_lang(i18n::Lang::PtBr);
+    }
+    if selection.as_deref() == Some("--personal") {
+        return personal(&mut g, desktop);
+    }
+    #[cfg(feature = "agents")]
+    if selection.as_deref() == Some("--agents") {
+        return agent_gallery(&mut g, &mut core);
+    }
+    if selection.as_deref() == Some("--welcome") {
+        g.shot(&mut core, "welcome", desktop)?;
+        g.shot(&mut core, "welcome-narrow", (390, 760))?;
+        g.shot(&mut core, "welcome-short", (720, 290))?;
+        g.scene.set_welcome_motion(0.28, [0.0; 8]);
+        g.shot(&mut core, "welcome-reveal", desktop)?;
+        g.scene
+            .set_welcome_motion(1.0, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        g.shot(&mut core, "welcome-hover", desktop)?;
+        g.scene.set_welcome_motion(1.0, [0.0; 8]);
+        g.send(&mut core, recents());
+        g.shot(&mut core, "welcome-recent", desktop)?;
+        return g.shot(&mut core, "welcome-recent-narrow", (390, 760));
+    }
     g.send(&mut core, recents());
     g.shot(&mut core, "01-welcome", desktop)?;
 
@@ -494,6 +564,126 @@ fn main() -> io::Result<()> {
     g.shot(&mut core, "10-settings", desktop)?;
 
     popovers(&mut g, desktop)
+}
+
+/// Extensões, idioma, estilos de aba e a divisória da barra lateral.
+fn personal(g: &mut Gallery, size: (u32, u32)) -> io::Result<()> {
+    let mut core = g.workspace();
+    g.act(&mut core, Action::Extensions(ExtensionsCommand::Show));
+    g.shot(&mut core, "20-extensions-loading", size)?;
+    let item = |name: &str, provides: &str, missing: &str, error: &str, file: &str, source| {
+        ExtensionItem {
+            id: name.into(),
+            name: name.into(),
+            version: if error.is_empty() { "0.1.0" } else { "" }.into(),
+            provides: provides.into(),
+            missing: missing.into(),
+            error: error.into(),
+            icon: FileIconKind::for_file_name(file),
+            source,
+            manifest: PathBuf::new(),
+        }
+    };
+    use ExtensionSource::{BuiltIn, User, Workspace};
+    let items = vec![
+        item(
+            "Rust Language Pack",
+            "rust-analyzer · rustfmt",
+            "",
+            "",
+            "a.rs",
+            BuiltIn,
+        ),
+        item(
+            "Python Language Pack",
+            "pyright · ruff",
+            "pyright",
+            "",
+            "a.py",
+            BuiltIn,
+        ),
+        item(
+            "TypeScript Language Pack",
+            "typescript-language-server · biome",
+            "biome",
+            "",
+            "a.ts",
+            BuiltIn,
+        ),
+        item(
+            "Markdown Language Pack",
+            "marksman",
+            "marksman",
+            "",
+            "a.md",
+            BuiltIn,
+        ),
+        item("Catppuccin", "Catppuccin Mocha", "", "", "a", User),
+        item(
+            "broken-pack",
+            "",
+            "",
+            "plugin.id must be a string",
+            "a",
+            User,
+        ),
+        item("Team snippets", "", "", "", "a.toml", Workspace),
+    ];
+    g.send(
+        &mut core,
+        InputEvent::ExtensionsListed {
+            items,
+            notice: None,
+        },
+    );
+    g.shot(&mut core, "21-extensions", size)?;
+    g.send(
+        &mut core,
+        InputEvent::ExtensionsListed {
+            items: Vec::new(),
+            notice: None,
+        },
+    );
+    g.shot(&mut core, "22-extensions-empty", (900, 560))?;
+
+    let mut core = g.workspace();
+    g.act(&mut core, Action::Scm(ScmCommand::ShowPanel));
+    g.send(&mut core, scm_status());
+    g.shot(&mut core, "23-source-control", size)?;
+    g.act(&mut core, Action::OpenMenu(MenuId::View));
+    g.shot(&mut core, "24-menu", size)?;
+
+    let mut core = g.workspace();
+    g.act(&mut core, Action::OpenSettingsPicker);
+    g.shot(&mut core, "25-settings", size)?;
+
+    let styles = [
+        TabStyle {
+            highlight: TabHighlight::Bottom,
+            compact: true,
+            ..TabStyle::new()
+        },
+        TabStyle {
+            width: TabWidth::Fixed,
+            close: TabClose::Always,
+            icons: false,
+            ..TabStyle::new()
+        },
+    ];
+    for (i, tabs) in styles.into_iter().enumerate() {
+        let mut core = g.workspace();
+        let config = EditorConfig {
+            tabs,
+            ..EditorConfig::default()
+        };
+        core.apply_config(Arc::new(desktop_config(
+            &config,
+            g.scale,
+            g.text.metrics().line_height,
+        )));
+        g.shot(&mut core, &format!("26-tabs-{i}"), (900, 360))?;
+    }
+    Ok(())
 }
 
 /// Cartões LSP, diálogos e resultados de busca.
@@ -707,4 +897,158 @@ fn write_chunk(out: &mut impl io::Write, kind: [u8; 4], data: &[u8]) -> io::Resu
     out.write_all(&kind)?;
     out.write_all(data)?;
     out.write_all(&(!crc).to_be_bytes())
+}
+
+// Synthetic, offline gallery. Always uses the desktop layout and actual rendering pipeline.
+/// Quadros da passagem do copiloto para a aba Agents, com a mola real a 60 Hz.
+#[cfg(feature = "agents")]
+fn travel(
+    g: &mut Gallery,
+    core: &mut EditorCore,
+    v: &mut AgentsView,
+    name: &str,
+) -> io::Result<()> {
+    let frame = std::time::Duration::from_micros(16_667);
+    let mut now = std::time::Instant::now();
+    v.settle();
+    v.expanded = true;
+    for i in 1..=24 {
+        now += frame;
+        v.sample_motion(now, true, frame);
+        if [3, 6, 9, 14].contains(&i) {
+            g.draw(core, &format!("travel-{name}-{i:02}"), (1280, 800), Some(v))?;
+        }
+    }
+    v.settle();
+    Ok(())
+}
+
+#[cfg(feature = "agents")]
+fn agent_gallery(g: &mut Gallery, _core: &mut EditorCore) -> io::Result<()> {
+    use koda_agent_ui::{Choice, Gate, Offer, Role, SessionItem, View};
+    let mut core = g.workspace();
+    let desktop = (1280, 800);
+    g.shot(&mut core, "editor-rail", desktop)?;
+
+    let mut v = View::default();
+    v.open = true;
+    v.focused = true;
+    v.local = true;
+    v.auto = true;
+    v.trusted = true;
+    v.disk = "Cache 1.2 / 10 GiB".into();
+    v.disk_fraction = 0.12;
+    for (id, title, turns) in [
+        (3, "New session", 0),
+        (2, "Return a meaningful error when settings fail", 3),
+        (1, "Audit workspace trust rules for git", 2),
+    ] {
+        v.sessions.push(SessionItem {
+            id,
+            title: title.into(),
+            active: id == 3,
+            model: "ollama-agent".into(),
+            turns,
+        });
+    }
+    for (title, local) in [
+        ("qwen2.5-coder:3b", true),
+        ("qwen3:4b", true),
+        ("qwen/qwen3-coder", false),
+    ] {
+        v.models.push(Choice {
+            name: title.into(),
+            title: title.into(),
+            provider: i18n::tr(if local {
+                "Ollama, on your computer"
+            } else {
+                "OpenRouter, with your key"
+            })
+            .into(),
+            local,
+            ready: true,
+            tools: true,
+            context: 8192,
+            downloadable: false,
+        });
+    }
+    v.selected = Some(0);
+    g.draw(&mut core, "agents", desktop, Some(&mut v))?;
+    g.draw(&mut core, "agents-narrow", (460, 760), Some(&mut v))?;
+    v.sidebar_overlay = true;
+    g.draw(&mut core, "agents-drawer", desktop, Some(&mut v))?;
+    v.sidebar_overlay = false;
+    v.open_file = "crates/koda-runtime/src/waker.rs".into();
+    g.draw(&mut core, "copilot", desktop, Some(&mut v))?;
+    travel(g, &mut core, &mut v, "start")?;
+    g.draw(&mut core, "agents-expanded", desktop, Some(&mut v))?;
+    v.expanded = false;
+    v.manager = true;
+    g.draw(&mut core, "models", desktop, Some(&mut v))?;
+    v.manager = false;
+    v.picker = true;
+    g.draw(&mut core, "modes", desktop, Some(&mut v))?;
+    v.picker = false;
+    v.composer_height = 180.;
+    v.draft = "Refactor the config loader:\n1. Return descriptive io::Error\n2. Add a unit test for the missing file".into();
+    v.caret = v.draft.len();
+    g.draw(&mut core, "agents-resized", desktop, Some(&mut v))?;
+    v.composer_height = 0.;
+    v.clear_input();
+
+    v.mode = 2;
+    v.sessions[0].active = false;
+    v.sessions[1].active = true;
+    v.push(
+        Role::User,
+        "Return a meaningful error when the settings file is missing.",
+    );
+    v.push(Role::Tool, &format!("{}\tsrc/config.rs", i18n::tr("Read")));
+    v.push(
+        Role::Assistant,
+        "The reader can **propagate the error** instead of panicking when `settings.toml` does not exist.",
+    );
+    v.push(Role::Diff, "src/config.rs\n fn load(path: &Path) -> Text {\n-    fs::read_to_string(path).unwrap()\n+    fs::read_to_string(path)\n }");
+    v.push(
+        Role::Assistant,
+        "Or keep the old signature:\n```rust\nfn load(path: &Path) -> io::Result<String> {\n    fs::read_to_string(path)\n}\n```",
+    );
+    g.draw(&mut core, "copilot-code", desktop, Some(&mut v))?;
+    travel(g, &mut core, &mut v, "chat")?;
+    v.expanded = false;
+    v.busy = true;
+    v.approval = true;
+    v.gate = Gate {
+        title: i18n::tr("Write to {}?").replace("{}", "src/config.rs"),
+        detail: i18n::tr("{} lines in, {} lines out.").replacen("{}", "1", 2),
+        yes: "Apply",
+        no: "Discard",
+    };
+    core.set_review_lines(Some(koda_core::ReviewLines {
+        path: core
+            .workspace()
+            .active_document_id()
+            .and_then(|id| core.workspace().document(id))
+            .and_then(|d| d.path().map(Into::into))
+            .unwrap_or_default(),
+        rows: 22..23,
+    }));
+    g.draw(&mut core, "diff", desktop, Some(&mut v))?;
+    g.draw(&mut core, "diff-narrow", (460, 760), Some(&mut v))?;
+    v.approval = false;
+    v.activity = "Planning".into();
+    g.draw(&mut core, "working", desktop, Some(&mut v))?;
+    v.busy = false;
+    v.can_undo = true;
+    v.offers = vec![Offer::RunTests, Offer::Undo];
+    g.draw(&mut core, "applied", desktop, Some(&mut v))?;
+    v.push(Role::Output, "cargo test\nrunning 3 tests\ntest config::missing ... ok\ntest result: ok. 3 passed; 0 failed");
+    v.offers.clear();
+    v.attachments.push("src/config.rs".into());
+    v.insert("Add tests for @");
+    v.suggestions = vec!["terminal".into(), "git".into(), "src/config.rs".into()];
+    g.draw(&mut core, "mentions", desktop, Some(&mut v))?;
+    v.suggestions.clear();
+    v.expanded = true;
+    g.draw(&mut core, "expanded", desktop, Some(&mut v))
 }

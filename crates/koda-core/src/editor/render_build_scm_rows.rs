@@ -1,5 +1,6 @@
 //! Helpers de projeção de linhas visíveis, avisos e texto do painel Git (`SidebarMode::Git`).
 
+use crate::i18n::tr;
 use std::fmt::Write as _;
 
 use crate::chrome_layout::{ChromeMetrics, compute_scm_row_geometry};
@@ -159,7 +160,7 @@ impl EditorCore {
             let mut lanes = 0u8;
             match *row {
                 ScmRow::Section { section, count } => {
-                    v.label = put(&mut p.text_arena, section.title());
+                    v.label = put(&mut p.text_arena, tr(section.title()));
                     v.detail = put_fmt(&mut p.text_arena, format_args!("{count}"));
                     v.fg = theme.style(ThemeRole::SidebarHeaderFg).fg;
                     v.action = match section {
@@ -220,9 +221,9 @@ impl EditorCore {
                     v.label = put(
                         &mut p.text_arena,
                         if scm.history_loading {
-                            "Loading…"
+                            tr("Loading…")
                         } else {
-                            "Load more commits…"
+                            tr("Load more commits…")
                         },
                     );
                     v.fg = accent;

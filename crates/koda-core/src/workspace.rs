@@ -353,6 +353,18 @@ impl Workspace {
         self.views.get_mut(id)
     }
 
+    /// The active document and view, read-only.
+    pub fn active_doc_and_view(&self) -> Option<(&Document, &View)> {
+        let view = self.views.get(self.active_view_id()?)?;
+        Some((self.documents.get(view.doc_id())?, view))
+    }
+
+    /// The active document, mutably.
+    pub fn active_document_mut(&mut self) -> Option<&mut Document> {
+        let id = self.active_document_id()?;
+        self.documents.get_mut(id)
+    }
+
     /// Retorna empréstimos mutáveis simultâneos do [`Document`] e da [`View`] ativos.
     pub fn active_doc_and_view_mut(&mut self) -> Option<(&mut Document, &mut View)> {
         let view_id = self.active_view_id()?;
@@ -1717,6 +1729,14 @@ pub(crate) fn write_display_path_if_changed(raw: &str, out: &mut compact_str::Co
     }
 }
 
+/// Parte de `path` dentro de `root`, mesmo quando só um deles tem o prefixo verbatim (`\\?\`)
+/// ou os separadores diferem. `None` quando o arquivo está fora da pasta.
+#[must_use]
+pub fn path_within<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    let base = path.ancestors().skip(1).find(|a| paths_match(a, root))?;
+    path.strip_prefix(base).ok()
+}
+
 /// Compara dois caminhos considerando case-insensitivity e prefixos verbatim (`\\?\`) no Windows,
 /// sem alocar na heap no caminho comum (UTF-8 válido).
 pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
@@ -1894,6 +1914,18 @@ mod tests {
             vec![PaneItem::Editor(v1), PaneItem::Editor(v2)]
         );
         assert_eq!(ws.active_view_id(), Some(v1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_within_accepts_verbatim_roots_and_refuses_neighbours() {
+        let root = Path::new(r"\\?\X:\Work\demo");
+        assert_eq!(
+            path_within(root, Path::new("x:/work/demo/src/a.rs")),
+            Some(Path::new("src/a.rs"))
+        );
+        assert_eq!(path_within(root, Path::new("X:/Work/demo-2/a.rs")), None);
+        assert_eq!(path_within(root, Path::new("X:/Work/demo")), None);
     }
 
     #[cfg(windows)]

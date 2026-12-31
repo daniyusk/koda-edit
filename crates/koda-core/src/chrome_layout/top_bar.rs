@@ -14,19 +14,30 @@ pub const TOP_BAR_NAV_COUNT: usize = 2;
 pub const TOP_BAR_BUTTON_COUNT: usize = 4;
 
 /// Quantidade de botões de modo no topo da Activity Bar lateral esquerda.
-pub const RAIL_TOP_BUTTON_COUNT: usize = 4;
+pub const RAIL_TOP_BUTTON_COUNT: usize = 5;
 
 /// Quantidade de botões fixados no rodapé da Activity Bar lateral esquerda (`Trust`, `Settings`).
 pub const RAIL_FOOTER_BUTTON_COUNT: usize = 2;
 
+/// Largura lógica da Activity Bar.
+const RAIL_WIDTH_PX: f32 = 52.0;
+/// Lado de um botão da Activity Bar em relação à largura dela (40 em 52).
+const RAIL_SLOT_RATIO: f32 = 40.0 / RAIL_WIDTH_PX;
+/// Passo vertical entre botões em relação à largura (44 em 52).
+const RAIL_ROW_RATIO: f32 = 44.0 / RAIL_WIDTH_PX;
+
 /// Largura da coluna de navegação desktop (Activity Bar) quando há espaço para topo + rodapé.
 #[must_use]
 pub fn desktop_rail_width(metrics: &ChromeMetrics, width: f32, height: f32) -> f32 {
-    let rail = (48.0 * metrics.effective_scale).round();
-    let min_slots = (RAIL_TOP_BUTTON_COUNT + RAIL_FOOTER_BUTTON_COUNT) as f32;
+    let rail = (RAIL_WIDTH_PX * metrics.effective_scale).round();
+    let min_slots = (RAIL_TOP_BUTTON_COUNT + RAIL_FOOTER_BUTTON_COUNT + 1) as f32;
     if !metrics.cell_mode
         && metrics.top_bar_h > 0.0
-        && height >= metrics.top_bar_h + metrics.status_bar_height + min_slots * rail * 0.92 + 16.0
+        && height
+            >= metrics.top_bar_h
+                + metrics.status_bar_height
+                + min_slots * rail * RAIL_ROW_RATIO
+                + 16.0 * metrics.effective_scale
         && width >= rail * 5.0
     {
         rail
@@ -40,48 +51,59 @@ pub fn desktop_rail_width(metrics: &ChromeMetrics, width: f32, height: f32) -> f
 pub struct RailLayout {
     /// Botões superiores (`Explorer`, `Search`, `Source Control`, `Problems`).
     pub top_buttons: [Rect; RAIL_TOP_BUTTON_COUNT],
-    /// Botões inferiores (`Manage Trust`, `Settings`), omitidos quando colidiriam com o topo.
+    /// Último botão da coluna, para o painel próprio do host. Vazio quando não há painel.
+    pub host_button: Rect,
+    /// Botões inferiores (`Manage Trust`, `Settings`) acima dele, omitidos quando colidiriam com o topo.
     pub footer_buttons: [Rect; RAIL_FOOTER_BUTTON_COUNT],
 }
 
 /// Calcula os retângulos dos botões da Activity Bar sem sobreposição em janelas baixas.
+///
+/// `host` reserva o último lugar da coluna para o painel próprio do host.
 #[must_use]
-pub fn compute_rail_layout(metrics: &ChromeMetrics, rail: Rect) -> RailLayout {
+pub fn compute_rail_layout(metrics: &ChromeMetrics, rail: Rect, host: bool) -> RailLayout {
     if rail.is_empty() {
         return RailLayout::default();
     }
     let sf = metrics.effective_scale.max(1.0);
-    let row_h = (rail.width * 0.92).round().max(1.0);
-    let inset = (4.0 * sf).round();
-    let gap = (4.0 * sf).round();
-    let slot_h = (row_h - gap).max(0.0);
-    let slot_w = (rail.width - 2.0 * inset).max(0.0);
-    if slot_w <= 0.0 || slot_h <= 0.0 {
+    let slot = (rail.width * RAIL_SLOT_RATIO).round();
+    let row_h = (rail.width * RAIL_ROW_RATIO).round();
+    let inset_x = ((rail.width - slot) * 0.5).round();
+    let inset = (8.0 * sf).round();
+    let gap = row_h - slot;
+    if slot <= 0.0 {
         return RailLayout::default();
     }
 
     let mut top_buttons = [Rect::ZERO; RAIL_TOP_BUTTON_COUNT];
     let mut top_bottom = rail.y + inset;
-    for (index, slot) in top_buttons.iter_mut().enumerate() {
+    for (index, button) in top_buttons.iter_mut().enumerate() {
         let y = rail.y + inset + row_h * index as f32;
-        if y + slot_h <= rail.bottom() - inset + 0.5 {
-            *slot = Rect::new(rail.x + inset, y, slot_w, slot_h);
-            top_bottom = y + slot_h;
+        if y + slot <= rail.bottom() - inset + 0.5 {
+            *button = Rect::new(rail.x + inset_x, y, slot, slot);
+            top_bottom = y + slot;
         }
     }
 
-    let mut footer_buttons = [Rect::ZERO; RAIL_FOOTER_BUTTON_COUNT];
+    // De baixo para cima: o botão do host e, acima, os do rodapé.
     let min_footer_y = top_bottom + gap;
-    for (index, slot) in footer_buttons.iter_mut().enumerate() {
-        let from_bottom = (RAIL_FOOTER_BUTTON_COUNT - index) as f32;
-        let y = rail.bottom() - inset - row_h * from_bottom;
-        if y >= min_footer_y && y + slot_h <= rail.bottom() + 0.5 {
-            *slot = Rect::new(rail.x + inset, y, slot_w, slot_h);
+    let from_bottom = |row: usize| {
+        let y = rail.bottom() - inset - slot - row_h * row as f32;
+        if y >= min_footer_y {
+            Rect::new(rail.x + inset_x, y, slot, slot)
+        } else {
+            Rect::ZERO
         }
+    };
+    let host_button = if host { from_bottom(0) } else { Rect::ZERO };
+    let mut footer_buttons = [Rect::ZERO; RAIL_FOOTER_BUTTON_COUNT];
+    for (index, button) in footer_buttons.iter_mut().enumerate() {
+        *button = from_bottom(RAIL_FOOTER_BUTTON_COUNT - index - usize::from(!host));
     }
 
     RailLayout {
         top_buttons,
+        host_button,
         footer_buttons,
     }
 }
@@ -270,8 +292,14 @@ mod tests {
     fn rail_layout_never_overlaps_footer_with_top_buttons_on_short_windows() {
         let m = metrics();
         for height in [40.0, 120.0, 180.0, 220.0, 260.0, 320.0, 600.0] {
-            let rail = Rect::new(0.0, 36.0, 48.0, height);
-            let layout = compute_rail_layout(&m, rail);
+            let rail = Rect::new(0.0, 36.0, 52.0, height);
+            let layout = compute_rail_layout(&m, rail, true);
+            let alone = compute_rail_layout(&m, rail, false);
+            assert!(alone.host_button.is_empty());
+            // Without a panel of the host, the last button takes the end of the column.
+            if !layout.host_button.is_empty() {
+                assert_eq!(alone.footer_buttons.last(), Some(&layout.host_button));
+            }
             let max_top_bottom = layout
                 .top_buttons
                 .iter()
@@ -283,7 +311,11 @@ mod tests {
                     footer.y >= max_top_bottom,
                     "footer {footer:?} overlapped top bottom {max_top_bottom} at rail height {height}"
                 );
-                assert!(footer.bottom() <= rail.bottom() + 0.5);
+                assert!(footer.bottom() <= layout.host_button.y);
+            }
+            if !layout.host_button.is_empty() {
+                assert!(layout.host_button.y >= max_top_bottom);
+                assert!(layout.host_button.bottom() <= rail.bottom());
             }
         }
     }

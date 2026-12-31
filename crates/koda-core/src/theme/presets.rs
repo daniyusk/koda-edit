@@ -606,6 +606,10 @@ impl Theme {
                 Style::fg(tag),
                 Style::fg(error).with_attrs(StyleAttrs::ITALIC),
                 Style::fg(tag),
+                Style::fg(keyword).with_attrs(StyleAttrs::BOLD),
+                Style::fg(editor_fg).with_attrs(StyleAttrs::BOLD),
+                Style::fg(editor_fg).with_attrs(StyleAttrs::ITALIC),
+                Style::fg(func).with_attrs(StyleAttrs::UNDERLINE),
             ],
         }
     }

@@ -49,6 +49,8 @@ pub enum SidebarMode {
     Search,
     /// Painel Git (*source control*): alterações, commit e histórico.
     Git,
+    /// Extensões instaladas.
+    Extensions,
 }
 
 /// Modo de conteúdo ativo exibido no painel inferior (`BottomDock`).

@@ -41,7 +41,7 @@ windows-sys = { workspace = true, features = [
 dhat = "0.3"
 divan = "0.1.21"
 gungraun = "0.20.0"
-hdrhistogram = "7.6"
+hdrhistogram = { version = "7.6", default-features = false }
 proptest = "1.7"
 
 [[bench]]

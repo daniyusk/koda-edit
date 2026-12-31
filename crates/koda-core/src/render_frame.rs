@@ -252,12 +252,23 @@ pub struct TabItemVisual {
     pub is_hovered: bool,
     /// Indica se o ponteiro está exatamente sobre o botão `×` desta aba.
     pub is_close_hovered: bool,
+    /// Mostra o botão `×` nesta aba.
+    pub show_close: bool,
     /// Tipo de ícone do arquivo/terminal exibido antes do título.
     pub icon: FileIconKind,
     /// Cor de fundo da aba.
     pub bg: Rgba8,
     /// Cor do texto da aba.
     pub fg: Rgba8,
+}
+
+/// Linha de destaque sobre um divisor redimensionável.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DividerHighlight {
+    /// Retângulo da linha.
+    pub rect: Rect,
+    /// Cor da linha.
+    pub color: Rgba8,
 }
 
 /// Barra de abas projetada no topo de um painel BSP folha.
@@ -812,6 +823,8 @@ pub struct SidebarFrame {
     pub search_panel: Option<WorkspaceSearchPanelFrame>,
     /// Painel Git quando `mode == SidebarMode::Git`.
     pub scm_panel: Option<crate::scm_frame::ScmPanelFrame>,
+    /// Extensões quando `mode == SidebarMode::Extensions`.
+    pub extensions_panel: Option<crate::extensions_panel::ExtensionsPanelFrame>,
     /// Retângulo total da barra lateral.
     pub bounds: Rect,
     /// Retângulo do cabeçalho superior (nome do workspace).
@@ -895,6 +908,31 @@ impl OverlayFrame {
     }
 }
 
+/// Background tint below a code row or word.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineFill {
+    /// Visible region.
+    pub rect: Rect,
+    /// Theme tint.
+    pub color: Rgba8,
+}
+/// Heading and actions for a visible change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffBarVisual {
+    /// Heading area.
+    pub label_rect: Rect,
+    /// Line range and context.
+    pub label: compact_str::CompactString,
+    /// Text colour.
+    pub fg: Rgba8,
+    /// Button fill.
+    pub button_bg: Rgba8,
+    /// Button edge.
+    pub button_border: Rgba8,
+    /// Visible actions.
+    pub buttons: [Option<(Rect, &'static str)>; 3],
+}
+
 /// Quadro renderizável de um painel BSP folha individual.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaneRenderFrame {
@@ -922,6 +960,10 @@ pub struct PaneRenderFrame {
     pub gutter_active_fg: Rgba8,
     /// Cor de fundo da linha ativa.
     pub active_line_bg: Rgba8,
+    /// Linhas lógicas de uma mudança em revisão. Vazio quando não há nenhuma.
+    pub review_rows: std::ops::Range<u32>,
+    /// Cor da faixa sobre [`Self::review_rows`].
+    pub review_bg: Rgba8,
     /// Total de linhas lógicas no documento (para formatação de gutter / scrollbar).
     pub total_logical_lines: u32,
     /// Linhas visíveis recortadas em 2D.
@@ -932,6 +974,16 @@ pub struct PaneRenderFrame {
     pub diagnostic_undercurls: Vec<DiagnosticUndercurlRect>,
     /// Marcadores de diff Git visíveis na calha do painel (barras + triângulos SDF).
     pub git_gutter_markers: Vec<GitGutterMarkerVisual>,
+    /// Visible tints.
+    pub line_fills: Vec<LineFill>,
+    /// Inline comparison headings.
+    pub diff_bars: Vec<DiffBarVisual>,
+    /// Before and after numbers in viewport order.
+    pub diff_numbers: Vec<(u32, u32)>,
+    /// Width of each comparison column.
+    pub diff_digits: u32,
+    /// Source navigation controls.
+    pub navigation: Option<crate::navigation::NavigationFrame>,
     /// Anotação esmaecida de *inline blame* Git na linha ativa, quando habilitada e disponível.
     pub inline_blame: Option<InlineBlameVisual>,
     /// Retângulos de seleção visíveis no painel.
@@ -1172,8 +1224,12 @@ pub struct RenderFrame {
     pub sidebar: Option<SidebarFrame>,
     /// Painel inferior ortogonal de terminais (`BottomDock`), quando visível.
     pub bottom_dock: Option<BottomDockFrame>,
+    /// Faixa reservada à direita do código para um painel do host, quando visível.
+    pub right_dock: Option<Rect>,
     /// Retângulos dos divisores BSP entre painéis divididos.
     pub dividers: Vec<Rect>,
+    /// Destaque do divisor sob o ponteiro ou em arraste (desktop).
+    pub divider_highlight: Option<DividerHighlight>,
     /// Barras de abas por painel BSP folha.
     pub tab_bars: Vec<TabBarFrame>,
     /// Painéis folha de edição visíveis com suas linhas, destaques de busca, seleções, cursores e scrollbar.

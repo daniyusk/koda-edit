@@ -21,7 +21,7 @@ use crate::keymap::{EditorMode, FocusTarget, KeyResolution};
 use crate::layout::{BottomDock, BottomDockMode, SidebarDock, SidebarMode};
 use crate::overlay::{FileOpKind, FileOpPromptState, MiniInput};
 use crate::render_frame::Rect;
-use crate::search_panel::{WorkspaceSearchLocation, WorkspaceSearchState};
+use crate::search_panel::WorkspaceSearchState;
 use crate::terminal::{
     TermViewportSnapshot, TerminalCopyState, TerminalHoverLink, TerminalMouseMode,
     TerminalPromptMarkKind, TerminalSelection, TerminalSessionState, detect_file_line_at_col,
@@ -32,11 +32,23 @@ use crate::workspace::SplitAxis;
 use super::EditorCore;
 use super::overlay_stack::apply_mini_input_key;
 
+/// Linhas que o host pediu para destacar enquanto uma mudança é revisada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewLines {
+    /// Arquivo com as linhas.
+    pub path: PathBuf,
+    /// Linhas lógicas a partir de zero.
+    pub rows: std::ops::Range<u32>,
+}
+
 /// Sub-controlador de docks ortogonais (Explorador de Arquivos e Terminais Integrados).
 #[derive(Debug)]
 pub(crate) struct DockState {
     sidebar_dock: SidebarDock,
     bottom_dock: BottomDock,
+    right_dock_px: f32,
+    host_button: bool,
+    review: Option<ReviewLines>,
     terminals: Arena<TermId, TerminalSessionState>,
     hovered_term_link: Option<TerminalHoverLink>,
     pending_term_resizes: Vec<(TermId, u16, u16)>,
@@ -44,6 +56,7 @@ pub(crate) struct DockState {
     file_tree: FileTreeState,
     workspace_search: WorkspaceSearchState,
     scm: crate::scm_panel::ScmPanelState,
+    extensions: crate::extensions_panel::ExtensionsPanelState,
     bottom_panel: crate::bottom_panel::BottomPanelState,
     settings_page: crate::settings_page::SettingsPageState,
 }
@@ -60,6 +73,9 @@ impl DockState {
         Self {
             sidebar_dock: SidebarDock::new(false),
             bottom_dock: BottomDock::new(false),
+            right_dock_px: 0.0,
+            host_button: false,
+            review: None,
             terminals: Arena::new(),
             hovered_term_link: None,
             pending_term_resizes: Vec::new(),
@@ -67,9 +83,36 @@ impl DockState {
             file_tree: FileTreeState::new(),
             workspace_search: WorkspaceSearchState::new(),
             scm: crate::scm_panel::ScmPanelState::default(),
+            extensions: crate::extensions_panel::ExtensionsPanelState::default(),
             bottom_panel: crate::bottom_panel::BottomPanelState::default(),
             settings_page: crate::settings_page::SettingsPageState::default(),
         }
+    }
+
+    /// Largura física reservada à direita pelo host (`0.0` = nenhuma).
+    pub(crate) const fn right_dock_px(&self) -> f32 {
+        self.right_dock_px
+    }
+
+    /// O host tem um painel próprio e pede um lugar para ele na Activity Bar.
+    pub(crate) const fn host_button(&self) -> bool {
+        self.host_button
+    }
+
+    pub(crate) fn reserve_host_button(&mut self) {
+        self.host_button = true;
+    }
+
+    pub(crate) fn set_right_dock_px(&mut self, width: f32) {
+        self.right_dock_px = width.max(0.0);
+    }
+
+    pub(crate) const fn review(&self) -> Option<&ReviewLines> {
+        self.review.as_ref()
+    }
+
+    pub(crate) fn set_review(&mut self, review: Option<ReviewLines>) {
+        self.review = review;
     }
 
     #[inline]
@@ -105,6 +148,16 @@ impl DockState {
     #[inline]
     pub(crate) const fn hovered_term_link(&self) -> Option<&TerminalHoverLink> {
         self.hovered_term_link.as_ref()
+    }
+
+    /// Estado da tela de extensões.
+    pub(crate) const fn extensions(&self) -> &crate::extensions_panel::ExtensionsPanelState {
+        &self.extensions
+    }
+
+    /// Estado mutável da tela de extensões.
+    pub(crate) fn extensions_mut(&mut self) -> &mut crate::extensions_panel::ExtensionsPanelState {
+        &mut self.extensions
     }
 
     /// Estado do painel Git.
@@ -276,7 +329,7 @@ impl DockState {
         } else {
             metrics.tab_bar_height
         };
-        let avail_w = (viewport_px.0 - pad_x).max(cell_w * 20.0);
+        let avail_w = (viewport_px.0 - self.right_dock_px - pad_x).max(cell_w * 20.0);
         let avail_h = (metrics.term_default_dock_h - tab_h - pad_y).max(cell_h * 4.0);
         let cols = (avail_w / cell_w).floor().clamp(20.0, 400.0) as u16;
         let rows = (avail_h / cell_h).floor().clamp(4.0, 120.0) as u16;
@@ -318,13 +371,8 @@ impl EditorCore {
     /// Alterna a visibilidade do `SidebarDock` (`Ctrl+B`) sem alterar proporções BSP.
     pub(crate) fn toggle_sidebar(&mut self) {
         let now_visible = self.dock.sidebar_dock_mut().toggle();
-        if !now_visible
-            && (matches!(self.input.focus(), FocusTarget::Sidebar | FocusTarget::Scm)
-                || (self.input.focus() == FocusTarget::WorkspaceSearch
-                    && self.dock.workspace_search().location() == WorkspaceSearchLocation::Sidebar))
-        {
-            self.dock.file_tree_mut().clear_filter();
-            self.input.set_focus(FocusTarget::Editor);
+        if !now_visible {
+            self.leave_hidden_sidebar();
         }
     }
 
@@ -337,6 +385,7 @@ impl EditorCore {
             SidebarMode::Explorer => FocusTarget::Sidebar,
             SidebarMode::Search => FocusTarget::WorkspaceSearch,
             SidebarMode::Git => FocusTarget::Scm,
+            SidebarMode::Extensions => FocusTarget::Extensions,
         };
         self.input.set_focus(focus);
     }
@@ -971,6 +1020,7 @@ impl EditorCore {
         self.dock.file_tree_mut().set_hovered_row(hovered);
         self.dock.update_workspace_search_hover(hit);
         self.update_scm_hover(hit);
+        self.update_extensions_hover(hit);
         self.update_bottom_panel_hover(hit);
         self.dock.settings_page_mut().hovered = match hit {
             Some(HitTarget::Settings(crate::settings_page::SettingsHit::Control(id))) => Some(id),
@@ -992,6 +1042,8 @@ impl EditorCore {
             _ => None,
         };
         self.input.set_hovered_tab(hovered_tab);
+        self.input
+            .set_hovered_divider(hit.as_ref().and_then(crate::hit_test::DividerId::of));
         self.update_chrome_hover(hit);
     }
 

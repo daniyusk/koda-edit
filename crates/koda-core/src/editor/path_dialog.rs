@@ -1,6 +1,7 @@
 //! Controlador de diálogos de arquivo nativos ([`HostEffect::ShowFileDialog`])
 //! e do seletor headless embutido ([`OverlayKind::PathPicker`]).
 
+use crate::i18n::tr_static;
 use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
@@ -35,7 +36,20 @@ impl EditorCore {
             FileDialogKind::OpenFile {
                 allow_multiple: true,
             },
-            CompactString::const_new("Open File"),
+            CompactString::const_new(tr_static("Open File")),
+            initial_dir,
+            None,
+            effects,
+        );
+    }
+
+    /// Pede a pasta de uma extensão para instalar.
+    pub(crate) fn request_install_extension(&mut self, effects: &mut Vec<CoreEffect>) {
+        let initial_dir = self.default_picker_dir(self.workspace.active_document_id());
+        self.dispatch_dialog_or_path_picker(
+            PathPickerPurpose::InstallExtension,
+            FileDialogKind::OpenFolder,
+            CompactString::const_new(tr_static("Install Extension from Folder")),
             initial_dir,
             None,
             effects,
@@ -48,7 +62,7 @@ impl EditorCore {
         self.dispatch_dialog_or_path_picker(
             PathPickerPurpose::OpenFolder,
             FileDialogKind::OpenFolder,
-            CompactString::const_new("Open Folder"),
+            CompactString::const_new(tr_static("Open Folder")),
             initial_dir,
             None,
             effects,
@@ -70,7 +84,7 @@ impl EditorCore {
                 from_pending_close,
             },
             FileDialogKind::SaveAs,
-            CompactString::const_new("Save As"),
+            CompactString::const_new(tr_static("Save As")),
             initial_dir,
             Some(default_name),
             effects,
@@ -508,6 +522,11 @@ impl EditorCore {
             PathPickerPurpose::OpenFolder => {
                 if let Some(folder) = paths.into_iter().next() {
                     self.handle_open_workspace_folder(folder, effects);
+                }
+            }
+            PathPickerPurpose::InstallExtension => {
+                if let Some(folder) = paths.into_iter().next() {
+                    effects.push(RuntimeEffect::InstallExtension { folder }.into());
                 }
             }
             PathPickerPurpose::SaveAs {

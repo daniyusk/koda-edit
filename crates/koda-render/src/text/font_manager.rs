@@ -36,7 +36,7 @@ pub struct FontId(pub u16);
 const UI_FAMILIES: [&str; 1] = ["Segoe UI"];
 
 /// Corpo da fonte de interface em relação ao da fonte de código (`13 px` para `14 px`).
-const UI_SIZE_RATIO: f32 = 13.0 / 14.0;
+const UI_SIZE_RATIO: f32 = 14.0 / 14.5;
 
 /// Chave de estilo tipográfico (negrito / itálico / interface) derivada de [`StyleAttrs`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]

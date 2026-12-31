@@ -64,6 +64,8 @@ pub enum FocusTarget {
     Sidebar,
     /// Painel de controle de versão Git (*Source Control*) na barra lateral.
     Scm,
+    /// Lista de extensões instaladas na barra lateral.
+    Extensions,
     /// Painel de busca e substituição global no workspace (`Ctrl+Shift+F` / `Ctrl+Shift+H`).
     WorkspaceSearch,
     /// Abas `PROBLEMS` / `OUTPUT` do painel inferior (`BottomDock`).
@@ -118,6 +120,7 @@ impl FocusTarget {
             Self::Scm => 7,
             Self::BottomPanel => 8,
             Self::Settings => 9,
+            Self::Extensions => 10,
         }
     }
 }
@@ -578,6 +581,7 @@ impl KeyResolver {
             KeyStroke::named(NamedKey::ArrowDown, ctrl_alt),
             Action::AddCursorBelow,
         );
+        Self::bind_line_editing(&mut r);
         r.bind(
             KeyStroke::named(NamedKey::PageUp, none),
             Action::ScrollLines(-20.0),
@@ -617,6 +621,10 @@ impl KeyResolver {
         r.bind(
             KeyStroke::char('g', ctrl_shift),
             Action::Scm(crate::scm_panel::ScmCommand::ShowPanel),
+        );
+        r.bind(
+            KeyStroke::char('x', ctrl_shift),
+            Action::Extensions(crate::extensions_panel::ExtensionsCommand::Show),
         );
         r.bind(
             KeyStroke::named(NamedKey::F(10), none),
@@ -675,6 +683,34 @@ impl KeyResolver {
         r.bind(
             KeyStroke::named(NamedKey::F(4), shift),
             Action::WorkspaceSearchPrev,
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(5), ctrl),
+            Action::Execute(crate::execution::RunCommand::Run),
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(5), none),
+            Action::Execute(crate::execution::RunCommand::Debug),
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(9), none),
+            Action::Execute(crate::execution::RunCommand::Breakpoint),
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(11), none),
+            Action::Execute(crate::execution::RunCommand::Step),
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(11), Modifiers::SHIFT),
+            Action::Execute(crate::execution::RunCommand::Out),
+        );
+        r.bind(
+            KeyStroke::named(NamedKey::F(5), Modifiers::SHIFT),
+            Action::Execute(crate::execution::RunCommand::Stop),
+        );
+        r.bind(
+            KeyStroke::char('o', ctrl_shift),
+            Action::Navigate(crate::navigation::Navigation::Symbols),
         );
         r.bind(KeyStroke::char('p', ctrl), Action::OpenQuickOpen);
         r.bind(KeyStroke::char('p', ctrl_shift), Action::OpenCommandPalette);
@@ -1323,6 +1359,40 @@ pub fn parse_context_matcher(raw: &str) -> Option<ContextMatcher> {
         }
     }
     any.then_some(matcher)
+}
+
+impl KeyResolver {
+    /// Shortcuts for the line, pair and occurrence commands, as in other code editors.
+    fn bind_line_editing(r: &mut Self) {
+        use crate::edit_ops::EditCommand as E;
+        let ctrl = Modifiers::CTRL;
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        let alt = Modifiers::ALT;
+        let shift_alt = Modifiers::SHIFT | Modifiers::ALT;
+        let named = |key, mods, cmd| (KeyStroke::named(key, mods), Action::Edit(cmd));
+        let chars = [
+            (KeyStroke::char('/', ctrl), E::ToggleComment),
+            (KeyStroke::char(']', ctrl), E::Indent),
+            (KeyStroke::char('[', ctrl), E::Outdent),
+            (KeyStroke::char('k', ctrl_shift), E::DeleteLines),
+            (KeyStroke::char('d', ctrl), E::SelectNextOccurrence),
+            (KeyStroke::char('l', ctrl), E::SelectLine),
+        ];
+        for (stroke, cmd) in chars {
+            r.bind(stroke, Action::Edit(cmd));
+        }
+        for (stroke, action) in [
+            named(NamedKey::Tab, Modifiers::SHIFT, E::Outdent),
+            named(NamedKey::ArrowUp, alt, E::MoveLinesUp),
+            named(NamedKey::ArrowDown, alt, E::MoveLinesDown),
+            named(NamedKey::ArrowUp, shift_alt, E::CopyLinesUp),
+            named(NamedKey::ArrowDown, shift_alt, E::CopyLinesDown),
+            named(NamedKey::Enter, ctrl, E::InsertLineBelow),
+            named(NamedKey::Enter, ctrl_shift, E::InsertLineAbove),
+        ] {
+            r.bind(stroke, action);
+        }
+    }
 }
 
 #[cfg(test)]

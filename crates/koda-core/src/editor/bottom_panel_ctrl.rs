@@ -181,6 +181,16 @@ impl EditorCore {
         measurer: &dyn TextMeasurer,
         effects: &mut Vec<CoreEffect>,
     ) {
+        if self.dock.bottom_dock().mode == BottomDockMode::Output {
+            let panel = self.dock.bottom_panel();
+            if let Some(index) = panel.output_filtered_indices.get(panel.selected_row)
+                && let Some(Some((path, line))) =
+                    self.session.output_log().targets.get(*index).cloned()
+            {
+                self.reveal_run_line(path, line, measurer, effects);
+            }
+            return;
+        }
         if self.dock.bottom_dock().mode != BottomDockMode::Problems {
             return;
         }

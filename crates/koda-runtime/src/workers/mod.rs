@@ -6,8 +6,10 @@
 //! - [`io_worker`]: abertura/reload/save em streaming e notificações *push* do `BackgroundIndexer`.
 //! - [`watcher_worker`]: `notify 9.0.0` no diretório pai com debounce explícito.
 
+mod extensions_job;
 mod external_diff_worker;
 mod file_tree_worker;
+mod launch;
 pub(crate) use crate::fingerprint;
 mod format_worker;
 #[cfg(feature = "git")]
@@ -1027,11 +1029,11 @@ fn unavailable_scm_response(req: koda_core::ScmRequest) -> koda_core::ScmRespons
     match req {
         ScmRequest::Refresh => ScmResponse::Status(Err(fail())),
         ScmRequest::Branches => ScmResponse::Branches(Err(fail())),
-        ScmRequest::Stage(_) => ScmResponse::Write {
+        ScmRequest::Stage(_) | ScmRequest::ApplyHunk { stage: true, .. } => ScmResponse::Write {
             op: ScmWriteOp::Stage,
             result: Err(fail()),
         },
-        ScmRequest::Unstage(_) => ScmResponse::Write {
+        ScmRequest::Unstage(_) | ScmRequest::ApplyHunk { stage: false, .. } => ScmResponse::Write {
             op: ScmWriteOp::Unstage,
             result: Err(fail()),
         },

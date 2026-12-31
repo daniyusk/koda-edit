@@ -1,6 +1,7 @@
 //! Emissão da barra superior e dos menus nos mesmos 2 draw calls
 //! instanciados (`QuadInstance` + `GlyphInstance`).
 
+use koda_core::i18n::tr_static;
 use koda_core::render_frame::Rect;
 use koda_core::{ChromeControlFrame, ChromeMetrics, MenuOverlayFrame, Rgba8, TopBarFrame};
 
@@ -144,12 +145,13 @@ impl SceneBuilder {
                 rail.height,
                 bar.border_color,
             ));
-            let rail_icon_sz = (24.0 * sf).round();
+            let rail_icon_sz = (19.0 * sf).round();
+            let rail_radius = (11.0 * sf).round();
             for c in &bar.panel_buttons {
                 if c.rect.is_empty() {
                     continue;
                 }
-                self.emit_control_bg(c, bar.hover_bg, bar.active_bg, radius);
+                self.emit_control_bg(c, bar.hover_bg, bar.active_bg, rail_radius);
                 if let Some(icon) = c.icon {
                     self.emit_icon(
                         text,
@@ -179,7 +181,7 @@ impl SceneBuilder {
                     (true, true) => bar.hover_bg,
                     (true, false) => Rgba8::TRANSPARENT,
                 };
-                self.emit_control_bg(c, bar.hover_bg, active_bg, radius);
+                self.emit_control_bg(c, bar.hover_bg, active_bg, rail_radius);
                 if let Some(icon) = c.icon {
                     let fg = if is_trust && !c.active {
                         bar.warning_fg
@@ -222,7 +224,7 @@ impl SceneBuilder {
                 with_alpha(bar.fg, 0xD8)
             };
             if bar.menu_labels {
-                self.emit_label_centered(text, menu.label(), REGULAR, slot, fg, subpixel_lcd, true);
+                self.emit_label_centered(text, menu.title(), REGULAR, slot, fg, subpixel_lcd, true);
             } else if let Some(icon) = c.icon {
                 self.emit_icon(
                     text,
@@ -448,8 +450,8 @@ impl SceneBuilder {
                 chrome.menu_item_h,
             );
             let mut line = rect;
-            for (i, label) in std::iter::once(menu.menu.label())
-                .chain(koda_core::menu::WORKSPACE_TRUST_DESCRIPTION)
+            for (i, label) in std::iter::once(menu.menu.title())
+                .chain(koda_core::menu::WORKSPACE_TRUST_DESCRIPTION.map(tr_static))
                 .enumerate()
             {
                 if let Some(clip) = clip_rect(line, inner) {

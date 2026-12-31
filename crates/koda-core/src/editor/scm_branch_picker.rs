@@ -4,6 +4,7 @@
 //! IDs dos itens: `switch:<nome>`, `remote:<nome>`, `create:<nome>`, `filter:<rev>`,
 //! `stash:<nome>`, `cancel`.
 
+use crate::i18n::{tr_fill, tr_static};
 use compact_str::{CompactString, format_compact};
 
 use crate::effect::CoreEffect;
@@ -87,7 +88,7 @@ impl EditorCore {
         if filters {
             items.push(item(
                 CompactString::const_new("filter:"),
-                CompactString::const_new("All branches"),
+                CompactString::const_new(tr_static("All branches")),
                 Some(CompactString::const_new("history of every reference")),
             ));
         } else if let Some(crate::git::GitHeadInfo::Detached(sha)) = self.session.git_head() {
@@ -215,19 +216,19 @@ impl EditorCore {
             .find(|l| !l.trim().is_empty())
             .unwrap_or(git_message);
         self.session
-            .set_status_notice(format_compact!("Switch refused: {}", first.trim()));
+            .set_status_notice(tr_fill("Switch refused: {}", &[first.trim()]));
         self.overlays.open_picker(PickerKind::GitBranches);
         self.input.set_focus(FocusTarget::Overlay);
         self.input.set_mode(EditorMode::CommandPalette);
         self.dock.scm_mut().branch_items = vec![
             item(
                 format_compact!("stash:{name}"),
-                format_compact!("Stash changes and switch to '{name}'"),
+                tr_fill("Stash changes and switch to '{}'", &[&name]).into(),
                 Some(CompactString::const_new("git stash push -u, then switch")),
             ),
             item(
                 CompactString::const_new("cancel"),
-                CompactString::const_new("Cancel (keep working on this branch)"),
+                CompactString::const_new(tr_static("Cancel (keep working on this branch)")),
                 Some(CompactString::new(first.trim())),
             ),
         ];

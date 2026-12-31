@@ -124,7 +124,9 @@ impl EditorCore {
     pub(crate) fn toggle_sidebar_mode(&mut self) {
         let next_mode = match self.dock.sidebar_dock().mode {
             SidebarMode::Explorer => SidebarMode::Search,
-            SidebarMode::Search | SidebarMode::Git => SidebarMode::Explorer,
+            SidebarMode::Search | SidebarMode::Git | SidebarMode::Extensions => {
+                SidebarMode::Explorer
+            }
         };
         if next_mode == SidebarMode::Search {
             self.dock
@@ -221,7 +223,8 @@ impl EditorCore {
             .documents()
             .iter()
             .filter_map(|(doc_id, doc)| {
-                if doc.buffer().is_empty() {
+                // Virtual read-only comparisons duplicate source and are never replace targets.
+                if doc.buffer().is_empty() || (doc.path().is_none() && doc.is_read_only()) {
                     return None;
                 }
                 let display_name = doc

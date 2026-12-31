@@ -110,9 +110,9 @@ pub fn compute_settings_page_geometry(
         (10.0 * sf).round()
     };
     let title_w = if metrics.cell_mode {
-        9.0
+        14.0
     } else {
-        (96.0 * sf).round().min(max_col_w * 0.25)
+        (112.0 * sf).round().min(max_col_w * 0.25)
     };
     let header_ctrl_y = if metrics.cell_mode {
         header_rect.y

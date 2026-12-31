@@ -53,6 +53,26 @@ const fn c(d: &'static str, rgb: u32) -> Layer {
     }
 }
 
+// Same silhouette as packaging/icons/koda-agents.svg. Tint at composition time.
+pub(crate) const AGENTS: &[Layer] = &[f(
+    "M1.2 2.25 Q1.2 1.6 1.85 1.6 H3.25 Q3.9 1.6 3.9 2.25 V13.75 Q3.9 14.4 3.25 14.4 H1.85 Q1.2 14.4 1.2 13.75 Z M5.28 7.36 L9.75 1.95 Q10.05 1.6 10.55 1.6 H12.65 Q13.15 1.6 12.82 2.04 L8.15 8 L12.82 13.96 Q13.15 14.4 12.65 14.4 H10.55 Q10.05 14.4 9.75 14.05 L5.28 8.64 Q4.72 8 5.28 7.36 Z M12.5 5.45 C12.78 7.12 13.38 7.72 15.05 8 C13.38 8.28 12.78 8.88 12.5 10.55 C12.22 8.88 11.62 8.28 9.95 8 C11.62 7.72 12.22 7.12 12.5 5.45 Z",
+)];
+pub(crate) const CHAT: &[Layer] = &[s(
+    "M2 3.9 Q2 2.2 3.7 2.2 H12.3 Q14 2.2 14 3.9 V10 Q14 11.7 12.3 11.7 H7.4 L3.6 14 V11.7 Q2 11.7 2 10 Z",
+)];
+pub(crate) const LAYERS: &[Layer] = &[s(
+    "M1.6 5 L8 1.8 L14.4 5 L8 8.2 Z M1.6 8.3 L8 11.4 L14.4 8.3 M1.6 11.4 L8 14.5 L14.4 11.4",
+)];
+pub(crate) const CHIP: &[Layer] = &[s(
+    "M4.5 3 H11.5 Q13 3 13 4.5 V11.5 Q13 13 11.5 13 H4.5 Q3 13 3 11.5 V4.5 Q3 3 4.5 3 Z M6 6 H10 V10 H6 Z M6 1 V3 M10 1 V3 M6 13 V15 M10 13 V15 M1 6 H3 M1 10 H3 M13 6 H15 M13 10 H15",
+)];
+pub(crate) const PENCIL: &[Layer] = &[s(
+    "M2 14 L3 10.2 L11.1 2.1 Q12.1 1.1 13.7 2.7 Q14.9 3.9 13.9 4.9 L5.8 13 Z M9.7 3.5 L12.5 6.3",
+)];
+pub(crate) const STEPS: &[Layer] = &[s(
+    "M6.8 3 H14 M6.8 8 H14 M6.8 13 H14 M1 3 L2.2 4.2 L4.2 1.8 M1 8 L2.2 9.2 L4.2 6.8 M1.8 13 H3",
+)];
+
 pub(crate) const CHEVRON_RIGHT: &[Layer] = &[s("M6.25 4 L10.25 8 L6.25 12")];
 pub(crate) const CHEVRON_DOWN: &[Layer] = &[s("M4 6.25 L8 10.25 L12 6.25")];
 
@@ -252,6 +272,9 @@ pub(crate) const BRAND: &[Layer] = &[
     ),
 ];
 
+/// Primeiro quadro da entrada da marca, antes de desenhar o sinal de código.
+pub(crate) const BRAND_CURSOR: &[Layer] = &[BRAND[0], BRAND[1]];
+
 // --- Ícones de menu (mesma grade 16×16, traço único) ---
 
 /// Disquete.
@@ -394,6 +417,15 @@ pub(crate) const PROBLEMS: &[Layer] = &[
 pub(crate) const OUTPUT: &[Layer] = &[
     s(FRAME),
     s("M4.75 5.75 H11.25 M4.75 8.25 H11.25 M4.75 10.75 H8.75"),
+];
+/// Extensões: três blocos encaixados e um solto.
+pub(crate) const EXTENSIONS: &[Layer] = &[
+    s(
+        "M2.25 7.25 V4.25 A1 1 0 0 1 3.25 3.25 H6.75 A1 1 0 0 1 7.75 4.25 V13.75 H3.25 A1 1 0 0 1 2.25 12.75 V7.25 Z M2.25 8.5 H7.75 M7.75 8.5 H12 A1 1 0 0 1 13 9.5 V12.75 A1 1 0 0 1 12 13.75 H7.75",
+    ),
+    s(
+        "M10 2.25 H13 A0.75 0.75 0 0 1 13.75 3 V6 A0.75 0.75 0 0 1 13 6.75 H10 A0.75 0.75 0 0 1 9.25 6 V3 A0.75 0.75 0 0 1 10 2.25 Z",
+    ),
 ];
 /// Mais ações (`⋯`).
 pub(crate) const MORE: &[Layer] = &[

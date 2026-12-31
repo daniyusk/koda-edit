@@ -68,6 +68,7 @@ skip = [
     { crate = "cpufeatures@0.2", reason = "sha2 0.10 requires cpufeatures 0.2 while blake3/chacha20/poly1305 use 0.3" },
     { crate = "crypto-common@0.1", reason = "sha2 0.10 -> digest 0.10 uses crypto-common 0.1 while aead 0.6/cipher 0.5 use 0.2" },
     { crate = "foldhash@0.1", reason = "imara-diff 0.2.0 depends on hashbrown 0.15 -> foldhash 0.1 while toml-spanner/wgpu/fontique use foldhash 0.2" },
+    { crate = "getrandom@0.2", reason = "rustls 0.23 -> ring 0.17 on Linux/macOS (optional agents feature) requires getrandom 0.2 while the workspace uses 0.4" },
     { crate = "hashbrown@0.15", reason = "imara-diff 0.2.0 transitive dependency" },
     { crate = "hashbrown@0.16", reason = "gpu-allocator 0.28.0 (wgpu-hal) transitive dependency" },
     { crate = "linux-raw-sys@0.4", reason = "winit 0.30.13 -> smithay-client-toolkit -> rustix 0.38 on Linux" },

@@ -8,6 +8,8 @@
 //! diagnósticos com `(line, col)` 1-based e só produz uma nova
 //! `Arc<EditorConfig>` quando não há erros críticos.
 
+use crate::i18n::Lang;
+use crate::tab_style::{TabClose, TabHighlight, TabStyle, TabWidth};
 use std::sync::Arc;
 
 use compact_str::CompactString;
@@ -15,6 +17,9 @@ use toml_spanner::{Arena, Item, Span, Table, Value};
 
 use crate::action::KeyStroke;
 use crate::keymap::parse_single_key_stroke;
+
+/// Corpo padrão da fonte de código, em pixels lógicos.
+pub const DEFAULT_FONT_SIZE_PX: f32 = 14.5;
 
 /// Predefinição de tema visual do editor (inclui suporte ao tema do sistema e 21 paletas).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -472,12 +477,22 @@ pub struct EditorConfig {
     pub tab_size: u8,
     /// Habilita quebra visual de linha (*soft-wrap*) nas views abertas.
     pub word_wrap: bool,
+    /// Path and nearest declaration above the editor.
+    pub breadcrumbs: bool,
+    /// Clickable code overview.
+    pub minimap: bool,
+    /// Include source symbols in navigation.
+    pub outline: bool,
+    /// Close brackets and quotes as they are typed, and wrap selections in them.
+    pub auto_close_pairs: bool,
     /// Predefinição de tema visual (`Dark` ou `Light`).
     pub theme: ThemePreset,
     /// Habilita piscar automático do cursor (com timeout de inatividade).
     pub cursor_blink: bool,
     /// Habilita interpolação suave na roda do mouse (`LineDelta`).
     pub smooth_scroll: bool,
+    /// Desativa animações decorativas (útil para acessibilidade e PCs low-end, padrão `false`).
+    pub reduced_motion: bool,
     /// Limite máximo em bytes exportado para a área de transferência do SO (padrão `128 MiB`).
     pub clipboard_os_max_bytes: usize,
 
@@ -493,6 +508,10 @@ pub struct EditorConfig {
     pub top_bar_height_px: f32,
     /// Altura da barra de abas no topo de cada painel BSP (`0.0` oculta).
     pub tab_bar_height_px: f32,
+    /// Aparência das abas do editor (`[tabs]`).
+    pub tabs: TabStyle,
+    /// Idioma da interface (`[editor] language`); `None` segue o sistema operacional.
+    pub language: Option<Lang>,
     /// Largura da barra de rolagem vertical em pixels (`0.0` oculta).
     pub scrollbar_width_px: f32,
     /// Espessura em pixels dos divisores entre painéis BSP.
@@ -543,7 +562,7 @@ pub struct EditorConfig {
     // --- Explorador de Arquivos Virtualizado da Fase 6A (ADR-006) ---
     /// Exibe a barra lateral automaticamente ao abrir um workspace no app desktop (padrão `true`).
     pub sidebar_visible: bool,
-    /// Largura lógica inicial da barra lateral em pixels (`[160.0, 520.0]`, padrão `240.0`).
+    /// Largura lógica inicial da barra lateral em pixels (`[160.0, 520.0]`, padrão `212.0`).
     pub sidebar_width_px: f32,
     /// Compacta cadeias de diretórios com filho único (`a/b/c`, padrão `true`).
     pub auto_fold_dirs: bool,
@@ -572,20 +591,27 @@ impl Default for EditorConfig {
     fn default() -> Self {
         Self {
             font_family: CompactString::const_new(""),
-            font_size_px: 14.0,
+            font_size_px: DEFAULT_FONT_SIZE_PX,
             line_height_px: 20.0,
             ui_line_height_px: 0.0,
             tab_size: 4,
             word_wrap: false,
+            breadcrumbs: true,
+            minimap: true,
+            outline: true,
+            auto_close_pairs: true,
             theme: ThemePreset::Dark,
             cursor_blink: true,
             smooth_scroll: true,
+            reduced_motion: false,
             clipboard_os_max_bytes: DEFAULT_CLIPBOARD_OS_MAX_BYTES,
             gutter_padding_px: 10.0,
             status_bar_visible: true,
             status_bar_height_px: 24.0,
             top_bar_height_px: 0.0,
             tab_bar_height_px: 30.0,
+            tabs: TabStyle::new(),
+            language: None,
             scrollbar_width_px: 10.0,
             pane_divider_px: 2.0,
             cursor_width_px: 2.0,
@@ -606,7 +632,7 @@ impl Default for EditorConfig {
             max_git_diff_line_bytes: 32 * 1024,
             git_inline_blame: false,
             sidebar_visible: true,
-            sidebar_width_px: 240.0,
+            sidebar_width_px: 212.0,
             auto_fold_dirs: true,
             ui_scale_factor: 1.0,
             tui: TuiConfig::default(),
@@ -617,6 +643,18 @@ impl Default for EditorConfig {
     }
 }
 
+impl EditorConfig {
+    /// Indica se animações decorativas podem executar nesta sessão.
+    ///
+    /// Sempre retorna `false` quando o usuário ativa `editor.reduced_motion`, quando o SO
+    /// solicita redução de movimento ou quando o backend ativo é renderização em software.
+    #[inline]
+    #[must_use]
+    pub const fn animations_allowed(&self, is_software: bool, system_allows: bool) -> bool {
+        !self.reduced_motion && !is_software && system_allows
+    }
+}
+
 /// Conteúdo padrão gravado ao criar `config.toml` pela primeira vez (`Open Config`).
 pub const fn default_config_toml_template() -> &'static str {
     concat!(
@@ -624,14 +662,22 @@ pub const fn default_config_toml_template() -> &'static str {
         "[editor]\n",
         "theme = \"dark\"          # \"dark\" | \"light\"\n",
         "tab_size = 4            # 1..=16\n",
-        "word_wrap = false\n",
+        "word_wrap = false\nbreadcrumbs = true\nminimap = true\noutline = true\n",
+        "auto_close_pairs = true\n",
         "cursor_blink = true\n",
         "smooth_scroll = true\n",
         "status_bar = true\n",
+        "language = \"auto\"       # \"auto\" | \"en\" | \"pt-BR\"\n",
         "clipboard_os_max_bytes = 134217728 # 128 MiB\n\n",
+        "[tabs]\n",
+        "width = \"fit\"           # \"fit\" | \"fixed\"\n",
+        "close_button = \"hover\"  # \"hover\" | \"always\" | \"hidden\"\n",
+        "highlight = \"top\"       # \"top\" | \"bottom\" | \"none\"\n",
+        "icons = true\n",
+        "compact = false\n\n",
         "[font]\n",
         "family = \"\"             # e.g. \"JetBrains Mono\", \"Cascadia Mono\"\n",
-        "size = 14.0             # 8.0..=72.0\n\n",
+        "size = 14.5             # 8.0..=72.0\n\n",
         "[search]\n",
         "max_matches = 10000\n",
         "replace_all_ram_budget_mb = 32\n",
@@ -655,7 +701,7 @@ pub const fn default_config_toml_template() -> &'static str {
         "inline_blame = false\n\n",
         "[explorer]\n",
         "sidebar_visible = true\n",
-        "sidebar_width_px = 240.0      # 160.0..=520.0\n",
+        "sidebar_width_px = 212.0      # 160.0..=520.0\n",
         "auto_fold_dirs = true\n\n",
         "[tui]\n",
         "undercurl = \"auto\"            # \"auto\" | \"force\" | \"off\"\n",
@@ -711,6 +757,15 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
                     source,
                     item.span(),
                     "expected table for [editor]",
+                    &mut diagnostics,
+                ),
+            },
+            "tabs" => match item.as_table() {
+                Some(table) => parse_tabs_section(source, table, &mut cfg, &mut diagnostics),
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "expected table for [tabs]",
                     &mut diagnostics,
                 ),
             },
@@ -839,6 +894,57 @@ pub fn parse_editor_config_toml(source: &str) -> ConfigParseOutcome {
     }
 }
 
+fn parse_tabs_section(
+    source: &str,
+    table: &Table<'_>,
+    cfg: &mut EditorConfig,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    let tabs = &mut cfg.tabs;
+    for (key, item) in table {
+        let text = item.as_str();
+        let error = match key.name {
+            "width" => match text.and_then(TabWidth::from_config_str) {
+                Some(v) => {
+                    tabs.width = v;
+                    continue;
+                }
+                None => "tabs.width must be \"fit\" or \"fixed\"",
+            },
+            "close_button" => match text.and_then(TabClose::from_config_str) {
+                Some(v) => {
+                    tabs.close = v;
+                    continue;
+                }
+                None => "tabs.close_button must be \"hover\", \"always\" or \"hidden\"",
+            },
+            "highlight" => match text.and_then(TabHighlight::from_config_str) {
+                Some(v) => {
+                    tabs.highlight = v;
+                    continue;
+                }
+                None => "tabs.highlight must be \"top\", \"bottom\" or \"none\"",
+            },
+            "icons" => match item.as_bool() {
+                Some(v) => {
+                    tabs.icons = v;
+                    continue;
+                }
+                None => "tabs.icons must be a boolean",
+            },
+            "compact" => match item.as_bool() {
+                Some(v) => {
+                    tabs.compact = v;
+                    continue;
+                }
+                None => "tabs.compact must be a boolean",
+            },
+            _ => continue,
+        };
+        push_diag(source, item.span(), error, diagnostics);
+    }
+}
+
 fn parse_editor_section(
     source: &str,
     table: &Table<'_>,
@@ -881,6 +987,20 @@ fn parse_editor_section(
                     diagnostics,
                 ),
             },
+            "minimap" | "breadcrumbs" | "outline" | "auto_close_pairs" => match item.as_bool() {
+                Some(v) => match key.name {
+                    "minimap" => cfg.minimap = v,
+                    "outline" => cfg.outline = v,
+                    "auto_close_pairs" => cfg.auto_close_pairs = v,
+                    _ => cfg.breadcrumbs = v,
+                },
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "editor setting must be boolean",
+                    diagnostics,
+                ),
+            },
             "word_wrap" => match item.as_bool() {
                 Some(b) => cfg.word_wrap = b,
                 None => push_diag(
@@ -899,12 +1019,31 @@ fn parse_editor_section(
                     diagnostics,
                 ),
             },
+            "reduced_motion" => match item.as_bool() {
+                Some(b) => cfg.reduced_motion = b,
+                None => push_diag(
+                    source,
+                    item.span(),
+                    "editor.reduced_motion must be a boolean",
+                    diagnostics,
+                ),
+            },
             "smooth_scroll" => match item.as_bool() {
                 Some(b) => cfg.smooth_scroll = b,
                 None => push_diag(
                     source,
                     item.span(),
                     "editor.smooth_scroll must be a boolean",
+                    diagnostics,
+                ),
+            },
+            "language" => match item.as_str() {
+                Some("auto") => cfg.language = None,
+                Some(tag) if Lang::from_tag(tag).is_some() => cfg.language = Lang::from_tag(tag),
+                _ => push_diag(
+                    source,
+                    item.span(),
+                    "editor.language must be \"auto\", \"en\" or \"pt-BR\"",
                     diagnostics,
                 ),
             },
@@ -1810,7 +1949,7 @@ mod tests {
         let cfg = res.config.expect("valid default template");
         assert_eq!(cfg.theme, ThemePreset::Dark);
         assert_eq!(cfg.tab_size, 4);
-        assert_eq!(cfg.font_size_px, 14.0);
+        assert_eq!(cfg.font_size_px, DEFAULT_FONT_SIZE_PX);
 
         let custom = r#"
 [editor]
@@ -1979,5 +2118,24 @@ mode = "keychain"
             parse_editor_config_toml("[session]\nenabled = \"yes\"\nmax_recent_workspaces = 500\n");
         assert!(bad.config.is_none());
         assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
+    }
+
+    #[test]
+    fn editor_reduced_motion_defaults_false_and_parses_true() {
+        let defaults = EditorConfig::default();
+        assert!(!defaults.reduced_motion);
+        assert!(defaults.animations_allowed(false, true));
+        assert!(!defaults.animations_allowed(true, true));
+        assert!(!defaults.animations_allowed(false, false));
+
+        let parsed = parse_editor_config_toml("[editor]\nreduced_motion = true\n");
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let cfg = parsed.config.expect("valid [editor] reduced_motion");
+        assert!(cfg.reduced_motion);
+        assert!(!cfg.animations_allowed(false, true));
+
+        let bad = parse_editor_config_toml("[editor]\nreduced_motion = \"yes\"\n");
+        assert!(bad.config.is_none());
+        assert_eq!(bad.diagnostics.len(), 1);
     }
 }

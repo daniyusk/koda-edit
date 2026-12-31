@@ -4,6 +4,7 @@
 //! snippets e previews de substituição diretamente na arena reciclável
 //! [`WorkspaceSearchPanelFrame::text_arena`] via [`FrameScratch`] (`0` alocações/frame).
 
+use crate::i18n::tr_static;
 use koda_text::TextMeasurer;
 
 use crate::chrome_layout::{
@@ -162,7 +163,11 @@ impl EditorCore {
             panel.buttons.push(WorkspaceSearchButtonVisual {
                 id,
                 rect,
-                label,
+                label: match label {
+                    // O renderer reconhece o destino do botão por este rótulo.
+                    "Side" | "Dock" => label,
+                    _ => tr_static(label),
+                },
                 is_active: active,
                 bg: if active { tab_active_bg } else { input_bg },
                 border_color: if active { accent } else { divider_color },
@@ -180,7 +185,7 @@ impl EditorCore {
             panel.buttons.push(WorkspaceSearchButtonVisual {
                 id: WorkspaceSearchButtonId::ReplaceAll,
                 rect: all_rect,
-                label: "All",
+                label: tr_static("All"),
                 is_active: ws_ro.is_replacing(),
                 bg: input_bg,
                 border_color: divider_color,

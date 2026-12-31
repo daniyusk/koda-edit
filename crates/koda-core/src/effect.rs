@@ -384,6 +384,15 @@ pub enum FormatTrigger {
 /// compartilhados ([`koda_runtime::SessionDriver`]).
 #[derive(Debug, Clone)]
 pub enum RuntimeEffect {
+    /// Move a user installation, preserving its files.
+    ManageExtension {
+        /// Selected manifest.
+        manifest: std::path::PathBuf,
+        /// Uninstall instead of toggling.
+        remove: bool,
+    },
+    /// Control a trusted process.
+    Launch(crate::execution::Launch),
     /// Solicita ao host abrir um arquivo do disco (Tier 1 ou Tier 2 via `TextBuffer::open_file`).
     OpenFile {
         /// Caminho do arquivo a ser aberto.
@@ -679,6 +688,16 @@ pub enum RuntimeEffect {
     GitRefreshWorkspaceStatus,
     /// Operação do painel Git (status, stage, commit, branches, diff, histórico).
     Scm(crate::scm::ScmRequest),
+    /// Lista as extensões instaladas.
+    ListExtensions {
+        /// Também recarrega o que elas fornecem (temas, linguagens, formatters).
+        reload: bool,
+    },
+    /// Copia uma extensão de uma pasta local para as extensões do usuário.
+    InstallExtension {
+        /// Pasta com `plugin.toml`.
+        folder: PathBuf,
+    },
     /// Solicita ao worker OS (`koda-filetree-worker`) ler apenas os filhos imediatos de `path`
     /// classificando ignorados via `IncrementalIgnore` e verificando ciclos `(dev, ino)`.
     FileTreeReadDir {

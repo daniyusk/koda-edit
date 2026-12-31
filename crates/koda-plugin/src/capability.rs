@@ -668,6 +668,21 @@ fn command_matches_allowlist_entry(requested: &str, allowed_entry: &str) -> bool
     }
 }
 
+/// Whether Koda could start `command`: an existing absolute path, or a name found on `$PATH`
+/// under the same rules used to run formatters.
+#[must_use]
+pub fn command_on_path(command: &std::path::Path) -> bool {
+    if command.is_absolute() {
+        return command.is_file();
+    }
+    command
+        .to_str()
+        .filter(|name| !name.contains(['/', '\\']))
+        .is_some_and(|name| {
+            resolve_executable_in_path(name, std::env::var_os("PATH").as_deref()).is_ok()
+        })
+}
+
 /// Resolve `command` estritamente em diretórios absolutos de `$PATH` (jamais `./`),
 /// bloqueando shells e `.bat`/`.cmd` inclusive após canonicalização de symlinks.
 fn resolve_executable_in_path(

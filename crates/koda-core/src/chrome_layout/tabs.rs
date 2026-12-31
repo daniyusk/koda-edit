@@ -1,8 +1,12 @@
 //! Geometria pura de barras de abas, painéis de texto/gutter e área de status.
 
 use crate::render_frame::Rect;
+use crate::tab_style::TabWidth;
 
 use super::ChromeMetrics;
+
+/// Largura lógica de cada aba com `[tabs] width = "fixed"`.
+const FIXED_TAB_PX: f32 = 168.0;
 
 /// Geometria resolvida de uma aba individual dentro da barra de abas.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,7 +197,7 @@ pub fn compute_conflict_banner_geometry(
     // Posiciona da direita para a esquerda para preservar ordem visual L->R no lado direito.
     for rev_i in (0..count).rev() {
         let action = ordered_actions[rev_i].0;
-        let label_len = action.label().len() as f32;
+        let label_len = crate::i18n::tr_chars(action.label()) as f32;
         let raw_w = label_len * cell_w + btn_pad_x * 2.0;
         let max_avail = (right_edge - banner_rect.x).max(0.0);
         let btn_w = raw_w.min(max_avail);
@@ -318,6 +322,9 @@ pub fn tab_width_for(metrics: &ChromeMetrics, label_w: f32) -> f32 {
             + metrics.tab_close_w
             + metrics.tab_close_right_margin
     };
+    if !metrics.cell_mode && metrics.tabs.width == TabWidth::Fixed {
+        return (FIXED_TAB_PX * metrics.effective_scale).round();
+    }
     raw.clamp(metrics.tab_min_w, metrics.tab_max_w).round()
 }
 

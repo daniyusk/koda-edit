@@ -1,6 +1,7 @@
 //! Controlador do fluxo determinístico de confirmação de abas sujas
 //! ([`PendingCloseQueue`] e `OverlayKind::DirtyConfirm`).
 
+use crate::i18n::tr_fill;
 use compact_str::CompactString;
 
 use crate::action::{CoreKey, KeyStroke, Modifiers, NamedKey};
@@ -332,7 +333,7 @@ impl EditorCore {
     ) {
         self.session.take_pending_save_as(doc_id, rev);
         self.session
-            .set_status_notice(CompactString::new(format!("Save failed: {message}")));
+            .set_status_notice(tr_fill("Save failed: {}", &[&message]));
         let aborts_queue = self.session.pending_close().is_some_and(|q| {
             q.awaiting_save_doc == Some(doc_id)
                 || q.entries.iter().any(|entry| entry.doc_id == doc_id)

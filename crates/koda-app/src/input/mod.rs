@@ -539,6 +539,63 @@ mod tests {
     use winit::dpi::PhysicalPosition;
 
     #[test]
+    fn editing_shortcuts_reach_their_commands() {
+        use koda_core::edit_ops::EditCommand as E;
+        use winit::keyboard::NamedKey as W;
+        let mut resolver = KeyResolver::with_defaults();
+        let ctx = KeyContext::default();
+        let cases = [
+            (
+                Key::Character("/".into()),
+                KeyCode::Slash,
+                Modifiers::CTRL,
+                E::ToggleComment,
+            ),
+            (
+                Key::Character("d".into()),
+                KeyCode::KeyD,
+                Modifiers::CTRL,
+                E::SelectNextOccurrence,
+            ),
+            (
+                Key::Named(W::ArrowUp),
+                KeyCode::ArrowUp,
+                Modifiers::ALT,
+                E::MoveLinesUp,
+            ),
+            (
+                Key::Named(W::ArrowDown),
+                KeyCode::ArrowDown,
+                Modifiers::SHIFT | Modifiers::ALT,
+                E::CopyLinesDown,
+            ),
+            (
+                Key::Named(W::Tab),
+                KeyCode::Tab,
+                Modifiers::SHIFT,
+                E::Outdent,
+            ),
+        ];
+        for (key, code, mods, cmd) in cases {
+            let ev = translate_key_parts(
+                ElementState::Pressed,
+                &key,
+                PhysicalKey::Code(code),
+                None,
+                mods,
+            );
+            let Some(InputEvent::Key { stroke, text }) = ev else {
+                panic!("expected a key for {cmd:?}");
+            };
+            assert_eq!(
+                resolver.resolve(stroke, text.as_deref(), ctx),
+                KeyResolution::Action(Action::Edit(cmd)),
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
     fn preserves_abnt2_us_intl_dead_keys_and_altgr_while_resolving_shortcuts() {
         let mut resolver = KeyResolver::with_defaults();
         let ctx = KeyContext::default();

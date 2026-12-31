@@ -50,6 +50,17 @@ pub enum ImeEvent {
 /// Evento de entrada despachado para [`crate::EditorCore::dispatch`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
+    /// Console output or stop location.
+    Run(crate::execution::RunEvent),
+    /// Navigation data from the syntax worker.
+    OverviewReady {
+        /// File.
+        doc_id: DocumentId,
+        /// Source revision.
+        rev: u64,
+        /// Overview if inside the size limits.
+        overview: Option<std::sync::Arc<crate::navigation::Overview>>,
+    },
     /// Pressionamento de tecla contendo [`KeyStroke`] e texto confirmado opcional
     /// extraído de `KeyEvent::text` (suportando *dead keys* ABNT2 / US-Intl).
     Key {
@@ -93,6 +104,13 @@ pub enum InputEvent {
     /// Clique secundário (botão direito) em `(x, y)`: abre o menu de contexto do alvo
     /// (Explorador ou área de texto).
     ContextMenu {
+        /// Coordenada horizontal em pixels.
+        x: f32,
+        /// Coordenada vertical em pixels.
+        y: f32,
+    },
+    /// Clique com o botão do meio em `(x, y)`: fecha a aba sob o ponteiro.
+    MiddleClick {
         /// Coordenada horizontal em pixels.
         x: f32,
         /// Coordenada vertical em pixels.
@@ -447,6 +465,13 @@ pub enum InputEvent {
     },
     /// Resposta do worker Git a um [`crate::ScmRequest`].
     Scm(crate::scm::ScmResponse),
+    /// Extensões instaladas, listadas pelo host.
+    ExtensionsListed {
+        /// Itens encontrados.
+        items: Vec<crate::extensions_panel::ExtensionItem>,
+        /// Resultado de uma instalação, para a barra de status.
+        notice: Option<CompactString>,
+    },
     /// Resultado de `git status --porcelain=v2 -z` com máscaras propagadas para diretórios ancestrais.
     GitStatusUpdated {
         /// Branch/HEAD reportado nos cabeçalhos do status.

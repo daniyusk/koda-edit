@@ -74,9 +74,7 @@ impl ActiveSurfaceBackend {
         scale_factor: f32,
     ) -> Result<Self, RenderError> {
         match choice {
-            RenderBackendChoice::Auto => {
-                Self::new_auto(window, width, height, scale_factor).map(Self::Wgpu)
-            }
+            RenderBackendChoice::Auto => Self::new_auto(window, width, height, scale_factor),
             RenderBackendChoice::Dx12 => WgpuBackend::new_with_preference(
                 window,
                 width,
@@ -110,7 +108,8 @@ impl ActiveSurfaceBackend {
     }
 
     /// Escolha automática: `DX12` / `Metal` / `Vulkan` conforme a plataforma, exceto em GPUs
-    /// AMD no Windows, onde `Vulkan` é tentado antes do `DX12`.
+    /// AMD no Windows, onde `Vulkan` é tentado antes do `DX12`. Se nenhum backend GPU
+    /// inicializar em hardware antigo no Windows, degrada automaticamente para Software GDI.
     ///
     /// Medido em uma Radeon integrada: após o primeiro frame, uma thread do driver DX12 da AMD
     /// (`amdxc64.dll`) fica em `Sleep(0)` + `WaitForSingleObject(0)` e ocupa um núcleo inteiro
@@ -120,16 +119,53 @@ impl ActiveSurfaceBackend {
         width: u32,
         height: u32,
         scale_factor: f32,
-    ) -> Result<WgpuBackend, RenderError> {
-        let init = |window, preference| {
-            WgpuBackend::new_with_preference(window, width, height, scale_factor, preference)
-        };
+    ) -> Result<Self, RenderError> {
         #[cfg(all(target_os = "windows", feature = "wgpu-vulkan"))]
-        if crate::platform::display_gpu::primary_display_is_amd() {
-            return init(Arc::clone(&window), GpuBackendPreference::Vulkan)
-                .or_else(|_| init(window, GpuBackendPreference::Dx12));
+        let (is_amd, vulkan_enabled) =
+            (crate::platform::display_gpu::primary_display_is_amd(), true);
+        #[cfg(not(all(target_os = "windows", feature = "wgpu-vulkan")))]
+        let (is_amd, vulkan_enabled) = (false, false);
+
+        resolve_auto_order(
+            is_amd,
+            vulkan_enabled,
+            |preference| {
+                WgpuBackend::new_with_preference(
+                    Arc::clone(&window),
+                    width,
+                    height,
+                    scale_factor,
+                    preference,
+                )
+                .map(Self::Wgpu)
+            },
+            || {
+                #[cfg(target_os = "windows")]
+                {
+                    eprintln!(
+                        "koda: nenhum backend GPU disponível; usando renderizador Software GDI"
+                    );
+                    Win32SoftwareBackend::new(Arc::clone(&window), width, height, scale_factor)
+                        .map(Self::Software)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    Err(RenderError::CreateSurface(String::from(
+                        "nenhum backend GPU disponível nesta plataforma",
+                    )))
+                }
+            },
+        )
+    }
+
+    /// Indica se o backend ativo renderiza em software (CPU), sem aceleração GPU.
+    #[must_use]
+    pub(crate) fn is_software(&self) -> bool {
+        match self {
+            Self::Wgpu(_) => false,
+            #[cfg(target_os = "windows")]
+            Self::Software(_) => true,
         }
-        init(window, GpuBackendPreference::Auto)
     }
 
     /// Nome curto do backend ativo para telemetria local `--metrics`.
@@ -346,4 +382,92 @@ fn present_bgra_to_hwnd(
         ReleaseDC(hwnd, hdc);
     }
     Ok(())
+}
+
+/// Sequência determinística de seleção automática de backend gráfico com degradação
+/// graciosa para software em hardware antigo sem suporte a DX12/Vulkan.
+fn resolve_auto_order<T, FW, FS>(
+    is_amd: bool,
+    vulkan_enabled: bool,
+    mut try_wgpu: FW,
+    try_sw: FS,
+) -> Result<T, RenderError>
+where
+    FW: FnMut(GpuBackendPreference) -> Result<T, RenderError>,
+    FS: FnOnce() -> Result<T, RenderError>,
+{
+    let gpu_result = if is_amd && vulkan_enabled {
+        try_wgpu(GpuBackendPreference::Vulkan).or_else(|_| try_wgpu(GpuBackendPreference::Dx12))
+    } else {
+        try_wgpu(GpuBackendPreference::Auto)
+    };
+    gpu_result.or_else(|gpu_err| try_sw().or(Err(gpu_err)))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::RefCell;
+
+    use super::*;
+
+    #[test]
+    fn auto_falls_back_to_software_when_all_gpu_backends_fail() {
+        let calls = RefCell::new(Vec::new());
+        let chosen = resolve_auto_order(
+            false,
+            false,
+            |pref| {
+                calls.borrow_mut().push(format!("{pref:?}"));
+                Err(RenderError::CreateSurface("no gpu".into()))
+            },
+            || {
+                calls.borrow_mut().push("Software".into());
+                Ok("sw")
+            },
+        );
+        assert_eq!(chosen.expect("fallback software"), "sw");
+        assert_eq!(*calls.borrow(), vec!["Auto", "Software"]);
+    }
+
+    #[test]
+    fn auto_amd_tries_vulkan_then_dx12_then_software() {
+        let calls = RefCell::new(Vec::new());
+        let chosen = resolve_auto_order(
+            true,
+            true,
+            |pref| {
+                calls.borrow_mut().push(format!("{pref:?}"));
+                Err(RenderError::CreateSurface("no gpu".into()))
+            },
+            || {
+                calls.borrow_mut().push("Software".into());
+                Ok("sw")
+            },
+        );
+        assert_eq!(chosen.expect("fallback software"), "sw");
+        assert_eq!(*calls.borrow(), vec!["Vulkan", "Dx12", "Software"]);
+    }
+
+    #[test]
+    fn auto_amd_stops_on_first_working_gpu_backend() {
+        let calls = RefCell::new(Vec::new());
+        let chosen = resolve_auto_order(
+            true,
+            true,
+            |pref| {
+                calls.borrow_mut().push(format!("{pref:?}"));
+                if pref == GpuBackendPreference::Dx12 {
+                    Ok("dx12")
+                } else {
+                    Err(RenderError::CreateSurface("no vulkan".into()))
+                }
+            },
+            || {
+                calls.borrow_mut().push("Software".into());
+                Ok("sw")
+            },
+        );
+        assert_eq!(chosen.expect("dx12 fallback"), "dx12");
+        assert_eq!(*calls.borrow(), vec!["Vulkan", "Dx12"]);
+    }
 }

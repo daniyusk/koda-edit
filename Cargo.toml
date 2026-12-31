@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/koda-models",
+    "crates/koda-agent-tools",
+    "crates/koda-agents",
+    "crates/koda-agent-ui",
     "crates/koda-process",
     "crates/koda-text",
     "crates/koda-syntax",

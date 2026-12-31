@@ -64,11 +64,19 @@ pub enum SyntaxRole {
     Label = 24,
     /// Tags de marcação ou blocos especiais (`@tag`, `@embedded`, `@string.special`).
     Tag = 25,
+    /// Títulos de documentos (`@markup.heading`).
+    Heading = 26,
+    /// Texto forte (`@markup.strong`).
+    Strong = 27,
+    /// Texto enfatizado (`@markup.italic`).
+    Emphasis = 28,
+    /// Endereços e textos de links (`@markup.link`).
+    Link = 29,
 }
 
 impl SyntaxRole {
     /// Quantidade total de papéis sintáticos canônicos.
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 30;
 
     /// Retorna o índice numérico `u16` estável para `ThemeRole::Syntax(u16)`.
     #[inline]
@@ -120,6 +128,13 @@ fn match_exact_capture(name: &str) -> Option<SyntaxRole> {
         "attribute" => SyntaxRole::Attribute,
         "label" | "lifetime" => SyntaxRole::Label,
         "tag" | "embedded" => SyntaxRole::Tag,
+        "none" => SyntaxRole::Plain,
+        "markup.heading" => SyntaxRole::Heading,
+        "markup.strong" => SyntaxRole::Strong,
+        "markup.italic" => SyntaxRole::Emphasis,
+        "markup.link" => SyntaxRole::Link,
+        "markup.link.label" | "markup.raw" => SyntaxRole::String,
+        "markup.quote" => SyntaxRole::CommentDoc,
         _ => return None,
     })
 }

@@ -75,6 +75,10 @@ fn run_tui(plan: CliLaunchPlan) -> io::Result<i32> {
     });
 
     let initial_config = load_initial_config();
+    match initial_config.as_deref() {
+        Some(config) => koda_runtime::locale::apply_language(config),
+        None => koda_runtime::locale::apply_language(&EditorConfig::default()),
+    }
     let tui_cfg = initial_config.as_ref().map(|c| c.tui).unwrap_or_default();
 
     let mut tty = match TerminaBackend::open() {

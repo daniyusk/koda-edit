@@ -7,6 +7,7 @@
 use core::fmt::Write as _;
 
 use crate::document::Tier2IndexingState;
+use crate::i18n::tr;
 use crate::render_frame::{Rect, StatusBarFrame};
 
 use super::ChromeMetrics;
@@ -51,10 +52,14 @@ pub fn write_status_bar_extras(status: &StatusBarFrame, out: &mut String) {
             indexed_pieces,
             total_pieces,
         } => {
-            let _ = write!(left_out, "  Indexing {indexed_pieces}/{total_pieces}");
+            let _ = write!(
+                left_out,
+                "  {} {indexed_pieces}/{total_pieces}",
+                tr("Indexing")
+            );
         }
         Tier2IndexingState::Failed(msg) => {
-            let _ = write!(left_out, "  Index error: {msg}");
+            let _ = write!(left_out, "  {}: {msg}", tr("Index error"));
         }
     }
     if !status.diagnostic_counts.is_empty() {
@@ -64,7 +69,7 @@ pub fn write_status_bar_extras(status: &StatusBarFrame, out: &mut String) {
             (c.warnings, "warning", "warnings"),
         ] {
             if n > 0 {
-                let _ = write!(left_out, "  {n} {}", if n == 1 { one } else { many });
+                let _ = write!(left_out, "  {n} {}", tr(if n == 1 { one } else { many }));
             }
         }
     }
@@ -80,17 +85,19 @@ pub fn write_status_bar_extras(status: &StatusBarFrame, out: &mut String) {
     }
 }
 
+/// Appends `Ln 3, Col 9 (2 cursors)` in the language in use.
+pub fn write_cursor_position(status: &StatusBarFrame, out: &mut String) {
+    let (line, col) = (status.cursor_line, status.cursor_col);
+    let _ = write!(out, "{} {line}, {} {col}", tr("Ln"), tr("Col"));
+    if status.cursor_count > 1 {
+        let _ = write!(out, " ({} {})", status.cursor_count, tr("cursors"));
+    }
+}
+
 /// Formata o segmento direito da barra de status (`Ln/Col`, multi-cursor, EOL e sintaxe).
 pub fn format_status_bar_right(status: &StatusBarFrame, right_out: &mut String) {
     right_out.clear();
-    let _ = write!(
-        right_out,
-        "Ln {}, Col {}",
-        status.cursor_line, status.cursor_col
-    );
-    if status.cursor_count > 1 {
-        let _ = write!(right_out, " ({} cursors)", status.cursor_count);
-    }
+    write_cursor_position(status, right_out);
     let _ = write!(right_out, "  {}", status.line_ending.label());
     if !status.syntax_label.is_empty() {
         let _ = write!(right_out, "  {}", status.syntax_label);
@@ -173,7 +180,8 @@ pub fn compute_status_bar_layout(
     natural_w: [f32; STATUS_SEGMENT_COUNT],
     min_file_w: f32,
 ) -> StatusBarLayout {
-    let pad = metrics.status_bar_pad_x;
+    // Em janelas mínimas a margem encolhe antes de esconder Trust e cursor.
+    let pad = metrics.status_bar_pad_x.min(rect.width * 0.4);
     let avail = (rect.width - pad * 2.0).max(0.0);
     let mut w = natural_w.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
 
@@ -322,7 +330,7 @@ mod layout_tests {
         // Sem extras: largura suficiente apenas com arquivo truncado.
         let mut nat = NATURAL;
         nat[StatusSegment::Extras as usize] = 0.0;
-        let l = compute_status_bar_layout(&m, Rect::new(0.0, 0.0, 440.0, 24.0), nat, 40.0);
+        let l = compute_status_bar_layout(&m, Rect::new(0.0, 0.0, 452.0, 24.0), nat, 40.0);
         let file = l
             .slot(StatusSegment::File)
             .expect("file truncated, not hidden");

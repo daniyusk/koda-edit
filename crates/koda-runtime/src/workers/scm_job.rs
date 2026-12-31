@@ -47,6 +47,24 @@ pub(crate) fn run_scm_request(ctx: ScmContext<'_>, req: ScmRequest) -> (ScmRespo
             });
             (ScmResponse::Branches(result), false)
         }
+        ScmRequest::ApplyHunk { patch, stage } => write(
+            if stage {
+                ScmWriteOp::Stage
+            } else {
+                ScmWriteOp::Unstage
+            },
+            gate.and_then(|r| {
+                backend
+                    .scm_apply_hunk(r, trust, &patch, stage)
+                    .map_err(failure)?;
+                Ok(if stage {
+                    "Staged change"
+                } else {
+                    "Unstaged change"
+                }
+                .into())
+            }),
+        ),
         ScmRequest::Stage(paths) => write(
             ScmWriteOp::Stage,
             gate.and_then(|r| {

@@ -279,6 +279,8 @@ impl KeyStroke {
 /// Comandos semânticos zero-allocation despachados pelo [`crate::EditorCore`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    /// Explicit run, test or debug request.
+    Execute(crate::execution::RunCommand),
     // --- Edição ---
     /// Insere texto UTF-8 em todos os cursores ativos (armazenado inline até 24 B).
     InsertText(CompactString),
@@ -396,6 +398,8 @@ pub enum Action {
     OpenMenu(crate::menu::MenuId),
     /// Comando do painel Git (*source control*).
     Scm(crate::scm_panel::ScmCommand),
+    /// Comando da tela de extensões.
+    Extensions(crate::extensions_panel::ExtensionsCommand),
     /// Mostra o Explorador na barra lateral e foca a árvore.
     ShowExplorer,
     /// Recarrega do disco todas as pastas expandidas do Explorador.
@@ -567,6 +571,12 @@ pub enum Action {
     PrevHunk,
     /// Reverte o hunk Git sob o cursor aplicando um único `ChangeSet` atômico reversível por `Ctrl+Z`.
     RevertHunk,
+    /// Navigate source structure.
+    Navigate(crate::navigation::Navigation),
+    /// Act on the current visual change.
+    Diff(crate::diff_view::DiffAction),
+    /// Line, pair and occurrence commands (comment, move, copy, `Ctrl+D`...).
+    Edit(crate::edit_ops::EditCommand),
     /// Alterna a exibição sob demanda de *inline blame* esmaecido na linha ativa.
     ToggleInlineBlame,
 
